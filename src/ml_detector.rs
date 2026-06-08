@@ -23,17 +23,10 @@ pub enum MlSource {
 const SKIP_COLS: &[&str] = &["md5", "sha1", "Class", "Category", "Family"];
 
 pub const SAFE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "svg", "tiff", "tga", "raw",
-    "psd", "xcf", "heic", "avif",
     "rs", "py", "pyw", "rb", "go", "java", "kt", "swift", "c", "h",
     "cpp", "cc", "cxx", "hpp", "hxx", "cs", "fs", "fsx",
     "html", "htm", "css", "js", "ts", "tsx", "jsx", "vue", "svelte",
-    "php", "lua", "r", "m", "scala", "clj", "ex", "exs", "hs", "pak", "zip",
-    "txt", "md", "rst", "log", "ini", "cfg", "conf", "toml", "yaml",
-    "yml", "json", "xml", "csv", "tsv", "sql","pkg", "pyz", "whl", "egg", "pex",
-    "mp3", "mp4", "wav", "flac", "ogg", "avi", "mkv", "mov", "wmv",
-    "aac", "m4a", "opus", "webm",
-    "pdf", "epub", "mobi",
+    "php", "lua", "r", "m", "scala", "clj", "ex", "exs",
 ];
 
 pub fn is_safe_extension(ext: &str) -> bool {
