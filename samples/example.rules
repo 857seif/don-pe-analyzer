@@ -1,0 +1,23 @@
+# don YARA-lite rules (subset): text / nocase text / hex with ?? wildcards; condition: any | all
+rule windows_pe {
+  strings:
+    $mz = { 4D 5A 90 }
+    $k = "kernel32.dll" nocase
+  condition:
+    all
+}
+rule injection_apis {
+  strings:
+    $a = "VirtualAllocEx"
+    $b = "WriteProcessMemory"
+    $c = "CreateRemoteThread"
+  condition:
+    any
+}
+rule upx_marker {
+  strings:
+    $u = "UPX!"
+    $u0 = "UPX0"
+  condition:
+    any
+}
