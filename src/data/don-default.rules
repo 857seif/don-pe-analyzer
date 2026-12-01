@@ -1,0 +1,238 @@
+// don bundled ruleset - GENERIC HEURISTICS, family-agnostic.
+// These match byte patterns and import tables. A hit means "worth a look",
+// never proof of malicious behavior. Legitimate software trips some of these
+// (installers, debuggers, anti-cheat, backup tools).
+
+rule process_injection_chain {
+  meta:
+    description = "classic remote-process injection trio imported together"
+    severity = "high"
+    weight = "55"
+  condition:
+    pe.imports("kernel32.dll", "VirtualAllocEx") and
+    pe.imports("kernel32.dll", "WriteProcessMemory") and
+    pe.imports("kernel32.dll", "CreateRemoteThread")
+}
+
+rule apc_injection {
+  meta:
+    description = "APC-based injection primitives (QueueUserAPC + cross-process write)"
+    severity = "warn"
+  condition:
+    pe.imports("kernel32.dll", "QueueUserAPC") and
+    pe.imports("kernel32.dll", "WriteProcessMemory")
+}
+
+rule process_hollowing {
+  meta:
+    description = "hollowing primitive: unmap a suspended process image and rewrite it"
+    severity = "warn"
+  condition:
+    pe.imports("ntdll.dll", "NtUnmapViewOfSection") and
+    pe.imports("kernel32.dll", "WriteProcessMemory")
+}
+
+rule shellcode_loader {
+  meta:
+    description = "memory permission change plus thread creation - common shellcode staging"
+    severity = "warn"
+  condition:
+    pe.imports("kernel32.dll", "VirtualProtect") and
+    pe.imports("kernel32.dll", "CreateThread")
+}
+
+rule persistence_run_key {
+  meta:
+    description = "writes to a Run registry key (survives reboot)"
+    severity = "warn"
+  strings:
+    $run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run" nocase
+  condition:
+    $run and (pe.imports("advapi32.dll", "RegSetValueExA") or pe.imports("advapi32.dll", "RegSetValueExW"))
+}
+
+rule service_persistence {
+  meta:
+    description = "creates and starts a Windows service"
+    severity = "warn"
+  condition:
+    pe.imports("advapi32.dll", "CreateServiceA") or pe.imports("advapi32.dll", "CreateServiceW")
+}
+
+rule scheduled_task_cli {
+  meta:
+    description = "schedules tasks via schtasks.exe command line"
+    severity = "info"
+  strings:
+    $s1 = "schtasks" nocase
+    $s2 = "/create"
+  condition:
+    all of them
+}
+
+rule anti_debug_imports {
+  meta:
+    description = "imports multiple debugger checks"
+    severity = "info"
+    weight = "15"
+  condition:
+    pe.imports("kernel32.dll", "IsDebuggerPresent") and
+    pe.imports("kernel32.dll", "CheckRemoteDebuggerPresent")
+}
+
+rule anti_vm_strings {
+  meta:
+    description = "references VM / sandbox artifacts (2+ of the list)"
+    severity = "info"
+    weight = "15"
+  strings:
+    $v1 = "VMware" nocase
+    $v2 = "VirtualBox" nocase
+    $v3 = "vboxservice" nocase
+    $v4 = "qemu" nocase
+    $v5 = "wireshark" nocase
+    $v6 = "procmon" nocase
+    $v7 = "sandboxie" nocase
+  condition:
+    2 of them
+}
+
+rule keylogger_primitives {
+  meta:
+    description = "keyboard hook + async key state polling - keylogger building blocks"
+    severity = "high"
+    weight = "45"
+  condition:
+    (pe.imports("user32.dll", "SetWindowsHookExA") or pe.imports("user32.dll", "SetWindowsHookExW")) and
+    pe.imports("user32.dll", "GetAsyncKeyState")
+}
+
+rule screen_capture {
+  meta:
+    description = "screen capture primitives (BitBlt + device context)"
+    severity = "info"
+    weight = "15"
+  condition:
+    pe.imports("gdi32.dll", "BitBlt") and pe.imports("user32.dll", "GetDC")
+}
+
+rule lsass_access {
+  meta:
+    description = "references lsass plus memory-dump capability - possible credential dumping"
+    severity = "high"
+    weight = "45"
+  strings:
+    $l = "lsass" nocase
+  condition:
+    $l and pe.imports("dbghelp.dll", "MiniDumpWriteDump")
+}
+
+rule ransomware_language {
+  meta:
+    description = "ransom-note phrasing (also appears in jokes/docs - manual review needed)"
+    severity = "warn"
+  strings:
+    $r1 = "files have been encrypted" nocase
+    $r2 = "decrypt your files" nocase
+    $r3 = "pay the ransom" nocase
+    $r4 = "bitcoin wallet" nocase
+  condition:
+    any of them
+}
+
+rule http_beaconing {
+  meta:
+    description = "WinINet request primitives (possible beaconing / download)"
+    severity = "info"
+    weight = "15"
+  condition:
+    pe.imports("wininet.dll", "InternetOpenA") and pe.imports("wininet.dll", "HttpSendRequestA") or
+    pe.imports("wininet.dll", "InternetOpenW") and pe.imports("wininet.dll", "HttpSendRequestW")
+}
+
+rule upx_packer {
+  meta:
+    description = "UPX packer markers (open packer, unpack with: don unpack)"
+    severity = "info"
+    weight = "10"
+  strings:
+    $u1 = "UPX!"
+    $u2 = "UPX0"
+    $u3 = "UPX1"
+  condition:
+    any of them
+}
+
+rule dynamic_api_resolution {
+  meta:
+    description = "resolves APIs at runtime (hides the real call graph from static import lists)"
+    severity = "info"
+    weight = "10"
+  condition:
+    pe.imports("kernel32.dll", "GetProcAddress") and pe.imports("kernel32.dll", "LoadLibraryA") or
+    pe.imports("kernel32.dll", "GetProcAddress") and pe.imports("kernel32.dll", "LoadLibraryW")
+}
+
+rule embedded_pe {
+  meta:
+    description = "contains a second embedded PE header (dropped payload or bundled binary); one hit = the file's own header"
+    severity = "warn"
+  strings:
+    $mz = { 4D 5A 90 00 03 00 00 00 }
+  condition:
+    #mz >= 2
+}
+
+rule downloader_then_execute {
+  meta:
+    description = "imports a file-download API and a process-launch API (download-and-run dropper shape)"
+    severity = "warn"
+    weight = "40"
+  condition:
+    (pe.imports("urlmon.dll", "URLDownloadToFileA") or pe.imports("urlmon.dll", "URLDownloadToFileW") or pe.imports("urlmon.dll", "URLDownloadToCacheFileW")) and
+    (pe.imports("shell32.dll", "ShellExecuteA") or pe.imports("shell32.dll", "ShellExecuteW") or pe.imports("kernel32.dll", "WinExec") or pe.imports("kernel32.dll", "CreateProcessA") or pe.imports("kernel32.dll", "CreateProcessW"))
+}
+
+rule self_delete_via_ping {
+  meta:
+    description = "command line that waits with ping then deletes a file (a program removing itself after running)"
+    severity = "warn"
+    weight = "35"
+  strings:
+    $a1 = "ping" nocase
+    $a2 = " del " nocase
+    $w1 = "ping" nocase wide
+    $w2 = " del " nocase wide
+  condition:
+    ($a1 and $a2) or ($w1 and $w2)
+}
+
+rule hidden_powershell_bypass {
+  meta:
+    description = "PowerShell started hidden with execution-policy bypass"
+    severity = "high"
+    weight = "50"
+  strings:
+    $h = "-w hidden" nocase
+    $e = "-ep bypass" nocase
+    $n = "-nop" nocase
+  condition:
+    $h and ($e or $n)
+}
+
+rule reverse_shell_shape {
+  meta:
+    description = "cmd.exe /c command runner plus raw Winsock send/receive strings (remote shell shape, e.g. simple RAT)"
+    severity = "warn"
+    weight = "30"
+  strings:
+    $cmd = "cmd.exe /c" nocase
+    $cmdw = "cmd.exe /c" nocase wide
+    $ws = "ws2_32" nocase
+    $conn = "connect"
+    $snd = "send"
+    $rcv = "recv"
+    $rl = "readLine"
+  condition:
+    ($cmd or $cmdw) and $ws and $conn and ($snd or $rcv or $rl)
+}
