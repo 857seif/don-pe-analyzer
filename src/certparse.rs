@@ -1,0 +1,202 @@
+//! Minimal DER/X.509 parsing for Authenticode certificate details (static, offline).
+//!
+//! Parses the certificates embedded in the PKCS#7 SignedData blob: subject, issuer,
+//! serial, thumbprints, validity window, self-signed check, plus presence of a
+//! timestamp countersignature. What this CANNOT do offline: verify the RSA/ECDSA
+//! signature on the file, validate the chain against a Windows trust store, or check
+//! revocation (CRL/OCSP). Those limits are reported, not hidden.
+use crate::hashes::{hex, sha256};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CertDetail {
+    pub subject: String,
+    pub issuer: String,
+    pub serial_hex: String,
+    pub sha1_thumbprint: String,
+    pub sha256_thumbprint: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub expired: Option<bool>,
+    pub not_yet_valid: Option<bool>,
+    pub self_signed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CertReport {
+    pub certs: Vec<CertDetail>,
+    /// RFC3161 / legacy Authenticode timestamp countersignature OID present in the blob
+    pub timestamp_countersignature: bool,
+    pub signing_time_attr: bool,
+    pub flags: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Tlv {
+    tag: u8,
+    start: usize, // content start
+    end: usize,   // content end
+    next: usize,  // offset after this TLV
+}
+
+fn tlv(b: &[u8], off: usize) -> Option<Tlv> {
+    if off + 2 > b.len() { return None; }
+    let tag = b[off];
+    let len0 = b[off + 1] as usize;
+    let (len, hdr) = if len0 < 0x80 {
+        (len0, 2)
+    } else {
+        let n = len0 & 0x7f;
+        if n == 0 || n > 4 || off + 2 + n > b.len() { return None; }
+        let mut l = 0usize;
+        for i in 0..n { l = (l << 8) | b[off + 2 + i] as usize; }
+        (l, 2 + n)
+    };
+    let start = off + hdr;
+    let end = start.checked_add(len)?;
+    if end > b.len() { return None; }
+    Some(Tlv { tag, start, end, next: end })
+}
+
+fn children<'a>(b: &'a [u8], start: usize, end: usize) -> Vec<Tlv> {
+    let mut out = Vec::new();
+    let mut off = start;
+    while off < end {
+        match tlv(b, off) {
+            Some(t) if t.next > off && t.next <= end => { out.push(t); off = t.next; }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn oid_str(b: &[u8], t: &Tlv) -> String {
+    let c = &b[t.start..t.end];
+    if c.is_empty() { return String::new(); }
+    let mut v = vec![format!("{}.{}", c[0] / 40, c[0] % 40)];
+    let mut acc: u64 = 0;
+    for &x in &c[1..] {
+        acc = (acc << 7) | (x & 0x7f) as u64;
+        if x & 0x80 == 0 { v.push(acc.to_string()); acc = 0; }
+    }
+    v.join(".")
+}
+
+fn name_str(b: &[u8], t: &Tlv) -> String {
+    // Name ::= SEQUENCE OF RelativeDistinguishedName (SET OF AttributeTypeAndValue)
+    let mut parts: Vec<String> = Vec::new();
+    for set in children(b, t.start, t.end) {
+        if set.tag != 0x31 { continue; }
+        for atv in children(b, set.start, set.end) {
+            if atv.tag != 0x30 { continue; }
+            let kv = children(b, atv.start, atv.end);
+            if kv.len() < 2 || kv[0].tag != 6 { continue; }
+            let oid = oid_str(b, &kv[0]);
+            let key = match oid.as_str() {
+                "2.5.4.3" => "CN", "2.5.4.10" => "O", "2.5.4.11" => "OU",
+                "2.5.4.6" => "C", "2.5.4.7" => "L", "2.5.4.8" => "ST",
+                "2.5.4.9" => "street", "1.2.840.113549.1.9.1" => "E",
+                "2.5.4.5" => "serialNumber", _ => continue,
+            };
+            let v = &kv[1];
+            let raw = &b[v.start..v.end];
+            let val = if v.tag == 0x1e {
+                // BMPString: UTF-16BE
+                raw.chunks(2).map(|c| if c.len() == 2 { ((c[0] as u16) << 8 | c[1] as u16) as u32 } else { 0 })
+                    .filter_map(char::from_u32).collect::<String>()
+            } else {
+                raw.iter().map(|&c| if c.is_ascii_graphic() || c == b' ' { c as char } else { '.' }).collect::<String>()
+            };
+            parts.push(format!("{key}={val}"));
+        }
+    }
+    parts.join(", ")
+}
+
+fn time_str(b: &[u8], t: &Tlv) -> Option<(String, i64)> {
+    let s: String = b[t.start..t.end].iter().map(|&c| c as char).collect();
+    // UTCTime YYMMDDHHMMSSZ ; GeneralizedTime YYYYMMDDHHMMSSZ
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let (y, rest) = match t.tag {
+        0x17 if digits.len() >= 12 => {
+            let yy: i64 = digits[0..2].parse().ok()?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, &digits[2..])
+        }
+        0x18 if digits.len() >= 14 => (digits[0..4].parse().ok()?, &digits[4..]),
+        _ => return None,
+    };
+    let n = |r: &str, a: usize, b2: usize| r[a..b2].parse::<i64>().ok();
+    let (mo, d, h, mi, se) = (n(rest, 0, 2)?, n(rest, 2, 4)?, n(rest, 4, 6)?, n(rest, 6, 8)?, n(rest, 8, 10)?);
+    // days since epoch, civil calendar (Howard Hinnant's algorithm)
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let ts = days * 86400 + h * 3600 + mi * 60 + se;
+    Some((format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02} UTC"), ts))
+}
+
+/// Parse one X.509 Certificate SEQUENCE. Returns (detail, der bytes used).
+fn parse_cert(b: &[u8], off: usize) -> Option<(CertDetail, usize)> {
+    let top = tlv(b, off)?;
+    if top.tag != 0x30 { return None; }
+    let inner = children(b, top.start, top.end);
+    let tbs = *inner.first()?;
+    if tbs.tag != 0x30 { return None; }
+    let mut f = children(b, tbs.start, tbs.end);
+    // optional [0] version
+    if !f.is_empty() && f[0].tag == 0xa0 { f.remove(0); }
+    if f.len() < 6 { return None; }
+    let serial = &b[f[0].start..f[0].end];
+    let mut serial_hex = hex(serial);
+    if serial_hex.len() > 2 && serial_hex.starts_with("00") { serial_hex = serial_hex[2..].into(); }
+    let issuer = name_str(b, &f[2]);
+    let validity = children(b, f[3].start, f[3].end);
+    let (nb, nb_ts) = validity.first().and_then(|t| time_str(b, t)).unwrap_or(("?".into(), 0));
+    let (na, na_ts) = validity.get(1).and_then(|t| time_str(b, t)).unwrap_or(("?".into(), 0));
+    let subject = name_str(b, &f[4]);
+    let der = &b[off..top.next];
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((CertDetail {
+        self_signed: subject == issuer && !subject.is_empty(),
+        subject, issuer, serial_hex,
+        sha1_thumbprint: hex(&crate::authenticode::sha1(der)),
+        sha256_thumbprint: hex(&sha256(der)),
+        not_before: nb, not_after: na,
+        expired: Some(na_ts != 0 && now > na_ts),
+        not_yet_valid: Some(nb_ts != 0 && now < nb_ts),
+    }, top.next))
+}
+
+/// Walk PKCS#7 SignedData and pull out the embedded certificates + timestamp presence.
+pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
+    let mut r = CertReport::default();
+    // timestamp OIDs as raw DER bytes
+    const OID_COUNTERSIG: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x06]; // 1.2.840.113549.1.9.6
+    const OID_RFC3161: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x0e]; // 1.2.840.113549.1.9.16.2.14
+    const OID_SIGNING_TIME: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05]; // 1.2.840.113549.1.9.5
+    let has = |n: &[u8]| blob.windows(n.len()).any(|w| w == n);
+    r.timestamp_countersignature = has(OID_COUNTERSIG) || has(OID_RFC3161);
+    r.signing_time_attr = has(OID_SIGNING_TIME);
+    // ContentInfo -> [0] -> SignedData SEQUENCE
+    let Some(top) = tlv(blob, 0) else { return r; };
+    if top.tag != 0x30 { return r; }
+    let ci = children(blob, top.start, top.end);
+    let Some(expl) = ci.iter().find(|t| t.tag == 0xa0) else { return r; };
+    let Some(sd) = tlv(blob, expl.start) else { return r; };
+    if sd.tag != 0x30 { return r; }
+    for el in children(blob, sd.start, sd.end) {
+        if el.tag != 0xa0 { continue; } // certificates [0] IMPLICIT
+        let mut off = el.start;
+        while off < el.end {
+            match parse_cert(blob, off) {
+                Some((c, next)) if next > off => { r.certs.push(c); off = next; }
+                _ => break,
+            }
+        }
+    }
+    r
+}

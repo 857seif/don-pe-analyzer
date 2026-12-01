@@ -1,0 +1,279 @@
+//! Static Android APK / DEX scan: binary manifest (permissions, components), DEX strings and method references,
+//! embedded payloads, name mangling. The package is only read, never installed or run.
+use crate::java_scan::read_zip;
+use crate::script_scan::{Finding, ScriptReport};
+
+fn u16le(b: &[u8], o: usize) -> usize { b.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as usize).unwrap_or(0) }
+fn u32le(b: &[u8], o: usize) -> usize { b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize).unwrap_or(0) }
+
+pub fn is_apk(b: &[u8]) -> bool {
+    if !b.starts_with(b"PK") { return false; }
+    match read_zip(b) { Some(es) => es.iter().any(|e| e.name == "AndroidManifest.xml") || es.iter().any(|e| e.name.starts_with("classes") && e.name.ends_with(".dex")), None => false }
+}
+pub fn is_dex(b: &[u8]) -> bool { b.len() > 112 && b.starts_with(b"dex\n") }
+
+// ---- binary XML ----
+fn read_pool(b: &[u8], base: usize) -> Vec<String> {
+    let n = u32le(b, base + 8); let flags = u32le(b, base + 16); let sstart = u32le(b, base + 20); let hs = u16le(b, base + 2);
+    let utf8 = flags & 0x100 != 0; let mut v = vec![];
+    for i in 0..n.min(200_000) {
+        let off = base + sstart + u32le(b, base + hs + i * 4);
+        if off >= b.len() { v.push(String::new()); continue; }
+        if utf8 {
+            let mut p = off; let mut l = b[p] as usize; p += 1; if l & 0x80 != 0 { l = ((l & 0x7f) << 8) | *b.get(p).unwrap_or(&0) as usize; p += 1; }
+            let mut bl = *b.get(p).unwrap_or(&0) as usize; p += 1; if bl & 0x80 != 0 { bl = ((bl & 0x7f) << 8) | *b.get(p).unwrap_or(&0) as usize; p += 1; }
+            let _ = l; v.push(String::from_utf8_lossy(b.get(p..p + bl).unwrap_or(&[])).into_owned());
+        } else {
+            let mut p = off; let mut l = u16le(b, p); p += 2; if l & 0x8000 != 0 { l = ((l & 0x7fff) << 16) | u16le(b, p); p += 2; }
+            let u: Vec<u16> = (0..l.min(100_000)).map(|k| u16le(b, p + k * 2) as u16).collect();
+            v.push(String::from_utf16_lossy(&u));
+        }
+    }
+    v
+}
+
+#[derive(Debug, Default)]
+pub struct Manifest { pub package: String, pub permissions: Vec<String>, pub components: Vec<(String, String)>, pub debuggable: bool, pub allow_backup: bool }
+
+pub fn parse_manifest(b: &[u8]) -> Option<Manifest> {
+    if u16le(b, 0) != 0x0003 { return None; }
+    let mut m = Manifest::default(); let mut pool: Vec<String> = vec![]; let mut o = u16le(b, 2);
+    while o + 8 <= b.len() {
+        let ty = u16le(b, o); let sz = u32le(b, o + 4); if sz < 8 { break; }
+        if ty == 0x0001 && pool.is_empty() { pool = read_pool(b, o); }
+        if ty == 0x0102 {
+            let name = pool.get(u32le(b, o + 20)).cloned().unwrap_or_default();
+            let astart = u16le(b, o + 24); let acnt = u16le(b, o + 28);
+            let mut attrs: Vec<(String, String)> = vec![];
+            for k in 0..acnt.min(200) {
+                let a = o + 16 + astart + k * 20;
+                let an = pool.get(u32le(b, a + 4)).cloned().unwrap_or_default();
+                let raw = u32le(b, a + 8); let dt = b.get(a + 15).copied().unwrap_or(0); let data = u32le(b, a + 16);
+                let val = if raw != 0xFFFF_FFFF { pool.get(raw).cloned().unwrap_or_default() } else if dt == 3 { pool.get(data).cloned().unwrap_or_default() } else if dt == 0x12 { (data != 0).to_string() } else { data.to_string() };
+                attrs.push((an, val));
+            }
+            let get = |k: &str| attrs.iter().find(|x| x.0 == k).map(|x| x.1.clone()).unwrap_or_default();
+            match name.as_str() {
+                "manifest" => m.package = get("package"),
+                "uses-permission" | "uses-permission-sdk-23" => m.permissions.push(get("name")),
+                "application" => { m.debuggable = get("debuggable") == "true"; m.allow_backup = get("allowBackup") == "true"; }
+                "activity" | "service" | "receiver" | "provider" | "activity-alias" => m.components.push((name.clone(), get("name"))),
+                _ => {}
+            }
+        }
+        o += sz;
+    }
+    Some(m)
+}
+
+// ---- DEX ----
+pub struct Dex { pub strings: Vec<String>, pub types: Vec<String>, pub methods: Vec<String> }
+
+pub fn parse_dex(b: &[u8]) -> Option<Dex> {
+    if !is_dex(b) { return None; }
+    let (sn, so) = (u32le(b, 0x38), u32le(b, 0x3c)); let (tn, to) = (u32le(b, 0x40), u32le(b, 0x44)); let (mn, mo) = (u32le(b, 0x58), u32le(b, 0x5c));
+    if sn > 2_000_000 || tn > 500_000 || mn > 500_000 { return None; }
+    let mut strings = Vec::with_capacity(sn);
+    for i in 0..sn {
+        let mut p = u32le(b, so + i * 4); if p >= b.len() { strings.push(String::new()); continue; }
+        while p < b.len() && b[p] & 0x80 != 0 { p += 1; } p += 1; // uleb128 length
+        let e = b[p.min(b.len())..].iter().position(|&c| c == 0).map(|x| p + x).unwrap_or(b.len());
+        strings.push(String::from_utf8_lossy(&b[p.min(e)..e]).into_owned());
+    }
+    let types: Vec<String> = (0..tn).map(|i| strings.get(u32le(b, to + i * 4)).cloned().unwrap_or_default()).collect();
+    let methods: Vec<String> = (0..mn).map(|i| { let q = mo + i * 8; format!("{}->{}", types.get(u16le(b, q)).cloned().unwrap_or_default(), strings.get(u32le(b, q + 4)).cloned().unwrap_or_default()) }).collect();
+    Some(Dex { strings, types, methods })
+}
+
+const PERMS: &[(&str, &str, &str, &str)] = &[
+    ("SEND_SMS", "high", "T1582", "can send SMS (premium-rate fraud, spreading)"),
+    ("READ_SMS", "high", "T1636.004", "reads SMS (OTP and banking code theft)"),
+    ("RECEIVE_SMS", "warn", "T1636.004", "intercepts incoming SMS"),
+    ("READ_CONTACTS", "warn", "T1636.003", "reads the contact list"),
+    ("READ_CALL_LOG", "warn", "T1636.002", "reads the call log"),
+    ("RECORD_AUDIO", "warn", "T1429", "records audio"),
+    ("CAMERA", "info", "T1512", "uses the camera"),
+    ("ACCESS_FINE_LOCATION", "info", "T1430", "precise location"),
+    ("BIND_ACCESSIBILITY_SERVICE", "high", "T1453", "accessibility service: can read the screen and click for the user (common in banking trojans)"),
+    ("BIND_DEVICE_ADMIN", "high", "T1626.001", "device administrator: hard to uninstall, can lock or wipe"),
+    ("BIND_NOTIFICATION_LISTENER_SERVICE", "warn", "T1517", "reads notifications"),
+    ("REQUEST_INSTALL_PACKAGES", "warn", "T1407", "can install other APKs"),
+    ("SYSTEM_ALERT_WINDOW", "warn", "T1417.002", "draws over other apps (overlay phishing)"),
+    ("RECEIVE_BOOT_COMPLETED", "info", "T1624.001", "starts at boot"),
+    ("QUERY_ALL_PACKAGES", "info", "T1418", "lists installed apps"),
+    ("READ_PHONE_STATE", "info", "T1426", "reads phone identifiers"),
+    ("WRITE_SETTINGS", "info", "T1626", "changes system settings"),
+];
+
+const APIS: &[(&str, &str, &str, &str)] = &[
+    ("Ldalvik/system/DexClassLoader;", "warn", "T1407", "loads extra code at run time (dynamic code loading)"),
+    ("Ldalvik/system/InMemoryDexClassLoader;", "high", "T1407", "loads DEX straight from memory (payload never touches disk)"),
+    ("Landroid/telephony/SmsManager;->sendTextMessage", "high", "T1582", "sends SMS from code"),
+    ("Landroid/telephony/TelephonyManager;->getLine1Number", "info", "T1426", "reads the phone number"),
+    ("Landroid/telephony/TelephonyManager;->getDeviceId", "info", "T1426", "reads the device id"),
+    ("Ljava/lang/Runtime;->exec", "warn", "T1623.001", "runs shell commands"),
+    ("Ljavax/crypto/Cipher;->getInstance", "info", "T1521", "uses symmetric/asymmetric crypto"),
+    ("Landroid/media/MediaRecorder;->start", "warn", "T1429", "starts recording"),
+    ("Landroid/app/admin/DevicePolicyManager;->wipeData", "high", "T1447", "can wipe the device"),
+    ("Landroid/app/admin/DevicePolicyManager;->lockNow", "warn", "T1642", "can lock the screen (ransomware shape)"),
+    ("Landroid/content/pm/PackageInstaller", "warn", "T1407", "installs packages"),
+    ("Landroid/webkit/WebView;->addJavascriptInterface", "info", "T1659", "exposes Java to web content"),
+    ("Landroid/location/LocationManager;->getLastKnownLocation", "info", "T1430", "reads location"),
+    ("Landroid/util/Base64;->decode", "info", "T1140", "decodes base64 data"),
+    ("Ljava/lang/reflect/Method;->invoke", "info", "T1406", "reflection (hides what is called)"),
+    ("Landroid/content/pm/PackageManager;->setComponentEnabledSetting", "warn", "T1628.001", "can hide its launcher icon"),
+    ("Landroid/accessibilityservice/AccessibilityService;->performGlobalAction", "high", "T1453", "acts on the screen for the user"),
+    ("Landroid/accessibilityservice/AccessibilityService;->dispatchGesture", "high", "T1453", "performs taps for the user"),
+];
+
+fn push(out: &mut Vec<Finding>, sev: &str, kind: &str, value: String, note: String) { out.push(Finding { kind: kind.into(), severity: sev.into(), layer: 0, value, note }); }
+
+/// APK packer/protector and app-framework markers, matched against zip entry names.
+/// Clean-room table written for don from publicly documented marker names
+/// (inspired by the APKiD approach, rednaga/APKiD has no licence file so nothing
+/// was copied; marker names themselves are public facts).
+const APK_MARKERS: &[(&str, &str, &str)] = &[
+    ("libjiagu", "packer", "360 Jiagu (Qihoo)"),
+    ("libqihoo", "packer", "360 Jiagu (Qihoo)"),
+    ("libprotectClass", "packer", "360 Jiagu (Qihoo)"),
+    ("libsecexe", "packer", "Bangcle"),
+    ("libsecmain", "packer", "Bangcle"),
+    ("libbangcle", "packer", "Bangcle"),
+    ("libexecmain", "packer", "ijiami"),
+    ("ijiami.dat", "packer", "ijiami"),
+    ("ijiami.ajm", "packer", "ijiami"),
+    ("libshella", "packer", "Tencent Legu"),
+    ("libshell.so", "packer", "Tencent Legu / generic shell"),
+    ("liblegudb", "packer", "Tencent Legu"),
+    ("libtosprotection", "packer", "Tencent (T-Sec)"),
+    ("libmobisec", "packer", "Alibaba Jiagu"),
+    ("libsgmain", "packer", "Alibaba SecurityGuard"),
+    ("libsgsecuritybody", "packer", "Alibaba SecurityGuard"),
+    ("libbaiduprotect", "packer", "Baidu Protect"),
+    ("baiduprotect", "packer", "Baidu Protect"),
+    ("libdexhelper", "packer", "SecNeo DexHelper"),
+    ("libnesec", "packer", "NetEase Protect"),
+    ("libnaga", "packer", "NAGA protector"),
+    ("libapkprotect", "packer", "APKProtect"),
+    ("libddog", "packer", "Google Play App Signing protection / D-Dog"),
+    ("libpairipcore", "packer", "Google Play Integrity (pairip)"),
+    ("libflutter.so", "framework", "Flutter"),
+    ("libreactnativejni", "framework", "React Native"),
+    ("index.android.bundle", "framework", "React Native"),
+    ("cordova.js", "framework", "Apache Cordova"),
+    ("capacitor", "framework", "Capacitor"),
+    ("libmonosgen", "framework", "Xamarin / Mono"),
+    ("libunity.so", "framework", "Unity"),
+    ("libil2cpp", "framework", "Unity IL2CPP"),
+    ("libue4", "framework", "Unreal Engine"),
+    ("libgodot_android", "framework", "Godot"),
+    ("libkivy", "framework", "Kivy (Python)"),
+    ("libpython", "framework", "embedded Python (Chaquopy/Kivy)"),
+    ("libqt5", "framework", "Qt for Android"),
+    ("libcore.so", "framework", "Adobe AIR (or generic core lib)"),
+];
+
+fn find_markers(names: &[String]) -> Vec<(&'static str, &'static str, String)> {
+    let mut out: Vec<(&'static str, &'static str, String)> = vec![];
+    for n in names {
+        let low = n.to_lowercase();
+        for (pat, kind, label) in APK_MARKERS {
+            if low.contains(pat) && !out.iter().any(|x| x.1 == *kind && x.0 == *label) {
+                out.push((label, kind, n.clone()));
+            }
+        }
+    }
+    out
+}
+
+pub fn scan(bytes: &[u8]) -> ScriptReport {
+    let mut f: Vec<Finding> = vec![];
+    let mut mani: Option<Manifest> = None; let mut dexes: Vec<Dex> = vec![]; let mut kind = String::from("Android DEX");
+    let mut so = 0; let mut payloads: Vec<String> = vec![]; let mut entry_names: Vec<String> = vec![]; let mut cert_findings: Vec<Finding> = vec![];
+    if bytes.starts_with(b"PK") {
+        if let Some(es) = read_zip(bytes) {
+            kind = format!("Android APK ({} entries)", es.len());
+            for e in &es { entry_names.push(e.name.clone()); }
+            for e in &es {
+                if e.name.starts_with("META-INF/") && (e.name.ends_with(".RSA") || e.name.ends_with(".DSA") || e.name.ends_with(".EC")) {
+                    let cr = crate::certparse::parse_pkcs7(&e.data);
+                    for (i, c) in cr.certs.iter().enumerate() {
+                        push(&mut cert_findings, if c.self_signed { "warn" } else { "info" }, "v1 signing cert",
+                            format!("#{} {}", i + 1, c.subject),
+                            format!("issuer: {}; serial {}; valid {} -> {}{}{}",
+                                c.issuer, c.serial_hex, c.not_before, c.not_after,
+                                if c.expired == Some(true) { " (EXPIRED)" } else { "" },
+                                if c.self_signed { "; self-signed (normal for sideloaded APKs, absent on Play builds with v2+ only)" } else { "" }));
+                    }
+                    if cr.certs.is_empty() { push(&mut cert_findings, "info", "v1 signing cert", e.name.clone(), "signature block present but no parseable X.509 certificate".into()); }
+                }
+                if e.name == "AndroidManifest.xml" { mani = parse_manifest(&e.data); }
+                else if e.name.starts_with("classes") && e.name.ends_with(".dex") { if let Some(d) = parse_dex(&e.data) { dexes.push(d); } }
+                else if e.name.starts_with("lib/") && e.name.ends_with(".so") { so += 1; }
+                else if (e.name.starts_with("assets/") || e.name.starts_with("res/raw/")) && e.data.len() > 4 {
+                    let d = &e.data;
+                    if d.starts_with(b"dex\n") || d.starts_with(b"PK\x03\x04") || d.starts_with(b"\x7fELF") || d.starts_with(b"MZ") { payloads.push(format!("{} ({} bytes)", e.name, d.len())); }
+                }
+            }
+        }
+    } else if let Some(d) = parse_dex(bytes) { dexes.push(d); }
+    if let Some(m) = &mani {
+        push(&mut f, "info", "package", m.package.clone(), format!("{} permissions, {} components", m.permissions.len(), m.components.len()));
+        for p in &m.permissions {
+            let short = p.rsplit('.').next().unwrap_or(p);
+            if let Some((_, sev, id, why)) = PERMS.iter().find(|x| x.0 == short) { push(&mut f, sev, "permission", short.to_string(), format!("{} ATT&CK Mobile {}", why, id)); }
+        }
+        let has = |n: &str| m.permissions.iter().any(|p| p.ends_with(n));
+        if has("SEND_SMS") && has("INTERNET") && (has("READ_SMS") || has("RECEIVE_SMS")) { push(&mut f, "high", "SMS stealer shape", "SMS read + send + INTERNET".into(), "typical of SMS-stealing / OTP-forwarding malware".into()); }
+        if has("BIND_ACCESSIBILITY_SERVICE") && has("SYSTEM_ALERT_WINDOW") { push(&mut f, "high", "overlay + accessibility", "accessibility + draw-over-apps".into(), "banking-trojan shape: fake overlays plus automated clicks".into()); }
+        if m.debuggable { push(&mut f, "info", "debuggable", "android:debuggable=true".into(), "release builds are normally not debuggable".into()); }
+        let services = m.components.iter().filter(|c| c.0 == "service").count();
+        if services > 0 { push(&mut f, "info", "services", services.to_string(), "background services declared".into()); }
+    }
+    let mut total_t = 0; let mut short_t = 0; let mut seen_api = std::collections::HashSet::new(); let mut urls = std::collections::BTreeSet::new();
+    for d in &dexes {
+        for m in &d.methods { for (pat, sev, id, why) in APIS { if m.starts_with(pat) && seen_api.insert(*pat) { push(&mut f, sev, "API", m.clone(), format!("{} ATT&CK Mobile {}", why, id)); } } }
+        for t in &d.types {
+            if t.starts_with("Landroid") || t.starts_with("Ljava") || t.starts_with("Lkotlin") || t.starts_with("Lx/") || t.starts_with("[") { continue; }
+            total_t += 1;
+            let simple: Vec<&str> = t.trim_start_matches('L').trim_end_matches(';').split('/').collect();
+            if simple.iter().all(|s| s.len() <= 2) { short_t += 1; }
+        }
+        for s in &d.strings {
+            for pre in ["http://", "https://"] {
+                if let Some(p) = s.find(pre) { let u: String = s[p..].chars().take_while(|c| !c.is_whitespace() && !"\"'<>)(;,".contains(*c)).collect();
+                    let benign = ["schemas.android.com", "w3.org", "google.com", "googleapis.com", "android.com", "apache.org", "xmlpull.org", "github.com"];
+                    if u.len() > 11 && !benign.iter().any(|b| u.contains(b)) { urls.insert(u); } }
+            }
+        }
+    }
+    for u in urls.iter().take(25) { push(&mut f, "warn", "url", u.clone(), "hard-coded URL in DEX strings".into()); }
+    if total_t >= 30 && short_t * 100 / total_t >= 50 { push(&mut f, "info", "name mangling", format!("{} of {} classes have 1-2 letter names", short_t, total_t), "ProGuard/R8-style renaming (common in normal apps too). ATT&CK Mobile T1406".into()); }
+    for (label, kind, entry) in find_markers(&entry_names) {
+        push(&mut f, if kind == "packer" { "warn" } else { "info" }, kind, label.to_string(),
+            format!("marker entry [{entry}]{}", if kind == "packer" { ": code is wrapped - the real DEX is decrypted at runtime, so static DEX results cover the stub only" } else { "" }));
+    }
+    f.extend(cert_findings);
+    for p in &payloads { push(&mut f, "warn", "embedded payload", p.clone(), "executable/archive hidden in assets: possible second stage. ATT&CK Mobile T1407".into()); }
+    if so > 0 { push(&mut f, "info", "native libraries", so.to_string(), "lib/*.so files (native code is harder to read statically)".into()); }
+    if dexes.len() > 1 { push(&mut f, "info", "multidex", dexes.len().to_string(), "several DEX files".into()); }
+    let score = f.iter().map(|x| match x.severity.as_str() { "high" => 20, "warn" => 8, _ => 0 }).sum::<u32>().min(100);
+    ScriptReport { file_kind: kind, layers: 0, score, findings: f }
+}
+
+pub fn unpacked(bytes: &[u8]) -> Vec<u8> { crate::java_scan::unpacked(bytes) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn apk_fixture() {
+        let b = std::fs::read("tests/fixtures/android-sample.apk").unwrap();
+        assert!(is_apk(&b));
+        let r = scan(&b);
+        assert!(r.findings.iter().any(|f| f.kind == "permission" && f.value == "SEND_SMS"), "{:?}", r.findings);
+        assert!(r.findings.iter().any(|f| f.kind == "API" && f.value.contains("DexClassLoader")));
+        assert!(r.findings.iter().any(|f| f.kind == "SMS stealer shape"));
+        assert!(r.score >= 40);
+    }
+}

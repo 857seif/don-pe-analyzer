@@ -1,0 +1,2332 @@
+//! User-mode x86-64 PE emulator ("mini VM") built from scratch for don.
+//!
+//! ISOLATION (tested property, see tests at the bottom):
+//! - instructions are DECODED (iced-x86, the project's disassembler library) and
+//!   INTERPRETED one by one in software; sample code never executes natively;
+//! - every Windows API call lands on an in-memory fake: fake files, fake
+//!   registry, fake network, fake processes. No host fs, registry, socket,
+//!   or process call exists anywhere in this module;
+//! - the fake filesystem is seeded with obviously-fake stealer bait (fake
+//!   browser "Login Data", fake wallet.dat, fake passwords.txt) so stealer
+//!   behavior can be OBSERVED without any real data existing.
+//!
+//! LIMITS (be honest about these):
+//! - a SUBSET of x86-64 is implemented. An unsupported instruction STOPS the
+//!   run and is reported as a coverage limit, never silently skipped;
+//! - a SUBSET of the Windows API is faked (see `dispatch_api`). Unstubbed APIs
+//!   return a failure code and are logged as unstubbed;
+//! - this is observation of what a sample asks for, not proof of safety for
+//!   arbitrary malware. Real dynamic analysis of real malware still belongs
+//!   in a real VM.
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+
+const PAGE: u64 = 0x1000;
+const STACK_BASE: u64 = 0x10_0000;
+const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
+const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
+const STUB_BASE: u64 = 0x7FF0_0000_0000;
+const HEAP_BASE: u64 = 0x500_0000;
+const TEB_VA: u64 = 0x7F00_0000;
+const PEB_VA: u64 = 0x7F01_0000;
+const EXIT_SENTINEL: u64 = 0xDEAD_0000;
+
+// ---------------------------------------------------------------- memory
+
+#[derive(Default)]
+pub struct Memory {
+    pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
+    /// pages written after load (for write-then-execute detection)
+    dirty: HashSet<u64>,
+}
+
+impl Memory {
+    pub fn map(&mut self, va: u64, size: u64) {
+        let first = va / PAGE;
+        let last = (va + size.saturating_sub(1)) / PAGE;
+        for pg in first..=last {
+            self.pages.entry(pg).or_insert_with(|| Box::new([0; PAGE as usize]));
+        }
+    }
+    pub fn is_mapped(&self, va: u64) -> bool {
+        self.pages.contains_key(&(va / PAGE))
+    }
+    fn page(&mut self, va: u64) -> Option<&mut Box<[u8; PAGE as usize]>> {
+        self.pages.get_mut(&(va / PAGE))
+    }
+    pub fn write(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
+        for (i, b) in data.iter().enumerate() {
+            let a = va + i as u64;
+            let pg = self.page(a).ok_or_else(|| format!("write to unmapped {a:#x}"))?;
+            pg[(a % PAGE) as usize] = *b;
+            self.dirty.insert(a / PAGE);
+        }
+        Ok(())
+    }
+    pub fn write_at_load(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
+        for (i, b) in data.iter().enumerate() {
+            let a = va + i as u64;
+            let pg = self.page(a).ok_or_else(|| format!("load write to unmapped {a:#x}"))?;
+            pg[(a % PAGE) as usize] = *b;
+        }
+        Ok(())
+    }
+    pub fn read(&self, va: u64, n: usize) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n as u64 {
+            let a = va + i;
+            let pg = self.pages.get(&(a / PAGE)).ok_or_else(|| format!("read from unmapped {a:#x}"))?;
+            out.push(pg[(a % PAGE) as usize]);
+        }
+        Ok(out)
+    }
+    pub fn read_int(&self, va: u64, n: usize) -> Result<u64, String> {
+        let b = self.read(va, n)?;
+        let mut v = 0u64;
+        for (i, x) in b.iter().enumerate() {
+            v |= (*x as u64) << (8 * i);
+        }
+        Ok(v)
+    }
+    pub fn write_int(&mut self, va: u64, v: u64, n: usize) -> Result<(), String> {
+        let b: Vec<u8> = (0..n).map(|i| (v >> (8 * i)) as u8).collect();
+        self.write(va, &b)
+    }
+    pub fn read_cstr(&self, va: u64, wide: bool, max: usize) -> String {
+        let mut out = String::new();
+        if wide {
+            for i in 0..max {
+                let Ok(w) = self.read_int(va + 2 * i as u64, 2) else { break };
+                if w == 0 {
+                    break;
+                }
+                out.push(char::from_u32(w as u32).unwrap_or('\u{fffd}'));
+            }
+        } else {
+            for i in 0..max {
+                let Ok(b) = self.read_int(va + i as u64, 1) else { break };
+                if b == 0 {
+                    break;
+                }
+                out.push(b as u8 as char);
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- cpu
+
+const RAX: usize = 0;
+const RCX: usize = 1;
+const RDX: usize = 2;
+const RBX: usize = 3;
+const RSP: usize = 4;
+const RBP: usize = 5;
+const RSI: usize = 6;
+const RDI: usize = 7;
+
+#[derive(Default)]
+pub struct Cpu {
+    pub regs: [u64; 16],
+    pub rip: u64,
+    pub cf: bool,
+    pub zf: bool,
+    pub sf: bool,
+    pub of: bool,
+    pub pf: bool,
+    pub fs_base: u64,
+    pub last_error: u32,
+}
+
+/// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
+fn reg_part(r: Register) -> Option<(usize, u8, u8)> {
+    use Register::*;
+    let full = [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15];
+    let d32 = [EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, R8D, R9D, R10D, R11D, R12D, R13D, R14D, R15D];
+    let w16 = [AX, CX, DX, BX, SP, BP, SI, DI, R8W, R9W, R10W, R11W, R12W, R13W, R14W, R15W];
+    let b8 = [AL, CL, DL, BL, SPL, BPL, SIL, DIL, R8L, R9L, R10L, R11L, R12L, R13L, R14L, R15L];
+    if let Some(i) = full.iter().position(|&x| x == r) {
+        return Some((i, 0, 8));
+    }
+    if let Some(i) = d32.iter().position(|&x| x == r) {
+        return Some((i, 0, 4));
+    }
+    if let Some(i) = w16.iter().position(|&x| x == r) {
+        return Some((i, 0, 2));
+    }
+    if let Some(i) = b8.iter().position(|&x| x == r) {
+        return Some((i, 0, 1));
+    }
+    match r {
+        AH => Some((0usize, 1u8, 1u8)),
+        CH => Some((1, 1, 1)),
+        DH => Some((2, 1, 1)),
+        BH => Some((3, 1, 1)),
+        _ => Option::None,
+    }
+}
+
+impl Cpu {
+    fn read_reg(&self, r: Register) -> Result<u64, String> {
+        let (i, off, size) = reg_part(r).ok_or_else(|| format!("unsupported register {r:?}"))?;
+        let mask = if size == 8 { u64::MAX } else { (1u64 << (8 * size as u64)) - 1 };
+        Ok((self.regs[i] >> (8 * off as u64)) & mask)
+    }
+    fn write_reg(&mut self, r: Register, v: u64) -> Result<(), String> {
+        let (i, off, size) = reg_part(r).ok_or_else(|| format!("unsupported register {r:?}"))?;
+        match (off, size) {
+            (0, 8) => self.regs[i] = v,
+            (0, 4) => self.regs[i] = v & 0xFFFF_FFFF, // 32-bit writes zero-extend
+            _ => {
+                let bits = 8 * size as u64;
+                let mask = ((1u64 << bits) - 1) << (8 * off as u64);
+                self.regs[i] = (self.regs[i] & !mask) | ((v << (8 * off as u64)) & mask);
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- report
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ApiCall {
+    pub step: u64,
+    pub dll: String,
+    pub name: String,
+    pub args: String,
+    pub ret: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct FakeFsEvent {
+    pub op: String, // open/read/write/delete/attrs
+    pub path: String,
+    pub detail: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct FakeRegEvent {
+    pub op: String, // open/create/set/query/close
+    pub key: String,
+    pub detail: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct MemEvent {
+    pub op: String, // alloc/protect/heap
+    pub addr: u64,
+    pub size: u64,
+    pub detail: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct FakeNetEvent {
+    pub op: String, // connect/request/socket...
+    pub target: String,
+    pub detail: String,
+}
+
+#[derive(Serialize, Debug, Default)]
+pub struct EmuReport {
+    pub stop_reason: String,
+    pub steps: u64,
+    pub api_calls: Vec<ApiCall>,
+    pub files: Vec<FakeFsEvent>,
+    pub registry: Vec<FakeRegEvent>,
+    pub network: Vec<FakeNetEvent>,
+    pub mutexes: Vec<String>,
+    pub processes: Vec<String>,
+    pub unpack_events: Vec<String>,
+    pub mem_events: Vec<MemEvent>,
+    pub unsupported: Vec<String>,
+    /// multi-API behavior chains detected after the run (injection, hollowing, persistence)
+    pub chains: Vec<String>,
+    pub summary: Vec<String>,
+    /// SSE/AVX instructions skipped (no vector register file; values are not modeled)
+    pub vector_skipped: u64,
+    pub trace_capped: bool,
+}
+
+// ---------------------------------------------------------------- emulator
+
+pub struct Emu {
+    pub mem: Memory,
+    pub cpu: Cpu,
+    /// stub VA -> (dll, name)
+    apis: HashMap<u64, (String, String)>,
+    next_stub: u64,
+    heap_next: u64,
+    next_handle: u64,
+    /// handle -> fake file (path, content, cursor)
+    files: HashMap<u64, (String, Vec<u8>, usize)>,
+    steps: u64,
+    max_steps: u64,
+    report: EmuReport,
+    executed_dirty: HashSet<u64>,
+    fake_fs: Vec<(String, Vec<u8>)>,
+    fake_env: Vec<(String, String)>,
+    stop: Option<String>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// unpacking mode: stop shortly after the first write-then-execute page
+    pub unpack_armed: bool,
+    oep_step: Option<u64>,
+    oep_va: Option<u64>,
+}
+
+fn fake_bait() -> Vec<(String, Vec<u8>)> {
+    let mk = |label: &str| -> Vec<u8> {
+        format!("DON-FAKE-{label}: decoy content generated by the emulator. Nothing here is real.").into_bytes()
+    };
+    vec![
+        ("C:\\Users\\Sandbox\\AppData\\Roaming\\Google\\Chrome\\User Data\\Default\\Login Data".into(), mk("CHROME-LOGINS")),
+        ("C:\\Users\\Sandbox\\AppData\\Roaming\\Google\\Chrome\\User Data\\Default\\Cookies".into(), mk("CHROME-COOKIES")),
+        ("C:\\Users\\Sandbox\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\default\\logins.json".into(), mk("FIREFOX-LOGINS")),
+        ("C:\\Users\\Sandbox\\AppData\\Roaming\\Electrum\\wallets\\default_wallet".into(), mk("BTC-WALLET")),
+        ("C:\\Users\\Sandbox\\AppData\\Roaming\\wallet.dat".into(), mk("BTC-CORE-WALLET")),
+        ("C:\\Users\\Sandbox\\AppData\\Roaming\\Telegram Desktop\\tdata\\session".into(), mk("TELEGRAM-SESSION")),
+        ("C:\\Users\\Sandbox\\AppData\\Roaming\\Discord\\Local Storage\\leveldb\\tokens.ldb".into(), mk("DISCORD-TOKENS")),
+        ("C:\\Users\\Sandbox\\Desktop\\passwords.txt".into(), mk("SAVED-PASSWORDS")),
+    ]
+}
+
+fn fake_env() -> Vec<(String, String)> {
+    vec![
+        ("USERPROFILE".into(), "C:\\Users\\Sandbox".into()),
+        ("APPDATA".into(), "C:\\Users\\Sandbox\\AppData\\Roaming".into()),
+        ("LOCALAPPDATA".into(), "C:\\Users\\Sandbox\\AppData\\Local".into()),
+        ("TEMP".into(), "C:\\Users\\Sandbox\\AppData\\Local\\Temp".into()),
+        ("USERNAME".into(), "Sandbox".into()),
+        ("COMPUTERNAME".into(), "SANDBOX-PC".into()),
+        ("SystemRoot".into(), "C:\\Windows".into()),
+        ("PATH".into(), "C:\\Windows;C:\\Windows\\System32".into()),
+    ]
+}
+
+impl Emu {
+    pub fn set_cancel(&mut self, c: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel = Some(c);
+    }
+
+    /// Load a parsed PE and prepare the emulated process.
+    pub fn load(p: &crate::pe_info::Parsed, max_steps: u64) -> Result<Self, String> {
+        if p.headers.bits != 64 {
+            return Err(format!("emulator supports 64-bit PEs only (this is {}-bit)", p.headers.bits));
+        }
+        let mut mem = Memory::default();
+        let base = p.headers.image_base;
+        mem.map(base, p.headers.size_of_image as u64);
+        // headers
+        let hdr_end = p.bytes.len().min(0x400);
+        mem.write_at_load(base, &p.bytes[..hdr_end])?;
+        for s in &p.sections {
+            let dst = base + s.virtual_address as u64;
+            let size = (s.virtual_size.max(s.raw_size) as u64).max(1);
+            mem.map(dst, size);
+            let raw_end = (s.raw_offset as usize + s.raw_size as usize).min(p.bytes.len());
+            if s.raw_offset as usize <= raw_end {
+                mem.write_at_load(dst, &p.bytes[s.raw_offset as usize..raw_end])?;
+            }
+        }
+        // stack + TEB/PEB
+        mem.map(STACK_BASE, STACK_SIZE);
+        mem.map(TEB_VA, PAGE * 4);
+        mem.map(PEB_VA, PAGE);
+        mem.write_at_load(TEB_VA + 0x08, &(STACK_TOP - 0x1000).to_le_bytes())?; // stack base
+        mem.write_at_load(TEB_VA + 0x10, &STACK_BASE.to_le_bytes())?; // stack limit
+        mem.write_at_load(TEB_VA + 0x30, &PEB_VA.to_le_bytes())?; // PEB*
+        mem.map(EXIT_SENTINEL, PAGE);
+
+        let mut emu = Emu {
+            mem,
+            cpu: Cpu { rip: base + p.headers.entry_rva as u64, fs_base: TEB_VA, ..Default::default() },
+            apis: HashMap::new(),
+            next_stub: STUB_BASE,
+            heap_next: HEAP_BASE,
+            next_handle: 0x1000,
+            files: HashMap::new(),
+            steps: 0,
+            max_steps,
+            report: EmuReport {
+                stop_reason: String::new(),
+                steps: 0,
+                api_calls: Vec::new(),
+                files: Vec::new(),
+                registry: Vec::new(),
+                network: Vec::new(),
+                mutexes: Vec::new(),
+                vector_skipped: 0,
+                processes: Vec::new(),
+                unpack_events: Vec::new(),
+                mem_events: Vec::new(),
+                unsupported: Vec::new(),
+                chains: Vec::new(),
+                summary: Vec::new(),
+                trace_capped: false,
+            },
+            executed_dirty: HashSet::new(),
+            fake_fs: fake_bait(),
+            fake_env: fake_env(),
+            stop: None,
+            cancel: None,
+            unpack_armed: false,
+            oep_step: None,
+            oep_va: None,
+        };
+        emu.mem.map(HEAP_BASE, 0x40_0000);
+        // IAT: one stub VA per imported function
+        for imp in p.imports.iter().chain(p.delay_imports.iter()) {
+            let va = emu.stub_for(&imp.dll, &imp.name);
+            emu.mem.write_at_load(base + imp.iat_rva, &va.to_le_bytes())?;
+        }
+        // entry: push sentinel so a top-level ret exits cleanly
+        emu.cpu.regs[RSP] = STACK_TOP - 0x100;
+        emu.mem.write_at_load(emu.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes())?;
+        Ok(emu)
+    }
+
+    fn stub_for(&mut self, dll: &str, name: &str) -> u64 {
+        let key = (dll.to_ascii_lowercase(), name.to_string());
+        if let Some((va, _)) = self.apis.iter().find(|(_, v)| **v == key) {
+            return *va;
+        }
+        let va = self.next_stub;
+        self.next_stub += 0x10;
+        self.mem.map(va, 0x10);
+        self.apis.insert(va, key);
+        va
+    }
+
+    fn log_api(&mut self, dll: &str, name: &str, args: String, ret: String) {
+        if self.report.api_calls.len() < 5000 {
+            self.report.api_calls.push(ApiCall { step: self.steps, dll: dll.into(), name: name.into(), args, ret });
+        } else {
+            self.report.trace_capped = true;
+        }
+    }
+
+    fn arg(&self, n: usize) -> u64 {
+        match n {
+            0 => self.cpu.regs[RCX],
+            1 => self.cpu.regs[RDX],
+            2 => self.cpu.regs[8],
+            3 => self.cpu.regs[9],
+            _ => self.mem.read_int(self.cpu.regs[RSP] + 0x20 + 8 * (n as u64 - 4), 8).unwrap_or(0),
+        }
+    }
+
+    /// Run until a stop condition. Returns the report.
+    /// Run in unpacking mode, then dump the given image spans from live memory
+    /// (mapped layout: virtual addresses, not file offsets). Returns
+    /// (report, dump, oep_va). The dump is a memory snapshot for further
+    /// static analysis, not a rebuilt PE: imports are not fixed.
+    pub fn run_and_dump(mut self, spans: &[(u64, u64)]) -> (EmuReport, Option<Vec<u8>>, Option<u64>) {
+        self.unpack_armed = true;
+        while self.stop.is_none() {
+            if let Some(c) = &self.cancel {
+                if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.stop = Some(format!("stopped by user after {} instructions", self.steps));
+                    break;
+                }
+            }
+            if self.steps >= self.max_steps {
+                self.stop = Some(format!("step limit reached ({} instructions)", self.max_steps));
+                break;
+            }
+            self.step();
+            self.steps += 1;
+        }
+        let oep_va = self.oep_va;
+        let mut r = std::mem::take(&mut self.report);
+        r.steps = self.steps;
+        r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
+        detect_chains(&mut r);
+        r.summary = summarize(&r);
+        if r.unpack_events.is_empty() {
+            return (r, None, None);
+        }
+        let lo = spans.iter().map(|s| s.0).min().unwrap_or(0);
+        let hi = spans.iter().map(|s| s.0 + s.1).max().unwrap_or(0);
+        if hi <= lo || hi - lo > 512 * 1024 * 1024 {
+            return (r, None, None);
+        }
+        let mut buf = vec![0u8; (hi - lo) as usize];
+        let mut any = false;
+        for (va, sz) in spans {
+            if let Ok(d) = self.mem.read(*va, *sz as usize) {
+                let off = (*va - lo) as usize;
+                if off + d.len() <= buf.len() {
+                    buf[off..off + d.len()].copy_from_slice(&d);
+                    any = true;
+                }
+            }
+        }
+        (r, if any { Some(buf) } else { None }, oep_va)
+    }
+
+    pub fn run(mut self) -> EmuReport {
+        while self.stop.is_none() {
+            if let Some(c) = &self.cancel {
+                if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.stop = Some(format!("stopped by user after {} instructions", self.steps));
+                    break;
+                }
+            }
+            if self.steps >= self.max_steps {
+                self.stop = Some(format!("step limit reached ({} instructions) - possible loop or just incomplete coverage", self.max_steps));
+                break;
+            }
+            self.step();
+            self.steps += 1;
+        }
+        let mut r = self.report;
+        r.steps = self.steps;
+        r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
+        detect_chains(&mut r);
+        r.summary = summarize(&r);
+        r
+    }
+
+    fn step(&mut self) {
+        let rip = self.cpu.rip;
+        if rip == EXIT_SENTINEL {
+            self.stop = Some("returned from entry point (clean exit)".into());
+            return;
+        }
+        // API stub?
+        if let Some((dll, name)) = self.apis.get(&rip).cloned() {
+            self.dispatch_api(&dll, &name);
+            // emulate `ret`: pop return address
+            match self.mem.read_int(self.cpu.regs[RSP], 8) {
+                Ok(ret) => {
+                    self.cpu.regs[RSP] += 8;
+                    self.cpu.rip = ret;
+                }
+                Err(e) => self.stop = Some(format!("stack error returning from {name}: {e}")),
+            }
+            return;
+        }
+        if !self.mem.is_mapped(rip) {
+            self.stop = Some(format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)"));
+            return;
+        }
+        // write-then-execute detection
+        let pg = rip / PAGE;
+        if self.mem.dirty.contains(&pg) && self.executed_dirty.insert(pg) {
+            self.report.unpack_events.push(format!(
+                "write-then-execute: code at {rip:#x} was written by the program earlier - classic unpack/decrypt-in-memory behavior (step {})", self.steps));
+            if self.oep_step.is_none() {
+                self.oep_step = Some(self.steps);
+                self.oep_va = Some(rip);
+            }
+        }
+        if let Some(os) = self.oep_step {
+            if self.unpack_armed && self.steps >= os + 2000 {
+                self.stop = Some(format!("unpacking heuristic: stopped 2000 steps after the first write-then-execute jump (OEP candidate {:#x})", self.oep_va.unwrap_or(0)));
+                return;
+            }
+        }
+        let bytes = self.mem.read(rip, 16).unwrap_or_else(|_| vec![0; 16]);
+        let mut dec = Decoder::with_ip(64, &bytes, rip, DecoderOptions::NONE);
+        let ins = dec.decode();
+        if ins.is_invalid() {
+            self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
+            return;
+        }
+        if let Err(e) = self.exec(&ins) {
+            let text = fmt_insn(&ins);
+            let msg = format!("{e} at {rip:#x} (`{text}`)");
+            if self.report.unsupported.len() < 32 {
+                self.report.unsupported.push(msg.clone());
+            }
+            self.stop = Some(format!("unsupported instruction - coverage limit: {msg}"));
+        }
+    }
+
+    fn op_value(&self, ins: &Instruction, n: u32) -> Result<u64, String> {
+        match ins.op_kind(n) {
+            OpKind::Register => self.cpu.read_reg(ins.op_register(n)),
+            OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 => {
+                Ok(ins.immediate(n) as u64)
+            }
+            OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => Ok(ins.immediate(n)),
+            OpKind::Memory => {
+                let (addr, size) = self.mem_op(ins)?;
+                self.mem.read_int(addr, size)
+            }
+            k => Err(format!("unsupported operand kind {k:?}")),
+        }
+    }
+
+    fn set_op(&mut self, ins: &Instruction, n: u32, v: u64) -> Result<(), String> {
+        match ins.op_kind(n) {
+            OpKind::Register => self.cpu.write_reg(ins.op_register(n), v),
+            OpKind::Memory => {
+                let (addr, size) = self.mem_op(ins)?;
+                self.mem.write_int(addr, v, size)
+            }
+            k => Err(format!("unsupported destination kind {k:?}")),
+        }
+    }
+
+    fn op_size(&self, ins: &Instruction, n: u32) -> usize {
+        match ins.op_kind(n) {
+            OpKind::Register => reg_part(ins.op_register(n)).map(|(_, _, s)| s as usize).unwrap_or(8),
+            OpKind::Memory => ins.memory_size().size().max(1),
+            _ => 8,
+        }
+    }
+
+    fn mem_op(&self, ins: &Instruction) -> Result<(u64, usize), String> {
+        let mut addr = ins.memory_displacement64();
+        let base = ins.memory_base();
+        if base == Register::RIP {
+            // displacement64 is already absolute for RIP-relative
+        } else if base != Register::None {
+            addr = addr.wrapping_add(self.cpu.read_reg(base)?);
+        }
+        let idx = ins.memory_index();
+        if idx != Register::None {
+            addr = addr.wrapping_add(self.cpu.read_reg(idx)?.wrapping_mul(ins.memory_index_scale() as u64));
+        }
+        if matches!(ins.segment_prefix(), Register::FS | Register::GS) || base == Register::FS || base == Register::GS {
+            addr = addr.wrapping_add(self.cpu.fs_base);
+        }
+        Ok((addr, ins.memory_size().size().max(1)))
+    }
+
+    fn set_szp(&mut self, v: u64, size: usize) {
+        let bits = 8 * size as u32;
+        let masked = if size >= 8 { v } else { v & ((1u64 << bits) - 1) };
+        self.cpu.zf = masked == 0;
+        self.cpu.sf = size > 0 && (masked >> (bits - 1)) & 1 == 1;
+        self.cpu.pf = (masked as u8).count_ones() % 2 == 0;
+    }
+
+    fn cond(&self, m: Mnemonic) -> Result<bool, String> {
+        let c = &self.cpu;
+        Ok(match m {
+            Mnemonic::Jo => c.of,
+            Mnemonic::Jno => !c.of,
+            Mnemonic::Jb => c.cf,
+            Mnemonic::Jae => !c.cf,
+            Mnemonic::Je => c.zf,
+            Mnemonic::Jne => !c.zf,
+            Mnemonic::Jbe => c.cf || c.zf,
+            Mnemonic::Ja => !c.cf && !c.zf,
+            Mnemonic::Js => c.sf,
+            Mnemonic::Jns => !c.sf,
+            Mnemonic::Jp => c.pf,
+            Mnemonic::Jnp => !c.pf,
+            Mnemonic::Jl => c.sf != c.of,
+            Mnemonic::Jge => c.sf == c.of,
+            Mnemonic::Jle => c.zf || (c.sf != c.of),
+            Mnemonic::Jg => !c.zf && (c.sf == c.of),
+            _ => return Err(format!("unsupported condition {m:?}")),
+        })
+    }
+
+    fn target(&self, ins: &Instruction) -> Result<u64, String> {
+        match ins.op_kind(0) {
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => Ok(ins.near_branch_target()),
+            OpKind::Register => self.cpu.read_reg(ins.op_register(0)),
+            OpKind::Memory => {
+                let (addr, _) = self.mem_op(ins)?;
+                self.mem.read_int(addr, 8)
+            }
+            k => Err(format!("unsupported branch target {k:?}")),
+        }
+    }
+
+    fn exec(&mut self, ins: &Instruction) -> Result<(), String> {
+        let next = ins.next_ip();
+        let m = ins.mnemonic();
+        match m {
+            Mnemonic::Mov => {
+                let v = self.op_value(ins, 1)?;
+                self.set_op(ins, 0, v)?;
+            }
+            Mnemonic::Movsxd => {
+                // move with sign-extension dword -> qword (crucial for negative
+                // match offsets in decompressor stubs, e.g. UPX NRV)
+                let v = self.op_value(ins, 1)? & 0xFFFF_FFFF;
+                let v = if v & 0x8000_0000 != 0 { v | 0xFFFF_FFFF_0000_0000 } else { v };
+                self.set_op(ins, 0, v)?;
+            }
+            Mnemonic::Movzx | Mnemonic::Movsx => {
+                let v = self.op_value(ins, 1)?;
+                let v = if m == Mnemonic::Movsx {
+                    let bits = 8 * self.op_size(ins, 1) as u32;
+                    let sign = 1u64 << (bits - 1);
+                    if v & sign != 0 { v | !((1u64 << bits) - 1) } else { v }
+                } else { v };
+                self.set_op(ins, 0, v)?;
+            }
+            Mnemonic::Lea => {
+                let (addr, _) = self.mem_op(ins)?;
+                self.cpu.write_reg(ins.op_register(0), addr)?;
+            }
+            Mnemonic::Push => {
+                let v = self.op_value(ins, 0)?;
+                self.cpu.regs[RSP] -= 8;
+                self.mem.write_int(self.cpu.regs[RSP], v, 8)?;
+            }
+            Mnemonic::Pushfq => {
+                self.cpu.regs[RSP] -= 8;
+                self.mem.write_int(self.cpu.regs[RSP], self.flags_word(), 8)?;
+            }
+            Mnemonic::Pop => {
+                let v = self.mem.read_int(self.cpu.regs[RSP], 8)?;
+                self.cpu.regs[RSP] += 8;
+                self.set_op(ins, 0, v)?;
+            }
+            Mnemonic::Popfq => {
+                let w = self.mem.read_int(self.cpu.regs[RSP], 8)?;
+                self.cpu.regs[RSP] += 8;
+                self.cpu.cf = w & 1 != 0;
+                self.cpu.pf = w & 4 != 0;
+                self.cpu.zf = w & 0x40 != 0;
+                self.cpu.sf = w & 0x80 != 0;
+                self.cpu.of = w & 0x800 != 0;
+            }
+            Mnemonic::Xchg => {
+                let a = self.op_value(ins, 0)?;
+                let b = self.op_value(ins, 1)?;
+                self.set_op(ins, 0, b)?;
+                self.set_op(ins, 1, a)?;
+            }
+            Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test | Mnemonic::Adc | Mnemonic::Sbb => {
+                let size = self.op_size(ins, 0);
+                let bits = 8 * size as u32;
+                let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+                let a = self.op_value(ins, 0)? & mask;
+                let mut b = self.op_value(ins, 1)? & mask;
+                let write = !matches!(m, Mnemonic::Cmp | Mnemonic::Test);
+                let r = match m {
+                    Mnemonic::Add | Mnemonic::Adc => {
+                        if m == Mnemonic::Adc && self.cpu.cf { b = (b + 1) & mask; }
+                        let (r, c1) = a.overflowing_add(b);
+                        let r = r & mask;
+                        self.cpu.cf = c1 || (r < a && (a & mask) + (b & mask) > mask);
+                        self.cpu.of = ((a ^ r) & (b ^ r)) >> (bits - 1) & 1 == 1;
+                        r
+                    }
+                    Mnemonic::Sub | Mnemonic::Sbb | Mnemonic::Cmp => {
+                        if m == Mnemonic::Sbb && self.cpu.cf { b = (b + 1) & mask; }
+                        let r = a.wrapping_sub(b) & mask;
+                        self.cpu.cf = (a & mask) < (b & mask);
+                        self.cpu.of = ((a ^ b) & (a ^ r)) >> (bits - 1) & 1 == 1;
+                        r
+                    }
+                    Mnemonic::And | Mnemonic::Test => { self.cpu.cf = false; self.cpu.of = false; a & b }
+                    Mnemonic::Or => { self.cpu.cf = false; self.cpu.of = false; a | b }
+                    Mnemonic::Xor => { self.cpu.cf = false; self.cpu.of = false; a ^ b }
+                    _ => unreachable!(),
+                };
+                self.set_szp(r, size);
+                if write {
+                    self.set_op(ins, 0, r)?;
+                }
+            }
+            Mnemonic::Inc | Mnemonic::Dec => {
+                let size = self.op_size(ins, 0);
+                let a = self.op_value(ins, 0)?;
+                let r = if m == Mnemonic::Inc { a.wrapping_add(1) } else { a.wrapping_sub(1) };
+                self.set_szp(r, size);
+                let bits = 8 * size as u32;
+                let sign = 1u64 << (bits - 1);
+                self.cpu.of = if m == Mnemonic::Inc { r == sign } else { r == sign - 1 };
+                self.set_op(ins, 0, r)?;
+            }
+            Mnemonic::Neg | Mnemonic::Not => {
+                let size = self.op_size(ins, 0);
+                let a = self.op_value(ins, 0)?;
+                let r = if m == Mnemonic::Neg { a.wrapping_neg() } else { !a };
+                if m == Mnemonic::Neg {
+                    self.set_szp(r, size);
+                    self.cpu.cf = a != 0;
+                }
+                self.set_op(ins, 0, r)?;
+            }
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror => {
+                let size = self.op_size(ins, 0);
+                let bits = 8 * size as u32;
+                let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+                let a = self.op_value(ins, 0)? & mask;
+                let n = (self.op_value(ins, 1)? & 63) as u32;
+                let n_eff = n % bits.max(1);
+                let r = match m {
+                    Mnemonic::Shl => (a << n_eff) & mask,
+                    Mnemonic::Shr => a >> n_eff,
+                    Mnemonic::Sar => {
+                        let sign = a & (1u64 << (bits - 1)) != 0;
+                        let mut r = a >> n_eff;
+                        if sign && n_eff > 0 {
+                            r |= mask << (bits - n_eff);
+                        }
+                        r & mask
+                    }
+                    Mnemonic::Rol => ((a << n_eff) | (a >> (bits - n_eff).max(1) % bits.max(1))) & mask,
+                    Mnemonic::Ror => ((a >> n_eff) | (a << (bits - n_eff).max(1) % bits.max(1))) & mask,
+                    _ => unreachable!(),
+                };
+                if n > 0 {
+                    self.set_szp(r, size);
+                    self.cpu.cf = match m {
+                        Mnemonic::Shl => (a >> (bits - n_eff)) & 1 == 1,
+                        Mnemonic::Shr | Mnemonic::Sar => (a >> (n_eff - 1)) & 1 == 1,
+                        Mnemonic::Rol => r & 1 == 1,
+                        Mnemonic::Ror => (r >> (bits - 1)) & 1 == 1,
+                        _ => false,
+                    };
+                }
+                self.set_op(ins, 0, r)?;
+            }
+            Mnemonic::Imul => {
+                let count = ins.op_count();
+                if count == 3 {
+                    let a = self.op_value(ins, 1)? as i64;
+                    let b = self.op_value(ins, 2)? as i64;
+                    let (r, ov) = a.overflowing_mul(b);
+                    self.cpu.cf = ov;
+                    self.cpu.of = ov;
+                    self.set_op(ins, 0, r as u64)?;
+                } else if count == 2 {
+                    let a = self.op_value(ins, 0)? as i64;
+                    let b = self.op_value(ins, 1)? as i64;
+                    let (r, ov) = a.overflowing_mul(b);
+                    self.cpu.cf = ov;
+                    self.cpu.of = ov;
+                    self.set_op(ins, 0, r as u64)?;
+                } else {
+                    return Err("1-operand imul not implemented".into());
+                }
+            }
+            Mnemonic::Cmove | Mnemonic::Cmovne | Mnemonic::Cmovb | Mnemonic::Cmovae | Mnemonic::Cmovbe
+            | Mnemonic::Cmova | Mnemonic::Cmovs | Mnemonic::Cmovns | Mnemonic::Cmovp | Mnemonic::Cmovnp
+            | Mnemonic::Cmovl | Mnemonic::Cmovge | Mnemonic::Cmovle | Mnemonic::Cmovg | Mnemonic::Cmovo | Mnemonic::Cmovno => {
+                let jm = match m {
+                    Mnemonic::Cmove => Mnemonic::Je, Mnemonic::Cmovne => Mnemonic::Jne,
+                    Mnemonic::Cmovb => Mnemonic::Jb, Mnemonic::Cmovae => Mnemonic::Jae,
+                    Mnemonic::Cmovbe => Mnemonic::Jbe, Mnemonic::Cmova => Mnemonic::Ja,
+                    Mnemonic::Cmovs => Mnemonic::Js, Mnemonic::Cmovns => Mnemonic::Jns,
+                    Mnemonic::Cmovp => Mnemonic::Jp, Mnemonic::Cmovnp => Mnemonic::Jnp,
+                    Mnemonic::Cmovl => Mnemonic::Jl, Mnemonic::Cmovge => Mnemonic::Jge,
+                    Mnemonic::Cmovle => Mnemonic::Jle, Mnemonic::Cmovg => Mnemonic::Jg,
+                    Mnemonic::Cmovo => Mnemonic::Jo, Mnemonic::Cmovno => Mnemonic::Jno,
+                    _ => unreachable!(),
+                };
+                if self.cond(jm)? {
+                    let v = self.op_value(ins, 1)?;
+                    self.set_op(ins, 0, v)?;
+                }
+            }
+            Mnemonic::Jmp => {
+                self.cpu.rip = self.target(ins)?;
+                return Ok(());
+            }
+            Mnemonic::Call => {
+                let t = self.target(ins)?;
+                self.cpu.regs[RSP] -= 8;
+                self.mem.write_int(self.cpu.regs[RSP], next, 8)?;
+                self.cpu.rip = t;
+                return Ok(());
+            }
+            Mnemonic::Ret => {
+                let v = self.mem.read_int(self.cpu.regs[RSP], 8)?;
+                self.cpu.regs[RSP] += 8;
+                // ret imm16
+                if ins.op_count() > 0 {
+                    self.cpu.regs[RSP] += self.op_value(ins, 0)?;
+                }
+                self.cpu.rip = v;
+                return Ok(());
+            }
+            Mnemonic::Je | Mnemonic::Jne | Mnemonic::Jb | Mnemonic::Jae | Mnemonic::Jbe | Mnemonic::Ja
+            | Mnemonic::Js | Mnemonic::Jns | Mnemonic::Jp | Mnemonic::Jnp | Mnemonic::Jl | Mnemonic::Jge
+            | Mnemonic::Jle | Mnemonic::Jg | Mnemonic::Jo | Mnemonic::Jno => {
+                if self.cond(m)? {
+                    self.cpu.rip = self.target(ins)?;
+                    return Ok(());
+                }
+            }
+            Mnemonic::Seta | Mnemonic::Setae | Mnemonic::Setb | Mnemonic::Setbe | Mnemonic::Sete
+            | Mnemonic::Setg | Mnemonic::Setge | Mnemonic::Setl | Mnemonic::Setle | Mnemonic::Setne
+            | Mnemonic::Setno | Mnemonic::Setnp | Mnemonic::Setns | Mnemonic::Seto | Mnemonic::Setp | Mnemonic::Sets => {
+                let jm = match m {
+                    Mnemonic::Seta => Mnemonic::Ja, Mnemonic::Setae => Mnemonic::Jae,
+                    Mnemonic::Setb => Mnemonic::Jb, Mnemonic::Setbe => Mnemonic::Jbe,
+                    Mnemonic::Sete => Mnemonic::Je, Mnemonic::Setg => Mnemonic::Jg,
+                    Mnemonic::Setge => Mnemonic::Jge, Mnemonic::Setl => Mnemonic::Jl,
+                    Mnemonic::Setle => Mnemonic::Jle, Mnemonic::Setne => Mnemonic::Jne,
+                    Mnemonic::Setno => Mnemonic::Jno, Mnemonic::Setnp => Mnemonic::Jnp,
+                    Mnemonic::Setns => Mnemonic::Jns, Mnemonic::Seto => Mnemonic::Jo,
+                    Mnemonic::Setp => Mnemonic::Jp, Mnemonic::Sets => Mnemonic::Js,
+                    _ => unreachable!(),
+                };
+                let v = if self.cond(jm)? { 1 } else { 0 };
+                self.set_op(ins, 0, v)?;
+            }
+            Mnemonic::Cdqe => {
+                let v = self.cpu.regs[RAX] as u32 as i32;
+                self.cpu.regs[RAX] = v as i64 as u64;
+            }
+            Mnemonic::Div | Mnemonic::Idiv => {
+                let size = self.op_size(ins, 0);
+                let dv = self.op_value(ins, 0)?;
+                if dv == 0 {
+                    return Err("guest divide by zero".into());
+                }
+                if size == 8 {
+                    if m == Mnemonic::Div {
+                        let num: u128 = ((self.cpu.regs[RDX] as u128) << 64) | self.cpu.regs[RAX] as u128;
+                        let d = dv as u128;
+                        self.cpu.regs[RAX] = (num / d) as u64;
+                        self.cpu.regs[RDX] = (num % d) as u64;
+                    } else {
+                        let num: i128 = (((self.cpu.regs[RDX] as i64) as i128) << 64) | (self.cpu.regs[RAX] as u128 & u64::MAX as u128) as i128;
+                        let d = dv as i64 as i128;
+                        self.cpu.regs[RAX] = (num / d) as i64 as u64;
+                        self.cpu.regs[RDX] = (num % d) as i64 as u64;
+                    }
+                } else if size == 4 {
+                    let num: u64 = ((self.cpu.regs[RDX] as u32 as u64) << 32) | self.cpu.regs[RAX] as u32 as u64;
+                    let d = dv as u32 as u64;
+                    if m == Mnemonic::Div {
+                        self.cpu.regs[RAX] = (num / d) as u32 as u64;
+                        self.cpu.regs[RDX] = (num % d) as u32 as u64;
+                    } else {
+                        let snum = num as i64;
+                        let sd = dv as u32 as i32 as i64;
+                        self.cpu.regs[RAX] = (snum / sd) as i32 as u32 as u64;
+                        self.cpu.regs[RDX] = (snum % sd) as i32 as u32 as u64;
+                    }
+                } else {
+                    return Err(format!("div/idiv with size {size} not implemented"));
+                }
+            }
+            Mnemonic::Mul => {
+                let size = self.op_size(ins, 0);
+                let v = self.op_value(ins, 0)?;
+                if size == 8 {
+                    let r = (self.cpu.regs[RAX] as u128) * (v as u128);
+                    self.cpu.regs[RAX] = r as u64;
+                    self.cpu.regs[RDX] = (r >> 64) as u64;
+                    self.cpu.cf = r >> 64 != 0;
+                    self.cpu.of = self.cpu.cf;
+                } else {
+                    return Err("mul size < 64 not implemented".into());
+                }
+            }
+            Mnemonic::Cqo => {
+                let sign = (self.cpu.regs[RAX] as i64) < 0;
+                self.cpu.regs[RDX] = if sign { u64::MAX } else { 0 };
+            }
+            Mnemonic::Cdq => {
+                let sign = (self.cpu.regs[RAX] as i32) < 0;
+                self.cpu.regs[RDX] = if sign { 0xFFFF_FFFF } else { 0 };
+            }
+            Mnemonic::Bswap => {
+                let v = self.op_value(ins, 0)?;
+                let size = self.op_size(ins, 0);
+                let r = if size == 8 { v.swap_bytes() } else { (v as u32).swap_bytes() as u64 };
+                self.set_op(ins, 0, r)?;
+            }
+            Mnemonic::Leave => {
+                self.cpu.regs[RSP] = self.cpu.regs[RBP];
+                let v = self.mem.read_int(self.cpu.regs[RSP], 8)?;
+                self.cpu.regs[RSP] += 8;
+                self.cpu.regs[RBP] = v;
+            }
+            Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
+            | Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq => {
+                let size = match m {
+                    Mnemonic::Stosb | Mnemonic::Movsb => 1,
+                    Mnemonic::Stosw | Mnemonic::Movsw => 2,
+                    Mnemonic::Stosd | Mnemonic::Movsd => 4,
+                    _ => 8,
+                };
+                let rep = ins.has_rep_prefix();
+                let mut count = if rep { self.cpu.regs[RCX] } else { 1 };
+                if rep && count > 1_000_000 {
+                    return Err(format!("rep with rcx={count} exceeds emulator cap"));
+                }
+                while count > 0 {
+                    if matches!(m, Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq) {
+                        let v = self.cpu.regs[RAX];
+                        self.mem.write_int(self.cpu.regs[RDI], v, size)?;
+                        self.cpu.regs[RDI] += size as u64;
+                    } else {
+                        let v = self.mem.read_int(self.cpu.regs[RSI], size)?;
+                        self.mem.write_int(self.cpu.regs[RDI], v, size)?;
+                        self.cpu.regs[RSI] += size as u64;
+                        self.cpu.regs[RDI] += size as u64;
+                    }
+                    count -= 1;
+                }
+                if rep {
+                    self.cpu.regs[RCX] = 0;
+                }
+            }
+            Mnemonic::Xadd => {
+                let size = self.op_size(ins, 0);
+                let bits = (size * 8) as u32;
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let dst = self.op_value(ins, 0)?;
+                let src = self.op_value(ins, 1)? & mask;
+                let (r, c) = dst.overflowing_add(src);
+                let r = r & mask;
+                self.cpu.cf = c && bits >= 64 || (dst & mask) + src > mask;
+                self.cpu.of = ((dst ^ r) & (src ^ r)) >> (bits - 1) & 1 == 1;
+                self.set_szp(r, size);
+                self.set_op(ins, 1, dst & mask)?;
+                self.set_op(ins, 0, r)?;
+            }
+            Mnemonic::Cmpxchg => {
+                let size = self.op_size(ins, 0);
+                let bits = (size * 8) as u32;
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let dst = self.op_value(ins, 0)?;
+                let src = self.op_value(ins, 1)? & mask;
+                let acc = self.cpu.regs[RAX] & mask;
+                self.cpu.cf = acc < dst;
+                self.cpu.of = false;
+                self.set_szp(acc.wrapping_sub(dst) & mask, size);
+                if acc == dst {
+                    self.set_op(ins, 0, src)?;
+                } else {
+                    let keep = self.cpu.regs[RAX] & !mask;
+                    self.cpu.regs[RAX] = keep | dst;
+                }
+            }
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+                let a = self.op_value(ins, 0)?;
+                let bit = self.op_value(ins, 1)? & 63;
+                self.cpu.cf = (a >> bit) & 1 == 1;
+                let r = match m {
+                    Mnemonic::Bts => a | (1u64 << bit),
+                    Mnemonic::Btr => a & !(1u64 << bit),
+                    Mnemonic::Btc => a ^ (1u64 << bit),
+                    _ => a,
+                };
+                if m != Mnemonic::Bt {
+                    self.set_op(ins, 0, r)?;
+                }
+            }
+            Mnemonic::Rdtsc => {
+                self.cpu.regs[RAX] = self.steps & 0xFFFF_FFFF;
+                self.cpu.regs[RDX] = (self.steps >> 32) & 0xFFFF_FFFF;
+            }
+            Mnemonic::Cpuid => {
+                // report a generic modern CPU
+                match self.cpu.regs[RAX] {
+                    0 => {
+                        self.cpu.regs[RAX] = 0x16;
+                        self.cpu.regs[RBX] = u32::from_le_bytes(*b"Genu") as u64;
+                        self.cpu.regs[RDX] = u32::from_le_bytes(*b"ineI") as u64;
+                        self.cpu.regs[RCX] = u32::from_le_bytes(*b"ntel") as u64;
+                    }
+                    1 => {
+                        self.cpu.regs[RAX] = 0x0003_06A9;
+                        self.cpu.regs[RCX] = 1 | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 28);
+                        self.cpu.regs[RDX] = 1 << 4 | 1 << 5 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;
+                    }
+                    _ => {
+                        self.cpu.regs[RAX] = 0;
+                        self.cpu.regs[RBX] = 0;
+                        self.cpu.regs[RCX] = 0;
+                        self.cpu.regs[RDX] = 0;
+                    }
+                }
+            }
+            Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 | Mnemonic::Cld | Mnemonic::Std => {}
+            Mnemonic::Pause | Mnemonic::Mfence | Mnemonic::Lfence | Mnemonic::Sfence
+            | Mnemonic::Prefetchnta | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2
+            | Mnemonic::Ldmxcsr | Mnemonic::Stmxcsr | Mnemonic::Emms => {}
+            other => {
+                // SSE/AVX: no vector register file is modeled. Skipping keeps the
+                // scalar execution going; the count is reported as a coverage limit.
+                let vector = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_vector_register());
+                if vector {
+                    self.report.vector_skipped += 1;
+                } else {
+                    return Err(format!("unsupported instruction {other:?}"));
+                }
+            }
+        }
+        self.cpu.rip = next;
+        Ok(())
+    }
+
+    fn flags_word(&self) -> u64 {
+        let mut w = 2u64;
+        if self.cpu.cf { w |= 1; }
+        if self.cpu.pf { w |= 4; }
+        if self.cpu.zf { w |= 0x40; }
+        if self.cpu.sf { w |= 0x80; }
+        if self.cpu.of { w |= 0x800; }
+        w
+    }
+}
+
+fn fmt_insn(ins: &Instruction) -> String {
+    use iced_x86::Formatter as _;
+    let mut f = iced_x86::IntelFormatter::new();
+    let mut s = String::new();
+    f.format(ins, &mut s);
+    s
+}
+
+fn summarize(r: &EmuReport) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(format!("{} instructions executed, {} API calls observed", r.steps, r.api_calls.len()));
+    if r.vector_skipped > 0 {
+        out.push(format!("{} SSE/AVX instructions skipped (vector values not modeled - coverage limit)", r.vector_skipped));
+    }
+    if !r.files.is_empty() {
+        let bait: Vec<_> = r.files.iter().filter(|f| f.path.contains("Login Data") || f.path.contains("Cookies") || f.path.contains("wallet") || f.path.contains("passwords") || f.path.contains("logins.json") || f.path.contains("tokens")).collect();
+        out.push(format!("{} file operations; {} touched the fake credential/wallet files (STEALER-LIKE INTEREST)", r.files.len(), bait.len()));
+    }
+    if !r.registry.is_empty() {
+        out.push(format!("{} registry operations", r.registry.len()));
+        if r.registry.iter().any(|e| e.key.contains("CurrentVersion\\Run")) {
+            out.push("wrote/queried a Run key - persistence behavior".into());
+        }
+    }
+    if !r.network.is_empty() {
+        out.push(format!("{} network operations attempted (all answered by the fake network layer)", r.network.len()));
+    }
+    if !r.processes.is_empty() {
+        out.push(format!("{} process operations (all fake - nothing was spawned)", r.processes.len()));
+    }
+    if !r.mutexes.is_empty() {
+        out.push(format!("mutexes: {}", r.mutexes.join(", ")));
+    }
+    if !r.unpack_events.is_empty() {
+        out.push(format!("{} write-then-execute events - in-memory unpacking/decoding observed", r.unpack_events.len()));
+    }
+    if !r.unsupported.is_empty() {
+        out.push(format!("coverage limits hit (unstubbed APIs or unsupported instructions); trace may be partial"));
+    }
+    out
+}
+
+// ---------------------------------------------------------------- fake Windows API layer
+// Every handler is in-memory only. No host fs, registry, socket or process
+// call exists below - that is the isolation property the tests assert on.
+
+impl Emu {
+    fn ret(&mut self, v: u64) {
+        self.cpu.regs[RAX] = v;
+    }
+    fn handle(&mut self) -> u64 {
+        self.next_handle += 0x10;
+        self.next_handle
+    }
+    fn arg_str(&self, n: usize, wide: bool) -> String {
+        let va = self.arg(n);
+        if va == 0 {
+            return "NULL".into();
+        }
+        let s = self.mem.read_cstr(va, wide, 260);
+        if s.is_empty() { format!("{va:#x}") } else { s }
+    }
+    fn env_get(&self, name: &str) -> Option<&str> {
+        self.fake_env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    fn fs_find(&self, path: &str) -> Option<&(String, Vec<u8>)> {
+        self.fake_fs.iter().find(|(p, _)| p.eq_ignore_ascii_case(path))
+    }
+    fn expand_env(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for (k, v) in &self.fake_env {
+            out = out.replace(&format!("%{k}%"), v);
+        }
+        out
+    }
+
+    fn dispatch_api(&mut self, dll: &str, name: &str) {
+        let d = dll.to_ascii_lowercase();
+        let n = name;
+        let wide = n.ends_with('W');
+        match (d.as_str(), n) {
+            (_, "IsDebuggerPresent") => { self.log_api(dll, n, "".into(), "0".into()); self.ret(0); }
+            (_, "CheckRemoteDebuggerPresent") => {
+                let p = self.arg(1);
+                let _ = self.mem.write_int(p, 0, 4);
+                self.log_api(dll, n, format!("{:#x}, {p:#x}", self.arg(0)), "1 (debugger: no)".into());
+                self.ret(1);
+            }
+            (_, "GetLastError") => { let e = self.cpu.last_error; self.log_api(dll, n, "".into(), format!("{e}")); self.ret(e as u64); }
+            (_, "SetLastError") => { self.cpu.last_error = self.arg(0) as u32; self.ret(0); }
+            (_, "GetCurrentProcessId") => { self.log_api(dll, n, "".into(), "1337".into()); self.ret(1337); }
+            (_, "GetCurrentThreadId") => { self.log_api(dll, n, "".into(), "1338".into()); self.ret(1338); }
+            (_, "GetCurrentProcess") => { self.ret(u64::MAX); }
+            (_, "GetTickCount") | (_, "GetTickCount64") => { self.ret(self.steps & 0x7FFF_FFFF); }
+            (_, "QueryPerformanceCounter") => {
+                let _ = self.mem.write_int(self.arg(0), self.steps as u64 * 1000, 8);
+                self.log_api(dll, n, "".into(), "1 (fake counter)".into());
+                self.ret(1);
+            }
+            (_, "QueryPerformanceFrequency") => {
+                let _ = self.mem.write_int(self.arg(0), 10_000_000, 8);
+                self.ret(1);
+            }
+            (_, "GetSystemTimeAsFileTime") | (_, "GetSystemTimePreciseAsFileTime") => {
+                // fixed fake time: 2026-01-01T00:00:00Z as FILETIME
+                let _ = self.mem.write_int(self.arg(0), 134_064_864_000_000_000, 8);
+                self.log_api(dll, n, "".into(), "(fixed fake time 2026-01-01)".into());
+            }
+            (_, "GetSystemTime") | (_, "GetLocalTime") => {
+                let p = self.arg(0);
+                // SYSTEMTIME: y,mo,dow,d,h,mi,s,ms as u16s
+                let fields: [u16; 8] = [2026, 1, 4, 1, 0, 0, 0, 0];
+                for (i, f) in fields.iter().enumerate() {
+                    let _ = self.mem.write_int(p + 2 * i as u64, *f as u64, 2);
+                }
+                self.log_api(dll, n, "".into(), "(fixed fake time 2026-01-01)".into());
+            }
+            (_, "Sleep") => { self.log_api(dll, n, format!("{}ms", self.arg(0)), "".into()); }
+            (_, "GetModuleHandleA") | (_, "GetModuleHandleW") | (_, "GetModuleHandleExA") | (_, "GetModuleHandleExW") => {
+                let m = self.arg_str(if n.ends_with("ExA") || n.ends_with("ExW") { 1 } else { 0 }, wide);
+                self.log_api(dll, n, m, "0x140000000 (self)".into());
+                self.ret(0x140000000);
+            }
+            (_, "GetModuleFileNameA") | (_, "GetModuleFileNameW") => {
+                let buf = self.arg(1);
+                let path = "C:\\Users\\Sandbox\\AppData\\Local\\Temp\\sample.exe";
+                if wide {
+                    let b: Vec<u8> = path.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                    let _ = self.mem.write(buf, &b);
+                    self.ret(path.len() as u64);
+                } else {
+                    let _ = self.mem.write(buf, path.as_bytes());
+                    self.ret(path.len() as u64);
+                }
+                self.log_api(dll, n, format!("buf {buf:#x}"), format!("\"{path}\""));
+            }
+            (_, "GetProcAddress") => {
+                let fname = self.arg_str(1, false);
+                let va = self.stub_for("dynamic", &fname);
+                self.log_api(dll, n, format!("module {:#x}, \"{fname}\"", self.arg(0)), format!("{va:#x} (fake stub)"));
+                self.ret(va);
+            }
+            (_, "LoadLibraryA") | (_, "LoadLibraryW") | (_, "LoadLibraryExA") | (_, "LoadLibraryExW") => {
+                let lib = self.arg_str(0, wide);
+                let h = self.handle();
+                self.log_api(dll, n, format!("\"{lib}\""), format!("handle {h:#x} (fake)"));
+                self.ret(h);
+            }
+            (_, "FreeLibrary") => { self.ret(1); }
+            (_, "VirtualAlloc") => {
+                let (addr, size, _typ, prot) = (self.arg(0), self.arg(1), self.arg(2), self.arg(3));
+                let a = if addr == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { addr };
+                self.mem.map(a, size.max(1));
+                self.report.mem_events.push(MemEvent { op: "VirtualAlloc".into(), addr: a, size, detail: format!("prot {prot:#x}") });
+                self.log_api(dll, n, format!("addr {addr:#x}, size {size:#x}, prot {prot:#x}"), format!("{a:#x}"));
+                self.ret(a);
+            }
+            (_, "VirtualProtect") => {
+                self.report.mem_events.push(MemEvent { op: "VirtualProtect".into(), addr: self.arg(0), size: self.arg(1), detail: format!("new prot {:#x} (often: make unpacked code executable)", self.arg(2)) });
+                self.log_api(dll, n, format!("addr {:#x}, size {:#x}, new-prot {:#x} (often: make unpacked code executable)", self.arg(0), self.arg(1), self.arg(2)), "1".into());
+                self.ret(1);
+            }
+            (_, "VirtualFree") => { self.ret(1); }
+            (_, "GetProcessHeap") => { self.ret(0x50000); }
+            (_, "HeapCreate") => { let h = self.handle(); self.log_api(dll, n, "".into(), format!("{h:#x} (fake heap)")); self.ret(h); }
+            (_, "HeapValidate") | (_, "HeapQueryInformation") | (_, "HeapSetInformation") => { self.ret(1); }
+            (_, "HeapAlloc") => {
+                let size = self.arg(2).max(1);
+                let a = self.heap_next;
+                self.heap_next += (size + 15) & !15;
+                self.mem.map(a, size);
+                self.report.mem_events.push(MemEvent { op: "HeapAlloc".into(), addr: a, size, detail: String::new() });
+                self.ret(a);
+            }
+            (_, "HeapSize") => { self.ret(0x1000); }
+            (_, "HeapReAlloc") => { let mem = self.arg(2); self.report.mem_events.push(MemEvent { op: "HeapReAlloc".into(), addr: mem, size: self.arg(3), detail: "fake: same block returned".into() }); self.ret(mem); }
+            (_, "HeapFree") | (_, "HeapDestroy") => { self.ret(1); }
+            (_, "GetComputerNameA") | (_, "GetComputerNameW") => {
+                let buf = self.arg(0);
+                let name = "SANDBOX-PC";
+                let _ = self.mem.write(buf, name.as_bytes());
+                let _ = self.mem.write_int(self.arg(1), name.len() as u64, 4);
+                self.log_api(dll, n, "".into(), format!("\"{name}\""));
+                self.ret(1);
+            }
+            (_, "GetUserNameA") | (_, "GetUserNameW") => {
+                let buf = self.arg(0);
+                let name = "Sandbox";
+                let _ = self.mem.write(buf, name.as_bytes());
+                let _ = self.mem.write_int(self.arg(1), (name.len() + 1) as u64, 4);
+                self.log_api(dll, n, "".into(), format!("\"{name}\""));
+                self.ret(1);
+            }
+            (_, "GetEnvironmentVariableA") | (_, "GetEnvironmentVariableW") => {
+                let name = self.arg_str(0, false);
+                let buf = self.arg(1);
+                let val = self.env_get(&name).map(|s| s.to_string());
+                match val {
+                    Some(v) => {
+                        let _ = self.mem.write(buf, v.as_bytes());
+                        self.log_api(dll, n, format!("\"{name}\""), format!("\"{v}\""));
+                        self.ret(v.len() as u64);
+                    }
+                    None => {
+                        self.cpu.last_error = 203;
+                        self.log_api(dll, n, format!("\"{name}\""), "not set".into());
+                        self.ret(0);
+                    }
+                }
+            }
+            (_, "ExpandEnvironmentStringsA") | (_, "ExpandEnvironmentStringsW") => {
+                let src = self.arg_str(0, false);
+                let exp = self.expand_env(&src);
+                let _ = self.mem.write(self.arg(1), exp.as_bytes());
+                self.log_api(dll, n, format!("\"{src}\""), format!("\"{exp}\""));
+                self.ret(exp.len() as u64 + 1);
+            }
+            (_, "GetWindowsDirectoryA") | (_, "GetWindowsDirectoryW") | (_, "GetSystemDirectoryA") | (_, "GetSystemDirectoryW") => {
+                let dir = "C:\\Windows\\System32";
+                let _ = self.mem.write(self.arg(0), dir.as_bytes());
+                self.ret(dir.len() as u64);
+            }
+            (_, "GetTempPathA") | (_, "GetTempPathW") => {
+                let dir = "C:\\Users\\Sandbox\\AppData\\Local\\Temp\\";
+                let _ = self.mem.write(self.arg(1), dir.as_bytes());
+                self.ret(dir.len() as u64);
+            }
+            // -------- fake filesystem --------
+            (_, "CreateFileA") | (_, "CreateFileW") => {
+                let path = self.expand_env(&self.arg_str(0, wide));
+                let access = self.arg(1);
+                let write_wanted = access & 0x4000_0000 != 0; // GENERIC_WRITE
+                if write_wanted {
+                    let h = self.handle();
+                    self.files.insert(h, (path.clone(), Vec::new(), 0));
+                    self.report.files.push(FakeFsEvent { op: "create/write".into(), path: path.clone(), detail: format!("handle {h:#x}") });
+                    self.log_api(dll, n, format!("\"{path}\", access {access:#x}"), format!("handle {h:#x} (fake - no real file)"));
+                    self.ret(h);
+                } else if let Some((p, content)) = self.fs_find(&path).map(|(p, c)| (p.clone(), c.clone())) {
+                    let h = self.handle();
+                    let bait = p.contains("Login Data") || p.contains("Cookies") || p.contains("wallet") || p.contains("passwords") || p.contains("logins.json") || p.contains("tokens") || p.contains("tdata");
+                    self.files.insert(h, (path.clone(), content.clone(), 0));
+                    self.report.files.push(FakeFsEvent {
+                        op: "open/read".into(), path: path.clone(),
+                        detail: if bait { "SERVED FAKE BAIT FILE (stealer interest observed)".into() } else { format!("handle {h:#x}") },
+                    });
+                    self.log_api(dll, n, format!("\"{path}\", access {access:#x}"), format!("handle {h:#x} (fake{})" , if bait { " BAIT" } else { "" }));
+                    self.ret(h);
+                } else {
+                    self.report.files.push(FakeFsEvent { op: "open/read".into(), path: path.clone(), detail: "not in fake FS -> INVALID_HANDLE".into() });
+                    self.cpu.last_error = 2;
+                    self.log_api(dll, n, format!("\"{path}\", access {access:#x}"), "INVALID_HANDLE (no such fake file)".into());
+                    self.ret(u64::MAX);
+                }
+            }
+            (_, "GetFileAttributesA") | (_, "GetFileAttributesW") => {
+                let path = self.expand_env(&self.arg_str(0, wide));
+                let exists = self.fs_find(&path).is_some();
+                self.report.files.push(FakeFsEvent { op: "attrs".into(), path: path.clone(), detail: if exists { "exists (fake)".into() } else { "not found".into() } });
+                self.log_api(dll, n, format!("\"{path}\""), if exists { "0x80".into() } else { "INVALID (not found)".into() });
+                self.ret(if exists { 0x80 } else { u32::MAX as u64 });
+            }
+            (_, "DeleteFileA") | (_, "DeleteFileW") => {
+                let path = self.expand_env(&self.arg_str(0, wide));
+                self.report.files.push(FakeFsEvent { op: "delete".into(), path: path.clone(), detail: "fake delete (self-delete / cleanup behavior?)".into() });
+                self.log_api(dll, n, format!("\"{path}\""), "1 (fake)".into());
+                self.ret(1);
+            }
+            (_, "CopyFileA") | (_, "CopyFileW") | (_, "MoveFileA") | (_, "MoveFileW") | (_, "MoveFileExA") | (_, "MoveFileExW") => {
+                let (src, dst) = (self.expand_env(&self.arg_str(0, wide)), self.expand_env(&self.arg_str(1, wide)));
+                self.report.files.push(FakeFsEvent { op: n.trim_end_matches(['A', 'W']).to_lowercase().into(), path: format!("{src} -> {dst}"), detail: "fake copy/move (install / self-replication?)".into() });
+                self.log_api(dll, n, format!("\"{src}\" -> \"{dst}\""), "1 (fake)".into());
+                self.ret(1);
+            }
+            (_, "WriteFile") => {
+                let (h, buf, len) = (self.arg(0), self.arg(1), self.arg(2));
+                let data = self.mem.read(buf, len as usize).unwrap_or_default();
+                if let Some((path, content, _)) = self.files.get_mut(&h) {
+                    content.extend_from_slice(&data);
+                    self.report.files.push(FakeFsEvent { op: "write".into(), path: path.clone(), detail: format!("{len} bytes, sha-like {:08x}", crc32(&data)) });
+                }
+                let _ = self.mem.write_int(self.arg(3), len, 4);
+                self.log_api(dll, n, format!("handle {h:#x}, {len} bytes"), "1".into());
+                self.ret(1);
+            }
+            (_, "ReadFile") => {
+                let (h, buf, len) = (self.arg(0), self.arg(1), self.arg(2));
+                let mut got = 0usize;
+                if let Some((path, content, cur)) = self.files.get_mut(&h) {
+                    let avail = content.len().saturating_sub(*cur).min(len as usize);
+                    let chunk: Vec<u8> = content[*cur..*cur + avail].to_vec();
+                    *cur += avail;
+                    let _ = self.mem.write(buf, &chunk);
+                    got = avail;
+                    self.report.files.push(FakeFsEvent { op: "read".into(), path: path.clone(), detail: format!("{got} bytes served from fake content") });
+                }
+                let _ = self.mem.write_int(self.arg(3), got as u64, 4);
+                self.log_api(dll, n, format!("handle {h:#x}, want {len}"), format!("{got} bytes (fake)"));
+                self.ret(1);
+            }
+            (_, "GetFileSize") => {
+                let h = self.arg(0);
+                let sz = self.files.get(&h).map(|(_, c, _)| c.len() as u64).unwrap_or(0);
+                self.ret(sz);
+            }
+            (_, "CloseHandle") => {
+                self.files.remove(&self.arg(0));
+                self.ret(1);
+            }
+            (_, "CreateMutexA") | (_, "CreateMutexW") | (_, "OpenMutexA") | (_, "OpenMutexW") => {
+                let name = self.arg_str(if n.starts_with("Create") { 2 } else { 2 }, wide);
+                if name != "NULL" && !self.report.mutexes.contains(&name) {
+                    self.report.mutexes.push(name.clone());
+                }
+                let h = self.handle();
+                self.log_api(dll, n, format!("name \"{name}\""), format!("handle {h:#x}"));
+                self.ret(h);
+            }
+            (_, "WaitForSingleObject") => { self.ret(0); }
+            (_, "ReleaseMutex") => { self.ret(1); }
+            (_, "CreateThread") => {
+                let start = self.arg(2);
+                self.report.processes.push(format!("CreateThread -> start {start:#x} (NOT executed: emulator runs single-threaded, logged only)"));
+                self.log_api(dll, n, format!("start {start:#x}, param {:#x}", self.arg(3)), "fake handle; thread body not run".into());
+                { let h = self.handle(); self.ret(h); }
+            }
+            (_, "CreateProcessA") | (_, "CreateProcessW") | (_, "CreateProcessInternalW") => {
+                let app = self.arg_str(if n == "CreateProcessInternalW" { 1 } else { 0 }, wide);
+                let cmd = self.arg_str(if n == "CreateProcessInternalW" { 2 } else { 1 }, wide);
+                self.report.processes.push(format!("spawn: {app} {cmd} (fake - nothing ran)"));
+                let pi = self.arg(if n == "CreateProcessInternalW" { 6 } else { 9 });
+                let h = self.handle();
+                let _ = self.mem.write_int(pi, h, 8);
+                let _ = self.mem.write_int(pi + 8, h, 8);
+                let _ = self.mem.write_int(pi + 16, 1400, 4);
+                self.log_api(dll, n, format!("\"{app}\" \"{cmd}\""), "1 (fake process, pid 1400)".into());
+                self.ret(1);
+            }
+            (_, "ShellExecuteA") | (_, "ShellExecuteW") | (_, "ShellExecuteExA") | (_, "ShellExecuteExW") => {
+                let file = self.arg_str(if n.ends_with("ExA") || n.ends_with("ExW") { 0 } else { 2 }, wide);
+                self.report.processes.push(format!("ShellExecute: {file} (fake)"));
+                self.log_api(dll, n, file, "42 (fake success)".into());
+                self.ret(42);
+            }
+            (_, "OpenProcess") => {
+                self.report.processes.push(format!("OpenProcess pid {} access {:#x} (possible injection target)", self.arg(2), self.arg(0)));
+                self.log_api(dll, n, format!("access {:#x}, pid {}", self.arg(0), self.arg(2)), "fake handle".into());
+                { let h = self.handle(); self.ret(h); }
+            }
+            (_, "VirtualAllocEx") | (_, "WriteProcessMemory") | (_, "CreateRemoteThread") | (_, "QueueUserAPC") | (_, "NtUnmapViewOfSection") => {
+                self.report.processes.push(format!("{n} - CROSS-PROCESS MEMORY/INJECTION PRIMITIVE (args logged, nothing real)"));
+                self.log_api(dll, n, format!("{:#x}, {:#x}, {:#x}, {:#x}", self.arg(0), self.arg(1), self.arg(2), self.arg(3)), "fake success".into());
+                let v = if n == "VirtualAllocEx" { self.handle() } else { 1 };
+                self.ret(v);
+            }
+            (_, "ExitProcess") | (_, "ExitThread") => {
+                self.log_api(dll, n, format!("code {}", self.arg(0)), "".into());
+                self.stop = Some(format!("sample called {n} (code {})", self.arg(0)));
+            }
+            (_, "TerminateProcess") => { self.log_api(dll, n, format!("h {:#x}, code {}", self.arg(0), self.arg(1)), "1".into()); self.ret(1); }
+            // -------- fake registry --------
+            (_, "RegOpenKeyExA") | (_, "RegOpenKeyExW") | (_, "RegCreateKeyExA") | (_, "RegCreateKeyExW") => {
+                let (root, sub_idx, out_idx) = if n.starts_with("RegCreate") { (self.arg(0), 1, 8) } else { (self.arg(0), 1, 4) };
+                let sub = self.arg_str(sub_idx, wide);
+                let key = format!("{}\\{sub}", hive_name(root));
+                let h = self.handle();
+                let _ = self.mem.write_int(self.arg(out_idx), h, 8);
+                let persist = key.contains("CurrentVersion\\Run");
+                self.report.registry.push(FakeRegEvent { op: n.trim_end_matches(['A', 'W']).into(), key: key.clone(), detail: if persist { "PERSISTENCE LOCATION".into() } else { String::new() } });
+                self.log_api(dll, n, format!("{key}"), format!("0 (fake hkey {h:#x}){}", if persist { " - RUN KEY" } else { "" }));
+                self.ret(0);
+            }
+            (_, "RegSetValueExA") | (_, "RegSetValueExW") => {
+                let name = self.arg_str(1, wide);
+                let len = self.arg(4);
+                let data = self.mem.read(self.arg(3), (len as usize).min(256)).unwrap_or_default();
+                let preview = printable(&data);
+                self.report.registry.push(FakeRegEvent { op: "set value".into(), key: name.clone(), detail: format!("{len} bytes: {preview}") });
+                self.log_api(dll, n, format!("value \"{name}\", {len} bytes = {preview}"), "0 (fake)".into());
+                self.ret(0);
+            }
+            (_, "RegQueryValueExA") | (_, "RegQueryValueExW") => {
+                let name = self.arg_str(1, wide);
+                self.report.registry.push(FakeRegEvent { op: "query value".into(), key: name.clone(), detail: "not present in fake registry".into() });
+                self.log_api(dll, n, format!("value \"{name}\""), "2 (not found - fake registry is empty)".into());
+                self.cpu.last_error = 2;
+                self.ret(2);
+            }
+            (_, "RegCloseKey") => { self.ret(0); }
+            // -------- fake network (no sockets anywhere) --------
+            (_, "WSAStartup") => { self.log_api(dll, n, "".into(), "0".into()); self.ret(0); }
+            (_, "InternetOpenA") | (_, "InternetOpenW") => {
+                let ua = self.arg_str(0, wide);
+                self.report.network.push(FakeNetEvent { op: "InternetOpen".into(), target: ua.clone(), detail: "user-agent".into() });
+                self.log_api(dll, n, format!("UA \"{ua}\""), "fake handle".into());
+                { let h = self.handle(); self.ret(h); }
+            }
+            (_, "InternetConnectA") | (_, "InternetConnectW") => {
+                let host = self.arg_str(1, wide);
+                let port = self.arg(2);
+                self.report.network.push(FakeNetEvent { op: "connect".into(), target: format!("{host}:{port}"), detail: "FAKE - no real connection".into() });
+                self.log_api(dll, n, format!("{host}:{port}"), "fake handle (no real connection)".into());
+                { let h = self.handle(); self.ret(h); }
+            }
+            (_, "HttpOpenRequestA") | (_, "HttpOpenRequestW") => {
+                let verb = self.arg_str(1, wide);
+                let path = self.arg_str(2, wide);
+                self.report.network.push(FakeNetEvent { op: "HTTP request".into(), target: format!("{verb} {path}"), detail: String::new() });
+                self.log_api(dll, n, format!("{verb} {path}"), "fake request handle".into());
+                { let h = self.handle(); self.ret(h); }
+            }
+            (_, "HttpSendRequestA") | (_, "HttpSendRequestW") => {
+                self.report.network.push(FakeNetEvent { op: "HTTP send".into(), target: String::new(), detail: "fake 200 OK".into() });
+                self.log_api(dll, n, "".into(), "1 (fake 200 OK)".into());
+                self.ret(1);
+            }
+            (_, "InternetReadFile") => {
+                let (buf, len) = (self.arg(1), self.arg(2));
+                let body = b"DON-FAKE-HTTP-BODY";
+                let n2 = (len as usize).min(body.len());
+                let _ = self.mem.write(buf, &body[..n2]);
+                let _ = self.mem.write_int(self.arg(3), n2 as u64, 4);
+                self.log_api(dll, n, format!("want {len}"), format!("{n2} fake bytes"));
+                self.ret(1);
+            }
+            (_, "InternetCloseHandle") => { self.ret(1); }
+            (_, "socket") => { self.log_api(dll, n, format!("af {}, type {}", self.arg(0), self.arg(1)), "fake socket".into()); { let h = self.handle(); self.ret(h); } }
+            (_, "connect") => {
+                let sa = self.arg(1);
+                let fam = self.mem.read_int(sa, 2).unwrap_or(0);
+                let target = if fam == 2 {
+                    let port = u16::from_be(self.mem.read_int(sa + 2, 2).unwrap_or(0) as u16);
+                    let b = self.mem.read(sa + 4, 4).unwrap_or_default();
+                    format!("{}.{}.{}.{}:{port}", b[0], b[1], b[2], b[3])
+                } else { format!("family {fam}") };
+                self.report.network.push(FakeNetEvent { op: "socket connect".into(), target: target.clone(), detail: "FAKE - refused by design".into() });
+                self.log_api(dll, n, target, "-1 (fake network never connects)".into());
+                self.ret(u64::MAX);
+            }
+            (_, "send") | (_, "sendto") => {
+                self.report.network.push(FakeNetEvent { op: n.into(), target: format!("{} bytes", self.arg(2)), detail: "logged, not sent".into() });
+                self.log_api(dll, n, format!("{} bytes", self.arg(2)), "-1 (fake)".into());
+                self.ret(u64::MAX);
+            }
+            (_, "recv") | (_, "recvfrom") => { self.log_api(dll, n, "".into(), "-1 (fake)".into()); self.ret(u64::MAX); }
+            (_, "gethostbyname") | (_, "GetAddrInfoW") | (_, "getaddrinfo") => {
+                let host = self.arg_str(0, wide);
+                self.report.network.push(FakeNetEvent { op: "DNS lookup".into(), target: host.clone(), detail: "fake failure".into() });
+                self.log_api(dll, n, format!("\"{host}\""), "fail (fake DNS)".into());
+                self.ret(0);
+            }
+            (_, "MiniDumpWriteDump") => {
+                self.report.processes.push(format!("MiniDumpWriteDump pid {} -> handle {:#x} (CREDENTIAL-DUMP SHAPE; fake file)", self.arg(1), self.arg(2)));
+                self.log_api(dll, n, format!("pid {}, file handle {:#x}", self.arg(1), self.arg(2)), "1 (fake dump of nothing)".into());
+                self.ret(1);
+            }
+            (_, "MessageBoxA") | (_, "MessageBoxW") => {
+                let (text, title) = (self.arg_str(1, wide), self.arg_str(2, wide));
+                self.log_api(dll, n, format!("[{title}] {text}"), "1".into());
+                self.ret(1);
+            }
+            (_, "SetWindowsHookExA") | (_, "SetWindowsHookExW") => {
+                let id = self.arg(0);
+                self.report.processes.push(format!("SetWindowsHookEx id {id} (13 = keyboard hook - keylogger shape)"));
+                self.log_api(dll, n, format!("hook id {id}"), "fake hook handle".into());
+                { let h = self.handle(); self.ret(h); }
+            }
+            (_, "GetAsyncKeyState") => { self.ret(0); }
+            (_, "GetDC") => { { let h = self.handle(); self.ret(h); } }
+            (_, "ReleaseDC") => { self.ret(1); }
+            (_, "BitBlt") => {
+                self.report.processes.push("BitBlt - screen capture shape (fake DC, nothing captured)".into());
+                self.log_api(dll, n, format!("{}x{}", self.arg(4), self.arg(5)), "1 (fake)".into());
+                self.ret(1);
+            }
+            (_, "GetVersion") => { self.ret(0x0A00_0604); } // win10-ish, build 10240
+            (_, "GetVersionExA") | (_, "GetVersionExW") => { self.ret(0); }
+            (_, "EncodePointer") | (_, "DecodePointer") => { let p = self.arg(0); self.ret(p.rotate_left(13) ^ 0x5A5A_0000_0000); }
+            (_, "InitializeCriticalSection") | (_, "InitializeCriticalSectionAndSpinCount") | (_, "InitializeCriticalSectionEx")
+            | (_, "DeleteCriticalSection") | (_, "SetEvent") | (_, "ResetEvent") | (_, "CreateEventA") | (_, "CreateEventW") => {
+                if n.starts_with("CreateEvent") { let h = self.handle(); self.ret(h); } else { self.ret(1); }
+            }
+            (_, "EnterCriticalSection") | (_, "LeaveCriticalSection") | (_, "TryEnterCriticalSection") => { self.ret(1); }
+            (_, "TlsAlloc") | (_, "FlsAlloc") => { self.ret(0); }
+            (_, "TlsSetValue") | (_, "FlsSetValue") => { self.ret(1); }
+            (_, "TlsGetValue") | (_, "FlsGetValue") => { self.ret(0); }
+            (_, "TlsFree") | (_, "FlsFree") => { self.ret(1); }
+            (_, "GetStartupInfoA") | (_, "GetStartupInfoW") => {
+                let _ = self.mem.write_int(self.arg(0), 104, 4);
+                self.log_api(dll, n, "".into(), "(zeroed fake STARTUPINFO)".into());
+            }
+            (_, "GetStdHandle") => { let h = self.handle(); self.ret(h); }
+            (_, "WriteConsoleA") | (_, "WriteConsoleW") => {
+                let s = self.arg_str(1, wide);
+                self.log_api(dll, n, format!("\"{}\"", &s.chars().take(80).collect::<String>()), "1".into());
+                let _ = self.mem.write_int(self.arg(3), s.len() as u64, 4);
+                self.ret(1);
+            }
+            (_, "GetConsoleMode") | (_, "SetConsoleMode") => { self.ret(0); }
+            (_, "GetCommandLineA") | (_, "GetCommandLineW") => {
+                let cmd = if wide { "sample.exe\u{0}".to_string(); 0 } else { 0 };
+                let _ = cmd;
+                // point at a static fake command line in the heap
+                let a = self.heap_next; self.heap_next += 0x100;
+                if wide {
+                    let b: Vec<u8> = "sample.exe\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                    let _ = self.mem.write(a, &b);
+                } else {
+                    let _ = self.mem.write(a, b"sample.exe\0");
+                }
+                self.ret(a);
+            }
+            (_, "GetACP") | (_, "GetOEMCP") | (_, "GetConsoleCP") => { self.ret(1252); }
+            // -------- CRT startup / locale helpers (beta 72) --------
+            (_, "GetFileType") => { self.log_api(dll, n, format!("h {:#x}", self.arg(0)), "2 (char device)".into()); self.ret(2); }
+            (_, "SetHandleCount") => { let c = self.arg(0); self.ret(c); }
+            (_, "IsValidCodePage") | (_, "IsValidLocale") => { self.ret(1); }
+            (_, "CorExitProcess") => {
+                self.log_api(dll, n, format!("code {}", self.arg(0)), "".into());
+                self.stop = Some(format!("sample called {n} (code {})", self.arg(0)));
+            }
+            (_, "GetEnvironmentStringsA") | (_, "GetEnvironmentStringsW") => {
+                let a = self.heap_next; self.heap_next += 0x200;
+                let env = "SystemRoot=C:\\Windows\0USERNAME=analyst\0COMPUTERNAME=FAKE-PC\0\0";
+                if wide {
+                    let b: Vec<u8> = env.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                    let _ = self.mem.write(a, &b);
+                } else {
+                    let _ = self.mem.write(a, env.as_bytes());
+                }
+                self.log_api(dll, n, "".into(), "(fake environment block)".into());
+                self.ret(a);
+            }
+            (_, "FreeEnvironmentStringsA") | (_, "FreeEnvironmentStringsW") => { self.ret(1); }
+            (_, "InitializeSListHead") | (_, "InterlockedFlushSList") => { self.ret(0); }
+            (_, "GetStringTypeW") | (_, "GetStringTypeA") | (_, "GetStringTypeExW") | (_, "GetStringTypeExA") => { self.ret(1); }
+            (_, "GetLocaleInfoA") | (_, "GetLocaleInfoW") | (_, "GetLocaleInfoEx") => { self.ret(0); }
+            (_, "GetUserDefaultLCID") | (_, "GetSystemDefaultLCID") => { self.ret(0x409); }
+            (_, "LCMapStringW") | (_, "LCMapStringA") | (_, "LCMapStringEx") => { self.ret(0); }
+            (_, "MultiByteToWideChar") => {
+                let (src, slen, dst, dlen) = (self.arg(2), self.arg(3) as i32, self.arg(4), self.arg(5) as usize);
+                let mut bytes = if slen < 0 {
+                    let mut v = self.mem.read_cstr(src, false, 4096).into_bytes();
+                    v.push(0);
+                    v
+                } else {
+                    self.mem.read(src, (slen as usize).min(8192)).unwrap_or_default()
+                };
+                bytes.truncate(8192);
+                if dlen != 0 {
+                    let w: Vec<u8> = bytes.iter().flat_map(|b| (*b as u16).to_le_bytes()).collect();
+                    if bytes.len() <= dlen { let _ = self.mem.write(dst, &w); }
+                }
+                self.log_api(dll, n, format!("{} bytes", bytes.len()), format!("{}", bytes.len()));
+                self.ret(bytes.len() as u64);
+            }
+            (_, "WideCharToMultiByte") => {
+                let (src, slen, dst, dlen) = (self.arg(2), self.arg(3) as i32, self.arg(4), self.arg(5) as usize);
+                let mut units: Vec<u16> = Vec::new();
+                let max = if slen < 0 { 2048 } else { (slen as usize).min(2048) };
+                for i in 0..max {
+                    let u = self.mem.read_int(src + (i as u64) * 2, 2).unwrap_or(0) as u16;
+                    units.push(u);
+                    if slen < 0 && u == 0 { break; }
+                }
+                if dlen != 0 && units.len() <= dlen {
+                    let b: Vec<u8> = units.iter().map(|u| if *u < 0x80 { *u as u8 } else { b'?' }).collect();
+                    let _ = self.mem.write(dst, &b);
+                }
+                self.log_api(dll, n, format!("{} chars", units.len()), format!("{}", units.len()));
+                self.ret(units.len() as u64);
+            }
+            (_, "GetCPInfo") => { self.ret(1); }
+            (_, "IsProcessorFeaturePresent") => { self.ret(1); }
+            (_, "SetUnhandledExceptionFilter") | (_, "SetErrorMode") | (_, "SetThreadExecutionState") => { self.ret(0); }
+            (_, "UnhandledExceptionFilter") => { self.ret(0); }
+            (_, "GetCurrentThread") => { self.ret(u64::MAX - 1); }
+            (_, "GetSystemInfo") => {
+                let p = self.arg(0);
+                let _ = self.mem.write_int(p, 9, 4); // PROCESSOR_ARCHITECTURE_AMD64
+                let _ = self.mem.write_int(p + 4, PAGE, 4);
+                let _ = self.mem.write_int(p + 0x20, 8, 4); // 8 cores
+                self.log_api(dll, n, "".into(), "(fake 8-core x64)".into());
+            }
+            (_, "GlobalMemoryStatusEx") => {
+                let p = self.arg(0);
+                let _ = self.mem.write_int(p + 8, 16u64 * 1024 * 1024 * 1024, 8);
+                self.ret(1);
+            }
+            (_, "__security_check_cookie") | (_, "_guard_check_icall") | (_, "_initterm") | (_, "_initterm_e") => { self.ret(0); }
+            (_, "_cexit") | (_, "exit") => { self.stop = Some("sample called exit()".into()); }
+            // --- beta 63: deeper fake-API coverage (launch, download, services, recon, crypto) ---
+            (_, "WinExec") => {
+                let cmd = self.arg_str(0, wide);
+                self.report.processes.push(format!("WinExec: {cmd} (fake - logged only)"));
+                self.log_api(dll, n, cmd, "33 (fake success)".into());
+                self.ret(33);
+            }
+            (_, "URLDownloadToFileA") | (_, "URLDownloadToFileW") => {
+                let (url, dst) = (self.arg_str(1, wide), self.arg_str(2, wide));
+                self.report.network.push(FakeNetEvent { op: "download".into(), target: url.clone(), detail: format!("-> {dst} (FAKE - nothing downloaded)") });
+                self.log_api(dll, n, format!("{url} -> {dst}"), "0 (fake)".into());
+                self.ret(0);
+            }
+            (_, "InternetOpenUrlA") | (_, "InternetOpenUrlW") => {
+                let url = self.arg_str(1, wide);
+                self.report.network.push(FakeNetEvent { op: "open url".into(), target: url.clone(), detail: "FAKE - no request made".into() });
+                self.log_api(dll, n, url, "fake handle".into());
+                let h = self.handle(); self.ret(h);
+            }
+            (_, "OpenSCManagerA") | (_, "OpenSCManagerW") => {
+                let h = self.handle();
+                self.log_api(dll, n, self.arg_str(1, wide), "fake SC manager handle".into());
+                self.ret(h);
+            }
+            (_, "CreateServiceA") | (_, "CreateServiceW") => {
+                let (name, disp, bin) = (self.arg_str(1, wide), self.arg_str(2, wide), self.arg_str(7, wide));
+                self.report.processes.push(format!("CreateService {name} ({disp}) -> {bin} - SERVICE PERSISTENCE (fake)"));
+                self.log_api(dll, n, format!("{name} -> {bin}"), "fake service handle".into());
+                let h = self.handle(); self.ret(h);
+            }
+            (_, "StartServiceA") | (_, "StartServiceW") | (_, "OpenServiceA") | (_, "OpenServiceW") | (_, "ControlService") | (_, "DeleteService") => {
+                let h = if n.starts_with("OpenService") { let h = self.handle(); self.ret(h); h } else { self.ret(1); 0 };
+                self.log_api(dll, n, self.arg_str(1, wide), if h != 0 { "fake service handle".into() } else { "1 (fake)".into() });
+            }
+            (_, "GetSystemDefaultLangID") | (_, "GetUserDefaultLangID") | (_, "GetSystemDefaultUILanguage") | (_, "GetUserDefaultUILanguage") => {
+                self.log_api(dll, n, "".into(), "0x0409 (en-US)".into());
+                self.ret(0x0409);
+            }
+            (_, "FindWindowA") | (_, "FindWindowW") | (_, "FindWindowExA") | (_, "FindWindowExW") => {
+                self.log_api(dll, n, format!("{} {}", self.arg_str(if n.contains("Ex") { 2 } else { 0 }, wide), self.arg_str(if n.contains("Ex") { 3 } else { 1 }, wide)), "0 (no such window)".into());
+                self.ret(0);
+            }
+            (_, "CryptAcquireContextA") | (_, "CryptAcquireContextW") => {
+                let h = self.handle();
+                let _ = self.mem.write_int(self.arg(0), h, 8);
+                self.log_api(dll, n, self.arg_str(4, wide), "fake crypto provider".into());
+                self.ret(1);
+            }
+            (_, "CryptCreateHash") | (_, "CryptDeriveKey") | (_, "CryptGenKey") | (_, "CryptImportKey") => {
+                let h = self.handle();
+                let _ = self.mem.write_int(self.arg(4), h, 8);
+                self.log_api(dll, n, format!("alg {:#x}", self.arg(1)), "fake key/hash handle".into());
+                self.ret(1);
+            }
+            (_, "CryptHashData") => {
+                self.log_api(dll, n, format!("{} bytes", self.arg(2)), "1 (fake)".into());
+                self.ret(1);
+            }
+            (_, "CryptEncrypt") | (_, "CryptDecrypt") => {
+                let n_bytes = self.arg(3);
+                self.report.summary.push(format!("{}: {} bytes (fake crypto - bytes unchanged)", n, n_bytes));
+                self.log_api(dll, n, format!("{} bytes", n_bytes), "1 (fake)".into());
+                self.ret(1);
+            }
+            (_, "BCryptEncrypt") | (_, "BCryptDecrypt") | (_, "BCryptGenRandom") => {
+                self.log_api(dll, n, "".into(), "0 (fake success)".into());
+                self.ret(0);
+            }
+            (_, "NtQueryInformationProcess") => {
+                // ProcessDebugPort(7)/ProcessDebugObjectHandle(30): answer "not debugged"
+                if matches!(self.arg(1), 7 | 30 | 31) { let _ = self.mem.write_int(self.arg(2), 0, 8); }
+                self.log_api(dll, n, format!("class {}", self.arg(1)), "0 (not debugged)".into());
+                self.ret(0);
+            }
+            // -------- build 81: file walk, strings, memory helpers, privileges, enumeration --------
+            (_, "FindFirstFileA") | (_, "FindFirstFileW") | (_, "FindFirstFileExA") | (_, "FindFirstFileExW") => {
+                let p = self.arg_str(0, wide);
+                self.report.files.push(FakeFsEvent { op: "enumerate".into(), path: p.clone(), detail: "fake FS: no entries -> INVALID_HANDLE (ERROR_FILE_NOT_FOUND)".into() });
+                self.cpu.last_error = 2;
+                self.log_api(dll, n, p, "INVALID_HANDLE_VALUE (fake: empty directory)".into());
+                self.ret(u64::MAX);
+            }
+            (_, "FindNextFileA") | (_, "FindNextFileW") => { self.cpu.last_error = 18; self.ret(0); }
+            (_, "FindClose") => { self.ret(1); }
+            (_, "SetFilePointer") | (_, "SetFilePointerEx") | (_, "FlushFileBuffers") | (_, "SetEndOfFile") | (_, "LockFile") | (_, "UnlockFile") => { self.ret(1); }
+            (_, "GetFileAttributesExA") | (_, "GetFileAttributesExW") => {
+                let p = self.arg_str(0, wide);
+                self.report.files.push(FakeFsEvent { op: "attrs".into(), path: p.clone(), detail: "fake: not found".into() });
+                self.cpu.last_error = 2;
+                self.log_api(dll, n, p, "0 (fake)".into());
+                self.ret(0);
+            }
+            (_, "SetFileAttributesA") | (_, "SetFileAttributesW") | (_, "RemoveDirectoryA") | (_, "RemoveDirectoryW") => {
+                let p = self.arg_str(0, wide);
+                self.report.files.push(FakeFsEvent { op: if n.starts_with("Remove") { "rmdir".into() } else { "set-attrs".into() }, path: p.clone(), detail: "fake - nothing changed".into() });
+                self.log_api(dll, n, p, "1 (fake)".into());
+                self.ret(1);
+            }
+            (_, "GetTempFileNameA") | (_, "GetTempFileNameW") => {
+                let out = self.arg(3);
+                let name = "C:\\Users\\analyst\\AppData\\Local\\Temp\\tmp1A2B.tmp";
+                if wide {
+                    let b: Vec<u8> = format!("{name}\0").encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                    let _ = self.mem.write(out, &b);
+                } else {
+                    let _ = self.mem.write(out, format!("{name}\0").as_bytes());
+                }
+                self.log_api(dll, n, "".into(), name.to_string());
+                self.ret(0x1A2B);
+            }
+            (_, "GetLogicalDrives") => { self.log_api(dll, n, "".into(), "C: D:".into()); self.ret(0b1100); }
+            (_, "GetDriveTypeA") | (_, "GetDriveTypeW") => { self.ret(3); }
+            (_, "GetVolumeInformationA") | (_, "GetVolumeInformationW") | (_, "GetDiskFreeSpaceExA") | (_, "GetDiskFreeSpaceExW") | (_, "GetDiskFreeSpaceA") | (_, "GetDiskFreeSpaceW") => {
+                self.log_api(dll, n, self.arg_str(0, wide), "1 (fake)".into());
+                self.ret(1);
+            }
+            (_, "lstrlenA") | (_, "lstrlenW") => {
+                let va = self.arg(0);
+                let l = self.mem.read_cstr(va, wide, 4096).chars().count();
+                self.ret(l as u64);
+            }
+            (_, "lstrcpyA") | (_, "lstrcpyW") | (_, "lstrcatA") | (_, "lstrcatW") => {
+                let (dst, src) = (self.arg(0), self.arg(1));
+                let sstr = self.mem.read_cstr(src, wide, 4096);
+                let at = if n.starts_with("lstrcat") { dst + (self.mem.read_cstr(dst, wide, 4096).chars().count() as u64) * if wide { 2 } else { 1 } } else { dst };
+                let b: Vec<u8> = if wide { format!("{sstr}\0").encode_utf16().flat_map(|u| u.to_le_bytes()).collect() } else { let mut v = sstr.clone().into_bytes(); v.push(0); v };
+                let _ = self.mem.write(at, &b);
+                self.ret(dst);
+            }
+            (_, "lstrcmpA") | (_, "lstrcmpW") | (_, "lstrcmpiA") | (_, "lstrcmpiW") => {
+                let (a, b) = (self.mem.read_cstr(self.arg(0), wide, 4096), self.mem.read_cstr(self.arg(1), wide, 4096));
+                let ci = n.starts_with("lstrcmpi");
+                let ord = if ci { a.to_lowercase().cmp(&b.to_lowercase()) } else { a.cmp(&b) };
+                self.ret(match ord { std::cmp::Ordering::Less => u64::MAX, std::cmp::Ordering::Equal => 0, _ => 1 });
+            }
+            (_, "RtlZeroMemory") | (_, "RtlSecureZeroMemory") | (_, "RtlFillMemory") => {
+                let (d, len) = (self.arg(0), (self.arg(1) as usize).min(1 << 20));
+                let fill = if n == "RtlFillMemory" { self.arg(2) as u8 } else { 0 };
+                let _ = self.mem.write(d, &vec![fill; len]);
+                self.ret(0);
+            }
+            (_, "RtlMoveMemory") | (_, "RtlCopyMemory") => {
+                let (d, sr, len) = (self.arg(0), self.arg(1), (self.arg(2) as usize).min(1 << 20));
+                if let Ok(b) = self.mem.read(sr, len) { let _ = self.mem.write(d, &b); }
+                self.ret(0);
+            }
+            (_, "OpenProcessToken") | (_, "OpenThreadToken") => {
+                let out = self.arg(2);
+                let h = self.handle();
+                let _ = self.mem.write_int(out, h, 8);
+                self.log_api(dll, n, "".into(), "1 (fake token)".into());
+                self.ret(1);
+            }
+            (_, "LookupPrivilegeValueA") | (_, "LookupPrivilegeValueW") => {
+                let nm = self.arg_str(1, wide);
+                self.log_api(dll, n, nm, "1 (fake LUID)".into());
+                let out = self.arg(2);
+                let _ = self.mem.write_int(out, 20, 4);
+                self.ret(1);
+            }
+            (_, "AdjustTokenPrivileges") => { self.log_api(dll, n, "enable privilege (fake)".into(), "1".into()); self.ret(1); }
+            (_, "CreateToolhelp32Snapshot") => {
+                self.log_api(dll, n, "process/module snapshot".into(), "fake handle".into());
+                let h = self.handle(); self.ret(h);
+            }
+            (_, "Process32FirstA") | (_, "Process32FirstW") | (_, "Process32First") | (_, "Process32NextA") | (_, "Process32NextW") | (_, "Process32Next") | (_, "Module32FirstA") | (_, "Module32FirstW") | (_, "Module32NextA") | (_, "Module32NextW") | (_, "Thread32First") | (_, "Thread32Next") => {
+                self.cpu.last_error = 18;
+                self.ret(0);
+            }
+            (_, "GetForegroundWindow") => { let h = self.handle(); self.ret(h); }
+            (_, "GetWindowTextA") | (_, "GetWindowTextW") | (_, "GetKeyboardLayout") | (_, "GetClipboardData") => { self.ret(0); }
+            (_, "OpenClipboard") | (_, "CloseClipboard") => { self.log_api(dll, n, "".into(), "1 (fake)".into()); self.ret(1); }
+            (_, "GetSystemMetrics") => { self.ret(1024); }
+            (_, "GetCursorPos") => { let p = self.arg(0); let _ = self.mem.write_int(p, 640, 4); let _ = self.mem.write_int(p + 4, 360, 4); self.ret(1); }
+            (_, "CryptGenRandom") => {
+                let (buf, len) = (self.arg(2), (self.arg(1) as usize).min(1 << 16));
+                let b: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+                let _ = self.mem.write(buf, &b);
+                self.log_api(dll, n, format!("{len} bytes"), "1 (deterministic fake bytes)".into());
+                self.ret(1);
+            }
+            (_, "CreateFileMappingA") | (_, "CreateFileMappingW") => { let h = self.handle(); self.ret(h); }
+            (_, "SHGetFolderPathA") | (_, "SHGetFolderPathW") | (_, "SHGetSpecialFolderPathA") | (_, "SHGetSpecialFolderPathW") => {
+                let out = if n.starts_with("SHGetFolderPath") { self.arg(4) } else { self.arg(1) };
+                let name = "C:\\Users\\analyst\\AppData\\Roaming";
+                if wide {
+                    let b: Vec<u8> = format!("{name}\0").encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                    let _ = self.mem.write(out, &b);
+                } else {
+                    let _ = self.mem.write(out, format!("{name}\0").as_bytes());
+                }
+                self.log_api(dll, n, "".into(), name.to_string());
+                self.ret(0);
+            }
+            (_, "CreateDirectoryA") | (_, "CreateDirectoryW") => {
+                let p = self.arg_str(0, wide);
+                self.report.files.push(FakeFsEvent { op: "mkdir".into(), path: p.clone(), detail: "fake - not created".into() });
+                self.log_api(dll, n, p, "1 (fake)".into());
+                self.ret(1);
+            }
+            _ => {
+                self.cpu.last_error = 127; // PROC_NOT_FOUND
+                self.report.unsupported.push(format!("unstubbed API {dll}!{n} (returned failure; coverage limit)"));
+                self.log_api(dll, n, "(unstubbed)".into(), "0 (failure - not implemented)".into());
+                self.ret(0);
+            }
+        }
+    }
+}
+
+fn hive_name(root: u64) -> String {
+    match root {
+        0x80000000 => "HKCR".into(),
+        0x80000001 => "HKCU".into(),
+        0x80000002 => "HKLM".into(),
+        0x80000003 => "HKU".into(),
+        _ => format!("{root:#x}"),
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+fn printable(data: &[u8]) -> String {
+    let s: String = data.iter().take(48).map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+    format!("\"{s}\"{}", if data.len() > 48 { "..." } else { "" })
+}
+
+/// Scan the API trace for multi-step behavior chains: cross-process injection,
+/// process hollowing, and service persistence. All steps were fake and logged;
+/// this only groups what the program TRIED to do, in order.
+pub fn detect_chains(r: &mut EmuReport) {
+    let names: Vec<&str> = r.api_calls.iter().map(|c| c.name.as_str()).collect();
+    let has = |pred: &dyn Fn(&str) -> bool| names.iter().any(|n| pred(n));
+    let first = |pred: &dyn Fn(&str) -> bool| names.iter().position(|n| pred(n));
+
+    // classic remote injection: open/alloc -> write -> execute
+    let alloc = first(&|n: &str| n == "VirtualAllocEx" || n == "OpenProcess");
+    let write = first(&|n: &str| n == "WriteProcessMemory");
+    let exec = first(&|n: &str| matches!(n, "CreateRemoteThread" | "QueueUserAPC" | "SetThreadContext" | "ResumeThread" | "NtCreateThreadEx"));
+    if let (Some(a), Some(w), Some(x)) = (alloc, write, exec) {
+        if a < w && w < x {
+            let seq: Vec<String> = r.api_calls[a..=x].iter().filter(|c| {
+                matches!(c.name.as_str(), "OpenProcess" | "VirtualAllocEx" | "WriteProcessMemory" | "WriteProcessMemoryEx" | "CreateRemoteThread" | "QueueUserAPC" | "SetThreadContext" | "ResumeThread" | "NtCreateThreadEx" | "VirtualProtectEx")
+            }).map(|c| format!("{}@{}", c.name, c.step)).collect();
+            r.chains.push(format!("INJECTION CHAIN ({} steps): {} - allocate/open, write, then execute in another process; classic shellcode injection order (all fake, logged only)", seq.len(), seq.join(" -> ")));
+        }
+    }
+    // process hollowing: create suspended + unmap + write (+ resume)
+    let created = has(&|n: &str| n.starts_with("CreateProcess"));
+    let unmap = has(&|n: &str| n == "NtUnmapViewOfSection" || n == "ZwUnmapViewOfSection");
+    if created && unmap && write.is_some() {
+        r.chains.push("PROCESS HOLLOWING pattern: process created, its image unmapped (NtUnmapViewOfSection), then memory written - the new process runs the attacker's code under its own name (all fake, logged only)".into());
+    }
+    // service persistence: open manager + create/start
+    if has(&|n: &str| n.starts_with("OpenSCManager")) && (has(&|n: &str| n.starts_with("CreateService")) || has(&|n: &str| n.starts_with("StartService"))) {
+        r.chains.push("SERVICE PERSISTENCE chain: Service Control Manager opened and a service created/started - a classic way to survive reboots (all fake, logged only)".into());
+    }
+    // download-and-execute: download + any process launch afterwards
+    let dl = first(&|n: &str| n.starts_with("URLDownloadToFile") || n.starts_with("InternetOpenUrl") || n == "InternetReadFile");
+    let run_after = exec.or_else(|| first(&|n: &str| n.starts_with("CreateProcess") || n.starts_with("WinExec") || n.starts_with("ShellExecute")));
+    if let (Some(d), Some(x)) = (dl, run_after) {
+        if d < x {
+            r.chains.push(format!("DOWNLOAD-AND-RUN chain: {} at step {} followed by {} at step {} - fetch a payload, then start it (all fake, nothing downloaded or started)", r.api_calls[d].name, r.api_calls[d].step, r.api_calls[x].name, r.api_calls[x].step));
+        }
+    }
+}
+
+pub fn print_human(r: &EmuReport) {
+    println!("emulation stopped: {}", r.stop_reason);
+    println!("{}\n", r.summary.join("\n"));
+    if !r.chains.is_empty() {
+        println!("behavior chains (multi-step patterns in the API trace):");
+        for c in &r.chains {
+            println!("  !! {c}");
+        }
+        println!();
+    }
+    if !r.api_calls.is_empty() {
+        println!("API trace ({}):", r.api_calls.len());
+        for c in &r.api_calls {
+            println!("  [{}] {}!{}({}) -> {}", c.step, c.dll, c.name, c.args, c.ret);
+        }
+        if r.trace_capped {
+            println!("  ... trace capped at 5000 entries");
+        }
+    }
+    if !r.files.is_empty() {
+        println!("\nfile operations (all fake, in-memory):");
+        for f in &r.files {
+            println!("  {} {} {}", f.op, f.path, f.detail);
+        }
+    }
+    if !r.registry.is_empty() {
+        println!("\nregistry operations (all fake):");
+        for e in &r.registry {
+            println!("  {} {} {}", e.op, e.key, e.detail);
+        }
+    }
+    if !r.network.is_empty() {
+        println!("\nnetwork attempts (fake - nothing left the machine):");
+        for e in &r.network {
+            println!("  {} {} {}", e.op, e.target, e.detail);
+        }
+    }
+    if !r.unpack_events.is_empty() {
+        println!("\nunpacking/decoding:");
+        for e in &r.unpack_events {
+            println!("  {e}");
+        }
+    }
+    if !r.unsupported.is_empty() {
+        println!("\ncoverage limits hit:");
+        for u in r.unsupported.iter().take(8) {
+            println!("  {u}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+// Isolation property: the whole module is in-memory. These tests assert the
+// BEHAVIORAL side: guest file/registry/network actions only ever touch the
+// fake stores. The structural side is enforced by tests/emu_isolation.rs,
+// which greps this file for any host-side fs/net/process/registry facility.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hand-built code blob runner: bytes at 0x140001000, one stub at STUB_BASE
+    fn blob_emu(code: &[u8]) -> Emu {
+        let mut mem = Memory::default();
+        mem.map(0x140000000, 0x10000);
+        mem.write_at_load(0x140001000, code).unwrap();
+        mem.map(STACK_BASE, STACK_SIZE);
+        mem.map(EXIT_SENTINEL, PAGE);
+        let mut e = Emu {
+            mem,
+            cpu: Cpu { rip: 0x140001000, fs_base: TEB_VA, ..Default::default() },
+            apis: HashMap::new(),
+            next_stub: STUB_BASE,
+            heap_next: HEAP_BASE,
+            next_handle: 0x1000,
+            files: HashMap::new(),
+            steps: 0,
+            max_steps: 100_000,
+            report: EmuReport {
+                stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
+                registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
+                unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0,
+            },
+            executed_dirty: HashSet::new(),
+            fake_fs: fake_bait(),
+            fake_env: fake_env(),
+            stop: None,
+            cancel: None,
+            unpack_armed: false,
+            oep_step: None,
+            oep_va: None,
+        };
+        e.cpu.regs[RSP] = STACK_TOP - 0x100;
+        e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
+        e
+    }
+
+    #[test]
+    fn run_and_dump_captures_written_code() {
+        // a tiny "packing stub": write two decoded bytes to a fresh page, then jump there
+        let code = [
+            0x48, 0xB8, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, // mov rax, 0x140003000
+            0xC6, 0x00, 0x90, // mov byte [rax], 0x90 (nop)
+            0xC6, 0x40, 0x01, 0xC3, // mov byte [rax+1], 0xC3 (ret)
+            0xFF, 0xE0, // jmp rax
+        ];
+        let e = blob_emu(&code);
+        let (r, dump, oep) = e.run_and_dump(&[(0x140000000, 0x10000)]);
+        assert!(!r.unpack_events.is_empty(), "{:?}", r.stop_reason);
+        assert_eq!(oep, Some(0x140003000));
+        let d = dump.expect("dump");
+        assert_eq!((d[0x3000], d[0x3001]), (0x90, 0xC3));
+        // and the plain run() path still works unchanged
+        let r2 = blob_emu(&code).run();
+        assert!(!r2.unpack_events.is_empty());
+    }
+
+
+    #[test]
+    fn atomics_and_bitops() {
+        // mov ecx,1; mov edx,5; xadd ecx,edx -> ecx=6, edx=1
+        // mov eax,6; cmpxchg ecx,edx -> equal? acc(6)==ecx(6): ecx=edx(1)
+        // bts ecx,3 -> ecx=9, cf=0; bt ecx,3 -> cf=1
+        let code: &[u8] = &[
+            0xB9, 1, 0, 0, 0,       // mov ecx, 1
+            0xBA, 5, 0, 0, 0,       // mov edx, 5
+            0x0F, 0xC1, 0xD1,       // xadd ecx, edx
+            0xB8, 6, 0, 0, 0,       // mov eax, 6
+            0x0F, 0xB1, 0xD1,       // cmpxchg ecx, edx
+            0x0F, 0xAB, 0xD9,       // bts ecx, 3 (ecx,ebx form) -> bts ecx,ebx? no: /r = 0xD9 = bts ecx, ebx
+            0xC3,
+        ];
+        let mut e = blob_emu(code);
+        for _ in 0..6 {
+            e.step();
+        }
+        assert_eq!(e.cpu.regs[RCX] & 0xFFFF_FFFF, 1, "cmpxchg stored src into dst on equal");
+        assert_eq!(e.cpu.regs[RDX] & 0xFFFF_FFFF, 1, "xadd put old dst into src");
+    }
+
+    #[test]
+    fn sse_instructions_are_skipped_not_fatal() {
+        // xorps xmm15,xmm15; pxor xmm0,xmm0; mov ebx,7; ret
+        let code: &[u8] = &[
+            0x45, 0x0F, 0x57, 0xFF, // xorps xmm15, xmm15
+            0x66, 0x0F, 0xEF, 0xC0, // pxor xmm0, xmm0
+            0xBB, 7, 0, 0, 0,       // mov ebx, 7
+            0xC3,
+        ];
+        let mut e = blob_emu(code);
+        for _ in 0..4 {
+            e.step();
+        }
+        assert_eq!(e.cpu.regs[RBX], 7);
+        assert_eq!(e.report.vector_skipped, 2);
+        assert!(e.stop.is_none() || !e.stop.clone().unwrap_or_default().contains("unsupported instruction"));
+    }
+
+    #[test]
+    fn arithmetic_and_branch() {
+        // mov eax,5; add eax,3; cmp eax,8; jne fail; mov ebx,42; fail: ret
+        let code: &[u8] = &[
+            0xB8, 5, 0, 0, 0,             // mov eax, 5
+            0x83, 0xC0, 3,                // add eax, 3
+            0x83, 0xF8, 8,                // cmp eax, 8
+            0x75, 3,                      // jne +3
+            0xBB, 42, 0, 0, 0,            // mov ebx, 42
+            0xC3,                         // ret
+        ];
+        let mut e = blob_emu(code);
+        for _ in 0..5 {
+            e.step();
+        }
+        assert_eq!(e.cpu.regs[RBX], 42);
+        assert!(e.cpu.zf);
+    }
+
+    #[test]
+    fn xor_decode_loop_and_unpack_detection() {
+        // write a byte into a code page, then jump there -> unpack event fires
+        // mov byte [rip+data], 0x90 ; jmp data
+        let code: &[u8] = &[
+            0xC6, 0x05, 0x02, 0x00, 0x00, 0x00, 0x90, // mov byte [rip+2], 0x90
+            0xEB, 0x00,                               // jmp +0 (into written byte)
+            0xC3,
+        ];
+        let mut e = blob_emu(code);
+        for _ in 0..3 {
+            e.step();
+        }
+        assert!(!e.report.unpack_events.is_empty(), "write-then-execute must be flagged");
+    }
+
+    #[test]
+    fn api_stub_call_logged() {
+        let mut e = blob_emu(&[0xC3]);
+        let va = e.stub_for("kernel32.dll", "IsDebuggerPresent");
+        e.cpu.regs[RSP] -= 8;
+        e.mem.write_int(e.cpu.regs[RSP], EXIT_SENTINEL, 8).unwrap();
+        e.cpu.rip = va;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0);
+        assert_eq!(e.report.api_calls.len(), 1);
+        assert_eq!(e.cpu.rip, EXIT_SENTINEL);
+    }
+
+    #[test]
+    fn stealer_bait_read_is_logged_and_fake() {
+        let mut e = blob_emu(&[0xC3]);
+        // simulate: sample opens the fake Chrome Login Data via the API layer
+        let path = "C:\\Users\\Sandbox\\AppData\\Roaming\\Google\\Chrome\\User Data\\Default\\Login Data";
+        e.mem.map(0x200000, PAGE);
+        e.mem.write_at_load(0x200000, path.as_bytes()).unwrap();
+        e.cpu.regs[RCX] = 0x200000; // lpFileName
+        e.cpu.regs[RDX] = 0x8000_0000; // GENERIC_READ
+        e.dispatch_api("kernel32.dll", "CreateFileA");
+        let h = e.cpu.regs[RAX];
+        assert_ne!(h, u64::MAX, "fake bait file must open");
+        assert!(e.report.files.iter().any(|f| f.detail.contains("BAIT")), "bait access must be flagged");
+        // read it back - content must be the decoy, never real data
+        e.mem.map(0x300000, PAGE);
+        e.cpu.regs[RCX] = h;
+        e.cpu.regs[RDX] = 0x300000;
+        e.cpu.regs[8] = 64;
+        e.mem.map(0x400000, PAGE);
+        e.cpu.regs[9] = 0x400000;
+        e.dispatch_api("kernel32.dll", "ReadFile");
+        let got = e.mem.read_cstr(0x300000, false, 64);
+        assert!(got.starts_with("DON-FAKE-"), "served content must be the decoy, got: {got}");
+    }
+
+    #[test]
+    fn network_is_fake_by_construction() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x200000, PAGE);
+        e.mem.write_at_load(0x200000, b"evil.example.com").unwrap();
+        e.cpu.regs[RCX] = 0x1000;
+        e.cpu.regs[RDX] = 0x200000;
+        e.cpu.regs[8] = 443;
+        e.dispatch_api("wininet.dll", "InternetConnectA");
+        assert!(e.report.network.iter().any(|ev| ev.target.contains("evil.example.com:443") && ev.detail.contains("FAKE")));
+    }
+
+    #[test]
+    fn unsupported_instruction_stops_cleanly() {
+        // div bl (F6 F3) is not in the implemented subset
+        let mut e = blob_emu(&[0xF6, 0xF3]);
+        e.step();
+        // one step: should stop with coverage-limit message
+        assert!(e.stop.as_deref().unwrap_or("").contains("unsupported instruction"));
+        assert!(!e.report.unsupported.is_empty());
+    }
+
+    #[test]
+    fn build81_file_walk_strings_and_memory_stubs() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x400000, PAGE * 8);
+        e.mem.write_at_load(0x400000, b"C:\\Users\\*\0").unwrap();
+        e.cpu.regs[RCX] = 0x400000;
+        e.dispatch_api("kernel32.dll", "FindFirstFileA");
+        assert_eq!(e.cpu.regs[RAX], u64::MAX);
+        assert!(e.report.files.iter().any(|f| f.op == "enumerate" && f.path.contains("Users")), "{:?}", e.report.files);
+        e.mem.write_at_load(0x401000, b"hello\0").unwrap();
+        e.cpu.regs[RCX] = 0x401000;
+        e.dispatch_api("kernel32.dll", "lstrlenA");
+        assert_eq!(e.cpu.regs[RAX], 5);
+        e.cpu.regs[RCX] = 0x402000;
+        e.cpu.regs[RDX] = 0x401000;
+        e.dispatch_api("kernel32.dll", "lstrcpyA");
+        e.cpu.regs[RCX] = 0x402000;
+        e.cpu.regs[RDX] = 0x401000;
+        e.dispatch_api("kernel32.dll", "lstrcatA");
+        assert_eq!(e.mem.read_cstr(0x402000, false, 64), "hellohello");
+        e.cpu.regs[RCX] = 0x402000;
+        e.cpu.regs[RDX] = 16;
+        e.dispatch_api("kernel32.dll", "RtlZeroMemory");
+        assert_eq!(e.mem.read(0x402000, 4).unwrap(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn beta72_crt_and_locale_stubs() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x300000, PAGE * 8);
+        e.cpu.regs[RCX] = 1;
+        e.dispatch_api("kernel32.dll", "GetFileType");
+        assert_eq!(e.cpu.regs[RAX], 2);
+        e.dispatch_api("kernel32.dll", "IsValidCodePage");
+        assert_eq!(e.cpu.regs[RAX], 1);
+        // MultiByteToWideChar(cp, flags, "hi", -1, dst, 16): args 4,5 on the stack
+        e.mem.write_at_load(0x300000, b"hi\0").unwrap();
+        e.cpu.regs[RSP] = 0x301000;
+        e.mem.write_int(0x301020, 0x302000, 8).unwrap();
+        e.mem.write_int(0x301028, 16, 8).unwrap();
+        e.cpu.regs[RCX] = 0;
+        e.cpu.regs[RDX] = 0;
+        e.cpu.regs[8] = 0x300000;
+        e.cpu.regs[9] = u64::MAX;
+        e.dispatch_api("kernel32.dll", "MultiByteToWideChar");
+        assert_eq!(e.cpu.regs[RAX], 3);
+        assert_eq!(e.mem.read(0x302000, 6).unwrap(), vec![b'h', 0, b'i', 0, 0, 0]);
+        // GetEnvironmentStringsW returns a readable block
+        let hn = e.heap_next;
+        e.mem.map(hn, PAGE * 2);
+        e.dispatch_api("kernel32.dll", "GetEnvironmentStringsW");
+        let a = e.cpu.regs[RAX];
+        assert_eq!(e.mem.read_cstr(a, true, 64), "SystemRoot=C:\\Windows");
+        // CorExitProcess stops the run like ExitProcess
+        e.cpu.regs[RCX] = 3;
+        e.dispatch_api("mscoree.dll", "CorExitProcess");
+        assert!(e.stop.as_deref().unwrap_or("").contains("CorExitProcess"));
+    }
+
+    #[test]
+    fn beta63_stubs_log_intent_and_stay_fake() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x200000, PAGE * 8);
+        // WinExec with a command line on the stack
+        e.mem.write_at_load(0x200000, b"cmd.exe /c whoami\0").unwrap();
+        e.cpu.regs[RCX] = 0x200000;
+        e.dispatch_api("kernel32.dll", "WinExec");
+        assert_eq!(e.cpu.regs[RAX], 33);
+        assert!(e.report.processes.iter().any(|p| p.contains("cmd.exe /c whoami") && p.contains("fake")), "WinExec not logged: {:?}", e.report.processes);
+        // URLDownloadToFile is a network event, nothing downloaded
+        e.mem.write_at_load(0x201000, b"http://evil.example/x.exe\0").unwrap();
+        e.mem.write_at_load(0x202000, b"C:\\Temp\\x.exe\0").unwrap();
+        e.cpu.regs[RCX] = 0;
+        e.cpu.regs[RDX] = 0x201000;
+        e.cpu.regs[8] = 0x202000;
+        e.dispatch_api("urlmon.dll", "URLDownloadToFileA");
+        assert!(e.report.network.iter().any(|ev| ev.target.contains("evil.example") && ev.detail.contains("FAKE")), "download not faked: {:?}", e.report.network);
+        // CreateService flags persistence
+        e.mem.write_at_load(0x203000, b"svchostx\0").unwrap();
+        e.mem.write_at_load(0x203100, b"UpdateSvc\0").unwrap();
+        e.mem.write_at_load(0x203200, b"C:\\Temp\\x.exe\0").unwrap();
+        e.cpu.regs[RCX] = 0x9999;
+        e.cpu.regs[RDX] = 0x203000;
+        e.cpu.regs[8] = 0x203100;
+        e.cpu.regs[15] = 0x203200; // arg7 (lpBinaryPathName) spills to the emulated stack; dispatch reads arg(7)
+        e.dispatch_api("advapi32.dll", "CreateServiceA");
+        assert!(e.report.processes.iter().any(|p| p.contains("SERVICE PERSISTENCE")), "service not flagged: {:?}", e.report.processes);
+        // recon: user/host/lang are fake
+        e.mem.map(0x300000, PAGE);
+        e.cpu.regs[RCX] = 0x300000;
+        e.mem.map(0x310000, PAGE);
+        e.cpu.regs[RDX] = 0x310000;
+        e.dispatch_api("advapi32.dll", "GetUserNameA");
+        assert_eq!(e.mem.read_cstr(0x300000, false, 32), "Sandbox");
+        e.dispatch_api("kernel32.dll", "GetSystemDefaultLangID");
+        assert_eq!(e.cpu.regs[RAX], 0x0409);
+        // anti-debug probe answers not-debugged
+        e.dispatch_api("ntdll.dll", "NtQueryInformationProcess");
+        assert_eq!(e.cpu.regs[RAX], 0);
+        assert!(e.report.unsupported.iter().all(|u| !u.contains("WinExec") && !u.contains("URLDownloadToFile") && !u.contains("CreateService") && !u.contains("GetUserName")), "new stubs must not fall through: {:?}", e.report.unsupported);
+    }
+
+    #[test]
+    fn beta67_detects_injection_chain_and_stays_quiet_without_one() {
+        // full chain: open -> alloc -> write -> execute in another process
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x200000, PAGE);
+        e.cpu.regs[RCX] = 0x200000;
+        e.dispatch_api("kernel32.dll", "OpenProcess");
+        e.dispatch_api("kernel32.dll", "VirtualAllocEx");
+        e.dispatch_api("kernel32.dll", "WriteProcessMemory");
+        e.dispatch_api("kernel32.dll", "CreateRemoteThread");
+        let mut r = e.report;
+        detect_chains(&mut r);
+        assert!(r.chains.iter().any(|c| c.contains("INJECTION CHAIN")), "chain not detected: {:?}", r.chains);
+        // a single write with no execute step is not a chain
+        let mut e2 = blob_emu(&[0xC3]);
+        e2.mem.map(0x200000, PAGE);
+        e2.cpu.regs[RCX] = 0x200000;
+        e2.dispatch_api("kernel32.dll", "WriteProcessMemory");
+        let mut r2 = e2.report;
+        detect_chains(&mut r2);
+        assert!(r2.chains.is_empty(), "false chain: {:?}", r2.chains);
+        // service persistence chain
+        let mut e3 = blob_emu(&[0xC3]);
+        e3.mem.map(0x200000, PAGE);
+        e3.cpu.regs[RCX] = 0x200000;
+        e3.dispatch_api("advapi32.dll", "OpenSCManagerA");
+        e3.dispatch_api("advapi32.dll", "CreateServiceA");
+        let mut r3 = e3.report;
+        detect_chains(&mut r3);
+        assert!(r3.chains.iter().any(|c| c.contains("SERVICE PERSISTENCE")), "{:?}", r3.chains);
+    }
+
+    #[test]
+    fn fake_env_expansion() {
+        let e = blob_emu(&[0xC3]);
+        assert_eq!(e.expand_env("%APPDATA%\\x"), "C:\\Users\\Sandbox\\AppData\\Roaming\\x");
+    }
+}

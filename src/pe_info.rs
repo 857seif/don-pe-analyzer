@@ -1,0 +1,1503 @@
+//! Phase 1a: PE reader. Headers, sections, entropy, imports, delay-load imports,
+//! exports, PDB info, resources, TLS, relocations, certificates, overlay, Rich header.
+use anyhow::{bail, Context, Result};
+use goblin::pe::PE;
+use serde::Serialize;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Section {
+    pub name: String,
+    pub virtual_address: u32,
+    pub virtual_size: u32,
+    pub raw_offset: u32,
+    pub raw_size: u32,
+    pub characteristics: u32,
+    pub flags: String,
+    pub entropy: f64,
+    pub readable: bool,
+    pub writable: bool,
+    pub executable: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Headers {
+    pub machine: String,
+    pub bits: u32,
+    pub is_dll: bool,
+    pub timestamp: u32,
+    pub timestamp_utc: String,
+    pub num_sections: u16,
+    pub entry_rva: u32,
+    pub image_base: u64,
+    pub subsystem: String,
+    pub size_of_image: u32,
+    pub checksum: u32,
+    pub linker_version: String,
+    pub magic: u16,
+    pub size_of_code: u64,
+    pub size_of_initialized_data: u64,
+    pub size_of_uninitialized_data: u64,
+    pub base_of_code: u64,
+    pub pointer_to_symbol_table: u32,
+    pub number_of_symbols: u32,
+    pub dos_magic: u16,
+    pub pe_signature: u32,
+    pub size_of_optional_header: u16,
+    pub characteristics: Vec<String>,
+    pub dll_characteristics: Vec<String>,
+    pub file_size: usize,
+    pub file_entropy: f64,
+    pub is_dotnet: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Import {
+    pub dll: String,
+    pub name: String,
+    pub ordinal: u16,
+    pub iat_rva: u64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Export {
+    pub name: Option<String>,
+    pub rva: u32,
+    pub forwarded_to: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Pdb {
+    pub path: String,
+    pub guid: String,
+    pub age: u32,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Resource {
+    pub type_id: u32,
+    pub type_name: String,
+    pub id: u32,
+    pub lang: u32,
+    pub rva: u32,
+    pub size: u32,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct VersionInfo {
+    pub file_version: Option<String>,
+    pub product_version: Option<String>,
+    pub strings: Vec<(String, String)>,
+    /// versions from VS_FIXEDFILEINFO (the binary source of truth; the
+    /// FileVersion/ProductVersion strings are display copies that can lie)
+    pub fixed_file_version: Option<String>,
+    pub fixed_product_version: Option<String>,
+    pub file_flags: Vec<String>,
+    pub file_os: String,
+    pub file_type: String,
+}
+
+/// Interpreted fields of the application manifest (RT_MANIFEST, type 24).
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ManifestInfo {
+    pub requested_level: Option<String>,
+    pub ui_access: Option<String>,
+    pub auto_elevate: Option<String>,
+    pub dpi_aware: Option<String>,
+    pub supported_os: Vec<String>,
+    pub common_controls: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct TlsInfo {
+    pub callbacks: Vec<u64>, // VAs of TLS callback functions
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct RelocInfo {
+    pub blocks: u32,
+    pub entries: u32,
+    pub by_type: Vec<(String, u32)>,
+    pub relocs_stripped: bool,
+    /// per-block detail: page RVA + individual fixup RVAs (capped, #14)
+    pub block_detail: Vec<RelocBlock>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct RelocBlock {
+    pub page_rva: u32,
+    pub entries: u32,
+    /// first fixup target RVAs of the block (page_rva + offset)
+    pub sample_rvas: Vec<u32>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct CertInfo {
+    pub file_offset: u32,
+    pub length: u32,
+    pub revision: String,
+    pub cert_type: String,
+    /// Common-Name strings pulled out of the certificate blob with a minimal
+    /// DER walk. Parsed, NOT verified - the signature is never checked.
+    pub cns: Vec<String>,
+}
+
+/// Extract X.509 Common-Name (OID 2.5.4.3) strings from a DER blob with a
+/// byte scan: find `06 03 55 04 03`, then read the string TLV that follows.
+/// Deliberately tolerant: this is for triage display, not certificate parsing.
+pub fn der_cn_strings(blob: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 7 < blob.len() && out.len() < 16 {
+        if blob[i] == 0x06 && blob[i + 1] == 0x03 && blob[i + 2] == 0x55 && blob[i + 3] == 0x04 && blob[i + 4] == 0x03 {
+            let j = i + 5;
+            // next TLV should be a string type
+            if j + 2 <= blob.len() {
+                let tag = blob[j];
+                let mut len = blob[j + 1] as usize;
+                let mut hdr = 2;
+                if len & 0x80 != 0 {
+                    let n = len & 0x7f;
+                    if n == 0 || n > 2 || j + 2 + n > blob.len() {
+                        i += 5;
+                        continue;
+                    }
+                    let mut l = 0usize;
+                    for k in 0..n {
+                        l = (l << 8) | blob[j + 2 + k] as usize;
+                    }
+                    len = l;
+                    hdr = 2 + n;
+                }
+                if matches!(tag, 0x13 | 0x0c | 0x16 | 0x14 | 0x1e) && len > 0 && len <= 128 && j + hdr + len <= blob.len() {
+                    let raw = &blob[j + hdr..j + hdr + len];
+                    let s = if tag == 0x1e {
+                        // BMPString: UTF-16BE
+                        raw.chunks_exact(2).map(|c| (c[0] as u16) << 8 | c[1] as u16).map(|c| char::from_u32(c as u32).unwrap_or('\u{fffd}')).collect()
+                    } else {
+                        String::from_utf8_lossy(raw).to_string()
+                    };
+                    if !s.trim().is_empty() && !out.contains(&s) {
+                        out.push(s);
+                    }
+                    i = j + hdr + len;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Overlay {
+    pub offset: usize,
+    pub size: usize,
+    pub entropy: f64,
+    /// embedded file signatures found inside the overlay (absolute file offset, kind)
+    pub embedded: Vec<(usize, String)>,
+}
+
+/// Known embedded-file magics for the overlay scan.
+pub fn scan_embedded_magic(data: &[u8], base: usize) -> Vec<(usize, String)> {
+    let sigs: &[(&[u8], &str)] = &[
+        (b"MZ", "PE executable (MZ)"),
+        (b"PK\x03\x04", "ZIP archive"),
+        (b"Rar!\x1a\x07", "RAR archive"),
+        (b"\x37\x7a\xbc\xaf\x27\x1c", "7-Zip archive"),
+        (b"\x1f\x8b", "gzip stream"),
+        (b"\x89PNG\r\n\x1a\n", "PNG image"),
+        (b"%PDF-", "PDF document"),
+        (b"MSCF", "CAB archive"),
+    ];
+    let mut out = Vec::new();
+    for i in 0..data.len() {
+        for (magic, kind) in sigs {
+            // "MZ" is only 2 bytes: only meaningful at the very start of the overlay
+            if magic.len() == 2 && i != 0 {
+                continue;
+            }
+            if data.len() - i >= magic.len() && &data[i..i + magic.len()] == *magic {
+                out.push((base + i, kind.to_string()));
+            }
+        }
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct RichEntry {
+    pub product_id: u16,
+    pub build: u16,
+    pub count: u32,
+    pub tool: String,
+}
+
+#[derive(Serialize)]
+pub struct LoadConfig {
+    pub size: u32,
+    pub security_cookie: Option<u64>,
+    pub se_handler_table: Option<u64>,
+    pub se_handler_count: u64,
+    pub guard_cf_check: Option<u64>,
+    pub guard_cf_dispatch: Option<u64>,
+    pub guard_cf_function_table: Option<u64>,
+    pub guard_cf_function_count: u64,
+    pub guard_flags: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct RuntimeFunction {
+    pub begin_rva: u32,
+    pub end_rva: u32,
+    pub unwind_rva: u32,
+}
+
+#[derive(Serialize)]
+pub struct DebugEntry {
+    pub type_name: String,
+    pub timestamp: String,
+    pub size: u32,
+    pub rva: u32,
+}
+
+#[derive(Serialize)]
+pub struct ClrHeader {
+    pub runtime_version: String,
+    pub metadata_rva: u32,
+    pub metadata_size: u32,
+    pub flags: u32,
+    pub entry_point: u32,
+}
+
+pub struct Parsed {
+    pub bytes: Vec<u8>,
+    pub headers: Headers,
+    pub sections: Vec<Section>,
+    pub imports: Vec<Import>,
+    pub delay_imports: Vec<Import>,
+    pub exports: Vec<Export>,
+    /// the DLL name stored in the export directory (the module's own name)
+    pub export_dll_name: Option<String>,
+    pub pdb: Option<Pdb>,
+    pub resources: Vec<Resource>,
+    pub version_info: Option<VersionInfo>,
+    pub manifest: Option<String>,
+    pub manifest_info: Option<ManifestInfo>,
+    pub tls: Option<TlsInfo>,
+    pub relocs: Option<RelocInfo>,
+    pub certs: Vec<CertInfo>,
+    pub overlay: Option<Overlay>,
+    pub rich: Vec<RichEntry>,
+    pub import_dir: u32,
+    pub load_config: Option<LoadConfig>,
+    pub exceptions: Vec<RuntimeFunction>,
+    pub debug_entries: Vec<DebugEntry>,
+    pub clr: Option<ClrHeader>,
+    pub import_bindings: Vec<ImportBinding>,
+    pub delay_dlls: Vec<DelayDll>,
+}
+
+/// Per-DLL IAT vs ILT comparison (#10). `differing > 0` means the loader-
+/// visible address table no longer matches the lookup table: the file was
+/// bound, or something patched the IAT on disk (unusual; worth a look).
+#[derive(Serialize, Clone, Debug)]
+pub struct ImportBinding {
+    pub dll: String,
+    pub ilt_rva: u32,
+    pub iat_rva: u32,
+    pub time_date_stamp: u32,
+    pub entries: u32,
+    pub differing: u32,
+}
+
+/// One delay-load descriptor (#5): the fields beyond the function list.
+#[derive(Serialize, Clone, Debug)]
+pub struct DelayDll {
+    pub dll: String,
+    pub attributes: u32,
+    pub int_rva: u32,
+    pub iat_rva: u32,
+    pub bound_iat_rva: u32,
+    pub unload_iat_rva: u32,
+    pub time_date_stamp: u32,
+    pub functions: u32,
+}
+
+pub fn shannon_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    let n = data.len() as f64;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+fn machine_name(m: u16) -> String {
+    match m {
+        0x14c => "x86 (i386)".into(),
+        0x8664 => "x86-64 (AMD64)".into(),
+        0x1c0 | 0x1c4 => "ARM".into(),
+        0xaa64 => "ARM64".into(),
+        0x200 => "IA-64".into(),
+        o => format!("unknown (0x{o:x})"),
+    }
+}
+
+fn subsystem_name(s: u16) -> String {
+    match s {
+        1 => "Native".into(),
+        2 => "Windows GUI".into(),
+        3 => "Windows Console".into(),
+        5 => "OS/2 Console".into(),
+        7 => "POSIX Console".into(),
+        9 => "Windows CE GUI".into(),
+        10 => "EFI Application".into(),
+        14 => "Xbox".into(),
+        o => format!("unknown ({o})"),
+    }
+}
+
+fn file_chars(c: u16) -> Vec<String> {
+    let t = [
+        (0x0001, "RELOCS_STRIPPED"),
+        (0x0002, "EXECUTABLE_IMAGE"),
+        (0x0020, "LARGE_ADDRESS_AWARE"),
+        (0x0100, "32BIT_MACHINE"),
+        (0x0200, "DEBUG_STRIPPED"),
+        (0x1000, "SYSTEM"),
+        (0x2000, "DLL"),
+    ];
+    t.iter().filter(|(b, _)| c & b != 0).map(|(_, n)| n.to_string()).collect()
+}
+
+fn dll_chars(c: u16) -> Vec<String> {
+    let t = [
+        (0x0020, "HIGH_ENTROPY_VA"),
+        (0x0040, "DYNAMIC_BASE (ASLR)"),
+        (0x0080, "FORCE_INTEGRITY"),
+        (0x0100, "NX_COMPAT (DEP)"),
+        (0x0200, "NO_ISOLATION"),
+        (0x0400, "NO_SEH"),
+        (0x0800, "NO_BIND"),
+        (0x4000, "GUARD_CF"),
+        (0x8000, "TERMINAL_SERVER_AWARE"),
+    ];
+    t.iter().filter(|(b, _)| c & b != 0).map(|(_, n)| n.to_string()).collect()
+}
+
+/// Unix seconds -> "YYYY-MM-DD HH:MM:SS UTC" (civil-from-days algorithm).
+pub fn utc_string(ts: u32) -> String {
+    let secs = ts as i64;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+fn guid_string(s: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    let d2 = u16::from_le_bytes([s[4], s[5]]);
+    let d3 = u16::from_le_bytes([s[6], s[7]]);
+    format!(
+        "{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]
+    )
+}
+
+fn resource_type_name(t: u32) -> String {
+    match t {
+        1 => "CURSOR".into(),
+        2 => "BITMAP".into(),
+        3 => "ICON".into(),
+        4 => "MENU".into(),
+        5 => "DIALOG".into(),
+        6 => "STRINGTABLE".into(),
+        7 => "FONTDIR".into(),
+        8 => "FONT".into(),
+        9 => "ACCELERATOR".into(),
+        10 => "RCDATA".into(),
+        11 => "MESSAGETABLE".into(),
+        12 => "GROUP_CURSOR".into(),
+        14 => "GROUP_ICON".into(),
+        16 => "VERSION".into(),
+        19 => "PLUGPLAY".into(),
+        20 => "VXD".into(),
+        21 => "ANICURSOR".into(),
+        22 => "ANIICON".into(),
+        23 => "HTML".into(),
+        24 => "MANIFEST".into(),
+        o => format!("type_{o}"),
+    }
+}
+
+/// Rich header product ids (partial, well-known subset).
+fn rich_tool_name(prod: u16) -> String {
+    match prod {
+        0x0000 => "unknown/unused".into(),
+        0x0001 => "import0 (imports)".into(),
+        0x0002 => "linker (link.exe)".into(),
+        0x0004 => "C compiler (c1)".into(),
+        0x0006 => "C++ compiler (c2)".into(),
+        0x000a => "assembler (masm)".into(),
+        0x000f => "C compiler".into(),
+        0x0010 => "C++ compiler".into(),
+        0x0013 => "cvtres (resource converter)".into(),
+        0x0015 => "C compiler".into(),
+        0x0016 => "C++ compiler".into(),
+        0x001d => "C compiler".into(),
+        0x001e => "C++ compiler".into(),
+        0x0045 => "C compiler (VS2015+)".into(),
+        0x0046 => "C++ compiler (VS2015+)".into(),
+        0x0047 => "linker (VS2015+)".into(),
+        0x005b => "C compiler (VS2017)".into(),
+        0x005c => "C++ compiler (VS2017)".into(),
+        0x005d => "linker (VS2017)".into(),
+        0x0067 => "C compiler (VS2017 15.8+)".into(),
+        0x0068 => "C++ compiler (VS2017 15.8+)".into(),
+        0x0069 => "linker (VS2017 15.8+)".into(),
+        0x0078 => "C compiler (VS2019)".into(),
+        0x0079 => "C++ compiler (VS2019)".into(),
+        0x007a => "linker (VS2019)".into(),
+        0x00ff | 0x0100..=0x0104 => "Visual Studio tool".into(),
+        o => format!("tool id 0x{o:x}"),
+    }
+}
+
+pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
+    let (headers, sections, imports, exports, export_dll_name, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir) = {
+        let pe = PE::parse(&bytes).context("not a valid PE file")?;
+        let oh = pe
+            .header
+            .optional_header
+            .context("PE has no optional header")?;
+        let coff = &pe.header.coff_header;
+        let dd = &oh.data_directories;
+        let dir_rva = |g: Option<&goblin::pe::data_directories::DataDirectory>| g.map(|d| (d.virtual_address, d.size)).unwrap_or((0, 0));
+        let mut sections = Vec::new();
+        for s in &pe.sections {
+            let name = s.name().unwrap_or("?").to_string();
+            let off = s.pointer_to_raw_data as usize;
+            let sz = s.size_of_raw_data as usize;
+            let data = if off < bytes.len() {
+                &bytes[off..bytes.len().min(off + sz)]
+            } else {
+                &[][..]
+            };
+            let c = s.characteristics;
+            let (r, w, x) = (c & 0x4000_0000 != 0, c & 0x8000_0000 != 0, c & 0x2000_0000 != 0);
+            let flags = format!(
+                "{}{}{}",
+                if r { "R" } else { "-" },
+                if w { "W" } else { "-" },
+                if x { "X" } else { "-" }
+            );
+            sections.push(Section {
+                name,
+                virtual_address: s.virtual_address,
+                virtual_size: s.virtual_size,
+                raw_offset: s.pointer_to_raw_data,
+                raw_size: s.size_of_raw_data,
+                characteristics: c,
+                flags,
+                entropy: shannon_entropy(data),
+                readable: r,
+                writable: w,
+                executable: x || c & 0x20 != 0,
+            });
+        }
+        let (clr_rva, clr_size) = dir_rva(dd.get_clr_runtime_header());
+        let headers = Headers {
+            machine: machine_name(coff.machine),
+            bits: if pe.is_64 { 64 } else { 32 },
+            is_dll: pe.is_lib,
+            timestamp: coff.time_date_stamp,
+            timestamp_utc: utc_string(coff.time_date_stamp),
+            num_sections: coff.number_of_sections,
+            entry_rva: pe.entry as u32,
+            image_base: pe.image_base as u64,
+            subsystem: subsystem_name(oh.windows_fields.subsystem as u16),
+            size_of_image: oh.windows_fields.size_of_image,
+            checksum: oh.windows_fields.check_sum,
+            linker_version: format!(
+                "{}.{}",
+                oh.standard_fields.major_linker_version, oh.standard_fields.minor_linker_version
+            ),
+            magic: oh.standard_fields.magic,
+            size_of_code: oh.standard_fields.size_of_code,
+            size_of_initialized_data: oh.standard_fields.size_of_initialized_data,
+            size_of_uninitialized_data: oh.standard_fields.size_of_uninitialized_data,
+            base_of_code: oh.standard_fields.base_of_code,
+            pointer_to_symbol_table: coff.pointer_to_symbol_table,
+            number_of_symbols: coff.number_of_symbol_table,
+            dos_magic: pe.header.dos_header.signature,
+            pe_signature: pe.header.signature,
+            size_of_optional_header: coff.size_of_optional_header,
+            characteristics: file_chars(coff.characteristics),
+            dll_characteristics: dll_chars(oh.windows_fields.dll_characteristics as u16),
+            file_size: bytes.len(),
+            file_entropy: shannon_entropy(&bytes),
+            is_dotnet: clr_rva != 0 && clr_size >= 72,
+        };
+        let imports = pe
+            .imports
+            .iter()
+            .map(|i| Import {
+                dll: i.dll.to_string(),
+                name: i.name.to_string(),
+                ordinal: i.ordinal,
+                iat_rva: i.rva as u64,
+            })
+            .collect::<Vec<_>>();
+        let exports = pe
+            .exports
+            .iter()
+            .map(|e| Export {
+                name: e.name.map(|s| s.to_string()),
+                rva: e.rva as u32,
+                forwarded_to: e.reexport.as_ref().map(|r| match r {
+                    goblin::pe::export::Reexport::DLLName { export, lib } => format!("{lib}.{export}"),
+                    goblin::pe::export::Reexport::DLLOrdinal { ordinal, lib } => format!("{lib}.#{ordinal}"),
+                }),
+            })
+            .collect::<Vec<_>>();
+        let pdb = pe
+            .debug_data
+            .as_ref()
+            .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
+            .map(|cv| {
+                let end = cv.filename.iter().position(|&b| b == 0).unwrap_or(cv.filename.len());
+                Pdb {
+                    path: String::from_utf8_lossy(&cv.filename[..end]).to_string(),
+                    guid: guid_string(&cv.signature),
+                    age: cv.age,
+                }
+            });
+        (
+            headers,
+            sections,
+            imports,
+            exports,
+            pe.name.map(|s| s.to_string()),
+            pdb,
+            dir_rva(dd.get_import_table()).0,
+            dir_rva(dd.get_delay_import_descriptor()).0,
+            dir_rva(dd.get_resource_table()).0,
+            dir_rva(dd.get_tls_table()).0,
+            dir_rva(dd.get_base_relocation_table()),
+            dir_rva(dd.get_certificate_table()),
+            dir_rva(dd.get_clr_runtime_header()),
+            dir_rva(dd.get_load_config_table()),
+            dir_rva(dd.get_exception_table()),
+            dir_rva(dd.get_debug_table()),
+        )
+    };
+    if sections.is_empty() {
+        bail!("PE has no sections");
+    }
+    let mut p = Parsed {
+        bytes,
+        headers,
+        sections,
+        imports,
+        delay_imports: Vec::new(),
+        exports,
+        export_dll_name,
+        pdb,
+        resources: Vec::new(),
+        version_info: None,
+        manifest: None,
+        manifest_info: None,
+        tls: None,
+        relocs: None,
+        certs: Vec::new(),
+        overlay: None,
+        rich: Vec::new(),
+        import_dir,
+        load_config: None,
+        exceptions: Vec::new(),
+        debug_entries: Vec::new(),
+        clr: None,
+        import_bindings: Vec::new(),
+        delay_dlls: Vec::new(),
+    };
+    if import_dir != 0 {
+        let own = p.parse_imports(import_dir);
+        if !own.is_empty() {
+            p.imports = own;
+        }
+        p.import_bindings = p.parse_import_bindings(import_dir);
+    }
+    if delay_dir != 0 {
+        let (di, dd) = p.parse_delay_imports(delay_dir);
+        p.delay_imports = di;
+        p.delay_dlls = dd;
+    }
+    if res_dir != 0 {
+        p.parse_resources(res_dir);
+    }
+    if tls_dir != 0 {
+        p.tls = p.parse_tls(tls_dir);
+    }
+    let (reloc_rva, _reloc_size) = reloc_dir;
+    p.relocs = Some(p.parse_relocs(reloc_rva));
+    let (cert_off, cert_size) = cert_dir; // NOTE: file offset, not RVA
+    if cert_off != 0 && cert_size != 0 {
+        p.certs = p.parse_certs(cert_off, cert_size);
+    }
+    p.overlay = p.find_overlay();
+    p.rich = p.parse_rich();
+    if loadcfg_dir.0 != 0 {
+        p.load_config = p.parse_load_config(loadcfg_dir.0);
+    }
+    if exc_dir.0 != 0 {
+        p.exceptions = p.parse_exceptions(exc_dir.0, exc_dir.1);
+    }
+    if debug_dir.0 != 0 {
+        p.debug_entries = p.parse_debug_entries(debug_dir.0, debug_dir.1);
+    }
+    if clr_dir.0 != 0 {
+        p.clr = p.parse_clr(clr_dir.0);
+    }
+    Ok(p)
+}
+
+impl Parsed {
+    fn cstr(&self, rva: u32) -> Option<String> {
+        let off = self.rva_to_offset(rva)?;
+        let end = self.bytes[off..].iter().position(|&b| b == 0)?;
+        Some(String::from_utf8_lossy(&self.bytes[off..off + end]).to_string())
+    }
+    fn u16_at(&self, rva: u32) -> Option<u16> {
+        let o = self.rva_to_offset(rva)?;
+        Some(u16::from_le_bytes(self.bytes.get(o..o + 2)?.try_into().ok()?))
+    }
+    fn u32_at(&self, rva: u32) -> Option<u32> {
+        let o = self.rva_to_offset(rva)?;
+        Some(u32::from_le_bytes(self.bytes.get(o..o + 4)?.try_into().ok()?))
+    }
+    fn u64_at(&self, rva: u32) -> Option<u64> {
+        let o = self.rva_to_offset(rva)?;
+        Some(u64::from_le_bytes(self.bytes.get(o..o + 8)?.try_into().ok()?))
+    }
+    fn u32_off(&self, off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(self.bytes.get(off..off + 4)?.try_into().ok()?))
+    }
+    fn u16_off(&self, off: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(self.bytes.get(off..off + 2)?.try_into().ok()?))
+    }
+
+    /// Own import-directory walk so we know the real IAT slot address of every import
+    /// (needed to resolve `call [iat_slot]` in the disassembly).
+    fn parse_imports(&self, dir: u32) -> Vec<Import> {
+        let mut out = Vec::new();
+        let is64 = self.headers.bits == 64;
+        let step: u32 = if is64 { 8 } else { 4 };
+        let mut d = dir;
+        for _ in 0..1024 {
+            let (Some(oft), Some(name), Some(ft)) = (self.u32_at(d), self.u32_at(d + 12), self.u32_at(d + 16)) else { break };
+            if name == 0 && ft == 0 {
+                break;
+            }
+            let dll = self.cstr(name).unwrap_or_default();
+            self.parse_thunk_list(&dll, lookup_or(oft, ft), ft, step, is64, &mut out);
+            d += 20;
+        }
+        out
+    }
+
+    fn parse_thunk_list(&self, dll: &str, lookup: u32, ft: u32, step: u32, is64: bool, out: &mut Vec<Import>) {
+        for idx in 0..65536u32 {
+            let ent = if is64 { self.u64_at(lookup + idx * step) } else { self.u32_at(lookup + idx * step).map(|v| v as u64) };
+            let Some(ent) = ent else { break };
+            if ent == 0 {
+                break;
+            }
+            let iat = (ft + idx * step) as u64;
+            let by_ord = ent >> (if is64 { 63 } else { 31 }) & 1 == 1;
+            if by_ord {
+                let o = (ent & 0xffff) as u16;
+                out.push(Import { dll: dll.to_string(), name: format!("ordinal#{o}"), ordinal: o, iat_rva: iat });
+            } else {
+                let hn = (ent & 0x7fff_ffff) as u32;
+                let ord = self.rva_to_offset(hn).and_then(|o| self.bytes.get(o..o + 2)).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
+                let n = self.cstr(hn + 2).unwrap_or_default();
+                out.push(Import { dll: dll.to_string(), name: n, ordinal: ord, iat_rva: iat });
+            }
+        }
+    }
+
+    /// Delay-load import directory (ImgDelayDescr entries, 32 bytes each).
+    /// Returns the flattened function list plus one record per descriptor (#5).
+    fn parse_delay_imports(&self, dir: u32) -> (Vec<Import>, Vec<DelayDll>) {
+        let mut out = Vec::new();
+        let mut dlls = Vec::new();
+        let is64 = self.headers.bits == 64;
+        let step: u32 = if is64 { 8 } else { 4 };
+        let mut d = dir;
+        for _ in 0..256 {
+            let (Some(attrs), Some(name), Some(iat), Some(int)) = (
+                self.u32_at(d),
+                self.u32_at(d + 4),
+                self.u32_at(d + 12),
+                self.u32_at(d + 16),
+            ) else { break };
+            if name == 0 && iat == 0 && int == 0 {
+                break;
+            }
+            let bound = self.u32_at(d + 20).unwrap_or(0);
+            let unload = self.u32_at(d + 24).unwrap_or(0);
+            let tds = self.u32_at(d + 28).unwrap_or(0);
+            // grAttrs bit 0 set => addresses are RVAs (modern); unset => VAs (old)
+            let to_rva = |v: u32| -> u32 {
+                if attrs & 1 != 0 { v } else { v.wrapping_sub(self.headers.image_base as u32) }
+            };
+            let name_rva = to_rva(name);
+            let dll = self.cstr(name_rva).unwrap_or_default();
+            let int_rva = to_rva(int);
+            let iat_rva = to_rva(iat);
+            let lookup = if int_rva != 0 { int_rva } else { iat_rva };
+            let before = out.len();
+            self.parse_thunk_list(&dll, lookup, iat_rva, step, is64, &mut out);
+            dlls.push(DelayDll {
+                dll,
+                attributes: attrs,
+                int_rva,
+                iat_rva,
+                bound_iat_rva: to_rva(bound),
+                unload_iat_rva: to_rva(unload),
+                time_date_stamp: tds,
+                functions: (out.len() - before) as u32,
+            });
+            d += 32;
+        }
+        (out, dlls)
+    }
+
+    /// IAT vs ILT per import descriptor (#10). Walks both tables in parallel;
+    /// any thunk whose values disagree means the on-disk IAT was rewritten
+    /// (bound import, or manual patching). A non-zero time_date_stamp is the
+    /// classic bound-import marker.
+    fn parse_import_bindings(&self, dir: u32) -> Vec<ImportBinding> {
+        let mut out = Vec::new();
+        let is64 = self.headers.bits == 64;
+        let step: u32 = if is64 { 8 } else { 4 };
+        let mut d = dir;
+        for _ in 0..256 {
+            let (Some(oft), Some(tds), Some(name), Some(ft)) = (
+                self.u32_at(d),
+                self.u32_at(d + 4),
+                self.u32_at(d + 12),
+                self.u32_at(d + 16),
+            ) else { break };
+            if oft == 0 && name == 0 && ft == 0 {
+                break;
+            }
+            let dll = self.cstr(name).unwrap_or_default();
+            let lookup = if oft != 0 { oft } else { ft };
+            let mut entries = 0u32;
+            let mut differing = 0u32;
+            if oft != 0 && oft != ft {
+                for i in 0..4096u32 {
+                    let a = if is64 { self.u64_at(lookup + i * step) } else { self.u32_at(lookup + i * step).map(|v| v as u64) };
+                    let b = if is64 { self.u64_at(ft + i * step) } else { self.u32_at(ft + i * step).map(|v| v as u64) };
+                    let (Some(a), Some(b)) = (a, b) else { break };
+                    if a == 0 && b == 0 {
+                        break;
+                    }
+                    entries += 1;
+                    if a != b {
+                        differing += 1;
+                    }
+                }
+            }
+            out.push(ImportBinding {
+                dll,
+                ilt_rva: oft,
+                iat_rva: ft,
+                time_date_stamp: tds,
+                entries,
+                differing,
+            });
+            d += 20;
+        }
+        out
+    }
+
+    /// Resource directory tree walk (depth: type -> name/id -> language).
+    fn parse_resources(&mut self, dir: u32) {
+        let mut out = Vec::new();
+        self.walk_resource(dir, dir, 0, 0, 0, &mut out, 0);
+        self.resources = out;
+        // version info + manifest from leaf resources
+        let ver = self.resources.iter().find(|r| r.type_id == 16).cloned();
+        if let Some(v) = ver {
+            if let Some(data) = self.bytes_at_rva(v.rva).map(|b| &b[..(v.size as usize).min(b.len())]) {
+                self.version_info = parse_version_info(data);
+            }
+        }
+        let man = self.resources.iter().find(|r| r.type_id == 24).cloned();
+        if let Some(m) = man {
+            if let Some(off) = self.rva_to_offset(m.rva) {
+                let end = (off + m.size as usize).min(self.bytes.len());
+                let text = String::from_utf8_lossy(&self.bytes[off..end]).trim_matches(char::from(0)).to_string();
+                if !text.trim().is_empty() {
+                    self.manifest_info = Some(parse_manifest(&text));
+                    self.manifest = Some(text);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_resource(&self, base: u32, dir: u32, type_id: u32, id: u32, _lang: u32, out: &mut Vec<Resource>, depth: u32) {
+        if depth > 4 || out.len() > 4096 {
+            return;
+        }
+        let (Some(named), Some(ided)) = (self.u16_at(dir + 12), self.u16_at(dir + 14)) else { return };
+        let total = (named as u32 + ided as u32).min(1024);
+        for i in 0..total {
+            let e = dir + 16 + i * 8;
+            let (Some(name), Some(off)) = (self.u32_at(e), self.u32_at(e + 4)) else { break };
+            let this_id = name & 0x7fff;
+            let (t, nid, l) = match depth {
+                0 => (this_id, 0, 0),
+                1 => (type_id, this_id, 0),
+                _ => (type_id, id, this_id),
+            };
+            if off & 0x8000_0000 != 0 {
+                self.walk_resource(base, base + (off & 0x7fff_ffff), t, nid, l, out, depth + 1);
+            } else {
+                // leaf: IMAGE_RESOURCE_DATA_ENTRY at base + off
+                let de = base + off;
+                if let (Some(rva), Some(size)) = (self.u32_at(de), self.u32_at(de + 4)) {
+                    out.push(Resource {
+                        type_id: t,
+                        type_name: resource_type_name(t),
+                        id: nid,
+                        lang: l,
+                        rva,
+                        size,
+                    });
+                }
+            }
+        }
+    }
+
+    /// TLS directory: array of callback VAs, runs before the entry point.
+    fn parse_tls(&self, dir: u32) -> Option<TlsInfo> {
+        let is64 = self.headers.bits == 64;
+        let base = self.headers.image_base;
+        let cb_va = if is64 { self.u64_at(dir + 24)? } else { self.u32_at(dir + 12)? as u64 };
+        if cb_va == 0 {
+            return Some(TlsInfo { callbacks: Vec::new() });
+        }
+        let cb_rva = cb_va.checked_sub(base)? as u32;
+        let mut callbacks = Vec::new();
+        for i in 0..64u32 {
+            let va = if is64 { self.u64_at(cb_rva + i * 8) } else { self.u32_at(cb_rva + i * 4).map(|v| v as u64) };
+            match va {
+                Some(0) | None => break,
+                Some(v) => callbacks.push(v),
+            }
+        }
+        Some(TlsInfo { callbacks })
+    }
+
+    /// Base relocation table summary.
+    fn parse_relocs(&self, dir: u32) -> RelocInfo {
+        let stripped = self.headers.characteristics.iter().any(|c| c == "RELOCS_STRIPPED");
+        let mut blocks = 0u32;
+        let mut entries = 0u32;
+        let mut counts: std::collections::BTreeMap<u16, u32> = std::collections::BTreeMap::new();
+        let mut detail: Vec<RelocBlock> = Vec::new();
+        let mut rva = dir;
+        while rva != 0 && blocks < 100_000 {
+            let (Some(page_va), Some(size)) = (self.u32_at(rva), self.u32_at(rva + 4)) else { break };
+            if size < 8 || size > 0x100000 {
+                break;
+            }
+            let n = (size - 8) / 2;
+            let mut blk_entries = 0u32;
+            let mut sample: Vec<u32> = Vec::new();
+            for i in 0..n {
+                if let Some(e) = self.u16_at(rva + 8 + i * 2) {
+                    let ty = (e >> 12) & 0xf;
+                    if ty != 0 {
+                        *counts.entry(ty).or_default() += 1;
+                        entries += 1;
+                        blk_entries += 1;
+                        if sample.len() < 6 {
+                            sample.push(page_va + (e & 0x0fff) as u32);
+                        }
+                    }
+                }
+            }
+            if detail.len() < 512 {
+                detail.push(RelocBlock { page_rva: page_va, entries: blk_entries, sample_rvas: sample });
+            }
+            blocks += 1;
+            rva += size;
+        }
+        let name = |t: u16| match t {
+            1 => "HIGH".to_string(),
+            2 => "LOW".to_string(),
+            3 => "HIGHLOW (32-bit)".to_string(),
+            4 => "HIGHADJ".to_string(),
+            9 => "ARM_MOV32".to_string(),
+            10 => "DIR64 (64-bit)".to_string(),
+            o => format!("type_{o}"),
+        };
+        RelocInfo {
+            blocks,
+            entries,
+            by_type: counts.into_iter().map(|(t, c)| (name(t), c)).collect(),
+            relocs_stripped: stripped,
+            block_detail: detail,
+        }
+    }
+
+    /// Certificate table (Authenticode). Offsets here are FILE offsets, not RVAs.
+    /// This only lists certificates; it does NOT verify the signature.
+    fn parse_certs(&self, off: u32, size: u32) -> Vec<CertInfo> {
+        let mut out = Vec::new();
+        let mut o = off as usize;
+        let end = ((off + size) as usize).min(self.bytes.len());
+        while o + 8 <= end && out.len() < 64 {
+            let Some(len) = self.u32_off(o) else { break };
+            if len < 8 || o + len as usize > self.bytes.len() {
+                break;
+            }
+            let rev = self.u16_off(o + 4).unwrap_or(0);
+            let ty = self.u16_off(o + 6).unwrap_or(0);
+            let blob_end = (o + len as usize).min(self.bytes.len());
+            let blob = if o + 8 <= blob_end { &self.bytes[o + 8..blob_end] } else { &[][..] };
+            out.push(CertInfo {
+                file_offset: o as u32,
+                length: len,
+                revision: match rev {
+                    0x100 => "1.0".into(),
+                    0x200 => "2.0".into(),
+                    o => format!("0x{o:x}"),
+                },
+                cert_type: match ty {
+                    0x0001 => "X.509".into(),
+                    0x0002 => "PKCS#7 signed data (Authenticode)".into(),
+                    0x0003 => "reserved".into(),
+                    0x0004 => "terminal server stack".into(),
+                    0x0005 => "attribute certificate v2".into(),
+                    o => format!("0x{o:x}"),
+                },
+                cns: der_cn_strings(blob),
+            });
+            o += (len as usize + 7) & !7; // entries are 8-byte aligned
+        }
+        out
+    }
+
+    /// Bytes after the last section's raw data (cert table excluded): the overlay.
+    fn find_overlay(&self) -> Option<Overlay> {
+        let mut end = 0usize;
+        for s in &self.sections {
+            if s.raw_size > 0 {
+                end = end.max(s.raw_offset as usize + s.raw_size as usize);
+            }
+        }
+        // the certificate table (if any) sits at the very end, outside sections
+        let file_end = if let Some(c) = self.certs.last() {
+            (c.file_offset as usize).min(self.bytes.len())
+        } else {
+            self.bytes.len()
+        };
+        if file_end > end {
+            let data = &self.bytes[end..file_end];
+            // ignore pure zero padding
+            if data.iter().any(|&b| b != 0) {
+                return Some(Overlay {
+                    offset: end,
+                    size: data.len(),
+                    entropy: shannon_entropy(data),
+                    embedded: scan_embedded_magic(data, end),
+                });
+            }
+        }
+        None
+    }
+
+    /// Rich header: "DanS" .. entries .. "Rich" checksum, entries XORed with checksum.
+    fn parse_load_config(&self, rva: u32) -> Option<LoadConfig> {
+        if rva == 0 {
+            return None;
+        }
+        let size = self.u32_at(rva)?;
+        let ptr = |off: u32| -> Option<u64> {
+            if self.headers.bits == 64 {
+                self.u64_at(rva.checked_add(off)?)
+            } else {
+                self.u32_at(rva.checked_add(off)?).map(|v| v as u64)
+            }
+        };
+        // field offsets differ between x86 (4-byte ptrs) and x64 (8-byte ptrs)
+        let (sec_ck, seh_tbl, seh_cnt, cf_check, cf_dispatch, cf_tbl, cf_cnt, guard_fl) = if self.headers.bits == 64 {
+            (88u32, 96u32, 104u32, 112u32, 120u32, 128u32, 136u32, 144u32)
+        } else {
+            (60u32, 64u32, 68u32, 72u32, 76u32, 80u32, 84u32, 88u32)
+        };
+        let nz = |v: Option<u64>| v.filter(|&x| x != 0);
+        let gf = self.u32_at(rva.checked_add(guard_fl)?).unwrap_or(0);
+        let mut flags = Vec::new();
+        for (bit, name) in [
+            (0x100u32, "CF_INSTRUMENTED"),
+            (0x200, "CF_EXPORT_SUPPRESSION"),
+            (0x400, "CF_FUNCTION_TABLE_PRESENT"),
+            (0x2000, "CF_LONGJUMP_TABLE_PRESENT"),
+            (0x20000, "RF_INSTRUMENTED"),
+            (0x40000, "RF_ENABLE"),
+            (0x80000, "RF_STRICT"),
+            (0x100000, "RETPOLINE_PRESENT"),
+            (0x400000, "EH_CONTINUATION_TABLE_PRESENT"),
+            (0x800000, "XFG_ENABLED"),
+        ] {
+            if gf & bit != 0 {
+                flags.push(name.to_string());
+            }
+        }
+        Some(LoadConfig {
+            size,
+            security_cookie: nz(ptr(sec_ck)),
+            se_handler_table: nz(ptr(seh_tbl)),
+            se_handler_count: nz(ptr(seh_cnt)).unwrap_or(0),
+            guard_cf_check: nz(ptr(cf_check)),
+            guard_cf_dispatch: nz(ptr(cf_dispatch)),
+            guard_cf_function_table: nz(ptr(cf_tbl)),
+            guard_cf_function_count: nz(ptr(cf_cnt)).unwrap_or(0),
+            guard_flags: flags,
+        })
+    }
+
+    fn parse_exceptions(&self, rva: u32, size: u32) -> Vec<RuntimeFunction> {
+        let mut out = Vec::new();
+        if rva == 0 {
+            return out;
+        }
+        let n = size / 12;
+        for i in 0..n {
+            let e = rva + i * 12;
+            let (Some(b), Some(en), Some(u)) = (self.u32_at(e), self.u32_at(e + 4), self.u32_at(e + 8)) else { break };
+            out.push(RuntimeFunction { begin_rva: b, end_rva: en, unwind_rva: u });
+        }
+        out
+    }
+
+    fn parse_debug_entries(&self, rva: u32, size: u32) -> Vec<DebugEntry> {
+        let mut out = Vec::new();
+        if rva == 0 {
+            return out;
+        }
+        let n = size / 28;
+        for i in 0..n {
+            let e = rva + i * 28;
+            let (Some(ts), Some(ty), Some(sz), Some(ad)) = (
+                self.u32_at(e + 4),
+                self.u32_at(e + 12),
+                self.u32_at(e + 16),
+                self.u32_at(e + 20),
+            ) else { break };
+            let type_name = match ty {
+                0 => "unknown",
+                1 => "COFF",
+                2 => "CodeView",
+                3 => "FPO",
+                4 => "misc",
+                5 => "exception",
+                6 => "fixup",
+                9 => "Borland",
+                10 => "repro",
+                11 => "embedded portable PDB",
+                12 => "PGO",
+                13 => "ILTCG",
+                14 => "MPX",
+                16 => "PDB hash (reproducible)",
+                17 => "extended DLL characteristics",
+                _ => "?",
+            }
+            .to_string();
+            out.push(DebugEntry { type_name, timestamp: utc_string(ts), size: sz, rva: ad });
+        }
+        out
+    }
+
+    fn parse_clr(&self, rva: u32) -> Option<ClrHeader> {
+        if rva == 0 {
+            return None;
+        }
+        let major = self.u16_at(rva + 4)?;
+        let minor = self.u16_at(rva + 6)?;
+        let metadata_rva = self.u32_at(rva + 8)?;
+        let metadata_size = self.u32_at(rva + 12)?;
+        let flags = self.u32_at(rva + 16)?;
+        let entry_point = self.u32_at(rva + 20)?;
+        Some(ClrHeader { runtime_version: format!("{major}.{minor}"), metadata_rva, metadata_size, flags, entry_point })
+    }
+
+    fn parse_rich(&self) -> Vec<RichEntry> {
+        let mut out = Vec::new();
+        let pe_off = self.u32_off(0x3c).unwrap_or(0) as usize;
+        let limit = pe_off.min(self.bytes.len());
+        let mut rich_at = None;
+        let mut i = 0x80.min(limit);
+        while i + 8 <= limit {
+            if &self.bytes[i..i + 4] == b"Rich" {
+                rich_at = Some(i);
+                break;
+            }
+            i += 4;
+        }
+        let Some(r) = rich_at else { return out };
+        let Some(key) = self.u32_off(r + 4) else { return out };
+        let mut j = r;
+        while j >= 8 {
+            j -= 8;
+            let a = self.u32_off(j).unwrap_or(0) ^ key;
+            let b = self.u32_off(j + 4).unwrap_or(0) ^ key;
+            if a == 0x536e_6144 {
+                break; // "DanS"
+            }
+            let prod = (a >> 16) as u16;
+            let build = (a & 0xffff) as u16;
+            out.push(RichEntry { product_id: prod, build, count: b, tool: rich_tool_name(prod) });
+            if out.len() > 64 {
+                break;
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
+        for s in &self.sections {
+            let size = s.raw_size.max(s.virtual_size.min(s.raw_size));
+            if rva >= s.virtual_address && rva < s.virtual_address + size {
+                let off = (rva - s.virtual_address + s.raw_offset) as usize;
+                return if off < self.bytes.len() { Some(off) } else { None };
+            }
+        }
+        // headers are mapped 1:1 below the first section
+        let first = self.sections.iter().map(|s| s.virtual_address).min()?;
+        if rva < first && (rva as usize) < self.bytes.len() {
+            return Some(rva as usize);
+        }
+        None
+    }
+    pub fn section_of_rva(&self, rva: u32) -> Option<&Section> {
+        self.sections.iter().find(|s| {
+            rva >= s.virtual_address && rva < s.virtual_address + s.virtual_size.max(s.raw_size)
+        })
+    }
+    /// Bytes from `rva` to the end of its section's raw data.
+    pub fn bytes_at_rva(&self, rva: u32) -> Option<&[u8]> {
+        let s = self.section_of_rva(rva)?;
+        let off = self.rva_to_offset(rva)?;
+        let end = ((s.raw_offset + s.raw_size) as usize).min(self.bytes.len());
+        if off < end { Some(&self.bytes[off..end]) } else { None }
+    }
+}
+
+fn lookup_or(oft: u32, ft: u32) -> u32 {
+    if oft != 0 { oft } else { ft }
+}
+
+/// Parse VS_VERSION_INFO: fixed file info + StringFileInfo key/value pairs.
+fn parse_version_info(data: &[u8]) -> Option<VersionInfo> {
+    let mut vi = VersionInfo::default();
+    let mut pairs = Vec::new();
+    walk_version_block(data, 0, data.len(), &mut pairs, 0);
+    for (k, v) in pairs {
+        if k == "FileVersion" && vi.file_version.is_none() {
+            vi.file_version = Some(v.clone());
+        }
+        if k == "ProductVersion" && vi.product_version.is_none() {
+            vi.product_version = Some(v.clone());
+        }
+        vi.strings.push((k, v));
+    }
+    // VS_FIXEDFILEINFO signature 0xFEEF04BD near the start
+    for off in (0..data.len().saturating_sub(51)).step_by(4) {
+        if u32::from_le_bytes(data[off..off + 4].try_into().ok()?) == 0xFEEF_04BD {
+            let rd = |o: usize| u32::from_le_bytes(data[off + o..off + o + 4].try_into().unwrap());
+            let fms = rd(8);
+            let fls = rd(12);
+            let pms = rd(16);
+            let pls = rd(20);
+            let flags = rd(28);
+            let os = rd(32);
+            let ftype = rd(36);
+            let ffv = format!("{}.{}.{}.{}", fms >> 16, fms & 0xffff, fls >> 16, fls & 0xffff);
+            let fpv = format!("{}.{}.{}.{}", pms >> 16, pms & 0xffff, pls >> 16, pls & 0xffff);
+            vi.fixed_file_version = Some(ffv.clone());
+            vi.fixed_product_version = Some(fpv);
+            if vi.file_version.is_none() {
+                vi.file_version = Some(ffv);
+            }
+            for (bit, name) in [
+                (0x01, "DEBUG"),
+                (0x02, "INFOINFERRED"),
+                (0x04, "PATCHED"),
+                (0x08, "PRIVATEBUILD"),
+                (0x10, "PRERELEASE"),
+                (0x20, "SPECIALBUILD"),
+            ] {
+                if flags & bit != 0 {
+                    vi.file_flags.push(name.to_string());
+                }
+            }
+            vi.file_os = match os {
+                0x0001_0000 => "DOS",
+                0x0001_0001 => "OS/2 16-bit",
+                0x0001_0002 => "OS/2 32-bit",
+                0x0001_0003 => "NT",
+                0x0002_0000 => "Windows 16-bit",
+                0x0002_0001 => "Presentation Manager 16-bit",
+                0x0002_0002 => "Presentation Manager 32-bit",
+                0x0002_0003 => "Windows 32-bit",
+                0x0004_0004 => "Windows NT 32-bit",
+                0x0004_0000 => "VOS",
+                0x0000_0000 => "VOS (base)",
+                _ => "unknown",
+            }
+            .to_string();
+            vi.file_type = match ftype {
+                0 => "unknown",
+                1 => "application",
+                2 => "DLL",
+                3 => "device driver",
+                4 => "font",
+                5 => "VxD",
+                7 => "static library",
+                _ => "other",
+            }
+            .to_string();
+            break;
+        }
+    }
+    if vi.strings.is_empty() && vi.file_version.is_none() && vi.fixed_file_version.is_none() {
+        None
+    } else {
+        Some(vi)
+    }
+}
+
+/// Find `attr="value"` after the first occurrence of `needle`.
+fn manifest_attr(xml: &str, needle: &str, attr: &str) -> Option<String> {
+    let start = xml.find(needle)?;
+    let rest = &xml[start..start.saturating_add(2048).min(xml.len())];
+    let pat = format!("{attr}=\"");
+    let a = rest.find(&pat)? + pat.len();
+    let end = rest[a..].find('"')?;
+    Some(rest[a..a + end].to_string())
+}
+
+/// Element text of the first `<name ...>value</name>` (attributes tolerated).
+fn manifest_elem(xml: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let s0 = xml.find(&open)? + open.len();
+    let gt = xml[s0..].find('>')? + s0 + 1;
+    let e = xml[gt..].find(&close)? + gt;
+    let v = xml[gt..e].trim().to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+/// Interpret the well-known fields of an application manifest by string scan
+/// (no XML parser; manifests are small and these fields are stable).
+pub fn parse_manifest(xml: &str) -> ManifestInfo {
+    let mut mi = ManifestInfo {
+        requested_level: manifest_attr(xml, "requestedExecutionLevel", "level"),
+        ui_access: manifest_attr(xml, "requestedExecutionLevel", "uiAccess"),
+        auto_elevate: manifest_attr(xml, "autoElevate", "value")
+            .or_else(|| manifest_elem(xml, "autoElevate")),
+        dpi_aware: manifest_elem(xml, "dpiAware")
+            .or_else(|| manifest_elem(xml, "dpiAwareness")),
+        supported_os: Vec::new(),
+        common_controls: xml.contains("Microsoft.Windows.Common-Controls"),
+    };
+    // every supportedOS Id="{guid}"
+    let mut rest = xml;
+    while let Some(i) = rest.find("supportedOS") {
+        rest = &rest[i + "supportedOS".len()..];
+        if let Some(id) = manifest_attr(rest, "", "Id") {
+            let name = match id.to_lowercase().as_str() {
+                "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" => "Windows 10 / 11".to_string(),
+                "{1f676c76-80e1-4239-95bb-83d0f6d0da78}" => "Windows 8.1".to_string(),
+                "{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}" => "Windows 8".to_string(),
+                "{e2011457-1546-43c5-a5fe-008deee3d3f0}" => "Windows 7".to_string(),
+                "{35138b9a-5d96-4fbd-8e2d-a2440225f93a}" => "Windows Vista".to_string(),
+                other => format!("guid {other}"),
+            };
+            if !mi.supported_os.contains(&name) {
+                mi.supported_os.push(name);
+            }
+        } else {
+            break;
+        }
+    }
+    mi
+}
+
+fn read_utf16z(d: &[u8], mut o: usize) -> (String, usize) {
+    let mut s = String::new();
+    while o + 2 <= d.len() {
+        let c = u16::from_le_bytes([d[o], d[o + 1]]);
+        o += 2;
+        if c == 0 {
+            break;
+        }
+        s.push(char::from_u32(c as u32).unwrap_or('?'));
+        if s.len() > 512 {
+            break;
+        }
+    }
+    (s, o)
+}
+
+fn walk_version_block(d: &[u8], off: usize, end: usize, out: &mut Vec<(String, String)>, depth: u32) {
+    if depth > 6 || off + 6 > d.len() || out.len() > 256 {
+        return;
+    }
+    let len = u16::from_le_bytes([d[off], d[off + 1]]) as usize;
+    let vlen = u16::from_le_bytes([d[off + 2], d[off + 3]]) as usize;
+    let ty = u16::from_le_bytes([d[off + 4], d[off + 5]]);
+    if len < 6 || off + len > d.len() + 3 {
+        return;
+    }
+    let block_end = (off + len).min(end).min(d.len());
+    let (key, mut o) = read_utf16z(d, off + 6);
+    o = (o + 3) & !3; // align to 4 within the resource
+    if vlen > 0 && ty == 1 && !key.is_empty() {
+        // String value
+        let mut v = String::new();
+        let mut p = o;
+        for _ in 0..vlen {
+            if p + 2 > d.len() {
+                break;
+            }
+            let c = u16::from_le_bytes([d[p], d[p + 1]]);
+            p += 2;
+            if c == 0 {
+                break;
+            }
+            v.push(char::from_u32(c as u32).unwrap_or('?'));
+        }
+        if !v.is_empty() {
+            out.push((key, v));
+        }
+    }
+    // children live after the value, 4-aligned
+    let mut c = (o + if ty == 1 { vlen * 2 } else { vlen }).min(d.len());
+    c = (c + 3) & !3;
+    while c + 6 <= block_end {
+        let sub_len = u16::from_le_bytes([d[c], d[c + 1]]) as usize;
+        if sub_len < 6 || c + sub_len > d.len() + 3 {
+            break;
+        }
+        walk_version_block(d, c, block_end, out, depth + 1);
+        c += (sub_len + 3) & !3;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn entropy_bounds() {
+        assert_eq!(shannon_entropy(&[0u8; 100]), 0.0);
+        let all: Vec<u8> = (0..=255).collect();
+        assert!((shannon_entropy(&all) - 8.0).abs() < 1e-9);
+    }
+    #[test]
+    fn utc() {
+        assert_eq!(utc_string(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_string(1_000_000_000), "2001-09-09 01:46:40 UTC");
+    }
+    #[test]
+    fn manifest_fields() {
+        let xml = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"></requestedExecutionLevel>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{e2011457-1546-43c5-a5fe-008deee3d3f0}"/>
+    </application>
+  </compatibility>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>"#;
+        let mi = parse_manifest(xml);
+        assert_eq!(mi.requested_level.as_deref(), Some("requireAdministrator"));
+        assert_eq!(mi.ui_access.as_deref(), Some("false"));
+        assert_eq!(mi.dpi_aware.as_deref(), Some("true/pm"));
+        assert_eq!(mi.supported_os, vec!["Windows 10 / 11".to_string(), "Windows 7".to_string()]);
+        assert!(mi.common_controls);
+    }
+    #[test]
+    fn version_fixed_fields() {
+        // bare VS_FIXEDFILEINFO (no string table): signature + versions + flags
+        let mut d = vec![0u8; 56];
+        d[0..4].copy_from_slice(&0xFEEF_04BDu32.to_le_bytes());
+        d[8..12].copy_from_slice(&0x0002_0000u32.to_le_bytes()); // file version MS -> 2.0
+        d[12..16].copy_from_slice(&0x0004_0003u32.to_le_bytes()); // file version LS -> 4.3
+        d[16..20].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // product version MS -> 1.0
+        d[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // product version LS -> 0.1
+        d[28..32].copy_from_slice(&0x11u32.to_le_bytes()); // DEBUG | PRERELEASE
+        d[32..36].copy_from_slice(&0x0004_0004u32.to_le_bytes()); // VOS_NT_WINDOWS32
+        d[36..40].copy_from_slice(&2u32.to_le_bytes()); // VFT_DLL
+        let vi = parse_version_info(&d).expect("fixed-only version info must parse");
+        assert_eq!(vi.fixed_file_version.as_deref(), Some("2.0.4.3"));
+        assert_eq!(vi.fixed_product_version.as_deref(), Some("1.0.0.1"));
+        assert_eq!(vi.file_version.as_deref(), Some("2.0.4.3"), "string version falls back to fixed");
+        assert_eq!(vi.file_flags, vec!["DEBUG".to_string(), "PRERELEASE".to_string()]);
+        assert_eq!(vi.file_os, "Windows NT 32-bit");
+        assert_eq!(vi.file_type, "DLL");
+    }
+}

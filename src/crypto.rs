@@ -1,0 +1,175 @@
+//! Crypto algorithm identification from byte constants, marker strings and imports.
+//! Static pattern matching only: a constant hit means the binary embeds the
+//! algorithm's tables, so it very likely implements that algorithm. It does
+//! not prove what is encrypted, where, or with what key.
+use crate::pe_info::Parsed;
+use serde::Serialize;
+
+#[derive(Serialize, Debug, Clone)]
+pub struct CryptoHit {
+    pub algo: &'static str,
+    pub kind: &'static str,      // "constant" | "encoding" | "import"
+    pub offset: Option<u64>,     // file offset for constant/encoding hits
+    pub section: Option<String>, // section containing that offset
+    pub detail: String,
+}
+
+struct Sig {
+    algo: &'static str,
+    kind: &'static str,
+    bytes: &'static [u8],
+    detail: &'static str,
+}
+
+const SIGS: &[Sig] = &[
+    Sig { algo: "AES (Rijndael)", kind: "constant",
+        bytes: &[0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76],
+        detail: "AES S-box (encryption table)" },
+    Sig { algo: "AES (Rijndael)", kind: "constant",
+        bytes: &[0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb],
+        detail: "AES inverse S-box (decryption table)" },
+    Sig { algo: "SHA-256", kind: "constant",
+        bytes: &[0x67, 0xe6, 0x09, 0x6a, 0x85, 0xae, 0x67, 0xbb],
+        detail: "SHA-256 initial hash values h0,h1" },
+    Sig { algo: "SHA-256", kind: "constant",
+        bytes: &[0x98, 0x2f, 0x8a, 0x42, 0x91, 0x44, 0x37, 0x71],
+        detail: "SHA-256 round constants k0,k1" },
+    Sig { algo: "SHA-1 / MD4 family", kind: "constant",
+        bytes: &[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98],
+        detail: "MD4/MD5/SHA-1 initial chaining values (shared)" },
+    Sig { algo: "MD5", kind: "constant",
+        bytes: &[0x78, 0xa4, 0x6a, 0xd7, 0x56, 0xb7, 0xc7, 0xe8],
+        detail: "MD5 round constants k0,k1" },
+    Sig { algo: "CRC-32", kind: "constant",
+        bytes: &[0x20, 0x83, 0xb8, 0xed],
+        detail: "CRC-32 polynomial 0xEDB88320 - also used to hash API names in shellcode" },
+    Sig { algo: "ChaCha20 / Salsa20", kind: "constant",
+        bytes: b"expand 32-byte k",
+        detail: "ChaCha/Salsa sigma constant" },
+    Sig { algo: "ChaCha20 / Salsa20", kind: "constant",
+        bytes: b"expand 16-byte k",
+        detail: "ChaCha/Salsa tau constant (128-bit key)" },
+    Sig { algo: "TEA / XTEA", kind: "constant",
+        bytes: &[0xb9, 0x79, 0x37, 0x9e],
+        detail: "delta 0x9E3779B9 (also a common PRNG constant - treat as a hint)" },
+    Sig { algo: "Blowfish", kind: "constant",
+        bytes: &[0x88, 0x6a, 0x3f, 0x24, 0x85, 0xa3, 0x08, 0xd3],
+        detail: "Blowfish P-array init (digits of pi)" },
+    Sig { algo: "base64", kind: "encoding",
+        bytes: b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        detail: "standard base64 alphabet - the binary encodes or decodes base64" },
+    Sig { algo: "AES (Rijndael)", kind: "constant", bytes: &[0xa5, 0x63, 0x63, 0xc6, 0x84, 0x7c, 0x7c, 0xf8], detail: "AES T-table Te0 (fast table-driven encryption)" },
+    Sig { algo: "AES (Rijndael)", kind: "constant", bytes: &[0x50, 0xa7, 0xf4, 0x51, 0x53, 0x65, 0x41, 0x7e], detail: "AES T-table Td0 (fast table-driven decryption)" },
+    Sig { algo: "AES (Rijndael)", kind: "instruction", bytes: &[0x66, 0x0f, 0x38, 0xdc], detail: "AESENC instruction (AES-NI hardware AES)" },
+    Sig { algo: "AES (Rijndael)", kind: "instruction", bytes: &[0x66, 0x0f, 0x38, 0xde], detail: "AESDEC instruction (AES-NI hardware AES)" },
+    Sig { algo: "SHA-1", kind: "constant", bytes: &[0x99, 0x79, 0x82, 0x5a, 0xa1, 0xeb, 0xd9, 0x6e], detail: "SHA-1 round constants K0,K1" },
+    Sig { algo: "SHA-512 / SHA-384", kind: "constant", bytes: &[0x22, 0xae, 0x28, 0xd7, 0x98, 0x2f, 0x8a, 0x42], detail: "SHA-512 round constants k0" },
+    Sig { algo: "SHA-512 / SHA-384", kind: "constant", bytes: &[0x08, 0xc9, 0xbc, 0xf3, 0x67, 0xe6, 0x09, 0x6a], detail: "SHA-512 initial hash value h0" },
+    Sig { algo: "SHA-3 / Keccak", kind: "constant", bytes: &[0x82, 0x80, 0, 0, 0, 0, 0, 0, 0x8a, 0x80, 0, 0, 0, 0, 0, 0x80], detail: "Keccak round constants 2,3" },
+    Sig { algo: "Blowfish", kind: "constant", bytes: &[0xa6, 0x0b, 0x31, 0xd1, 0xac, 0xb5, 0xdf, 0x98], detail: "Blowfish S-box 0 start" },
+    Sig { algo: "DES / 3DES", kind: "constant", bytes: &[58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36], detail: "DES initial permutation table" },
+    Sig { algo: "DES / 3DES", kind: "constant", bytes: &[14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7], detail: "DES S-box 1 row 0" },
+    Sig { algo: "RC5 / RC6", kind: "constant", bytes: &[0x63, 0x51, 0xe1, 0xb7, 0xb9, 0x79, 0x37, 0x9e], detail: "RC5/RC6 magic constants P32 and Q32" },
+    Sig { algo: "Twofish", kind: "constant", bytes: &[0xa9, 0x67, 0xb3, 0xe8, 0x04, 0xfd, 0xa3, 0x76], detail: "Twofish q0 permutation start" },
+    Sig { algo: "SM4", kind: "constant", bytes: &[0xd6, 0x90, 0xe9, 0xfe, 0xcc, 0xe1, 0x3d, 0xb7, 0x16, 0xb6, 0x14, 0xc2], detail: "SM4 S-box start" },
+    Sig { algo: "Camellia", kind: "constant", bytes: &[0x70, 0x82, 0x2c, 0xec, 0xb3, 0x27, 0xc0, 0xe5], detail: "Camellia S-box start" },
+    Sig { algo: "RIPEMD-160", kind: "constant", bytes: &[0xe6, 0x8b, 0xa2, 0x50, 0x6d, 0x7a, 0x87, 0x5c], detail: "RIPEMD-160 constants" },
+    Sig { algo: "Poly1305 / ChaCha20-Poly1305", kind: "constant", bytes: &[0xff, 0xff, 0xff, 0x0f, 0xfc, 0xff, 0xff, 0x0f, 0xfc, 0xff, 0xff, 0x0f], detail: "Poly1305 clamp mask" },
+    Sig { algo: "RC4 (identity table)", kind: "constant", bytes: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31], detail: "0..255 identity table: RC4 state initialisation (also used by other code, treat as a hint)" },
+    Sig { algo: "base64", kind: "encoding", bytes: b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", detail: "URL-safe base64 alphabet" },
+    Sig { algo: "base32", kind: "encoding", bytes: b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", detail: "base32 alphabet" },
+    Sig { algo: "PEM key", kind: "encoding", bytes: b"-----BEGIN RSA PRIVATE KEY-----", detail: "embedded RSA private key (PEM)" },
+    Sig { algo: "PEM key", kind: "encoding", bytes: b"-----BEGIN PUBLIC KEY-----", detail: "embedded public key (RSA/EC, PEM): often the key that protects ransomware session keys" },
+    Sig { algo: "PEM key", kind: "encoding", bytes: b"-----BEGIN PRIVATE KEY-----", detail: "embedded private key (PKCS8, PEM)" },
+    Sig { algo: "RSA blob", kind: "constant", bytes: &[0x06, 0x02, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x52, 0x53, 0x41, 0x31], detail: "CryptoAPI RSA PUBLICKEYBLOB header (key embedded as a binary blob)" },
+    Sig { algo: "RSA blob", kind: "constant", bytes: &[0x07, 0x02, 0x00, 0x00, 0x00, 0xa4, 0x00, 0x00, 0x52, 0x53, 0x41, 0x32], detail: "CryptoAPI RSA PRIVATEKEYBLOB header (private key embedded as a binary blob)" },
+];
+
+// (prefix or exact name, detail) - Windows crypto APIs
+const IMPORT_RULES: &[(&str, &str)] = &[
+    ("CryptAcquireContext", "Windows CryptoAPI key context"),
+    ("CryptEncrypt", "Windows CryptoAPI encryption"),
+    ("CryptDecrypt", "Windows CryptoAPI decryption"),
+    ("CryptHashData", "Windows CryptoAPI hashing"),
+    ("CryptDeriveKey", "Windows CryptoAPI key derivation"),
+    ("CryptImportKey", "Windows CryptoAPI key import"),
+    ("CryptGenKey", "Windows CryptoAPI key generation"),
+    ("CryptGenRandom", "Windows CryptoAPI random generation"),
+    ("BCryptOpenAlgorithmProvider", "CNG crypto (algorithm selectable at runtime)"),
+    ("BCryptGenerateSymmetricKey", "CNG symmetric key"),
+    ("BCryptEncrypt", "CNG encryption"),
+    ("BCryptDecrypt", "CNG decryption"),
+    ("BCryptGenRandom", "CNG random generation"),
+    ("BCryptHash", "CNG hashing"),
+    ("NCrypt", "CNG key storage"),
+    ("SystemFunction032", "undocumented RC4 helper (advapi32)"),
+    ("SystemFunction033", "undocumented RC4 helper (advapi32)"),
+    ("SystemFunction040", "RtlEncryptMemory"),
+    ("SystemFunction041", "RtlDecryptMemory"),
+    ("SystemFunction036", "RtlGenRandom"),
+    ("CryptProtectData", "DPAPI protect"),
+    ("CryptUnprotectData", "DPAPI unprotect (credential theft shape when paired with browser paths)"),
+    ("CryptBinaryToString", "base64 encode/decode via Crypt32"),
+];
+
+fn find(bytes: &[u8], pat: &[u8]) -> Option<u64> {
+    if pat.len() > bytes.len() {
+        return None;
+    }
+    bytes
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .map(|i| i as u64)
+}
+
+fn section_of(p: &Parsed, off: u64) -> Option<String> {
+    p.sections
+        .iter()
+        .find(|s| (s.raw_offset as u64) <= off && off < (s.raw_offset as u64 + s.raw_size as u64))
+        .map(|s| s.name.clone())
+}
+
+/// Constant/encoding scan over raw bytes (no section mapping). Testable core.
+pub fn scan_bytes(bytes: &[u8]) -> Vec<CryptoHit> {
+    let mut hits = Vec::new();
+    for sig in SIGS {
+        if let Some(off) = find(bytes, sig.bytes) {
+            hits.push(CryptoHit {
+                algo: sig.algo,
+                kind: sig.kind,
+                offset: Some(off),
+                section: None,
+                detail: sig.detail.to_string(),
+            });
+        }
+    }
+    hits
+}
+
+/// Full scan: constants with section mapping + crypto API imports.
+pub fn scan(p: &Parsed) -> Vec<CryptoHit> {
+    let mut hits: Vec<CryptoHit> = scan_bytes(&p.bytes)
+        .into_iter()
+        .map(|mut h| {
+            if let Some(off) = h.offset {
+                h.section = section_of(p, off);
+            }
+            h
+        })
+        .collect();
+    for imp in p.imports.iter().chain(p.delay_imports.iter()) {
+        for (pat, detail) in IMPORT_RULES {
+            if imp.name.starts_with(pat) {
+                hits.push(CryptoHit {
+                    algo: "Windows crypto API",
+                    kind: "import",
+                    offset: None,
+                    section: None,
+                    detail: format!("{}!{} - {}", imp.dll, imp.name, detail),
+                });
+                break;
+            }
+        }
+    }
+    hits
+}

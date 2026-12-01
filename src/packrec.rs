@@ -1,0 +1,630 @@
+//! Static packer recovery engine: OEP restoration, import repair, ASPack
+//! block decoding and aPLib/AP32 payload decoding.
+//!
+//! Adapted from orcastor/unpack (https://github.com/orcastor/unpack),
+//! Copyright (c) 2024 orca-zhang, MIT license (see NOTICE). The ASPack block
+//! codec is the legacy literal/back-reference layout documented there; the
+//! aPLib decoder is a bounds-checked port of the same source.
+//!
+//! Honest capability levels:
+//! - ASPack (legacy block-table layouts 2.12/2.42/OTHER): block decode + OEP
+//!   restore + import repair = structurally valid static recovery.
+//! - Other detected packers (FSG, Petite, PECompact, NSPack, MPRESS, ...):
+//!   OEP candidate + import table location are reported, but the code stream
+//!   is NOT decoded here - the output is a structural repair only, and Don
+//!   says so.
+
+fn bytes(data: &[u8], offset: usize, size: usize) -> Result<&[u8], String> {
+    offset
+        .checked_add(size)
+        .and_then(|end| data.get(offset..end))
+        .ok_or_else(|| "truncated executable".to_string())
+}
+
+fn u16le(data: &[u8], offset: usize) -> Result<u16, String> {
+    Ok(u16::from_le_bytes(bytes(data, offset, 2)?.try_into().unwrap()))
+}
+
+fn u32le(data: &[u8], offset: usize) -> Result<u32, String> {
+    Ok(u32::from_le_bytes(bytes(data, offset, 4)?.try_into().unwrap()))
+}
+
+fn put32(data: &mut [u8], offset: usize, value: u32) -> Result<(), String> {
+    let end = offset.checked_add(4).ok_or("offset overflow")?;
+    data.get_mut(offset..end)
+        .ok_or_else(|| "truncated PE field".to_string())?
+        .copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct RecSection {
+    pub name: String,
+    pub virtual_size: u32,
+    pub rva: u32,
+    pub size: u32,
+    pub offset: u32,
+    pub flags: u32,
+    pub header: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecPe {
+    pub optional: usize,
+    pub entry: u32,
+    pub image_base: u64,
+    pub headers_size: u32,
+    pub directories: usize,
+    pub directory_count: usize,
+    pub is_64: bool,
+    pub sections: Vec<RecSection>,
+}
+
+/// Known packed-storage section names (never a valid OEP target).
+pub const PACKED_SECTIONS: &[&str] = &[
+    ".aspack", ".adata", ".MPRESS", ".MPRESS1", ".MPRESS2", "MPRESS1", "MPRESS2",
+    ".petite", "petite", "PETITE", ".pespin", "pespin", ".pec", ".PEC", ".pec2",
+    ".nsp0", ".nsp1", ".upx0", ".upx1", "UPX0", "UPX1", ".themida", ".vmp0",
+    ".vmp1", ".enigma1", ".enigma2", "MEW", ".yP", ".yC", ".pelock", "PELOCKnt",
+];
+
+impl RecPe {
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        if bytes(data, 0, 2)? != b"MZ" {
+            return Err("missing DOS signature".into());
+        }
+        let pe = u32le(data, 0x3c)? as usize;
+        if bytes(data, pe, 24)?.get(..4) != Some(b"PE\0\0") {
+            return Err("missing PE signature".into());
+        }
+        let count = u16le(data, pe + 6)? as usize;
+        if count == 0 || count > 96 {
+            return Err("invalid PE section count".into());
+        }
+        let optional_size = u16le(data, pe + 20)? as usize;
+        let optional = pe + 24;
+        bytes(data, optional, optional_size)?;
+        let is_64 = match u16le(data, optional)? {
+            0x10b => false,
+            0x20b => true,
+            _ => return Err("unsupported PE optional header".into()),
+        };
+        let base_size = if is_64 { 112 } else { 96 };
+        if optional_size < base_size {
+            return Err("short PE optional header".into());
+        }
+        let directory_count = u32le(data, optional + base_size - 4)? as usize;
+        if directory_count > optional_size.saturating_sub(base_size) / 8 {
+            return Err("PE directories exceed optional header".into());
+        }
+        let image_base = if is_64 {
+            u64::from_le_bytes(bytes(data, optional + 24, 8)?.try_into().unwrap())
+        } else {
+            u32le(data, optional + 28)? as u64
+        };
+        let mut sections = Vec::with_capacity(count);
+        let table = optional + optional_size;
+        bytes(data, table, count * 40)?;
+        for i in 0..count {
+            let header = table + i * 40;
+            let name = bytes(data, header, 8)?;
+            let name =
+                String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0).unwrap_or(8)])
+                    .into_owned();
+            let section = RecSection {
+                name,
+                virtual_size: u32le(data, header + 8)?,
+                rva: u32le(data, header + 12)?,
+                size: u32le(data, header + 16)?,
+                offset: u32le(data, header + 20)?,
+                flags: u32le(data, header + 36)?,
+                header,
+            };
+            section
+                .rva
+                .checked_add(section.virtual_size.max(section.size))
+                .ok_or_else(|| "PE section RVA overflow".to_string())?;
+            if section.size != 0 {
+                bytes(data, section.offset as usize, section.size as usize)?;
+            }
+            sections.push(section);
+        }
+        let headers_size = u32le(data, optional + 60)?;
+        if (headers_size as usize) < table + count * 40 || headers_size as usize > data.len() {
+            return Err("invalid PE header size".into());
+        }
+        Ok(Self {
+            optional,
+            entry: u32le(data, optional + 16)?,
+            image_base,
+            headers_size,
+            directories: optional + base_size,
+            directory_count,
+            is_64,
+            sections,
+        })
+    }
+
+    pub fn section_at(&self, rva: u32) -> Option<&RecSection> {
+        self.sections
+            .iter()
+            .find(|s| rva >= s.rva && rva - s.rva < s.virtual_size.max(s.size))
+    }
+
+    pub fn offset(&self, rva: u32) -> Result<usize, String> {
+        if rva < self.headers_size {
+            return Ok(rva as usize);
+        }
+        let s = self.section_at(rva).ok_or("RVA outside PE sections")?;
+        let delta = rva - s.rva;
+        if delta >= s.size {
+            return Err("RVA has no file-backed data".into());
+        }
+        Ok(s.offset as usize + delta as usize)
+    }
+
+    pub fn entry_code<'a>(&self, data: &'a [u8]) -> Result<&'a [u8], String> {
+        let offset = self.offset(self.entry)?;
+        let section = self
+            .section_at(self.entry)
+            .ok_or("entry point outside sections")?;
+        let end = (section.offset as usize + section.size as usize).min(offset + 8192);
+        data.get(offset..end).ok_or_else(|| "invalid entry point".to_string())
+    }
+
+    pub fn valid_oep(&self, value: u32) -> bool {
+        value != self.entry
+            && self.section_at(value).is_some_and(|s| {
+                self.section_at(self.entry)
+                    .is_none_or(|stub| stub.header != s.header)
+                    && !PACKED_SECTIONS.contains(&s.name.as_str())
+                    && (s.flags & 0x2000_0020 != 0
+                        || s.name.eq_ignore_ascii_case("code")
+                        || s.name == ".text")
+            })
+            && self.offset(value).is_ok()
+    }
+}
+
+/// Locate the original entry point: a `push imm32; ret` pair holding an RVA
+/// (optionally image-base absolute), or a relative tail jump out of the stub.
+pub fn find_oep(code: &[u8], pe: &RecPe) -> Option<u32> {
+    for i in 0..code.len().saturating_sub(4) {
+        let Ok(immediate) = u32le(code, i + 1) else { continue };
+        if code[i] == 0x68 && code.get(i + 5) == Some(&0xc3) {
+            let rva = u64::from(immediate)
+                .checked_sub(pe.image_base)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(immediate);
+            if pe.valid_oep(rva) {
+                return Some(rva);
+            }
+        }
+        if code[i] == 0xe9 {
+            let target = i64::from(pe.entry) + i as i64 + 5 + i64::from(immediate as i32);
+            if let Ok(rva) = u32::try_from(target) {
+                if pe.valid_oep(rva) {
+                    return Some(rva);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Scan section contents for a plausible import descriptor table
+/// (name pointers to ASCII "*.dll" strings) and point the import data
+/// directory at it. Returns Some((rva, size)) when repaired.
+pub fn repair_imports(data: &mut [u8], pe: &RecPe) -> Result<Option<(u32, u32)>, String> {
+    if pe.directory_count <= 1 {
+        return Ok(None);
+    }
+    let current = u32le(data, pe.directories + 8)?;
+    if current != 0 && valid_imports(data, pe, current).is_some() {
+        return Ok(Some((current, valid_imports(data, pe, current).unwrap())));
+    }
+    for s in &pe.sections {
+        if s.size < 40 {
+            continue;
+        }
+        for delta in (0..(s.size as usize).saturating_sub(39)).step_by(4) {
+            let rva = s.rva + delta as u32;
+            if let Some(size) = valid_imports(data, pe, rva) {
+                put32(data, pe.directories + 8, rva)?;
+                put32(data, pe.directories + 12, size)?;
+                return Ok(Some((rva, size)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn valid_imports(data: &[u8], pe: &RecPe, rva: u32) -> Option<u32> {
+    let start = pe.offset(rva).ok()?;
+    for i in 0..256 {
+        let p = start + i * 20;
+        let descriptor = data.get(p..p + 20)?;
+        if descriptor.iter().all(|b| *b == 0) {
+            return (i > 0).then_some(((i + 1) * 20) as u32);
+        }
+        let name = pe.offset(u32le(data, p + 12).ok()?).ok()?;
+        let suffix = data.get(name..)?;
+        let end = suffix.iter().take(256).position(|b| *b == 0)?;
+        let name = suffix.get(..end)?;
+        if name.len() < 5
+            || !name.is_ascii()
+            || !name[name.len() - 4..].eq_ignore_ascii_case(b".dll")
+        {
+            return None;
+        }
+        pe.offset(u32le(data, p + 16).ok()?).ok()?;
+    }
+    None
+}
+
+/// ASPack legacy literal/back-reference block codec (ported from
+/// orcastor/unpack, MIT). Malformed streams are hard errors.
+pub fn legacy_lz(input: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    let mut output = Vec::with_capacity(expected.min(65536));
+    let (mut pos, mut bits, mut remaining) = (0usize, 0u8, 0u8);
+    fn bit(input: &[u8], pos: &mut usize, bits: &mut u8, remaining: &mut u8) -> Result<u8, String> {
+        if *remaining == 0 {
+            *bits = *input.get(*pos).ok_or("truncated compressed bitstream")?;
+            *pos += 1;
+            *remaining = 8;
+        }
+        *remaining -= 1;
+        Ok((*bits >> *remaining) & 1)
+    }
+    while output.len() < expected {
+        if bit(input, &mut pos, &mut bits, &mut remaining)? == 1 {
+            output.push(*input.get(pos).ok_or("truncated compressed literal")?);
+            pos += 1;
+        } else {
+            let raw = u16le(input, pos)? as i16;
+            pos += 2;
+            let distance = -i32::from(raw);
+            let length = (bit(input, &mut pos, &mut bits, &mut remaining)? as usize) * 2
+                + bit(input, &mut pos, &mut bits, &mut remaining)? as usize
+                + 2;
+            if distance <= 0 || distance as usize > output.len() || length > expected - output.len()
+            {
+                return Err("invalid compressed back-reference".into());
+            }
+            for _ in 0..length {
+                output.push(output[output.len() - distance as usize]);
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// ASPack stub layouts (ported from orcastor/unpack, MIT): signature marker
+/// offsets, OEP storage offsets, and optional block-table offsets.
+#[derive(Debug, Clone, Copy)]
+pub struct AspackLayout {
+    pub id: u32,
+    pub name: &'static str,
+    pub signature: usize,
+    pub oep: usize,
+    pub blocks: Option<usize>,
+}
+
+pub const ASPACK_LAYOUTS: &[AspackLayout] = &[
+    AspackLayout { id: 1, name: "2.1 layout", signature: 0x4fd, oep: 0x4f4, blocks: None },
+    AspackLayout { id: 2, name: "2.12 layout", signature: 0x3b9, oep: 0x748, blocks: Some(0x57c) },
+    AspackLayout { id: 3, name: "OTHER (0x41f) layout", signature: 0x41f, oep: 0x7a4, blocks: Some(0x5d8) },
+    AspackLayout { id: 4, name: "2.42 layout", signature: 0x42b, oep: 0x7b0, blocks: Some(0x5e4) },
+];
+
+pub fn aspack_identify(code: &[u8]) -> Result<Option<&'static AspackLayout>, String> {
+    let mut candidates = ASPACK_LAYOUTS
+        .iter()
+        .filter(|layout| code.get(layout.signature..layout.signature + 6) == Some(b"\x68\0\0\0\0\xc3"));
+    let found = candidates.next();
+    if candidates.next().is_some() {
+        return Err("ambiguous ASPack version markers".into());
+    }
+    Ok(found)
+}
+
+/// Full static recovery attempt for a detected packer. Returns
+/// (output bytes, report lines, fully_decoded).
+pub fn recover(
+    data: &[u8],
+    packer: &str,
+    aspack_version: u32,
+    max_size: usize,
+) -> Result<(Vec<u8>, Vec<String>, bool), String> {
+    let pe = RecPe::parse(data)?;
+    let code = pe.entry_code(data)?;
+    let mut notes = Vec::new();
+    let mut decoded = false;
+
+    let oep = if packer == "ASPack" {
+        let offset = ASPACK_LAYOUTS
+            .iter()
+            .find(|l| l.id == aspack_version)
+            .ok_or("unknown ASPack recovery layout")?
+            .oep;
+        u32le(code, offset).ok().filter(|oep| pe.valid_oep(*oep))
+    } else {
+        find_oep(code, &pe)
+    }
+    .ok_or_else(|| format!("{packer}: no verifiable original entry point"))?;
+    notes.push(format!("original entry point restored: RVA {oep:#x}"));
+
+    let mut output = data.to_vec();
+    if packer == "ASPack" {
+        let n = recover_aspack_blocks(data, &mut output, &pe, code, aspack_version, max_size)?;
+        if n > 0 {
+            decoded = true;
+            notes.push(format!("{n} ASPack compressed block(s) decoded in place"));
+        }
+    }
+    put32(&mut output, pe.optional + 16, oep)?;
+    if let Some((rva, size)) = repair_imports(&mut output, &pe)? {
+        notes.push(format!("import directory repaired: RVA {rva:#x} size {size:#x}"));
+    }
+    for s in &pe.sections {
+        let flags = if s.name.eq_ignore_ascii_case("code") || s.name == ".text" {
+            s.flags | 0x6000_0020
+        } else {
+            s.flags | 0x4000_0000
+        };
+        put32(&mut output, s.header + 36, flags)?;
+    }
+    // the old checksum is invalid after any repair; zero is legal for user PE files
+    put32(&mut output, pe.optional + 64, 0)?;
+    RecPe::parse(&output)?;
+    Ok((output, notes, decoded))
+}
+
+fn recover_aspack_blocks(
+    data: &[u8],
+    output: &mut Vec<u8>,
+    pe: &RecPe,
+    code: &[u8],
+    version: u32,
+    max_size: usize,
+) -> Result<usize, String> {
+    let layout = ASPACK_LAYOUTS
+        .iter()
+        .find(|l| l.id == version)
+        .ok_or("unknown ASPack recovery layout")?;
+    let Some(table) = layout.blocks else { return Ok(0) };
+    let section = pe
+        .sections
+        .iter()
+        .find(|s| s.name == ".aspack")
+        .ok_or("missing ASPack section")?;
+    let compressed = bytes(data, section.offset as usize, section.size as usize)?;
+    let count = u32le(code, table)? as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    if count > 1000 {
+        return Err(format!("ASPack {}: unsupported block table count", layout.name));
+    }
+    bytes(code, table + 4, count * 16)?;
+    let mut decoded_total = 0usize;
+    for i in 0..count {
+        let p = table + 4 + i * 16;
+        let destination = u32le(code, p)?;
+        let size = u32le(code, p + 4)? as usize;
+        let unpacked_size = u32le(code, p + 8)? as usize;
+        let source = u32le(code, p + 12)?;
+        if unpacked_size == 0 || unpacked_size > max_size {
+            return Err("ASPack block size exceeds limit".into());
+        }
+        decoded_total = decoded_total
+            .checked_add(unpacked_size)
+            .filter(|v| *v <= max_size)
+            .ok_or("ASPack total decompression exceeds limit")?;
+        let target = pe
+            .section_at(destination)
+            .ok_or("ASPack block destination outside sections")?;
+        let delta = destination - target.rva;
+        if delta >= target.size || unpacked_size > (target.size - delta) as usize {
+            return Err("ASPack block exceeds file-backed destination section".into());
+        }
+        let source = source.checked_sub(section.rva).unwrap_or(source) as usize;
+        let input = bytes(compressed, source, size)?;
+        let unpacked = legacy_lz(input, unpacked_size)?;
+        let offset = pe.offset(destination)?;
+        let end = offset
+            .checked_add(unpacked.len())
+            .filter(|v| *v <= max_size)
+            .ok_or("ASPack output exceeds limit")?;
+        if output.len() < end {
+            output.resize(end, 0);
+        }
+        output[offset..end].copy_from_slice(&unpacked);
+    }
+    Ok(count)
+}
+
+// ---- aPLib (ported from orcastor/unpack aplib.rs, MIT) ----
+
+pub struct AplibHeader {
+    pub header_size: usize,
+    pub packed_size: usize,
+    pub unpacked_size: usize,
+    packed_crc: u32,
+    unpacked_crc: u32,
+}
+
+impl AplibHeader {
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        if data.get(..4) != Some(b"AP32") {
+            return Err("missing AP32 signature".into());
+        }
+        let header = Self {
+            header_size: u32le(data, 4)? as usize,
+            packed_size: u32le(data, 8)? as usize,
+            packed_crc: u32le(data, 12)?,
+            unpacked_size: u32le(data, 16)? as usize,
+            unpacked_crc: u32le(data, 20)?,
+        };
+        if header.header_size < 24 || header.packed_size == 0 || header.unpacked_size == 0 {
+            return Err("invalid AP32 sizes".into());
+        }
+        let end = header
+            .header_size
+            .checked_add(header.packed_size)
+            .ok_or("AP32 size overflow")?;
+        if end != data.len() {
+            return Err("AP32 packed size does not match container".into());
+        }
+        Ok(header)
+    }
+}
+
+pub fn aplib_unpack_container(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> {
+    let header = AplibHeader::parse(data)?;
+    if header.unpacked_size > max_size {
+        return Err("AP32 output exceeds size limit".into());
+    }
+    let packed = &data[header.header_size..];
+    if crc32(packed) != header.packed_crc {
+        return Err("AP32 packed CRC mismatch".into());
+    }
+    let output = aplib_decompress(packed, header.unpacked_size)?;
+    if output.len() != header.unpacked_size {
+        return Err("AP32 unpacked size mismatch".into());
+    }
+    if crc32(&output) != header.unpacked_crc {
+        return Err("AP32 unpacked CRC mismatch".into());
+    }
+    Ok(output)
+}
+
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    tag: u8,
+    left: u8,
+}
+
+impl Bits<'_> {
+    fn byte(&mut self) -> Result<u8, String> {
+        let value = *self.data.get(self.pos).ok_or("truncated aPLib stream")?;
+        self.pos += 1;
+        Ok(value)
+    }
+    fn bit(&mut self) -> Result<u8, String> {
+        if self.left == 0 {
+            self.tag = self.byte()?;
+            self.left = 8;
+        }
+        self.left -= 1;
+        Ok((self.tag >> self.left) & 1)
+    }
+    fn gamma(&mut self) -> Result<usize, String> {
+        let mut value = 1usize;
+        loop {
+            value = value
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(self.bit().ok()? as usize))
+                .ok_or("invalid aPLib gamma code")?;
+            if self.bit()? == 0 {
+                return Ok(value);
+            }
+        }
+    }
+}
+
+fn copy_match(output: &mut Vec<u8>, offset: usize, length: usize, limit: usize) -> Result<(), String> {
+    if offset == 0 || offset > output.len() {
+        return Err("invalid aPLib match offset".into());
+    }
+    if length > limit.saturating_sub(output.len()) {
+        return Err("aPLib output exceeds size limit".into());
+    }
+    for _ in 0..length {
+        output.push(output[output.len() - offset]);
+    }
+    Ok(())
+}
+
+/// Decode a raw aPLib stream, requiring an explicit end marker.
+pub fn aplib_decompress(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> {
+    if max_size == 0 || max_size > 1024 * 1024 * 1024 {
+        return Err("invalid aPLib output limit".into());
+    }
+    let mut bits = Bits { data, pos: 0, tag: 0, left: 0 };
+    let mut output = Vec::with_capacity(max_size.min(65536));
+    output.push(bits.byte()?);
+    let (mut last_offset, mut was_match) = (0usize, false);
+    loop {
+        if bits.bit()? == 0 {
+            if output.len() >= max_size {
+                return Err("aPLib output exceeds size limit".into());
+            }
+            output.push(bits.byte()?);
+            was_match = false;
+        } else if bits.bit()? == 0 {
+            let high = bits.gamma()?;
+            let (offset, length) = if !was_match && high == 2 {
+                (last_offset, bits.gamma()?)
+            } else {
+                let high = high
+                    .checked_sub(if was_match { 2 } else { 3 })
+                    .ok_or("invalid aPLib match code")?;
+                let offset = high
+                    .checked_mul(256)
+                    .and_then(|v| v.checked_add(bits.byte().ok()? as usize))
+                    .ok_or("aPLib offset overflow")?;
+                let adjustment = usize::from(offset >= 32000)
+                    + usize::from(offset >= 1280)
+                    + if offset < 128 { 2 } else { 0 };
+                let length = bits
+                    .gamma()?
+                    .checked_add(adjustment)
+                    .ok_or("aPLib match length overflow")?;
+                last_offset = offset;
+                (offset, length)
+            };
+            copy_match(&mut output, offset, length, max_size)?;
+            was_match = true;
+        } else if bits.bit()? == 0 {
+            let code = bits.byte()?;
+            let offset = (code >> 1) as usize;
+            if offset == 0 {
+                if bits.pos != data.len() {
+                    return Err("trailing aPLib data".into());
+                }
+                return Ok(output);
+            }
+            copy_match(&mut output, offset, 2 + (code & 1) as usize, max_size)?;
+            last_offset = offset;
+            was_match = true;
+        } else {
+            let mut offset = 0usize;
+            for _ in 0..4 {
+                offset = offset * 2 + bits.bit()? as usize;
+            }
+            if offset == 0 {
+                if output.len() >= max_size {
+                    return Err("aPLib output exceeds size limit".into());
+                }
+                output.push(0);
+            } else {
+                copy_match(&mut output, offset, 1, max_size)?;
+            }
+            was_match = false;
+        }
+    }
+}
+
+/// CRC-32 (IEEE), table-driven; replaces the crc32fast dependency.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}

@@ -1,0 +1,364 @@
+//! Phases 1b + 2: function discovery, x86/x64 disassembly, basic blocks, control-flow graph.
+use crate::pe_info::Parsed;
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+pub struct Block {
+    pub start: u64,
+    pub insns: Vec<Instruction>,
+    pub succ: Vec<u64>,
+}
+
+pub struct Function {
+    pub start: u64,
+    pub name: String,
+    pub blocks: Vec<Block>,
+    pub calls: BTreeSet<u64>,
+}
+
+pub struct Disassembler<'a> {
+    pub p: &'a Parsed,
+    pub bits: u32,
+    pub base: u64,
+    /// va of IAT slot -> "dll!func"
+    pub iat: HashMap<u64, String>,
+    pub names: BTreeMap<u64, String>,
+}
+
+#[derive(Serialize)]
+pub struct JsonInsn {
+    pub addr: String,
+    pub bytes: String,
+    pub text: String,
+}
+#[derive(Serialize)]
+pub struct JsonBlock {
+    pub start: String,
+    pub successors: Vec<String>,
+    pub instructions: Vec<JsonInsn>,
+}
+#[derive(Serialize)]
+pub struct JsonFunc {
+    pub name: String,
+    pub start: String,
+    pub blocks: Vec<JsonBlock>,
+}
+
+impl<'a> Disassembler<'a> {
+    pub fn new(p: &'a Parsed) -> Self {
+        let base = p.headers.image_base;
+        let mut iat = HashMap::new();
+        for i in p.imports.iter().chain(p.delay_imports.iter()) {
+            iat.insert(base + i.iat_rva, format!("{}!{}", i.dll, i.name));
+        }
+        let mut names = BTreeMap::new();
+        names.insert(base + p.headers.entry_rva as u64, "entry_point".to_string());
+        for e in &p.exports {
+            if e.forwarded_to.is_none() {
+                let n = e.name.clone().unwrap_or_else(|| format!("export_{:x}", e.rva));
+                names.insert(base + e.rva as u64, n);
+            }
+        }
+        if let Some(tls) = &p.tls {
+            for (i, &cb) in tls.callbacks.iter().enumerate() {
+                names.insert(cb, format!("tls_callback_{i}"));
+            }
+        }
+        Disassembler { p, bits: p.headers.bits, base, iat, names }
+    }
+
+    pub fn is_exec(&self, va: u64) -> bool {
+        va >= self.base
+            && va - self.base < u32::MAX as u64
+            && self
+                .p
+                .section_of_rva((va - self.base) as u32)
+                .map(|s| s.executable)
+                .unwrap_or(false)
+    }
+
+    pub fn name_of(&self, va: u64) -> String {
+        self.names.get(&va).cloned().unwrap_or_else(|| format!("sub_{va:x}"))
+    }
+
+    /// Entry point + exports + (recursively) direct call targets. Capped at `max`.
+    pub fn discover(&mut self, max: usize) -> Vec<Function> {
+        let mut queue: Vec<u64> = self.names.keys().copied().collect();
+        // x64 .pdata lists every function with unwind info, including ones only reached
+        // indirectly (vtables, callbacks). This is authoritative, not a guess.
+        // Pushed at the front: the queue is a stack, so these are decoded last and never
+        // starve entry-point/export/call-graph discovery when `max` is small.
+        let seeds: Vec<u64> = self.p.exceptions.iter().rev().map(|rf| self.base + rf.begin_rva as u64).collect();
+        queue.splice(0..0, seeds);
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        let mut funcs = Vec::new();
+        while let Some(a) = queue.pop() {
+            if funcs.len() >= max {
+                break;
+            }
+            if !seen.insert(a) || !self.is_exec(a) {
+                continue;
+            }
+            let f = self.decode_function(a);
+            for &c in &f.calls {
+                if !seen.contains(&c) {
+                    queue.push(c);
+                }
+            }
+            if !f.blocks.is_empty() {
+                funcs.push(f);
+            }
+        }
+        funcs.sort_by_key(|f| f.start);
+        self.name_functions(&mut funcs);
+        funcs
+    }
+
+    /// Give unnamed functions a meaningful name when the evidence is direct:
+    /// `thunk_<Api>` for a bare `jmp [IAT]` stub, `<Api>_wrapper` for a tiny function
+    /// whose only call is one import. Everything else stays `sub_<va>`.
+    fn name_functions(&mut self, funcs: &mut [Function]) {
+        let mut used: BTreeSet<String> = self.names.values().cloned().collect();
+        for f in funcs.iter_mut() {
+            if self.names.contains_key(&f.start) {
+                continue;
+            }
+            let n_ins: usize = f.blocks.iter().map(|b| b.insns.len()).sum();
+            let mut imps: Vec<String> = Vec::new();
+            let mut direct_calls = 0;
+            let mut jmp_thunk = false;
+            for b in &f.blocks {
+                for ins in &b.insns {
+                    if let Some(t) = self.import_target(ins) {
+                        match ins.flow_control() {
+                            FlowControl::Call => imps.push(t),
+                            FlowControl::IndirectBranch if n_ins == 1 => jmp_thunk = true,
+                            _ => {}
+                        }
+                    } else if ins.flow_control() == FlowControl::Call {
+                        direct_calls += 1;
+                    }
+                }
+            }
+            let api = |t: &String| t.rsplit('!').next().unwrap_or(t).to_string();
+            let cand = if jmp_thunk {
+                f.blocks[0].insns.first().and_then(|i| self.import_target(i)).map(|t| format!("thunk_{}", api(&t)))
+            } else if n_ins <= 14 && direct_calls == 0 && imps.len() == 1 {
+                Some(format!("{}_wrapper", api(&imps[0])))
+            } else {
+                None
+            };
+            if let Some(mut name) = cand {
+                if name.len() > 60 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                if used.contains(&name) {
+                    name = format!("{name}_{:x}", f.start);
+                }
+                used.insert(name.clone());
+                self.names.insert(f.start, name.clone());
+                f.name = name;
+            }
+        }
+    }
+
+    pub fn decode_function(&self, start: u64) -> Function {
+        let mut insns: BTreeMap<u64, Instruction> = BTreeMap::new();
+        let mut leaders: BTreeSet<u64> = BTreeSet::new();
+        let mut calls = BTreeSet::new();
+        let mut work = vec![start];
+        leaders.insert(start);
+        let mut budget = 30000usize;
+        while let Some(mut a) = work.pop() {
+            let Some(code) = self.p.bytes_at_rva((a - self.base) as u32) else { continue };
+            let mut dec = Decoder::with_ip(self.bits, code, a, DecoderOptions::NONE);
+            while dec.can_decode() {
+                if insns.contains_key(&a) || budget == 0 {
+                    break;
+                }
+                let ins = dec.decode();
+                if ins.is_invalid() {
+                    break;
+                }
+                budget -= 1;
+                insns.insert(a, ins);
+                a = ins.next_ip();
+                let tgt = || {
+                    let t = ins.near_branch_target();
+                    if self.is_exec(t) { Some(t) } else { None }
+                };
+                match ins.flow_control() {
+                    FlowControl::Next => {}
+                    FlowControl::Call => {
+                        if matches!(ins.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) {
+                            if let Some(t) = tgt() {
+                                calls.insert(t);
+                            }
+                        }
+                    }
+                    FlowControl::UnconditionalBranch => {
+                        if let Some(t) = tgt() {
+                            leaders.insert(t);
+                            work.push(t);
+                        }
+                        break;
+                    }
+                    FlowControl::ConditionalBranch => {
+                        if let Some(t) = tgt() {
+                            leaders.insert(t);
+                            work.push(t);
+                        }
+                        leaders.insert(a);
+                    }
+                    FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => break,
+                    _ => {}
+                }
+                if ins.mnemonic() == Mnemonic::Int3 {
+                    break;
+                }
+            }
+        }
+        // group into blocks
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut prev_end: Option<u64> = None;
+        let mut prev_term = true;
+        for (&addr, &ins) in &insns {
+            let new_block = leaders.contains(&addr) || prev_end != Some(addr) || prev_term;
+            if new_block {
+                blocks.push(Block { start: addr, insns: Vec::new(), succ: Vec::new() });
+            }
+            blocks.last_mut().unwrap().insns.push(ins);
+            prev_end = Some(ins.next_ip());
+            prev_term = matches!(
+                ins.flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception
+            ) || ins.mnemonic() == Mnemonic::Int3;
+        }
+        for i in 0..blocks.len() {
+            let last = *blocks[i].insns.last().unwrap();
+            let next = last.next_ip();
+            let mut succ = Vec::new();
+            let t = last.near_branch_target();
+            match last.flow_control() {
+                FlowControl::UnconditionalBranch => {
+                    if insns.contains_key(&t) {
+                        succ.push(t)
+                    }
+                }
+                FlowControl::ConditionalBranch => {
+                    if insns.contains_key(&t) {
+                        succ.push(t)
+                    }
+                    if insns.contains_key(&next) {
+                        succ.push(next)
+                    }
+                }
+                FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => {}
+                _ => {
+                    if last.mnemonic() != Mnemonic::Int3 && insns.contains_key(&next) {
+                        succ.push(next)
+                    }
+                }
+            }
+            blocks[i].succ = succ;
+        }
+        blocks.sort_by_key(|b| (b.start != start, b.start));
+        Function { start, name: self.name_of(start), blocks, calls }
+    }
+
+    pub fn fmt_insn(&self, f: &mut IntelFormatter, ins: &Instruction) -> String {
+        let mut s = String::new();
+        f.format(ins, &mut s);
+        s
+    }
+
+    pub fn formatter() -> IntelFormatter {
+        let mut f = IntelFormatter::new();
+        f.options_mut().set_hex_prefix("0x");
+        f.options_mut().set_hex_suffix("");
+        f.options_mut().set_uppercase_hex(false);
+        f.options_mut().set_space_after_operand_separator(true);
+        f
+    }
+
+    /// Resolve an indirect call/jmp through an IAT slot to its import name.
+    pub fn import_target(&self, ins: &Instruction) -> Option<String> {
+        if ins.op0_kind() == OpKind::Memory && (ins.memory_base() == iced_x86::Register::None || ins.is_ip_rel_memory_operand()) {
+            let va = ins.memory_displacement64();
+            return self.iat.get(&va).cloned();
+        }
+        None
+    }
+
+    pub fn to_json(&self, f: &Function) -> JsonFunc {
+        let mut fm = Self::formatter();
+        JsonFunc {
+            name: f.name.clone(),
+            start: format!("0x{:x}", f.start),
+            blocks: f
+                .blocks
+                .iter()
+                .map(|b| JsonBlock {
+                    start: format!("0x{:x}", b.start),
+                    successors: b.succ.iter().map(|s| format!("0x{s:x}")).collect(),
+                    instructions: b
+                        .insns
+                        .iter()
+                        .map(|i| {
+                            let off = self.p.rva_to_offset((i.ip() - self.base) as u32).unwrap_or(0);
+                            let bytes = self.p.bytes[off..off + i.len()]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            JsonInsn { addr: format!("0x{:x}", i.ip()), bytes, text: self.fmt_insn(&mut fm, i) }
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn print_listing(&self, f: &Function) {
+        let mut fm = Self::formatter();
+        println!("; function {} @ 0x{:x}  ({} blocks)", f.name, f.start, f.blocks.len());
+        for b in &f.blocks {
+            println!("loc_{:x}:", b.start);
+            for i in &b.insns {
+                let off = self.p.rva_to_offset((i.ip() - self.base) as u32).unwrap_or(0);
+                let bytes: String = self.p.bytes[off..off + i.len()].iter().map(|b| format!("{b:02x}")).collect();
+                let mut text = self.fmt_insn(&mut fm, i);
+                if let Some(imp) = self.import_target(i) {
+                    text.push_str(&format!("   ; {imp}"));
+                } else if matches!(i.flow_control(), FlowControl::Call) {
+                    if matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) {
+                        text.push_str(&format!("   ; {}", self.name_of(i.near_branch_target())));
+                    }
+                }
+                println!("  0x{:08x}  {:<24} {}", i.ip(), bytes, text);
+            }
+        }
+    }
+
+    pub fn print_dot(&self, f: &Function) {
+        let mut fm = Self::formatter();
+        println!("digraph \"{}\" {{\n  node [shape=box, fontname=monospace];", f.name);
+        for b in &f.blocks {
+            let label: Vec<String> = b.insns.iter().map(|i| format!("{:x}: {}", i.ip(), self.fmt_insn(&mut fm, i).replace('"', "'"))).collect();
+            println!("  \"{:x}\" [label=\"{}\\l\"];", b.start, label.join("\\l"));
+            for s in &b.succ {
+                println!("  \"{:x}\" -> \"{:x}\";", b.start, s);
+            }
+        }
+        println!("}}");
+    }
+
+    pub fn print_graph(&self, f: &Function) {
+        println!("function {} @ 0x{:x}", f.name, f.start);
+        for b in &f.blocks {
+            let s: Vec<String> = b.succ.iter().map(|x| format!("loc_{x:x}")).collect();
+            println!("  loc_{:x} ({} insns) -> [{}]", b.start, b.insns.len(), s.join(", "));
+        }
+    }
+}

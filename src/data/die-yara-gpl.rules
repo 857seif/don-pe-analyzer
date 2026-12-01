@@ -1,0 +1,1041 @@
+// Detect-It-Easy YARA rules, GPL-2.0.
+// Source: https://github.com/horsicq/Detect-It-Easy (yara_rules/).
+// These rule files are under the GNU General Public License v2.0, NOT under
+// don's MIT license. Full GPL-2.0 text: samples/community-rules/LICENSE-GPL-2.0.txt
+// Original author meta fields are preserved; each rule is prefixed with a
+// // source: comment. Filtered to the don engine subset (lossy by design).
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule emotet_packer {
+    meta:
+        description = "recent Emotet packer pdb string"
+	  author = "Marc Salinas (@Bondey_m)"
+	  reference = "330fb2954c1457149988cda98ca8401fbc076802ff44bb30894494b1c5531119"
+	  reference = "d08a4dc159b17bde8887fa548b7d265108f5f117532d221adf7591fbad29b457"
+	  reference = "7b5b8aaef86b1a7a8e7f28f0bda0bb7742a8523603452cf38170e5253f7a5c82"
+	  reference = "e6abb24c70a205ab471028aee22c1f32690c02993b77ee0e77504eb360860776"
+	  reference = "5684850a7849ab475227da91ada8ac5741e36f98780d9e3b01ae3085a8ef02fc"
+	  reference = "acefdb67d5c0876412e4d079b38da1a5e67a7fcd936576c99cc712391d3a5ff5"
+	  reference = "14230ba12360a172f9f242ac98121ca76e7c4450bfcb499c2af89aa3a1ef7440"
+	  reference = "4fe9b38d2c32d0ee19d7be3c1a931b9448904aa72e888f40f43196e0b2207039"
+	  reference = "e31028282c38cb13dd4ede7e9c8aa62d45ddae5ebaa0fe3afb3256601dbf5de7"
+	  date = "2017-12-12"
+    strings:
+        $pdb1 = "123EErrrtools.pdb"
+        		$pdb2=  "gGEW\\F???/.pdb"
+    condition:
+        $pdb1 or $pdb2
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule zbot {
+    meta:
+        author="malware-lu"
+    strings:
+        $a = "__SYSTEM__" wide
+        		$b = "*tanentry*"
+        		$c = "*<option"
+        		$d = "*<select"
+        		$e = "*<input"
+    condition:
+        ($a and $b) or ($c and $d and $e)
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule banbra {
+    meta:
+        author="malware-lu"
+    strings:
+        $a = "senha" fullword nocase
+        		$b = "cartao" fullword nocase
+        		$c = "caixa"
+        		$d = "login" fullword nocase
+        		$e = ".com.br"
+    condition:
+        #a > 3 and #b > 3 and #c > 3 and #d > 3 and #e > 3
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Borland {
+    meta:
+        author="malware-lu"
+    strings:
+        $patternBorland = "Borland" wide ascii
+    condition:
+        $patternBorland
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule EncryptPEV22006115WFS {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 45 50 45 3A 20 45 6E 63 72 79 70 74 50 45 20 56 32 2E 32 30 30 36 2E 31 2E 31 35 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule ExeSafeguardv10simonzh {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { C0 5D EB 4E EB 47 DF 69 4E 58 DF 59 74 F3 EB 01 DF 75 EE 9A 59 9C 81 C1 E2 FF FF FF EB 01 DF 9D FF E1 E8 51 E8 EB FF FF FF DF 22 3F 9A C0 81 ED 19 18 40 00 EB 48 EB 47 DF 69 4E 58 DF 59 79 EE EB 01 DF 78 E9 DF 59 9C 81 C1 E5 FF FF FF 9D FF E1 EB 51 E8 EE }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule dUP2xPatcherwwwdiablo2oo2cjbnet {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 8B CB 85 C9 74 ?? 80 3A 01 74 08 AC AE 75 0A 42 49 EB EF 47 46 42 49 EB E9 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule PolyCryptPE214b215JLabSoftwareCreationshoep {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 91 8B F4 AD FE C9 80 34 08 ?? E2 FA C3 60 E8 ED FF FF FF EB }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Upackv036alphaDwing {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { AB E2 E5 5D 59 8B 76 68 51 59 46 AD 85 C0 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule LY_WGKXwwwszleyucom {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 4D 79 46 75 6E 00 62 73 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Enigmaprotector110unregistered {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 60 72 80 72 88 72 8C 72 90 72 94 72 98 72 9C 72 A0 72 A4 59 A8 B0 5C E8 39 D5 39 E4 39 F1 31 F9 5C 3D 58 CA 5F 56 B1 2D 20 7A 2E 30 16 32 72 2B 72 36 1C A5 33 A9 9C AD 9C B1 9C B5 9C B9 9C BD 9C C1 9C C5 9C C9 9C CD 9C D1 9C D5 9C D9 9C DD 9C E1 9C E5 89 }
+        	$a1 = { 60 72 80 72 88 72 8C 72 90 72 94 72 98 72 9C 72 A0 72 A4 59 A8 B0 5C E8 39 D5 39 E4 39 F1 31 F9 5C 3D 58 CA 5F 56 B1 2D 20 7A 2E 30 16 32 72 2B 72 36 1C A5 33 A9 9C AD 9C B1 9C B5 9C B9 9C BD 9C C1 9C C5 9C C9 9C CD 9C D1 9C D5 9C D9 9C DD 9C E1 9C E5 89 E9 51 0B C4 80 BC 7E 35 09 37 E7 C9 3D C9 45 C9 4D 74 92 BA E4 E9 24 6B DF 3E 0E 38 0C 49 10 27 80 51 A1 8E 3A A3 C8 AE 3B 1C 35 }
+    condition:
+        $a0 or $a1
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Upackv037v038BetaStripbaserelocationtableOptionDwing {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 53 18 33 C0 55 40 51 D3 E0 8B EA 91 FF 56 4C 33 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule NsPackV2XLiuXingPing {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 6E 73 70 61 63 6B 24 40 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule EXECryptor2xxcompressedresources {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 56 57 53 31 DB 89 C6 89 D7 0F B6 06 89 C2 83 E0 1F C1 EA 05 74 2D 4A 74 15 8D 5C 13 02 46 C1 E0 08 89 FA 0F B6 0E 46 29 CA 4A 29 C2 EB 32 C1 E3 05 8D 5C 03 04 46 89 FA 0F B7 0E 29 CA 4A 83 C6 02 EB 1D C1 E3 04 46 89 C1 83 E1 0F 01 CB C1 E8 05 73 07 43 89 F2 01 DE EB 06 85 DB 74 0E EB A9 56 89 D6 89 D9 F3 A4 31 DB 5E EB 9D 89 F0 5B 5F 5E C3 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule ENIGMAProtectorSukhovVladimir {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 45 6E 69 67 6D 61 20 70 72 6F 74 65 63 74 6F 72 20 76 31 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule InnoSetupModulev2018 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 55 8B EC 83 C4 B8 53 56 57 33 C0 89 45 F0 89 45 BC 89 45 B8 E8 73 71 FF FF E8 DA 85 FF FF E8 81 A7 FF FF E8 C8 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule nSpackV23LiuXingPing {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 9C 60 70 61 63 6B 24 40 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule PEPaCKv10CCopyright1998byANAKiN {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4 0D 0A 20 2D 3D FE 20 50 45 2D 50 41 43 4B 20 76 31 2E 30 20 2D FE 2D 20 28 43 29 20 43 6F 70 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule kkrunchyv017FGiesen {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { FC FF 4D 08 31 D2 8D 7D 30 BE }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule ActiveMARK5xTrymediaSystemsInc {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 20 2D 2D 4D 50 52 4D 4D 47 56 41 2D 2D 00 75 73 65 72 33 32 2E 64 6C 6C 00 4D 65 73 73 61 67 65 42 6F 78 41 00 54 68 69 73 20 61 70 70 6C 69 63 61 74 69 6F 6E 20 63 61 6E 6E 6F 74 20 72 75 6E 20 77 69 74 68 20 61 6E 20 61 63 74 69 76 65 20 64 65 62 75 67 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule ANDpakk2006DmitryAndreev {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 60 FC BE D4 00 40 00 BF 00 10 00 01 57 83 CD FF 33 C9 F9 EB 05 A4 02 DB 75 05 8A 1E 46 12 DB 72 F4 33 C0 40 02 DB 75 05 8A 1E 46 12 DB 13 C0 02 DB 75 05 8A 1E 46 12 DB 72 0E 48 02 DB 75 05 8A 1E 46 12 DB 13 C0 EB DC 83 E8 03 72 0F C1 E0 08 AC 83 F0 FF 74 4D D1 F8 8B E8 EB 09 02 DB 75 05 8A 1E 46 12 DB 13 C9 02 DB 75 05 8A 1E 46 12 DB 13 C9 75 1A 41 02 DB 75 05 8A 1E 46 12 DB 13 C9 02 DB 75 05 8A 1E 46 12 DB 73 EA 83 C1 02 81 FD 00 FB FF FF 83 D1 01 56 8D 34 2F F3 A4 5E E9 73 FF FF FF C3 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Setup2GoInstallerStub {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 5B 53 45 54 55 50 5F 49 4E 46 4F 5D 0D 0A 56 65 72 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule UnderGroundCrypterbyBooster2000 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 55 8B EC 83 C4 F0 B8 74 3C 00 11 E8 94 F9 FF FF E8 BF FE FF FF E8 0A F3 FF FF 8B C0 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule PrivateEXEProtector18 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { BB DC EE 0D 76 D9 D0 8D 16 85 D8 90 D9 D0 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule PolyCryptPE214b215JLabSoftwareCreationshsigned {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 50 6F 6C 79 43 72 79 70 74 20 50 45 20 28 63 29 20 32 30 30 34 2D 32 30 30 35 2C 20 4A 4C 61 62 53 6F 66 74 77 61 72 65 2E 00 50 00 43 00 50 00 45 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule hmimysPacker10hmimys {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 5E 83 C6 64 AD 50 AD 50 83 EE 6C AD 50 AD 50 AD 50 AD 50 AD 50 E8 E7 07 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Safe20 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 83 EC 10 53 56 57 E8 C4 01 00 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule PEProtect09byCristophGabler1998 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 50 45 2D 50 52 4F 54 45 43 54 20 30 2E 39 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule PolyEnEV001LennartHedlund {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 50 6F 6C 79 45 6E 45 00 4D 65 73 73 61 67 65 42 6F 78 41 00 55 53 45 52 33 32 2E 64 6C 6C }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Upackv035alphaDwing {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 8B F2 8B CA 03 4C 19 1C 03 54 1A 20 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule InnoSetupModulev304betav306v307 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 55 8B EC 83 C4 B8 53 56 57 33 C0 89 45 F0 89 45 BC 89 45 B8 E8 B3 70 FF FF E8 1A 85 FF FF E8 25 A7 FF FF E8 6C }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule ORiENV1XV2XFisunAV {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 4F 52 69 45 4E 20 65 78 65 63 75 74 61 62 6C 65 20 66 69 6C 65 73 20 70 72 6F 74 65 63 74 69 6F 6E 20 73 79 73 74 65 6D }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule VMProtect07x08PolyTech {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 5B 20 56 4D 50 72 6F 74 65 63 74 20 76 20 30 2E 38 20 28 43 29 20 50 6F 6C 79 54 65 63 68 20 5D }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule EXEStealth276UnregisteredWebtoolMaster {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { EB ?? 45 78 65 53 74 65 61 6C 74 68 20 56 32 20 53 68 61 72 65 77 61 72 65 20 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule Crypter31SLESH {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 68 FF 64 24 F0 68 58 58 58 58 FF D4 50 8B 40 F2 05 B0 95 F6 95 0F 85 01 81 BB FF 68 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule GPInstallv50332 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 55 8B EC 33 C9 51 51 51 51 51 51 51 53 56 57 B8 C4 1C 41 00 E8 6B 3E FF FF 33 C0 55 68 76 20 41 00 64 FF 30 64 89 20 BA A0 47 41 00 33 C0 E8 31 0A FF FF 33 D2 A1 A0 }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule nBinderv361 {
+    meta:
+        author="malware-lu"
+    strings:
+        $a0 = { 6E 35 36 34 35 36 35 33 32 33 34 35 34 33 5F 6E 62 33 5C 00 5C 6E 35 36 34 35 36 35 33 32 33 34 35 34 33 5F 6E 62 33 5C }
+    condition:
+        $a0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule rpx_1_xx {
+    meta:
+        author="Kevin Falcoz"
+		date_create="24/03/2013"
+		description="RPX v1.XX"
+    strings:
+        $signature1= "RPX 1."
+        		$signature2= "Copyright 20"
+    condition:
+        $signature1 and $signature2
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule dotfuscator {
+    meta:
+        author = "Jean-Philippe Teissier / @Jipe_"
+		description = "Dotfuscator"
+		date = "2013-02-01"
+		filetype = "memory"
+		version = "1.0"
+    strings:
+        $a = "Obfuscated with Dotfuscator"
+    condition:
+        $a
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer.yar license: GPL-2.0
+rule AutoIt_2 {
+    meta:
+        author = "Jean-Philippe Teissier / @Jipe_"
+		description = "AutoIT packer"
+		date = "2013-02-01"
+		filetype = "memory"
+		version = "1.0"
+    strings:
+        $a = "This is a compiled AutoIt script. AV researchers please email avsupport@autoitscript.com for support."
+    condition:
+        $a
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Prime_Constants_char {
+    meta:
+        author = "_pusher_"
+		description = "List of primes [char]"
+		date = "2016-07"
+    strings:
+        $c0 = { 03 05 07 0B 0D 11 13 17 1D 1F 25 29 2B 2F 35 3B 3D 43 47 49 4F 53 59 61 65 67 6B 6D 71 7F 83 89 8B 95 97 9D A3 A7 AD B3 B5 BF C1 C5 C7 D3 DF E3 E5 E9 EF F1 FB }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Advapi_Hash_API {
+    meta:
+        author = "_pusher_"
+		description = "Looks for advapi API functions"
+		date = "2016-07"
+    strings:
+        $advapi32 = "advapi32.dll" wide ascii nocase
+        		$CryptCreateHash = "CryptCreateHash" wide ascii
+        		$CryptHashData = "CryptHashData" wide ascii
+        		$CryptAcquireContext = "CryptAcquireContext" wide ascii
+    condition:
+        $advapi32 and ($CryptCreateHash and $CryptHashData and $CryptAcquireContext)
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Crypt32_CryptBinaryToString_API {
+    meta:
+        author = "_pusher_"
+		description = "Looks for crypt32 CryptBinaryToStringA function"
+		date = "2016-08"
+    strings:
+        $crypt32 = "crypt32.dll" wide ascii nocase
+        		$CryptBinaryToStringA = "CryptBinaryToStringA" wide ascii
+    condition:
+        $crypt32 and ($CryptBinaryToStringA)
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FlyUtilsCnDES_ECB_Encrypt {
+    meta:
+        author = "_pusher_"
+		description = "Look for FlyUtils.CnDES Encrypt ECB function"
+		date = "2016-07"
+    strings:
+        $c0 = { 55 8B EC 83 C4 E8 53 56 57 33 DB 89 5D E8 89 5D EC 8B D9 89 55 F8 89 45 FC 8B 7D 08 8B 75 20 8B 45 FC E8 ?? ?? ?? ?? 8B 45 F8 E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 80 7D 18 00 74 1A 0F B6 55 18 8D 4D EC 8B 45 F8 E8 ?? ?? ?? ?? 8B 55 EC 8D 45 F8 E8 ?? ?? ?? ?? 80 7D 1C 00 74 1A 0F B6 55 1C 8D 4D E8 8B 45 FC E8 ?? ?? ?? ?? 8B 55 E8 8D 45 FC E8 ?? ?? ?? ?? 85 DB 75 07 E8 ?? ?? ?? ?? 8B D8 85 F6 75 07 E8 ?? ?? ?? ?? 8B F0 53 6A 00 8B 4D FC B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 45 F4 33 D2 55 68 ?? ?? ?? ?? 64 FF 32 64 89 22 6A 00 6A 00 8B 45 F4 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 50 6A 00 33 C9 B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 45 F0 33 D2 55 68 ?? ?? ?? ?? 64 FF 32 64 89 22 6A 00 6A 00 56 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FlyUtilsCnDES_ECB_Decrypt {
+    meta:
+        author = "_pusher_"
+		description = "Look for FlyUtils.CnDES Decrypt ECB function"
+		date = "2016-07"
+    strings:
+        $c0 = { 55 8B EC 83 C4 E8 53 56 57 33 DB 89 5D E8 89 5D EC 8B F9 89 55 F8 89 45 FC 8B 5D 18 8B 75 20 8B 45 FC E8 ?? ?? ?? ?? 8B 45 F8 E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 84 DB 74 18 8B D3 8D 4D EC 8B 45 F8 E8 ?? ?? ?? ?? 8B 55 EC 8D 45 F8 E8 ?? ?? ?? ?? 85 FF 75 07 E8 ?? ?? ?? ?? 8B F8 85 F6 75 07 E8 ?? ?? ?? ?? 8B F0 8B 4D FC B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 45 F4 33 D2 55 68 ?? ?? ?? ?? 64 FF 32 64 89 22 57 6A 00 33 C9 B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 45 F0 33 D2 55 68 ?? ?? ?? ?? 64 FF 32 64 89 22 6A 00 6A 00 56 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 50 FF 75 14 FF 75 10 8B 45 0C 50 8B 4D F8 8B 55 F0 8B 45 F4 E8 ?? ?? ?? ?? 6A 00 6A 00 8B 45 F0 E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8B 55 08 8B 45 F0 E8 ?? ?? ?? ?? 33 C0 5A 59 59 64 89 10 EB 12 E9 ?? ?? ?? ?? 8B 45 08 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 5A 59 59 64 89 10 68 ?? ?? ?? ?? 8B 45 F0 33 D2 89 55 F0 E8 ?? ?? ?? ?? C3 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule MD5_API {
+    meta:
+        author = "_pusher_"
+		description = "Looks for MD5 API"
+		date = "2016-07"
+    strings:
+        $advapi32 = "advapi32.dll" wide ascii nocase
+        		$cryptdll = "cryptdll.dll" wide ascii nocase
+        		$MD5Init = "MD5Init" wide ascii
+        		$MD5Update = "MD5Update" wide ascii
+        		$MD5Final = "MD5Final" wide ascii
+    condition:
+        ($advapi32 or $cryptdll) and ($MD5Init and $MD5Update and $MD5Final)
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule SHA2_BLAKE2_IVs {
+    meta:
+        author = "spelissier"
+		description = "Look for SHA2/BLAKE2/Argon2 IVs"
+		date = "2019-12"
+		version = "0.1"
+    strings:
+        $c0 = { 67 E6 09 6A }
+        		$c1 = { 85 AE 67 BB }
+        		$c2 = { 72 F3 6E 3C }
+        		$c3 = { 3A F5 4F A5 }
+        		$c4 = { 7F 52 0E 51 }
+        		$c5 = { 8C 68 05 9B }
+        		$c6 = { AB D9 83 1F }
+        		$c7 = { 19 CD E0 5B }
+    condition:
+        all of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_FGIntModExp {
+    meta:
+        author = "_pusher_"
+		date = "2015-05"
+		description = "FGint FGIntModExp"
+    strings:
+        $c0 = { 55 8B EC 83 C4 E8 53 56 57 33 DB 89 5D ?? 8B F1 89 55 ?? 8B D8 8B 7D 08 8D 45 F4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 EC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8B 46 04 8B 40 04 83 E0 01 83 F8 01 75 0F 57 8B CE 8B 55 ?? 8B C3 E8 ?? ?? ?? ?? EB ?? 8D 55 ?? 8B 45 ?? E8 ?? ?? ?? ?? 8B D7 B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 55 F4 8B C3 E8 ?? ?? ?? ?? 8B 45 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_DivMod {
+    meta:
+        author = "_pusher_"
+		date = "2015-05"
+		description = "FGint FGIntDivMod"
+    strings:
+        $c0 = { 55 8B EC 83 C4 BC 53 56 57 8B F1 89 55 F8 89 45 FC 8B 5D 08 8D 45 F0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8B 45 FC 8A 00 88 45 D7 8B 45 F8 8A 00 88 45 D6 8B 45 FC E8 ?? ?? ?? ?? 8B 45 F8 E8 ?? ?? ?? ?? 8B D3 8B 45 FC E8 ?? ?? ?? ?? 8D 55 E0 8B 45 F8 E8 ?? ?? ?? ?? 8B 55 F8 8B 45 FC }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_FGIntDestroy {
+    meta:
+        author = "_pusher_"
+		date = "2015-05"
+		description = "FGint FGIntDestroy"
+    strings:
+        $c0 = { 53 8B D8 8D 43 04 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 5B C3 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_RSAEncrypt {
+    meta:
+        author = "_pusher_"
+		date = "2015-05"
+		description = "FGint RSAEncrypt"
+    strings:
+        $c0 = { 55 8B EC 83 C4 D0 53 56 57 33 DB 89 5D D0 89 5D DC 89 5D D8 89 5D D4 8B F9 89 55 F8 89 45 FC 8B 45 FC E8 ?? ?? ?? ?? 8D 45 F0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8D 55 E0 B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 55 DC 8B C7 E8 ?? ?? ?? ?? 8B 45 DC E8 ?? ?? ?? ?? 8B D8 8D 55 DC 8B 45 FC E8 ?? ?? ?? ?? 8D 45 DC 8B 4D DC BA ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B F3 4E EB 10 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_RsaDecrypt {
+    meta:
+        author = "Maxx"
+		description = "FGint RsaDecrypt"
+    strings:
+        $c0 = { 55 8B EC 83 C4 A0 53 56 57 33 DB 89 5D A0 89 5D A4 89 5D A8 89 5D B4 89 5D B0 89 5D AC 89 4D F8 8B FA 89 45 FC 8B 45 FC E8 ?? ?? ?? ?? 8D 45 F0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 B8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_FindPrimeGoodCurveAndPoint {
+    meta:
+        author = "_pusher_"
+		date = "2015-06"
+		description = "FGint FindPrimeGoodCurveAndPoint"
+		version = "0.1"
+    strings:
+        $c0 = { 55 8B EC 83 C4 F4 53 56 57 33 DB 89 5D F4 89 4D FC 8B FA 8B F0 33 C0 55 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_ECElGamalEncrypt {
+    meta:
+        author = "_pusher_"
+		date = "2016-08"
+		description = "FGint ECElGamalEncrypt"
+		version = "0.1"
+    strings:
+        $c0 = { 55 8B EC 81 C4 3C FF FF FF 53 56 57 33 DB 89 5D D8 89 5D D4 89 5D D0 8B 75 10 8D 7D 8C A5 A5 A5 A5 A5 8B 75 14 8D 7D A0 A5 A5 A5 A5 A5 8B 75 18 8D 7D DC A5 A5 8B 75 1C 8D 7D E4 A5 A5 8B F1 8D 7D EC A5 A5 8B F2 8D 7D F4 A5 A5 89 45 FC 8B 45 FC E8 ?? ?? ?? ?? 8D 45 F4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 EC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 DC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 A0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 8C 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 85 78 FF FF FF 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 85 64 FF FF FF 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 85 50 FF FF FF 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 85 3C FF FF FF 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 BC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 B4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 7D CF }
+        		$c1 = { 55 8B EC 83 C4 A8 53 56 57 33 DB 89 5D A8 89 5D AC 89 5D BC 89 5D B8 89 5D B4 89 4D F4 89 55 F8 89 45 FC 8B 75 0C 8B 45 FC E8 ?? ?? ?? ?? 8D 45 E8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 68 71 14 41 00 64 FF 30 64 89 20 8D 55 BC 8B C6 E8 ?? ?? ?? ?? 8B 45 BC E8 ?? ?? ?? ?? 8B D8 8D 55 BC 8B 45 FC E8 ?? ?? ?? ?? 8D 45 BC 8B 4D BC BA 8C 14 41 00 E8 ?? ?? ?? ?? 8B FB 4F EB 10 8D 45 BC 8B 4D BC BA 98 14 41 00 E8 ?? ?? ?? ?? 8B 45 BC }
+    condition:
+        $c0 or $c1
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_ECAddPoints {
+    meta:
+        author = "_pusher_"
+		date = "2015-06"
+		description = "FGint ECAddPoints"
+		version = "0.1"
+    strings:
+        $c0 = { 55 8B EC 83 C4 A8 53 56 57 8B 75 0C 8D 7D F0 A5 A5 8B F1 8D 7D F8 A5 A5 8B F2 8D 7D A8 A5 A5 A5 A5 A5 8B F0 8D 7D BC A5 A5 A5 A5 A5 8B 5D 08 8D 45 BC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 A8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 F8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 F0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D8 8B 15 ?? ?? ?? ?? E8 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_ECPointKMultiple {
+    meta:
+        author = "_pusher_"
+		date = "2015-06"
+		description = "FGint ECPointKMultiple"
+		version = "0.1"
+    strings:
+        $c0 = { 55 8B EC 83 C4 BC 53 56 57 33 DB 89 5D E4 8B 75 0C 8D 7D E8 A5 A5 8B F1 8D 7D F0 A5 A5 8B F2 8D 7D F8 A5 A5 8B F0 8D 7D D0 A5 A5 A5 A5 A5 8B 5D 08 8D 45 D0 8B 15 ?? ?? ?? 00 E8 ?? ?? ?? ?? 8D 45 F8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 F0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 BC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 68 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_ECPointDestroy {
+    meta:
+        author = "_pusher_"
+		date = "2015-06"
+		description = "FGint ECPointDestroy"
+		version = "0.1"
+    strings:
+        $c0 = { 53 8B D8 8B C3 E8 ?? ?? ?? ?? 8D 43 08 E8 ?? ?? ?? ?? 5B C3 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_DSAVerify {
+    meta:
+        author = "_pusher_"
+		date = "2016-08"
+		description = "FGint DSAVerify"
+		version = "0.1"
+    strings:
+        $c0 = { 55 8B EC 83 C4 B4 53 56 57 89 4D FC 8B DA 8B F0 8B 7D 08 8B 45 14 E8 ?? ?? ?? ?? 8B 45 10 E8 ?? ?? ?? ?? 8B 45 0C E8 ?? ?? ?? ?? 8D 45 F4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 EC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 DC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 CC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 BC 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 B4 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8D 55 CC 8B 45 0C E8 ?? ?? ?? ?? 8D 4D F4 8B D3 8D 45 CC E8 ?? ?? ?? ?? 8D 55 C4 8B 45 14 E8 ?? ?? ?? ?? 8D 45 EC 50 8B CB 8D 55 F4 8D 45 C4 E8 ?? ?? ?? ?? 8D 45 C4 E8 ?? ?? ?? ?? 8D 55 D4 8B 45 10 E8 ?? ?? ?? ?? 8D 45 E4 50 8B CB 8D 55 F4 8D 45 D4 E8 ?? ?? ?? ?? 8D 45 F4 E8 ?? ?? ?? ?? 8D 45 C4 50 8B CE 8D 55 EC 8B 45 FC E8 ?? ?? ?? ?? 8D 45 BC 50 8B CE 8D 55 E4 8B 45 18 E8 ?? ?? ?? ?? 8D 45 B4 50 8B CE 8D 55 BC 8D 45 C4 E8 ?? ?? ?? ?? 8D 45 C4 E8 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule OpenSSL_DSA {
+    meta:
+        author="_pusher_"
+		date="2016-08"
+    strings:
+        $a0 = "bignum_data" wide ascii nocase
+        		$a1 = "DSA_METHOD" wide ascii nocase
+        		$a2 = "PDSA" wide ascii nocase
+        		$a3 = "dsa_mod_exp" wide ascii nocase
+        		$a4 = "bn_mod_exp" wide ascii nocase
+        		$a5 = "dsa_do_verify" wide ascii nocase
+        		$a6 = "dsa_sign_setup" wide ascii nocase
+        		$a7 = "dsa_do_sign" wide ascii nocase
+        		$a8 = "dsa_paramgen" wide ascii nocase
+        		$a9 = "BN_MONT_CTX" wide ascii nocase
+    condition:
+        7 of ($a*)
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule FGint_RsaSign {
+    meta:
+        author = "Maxx"
+		description = "FGint RsaSign"
+    strings:
+        $c0 = { 55 8B EC 83 C4 B8 53 56 57 89 4D F8 8B FA 89 45 FC 8B 75 0C 8B 5D 10 8B 45 FC E8 ?? ?? ?? ?? 8D 45 F0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 E0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 D0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 C0 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8D 45 B8 8B 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8D 55 F0 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule LockBox_DecryptRsaEx {
+    meta:
+        author = "Maxx"
+		description = "LockBox DecryptRsaEx"
+    strings:
+        $c0 = { 55 8B EC 83 C4 F4 53 56 57 89 4D F8 89 55 FC 8B D8 33 C0 8A 43 04 0F B7 34 45 ?? ?? ?? ?? 0F B7 3C 45 ?? ?? ?? ?? 8B CE B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 45 F4 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8B 55 FC 8B CE 8B 45 F4 E8 ?? ?? ?? ?? 6A 00 B1 02 8B D3 8B 45 F4 E8 ?? ?? ?? ?? 8B 45 F4 E8 ?? ?? ?? ?? 3B C7 7E 16 B9 ?? ?? ?? ?? B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 45 F4 E8 ?? ?? ?? ?? 8B C8 8B 55 F8 8B 45 F4 E8 ?? ?? ?? ?? 33 C0 5A 59 59 64 89 10 68 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule LockBox_EncryptRsaEx {
+    meta:
+        author = "Maxx"
+		description = "LockBox EncryptRsaEx"
+    strings:
+        $c0 = { 55 8B EC 83 C4 F8 53 56 57 89 4D FC 8B FA 8B F0 33 C0 8A 46 04 0F B7 1C 45 ?? ?? ?? ?? 8B CB B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 45 F8 33 C0 55 68 ?? ?? ?? ?? 64 FF 30 64 89 20 8B D7 8B 4D 08 8B 45 F8 E8 ?? ?? ?? ?? 6A 01 B1 02 8B D6 8B 45 F8 E8 ?? ?? ?? ?? 8B 45 F8 E8 ?? ?? ?? ?? 3B C3 7E 16 B9 ?? ?? ?? ?? B2 01 A1 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 45 F8 E8 ?? ?? ?? ?? 8B C8 8B 55 FC 8B 45 F8 E8 ?? ?? ?? ?? 33 C0 5A 59 59 64 89 10 68 ?? ?? ?? ?? 8B 45 F8 E8 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule BigDig_spModMult {
+    meta:
+        author = "Maxx"
+		description = "BigDig spModMult"
+    strings:
+        $c0 = { 8B 44 24 0C 8B 4C 24 08 83 EC 08 8D 54 24 00 50 51 52 E8 ?? ?? ?? ?? 8B 44 24 24 6A 02 8D 4C 24 10 50 51 E8 ?? ?? ?? ?? 8B 54 24 24 89 02 33 C0 83 C4 20 C3 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule RijnDael_AES {
+    meta:
+        author = "_pusher_"
+		description = "RijnDael AES"
+		date = "2016-06"
+    strings:
+        $c0 = { A5 63 63 C6 84 7C 7C F8 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule RijnDael_AES_CHAR {
+    meta:
+        author = "_pusher_"
+		description = "RijnDael AES (check2) [char]"
+		date = "2016-06"
+    strings:
+        $c0 = { 63 7C 77 7B F2 6B 6F C5 30 01 67 2B FE D7 AB 76 CA 82 C9 7D FA 59 47 F0 AD D4 A2 AF 9C A4 72 C0 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule ARIA_SB2 {
+    meta:
+        author = "spelissier"
+		description = "Aria SBox 2"
+		date = "2020-12"
+		reference="http://210.104.33.10/ARIA/doc/ARIA-specification-e.pdf#page=7"
+    strings:
+        $c0 = { E2 4E 54 FC 94 C2 4A CC 62 0D 6A 46 3C 4D 8B D1 5E FA 64 CB B4 97 BE 2B BC 77 2E 03 D3 19 59 C1 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule RijnDael_AES_CHAR_inv {
+    meta:
+        author = "_pusher_"
+		description = "RijnDael AES S-inv [char]"
+		
+		date = "2016-07"
+    strings:
+        $c0 = { 48 38 47 00 88 17 33 D2 8A 56 0D 8A 92 48 38 47 00 88 57 01 33 D2 8A 56 0A 8A 92 48 38 47 00 88 57 02 33 D2 8A 56 07 8A 92 48 38 47 00 88 57 03 33 D2 8A 56 04 8A 92 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Miracl_Big_constructor {
+    meta:
+        author = "Maxx"
+		description = "Miracl Big constructor"
+    strings:
+        $c0 = { 56 8B F1 6A 00 E8 ?? ?? ?? ?? 83 C4 04 89 06 8B C6 5E C3 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule BASE64_table {
+    meta:
+        author = "_pusher_"
+		description = "Look for Base64 table"
+		date = "2015-07"
+		version = "0.1"
+    strings:
+        $c0 = { 41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F 50 51 52 53 54 55 56 57 58 59 5A 61 62 63 64 65 66 67 68 69 6A 6B 6C 6D 6E 6F 70 71 72 73 74 75 76 77 78 79 7A 30 31 32 33 34 35 36 37 38 39 2B 2F }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Delphi_Random {
+    meta:
+        author = "_pusher_"
+		description = "Look for Random function"
+		date = "2015-08"
+		version = "0.1"
+    strings:
+        $c0 = { 53 31 DB 69 93 ?? ?? ?? ?? 05 84 08 08 42 89 93 ?? ?? ?? ?? F7 E2 89 D0 5B C3 }
+        		$c1 = { 8B 05 ?? ?? ?? ?? 69 C0 05 84 08 08 83 C0 01 89 05 ?? ?? ?? ?? 8B C9 8B C0 48 0F AF C8 48 C1 E9 20 89 C8 C3 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Delphi_RandomRange {
+    meta:
+        author = "_pusher_"
+		description = "Look for RandomRange function"
+		date = "2016-06"
+		version = "0.1"
+    strings:
+        $c0 = { 56 8B F2 8B D8 3B F3 7D 0E 8B C3 2B C6 E8 ?? ?? ?? ?? 03 C6 5E 5B C3 8B C6 2B C3 E8 ?? ?? ?? ?? 03 C3 5E 5B C3 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Delphi_FormShow {
+    meta:
+        author = "_pusher_"
+		description = "Look for Form.Show function"
+		date = "2016-06"
+		version = "0.1"
+    strings:
+        $c0 = { 53 8B D8 B2 01 8B C3 E8 ?? ?? ?? ?? 8B C3 E8 ?? ?? ?? ?? 5B C3 }
+        		$c1 = { 53 48 83 EC 20 48 89 CB 48 89 D9 B2 01 E8 ?? ?? ?? ?? 48 89 D9 E8 ?? ?? ?? ?? 48 83 C4 20 5B C3 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Delphi_Copy {
+    meta:
+        author = "_pusher_"
+		description = "Look for Copy function"
+		date = "2016-06"
+		version = "0.1"
+    strings:
+        $c0 = { 53 85 C0 74 2D 8B 58 FC 85 DB 74 26 4A 7C 1B 39 DA 7D 1F 29 D3 85 C9 7C 19 39 D9 7F 11 01 C2 8B 44 24 08 E8 ?? ?? ?? ?? EB 11 31 D2 EB E5 89 D9 EB EB 8B 44 24 08 E8 ?? ?? ?? ?? 5B C2 04 00 }
+        		$c1 = { 53 48 83 EC 20 48 89 CB 44 89 C0 48 33 C9 48 85 D2 74 03 8B 4A FC 83 F8 01 7D 05 48 33 C0 EB 09 83 E8 01 3B C1 7E 02 89 C8 45 85 C9 7D 05 48 33 C9 EB 0A 2B C8 41 3B C9 7E 03 44 89 C9 49 89 D8 48 63 C0 48 8D 14 42 89 C8 4C 89 C1 41 89 C0 E8 ?? ?? ?? ?? 48 89 D8 48 83 C4 20 5B C3 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Delphi_IntToStr {
+    meta:
+        author = "_pusher_"
+		description = "Look for IntToStr function"
+		date = "2016-04"
+		version = "0.1"
+    strings:
+        $c0 = { 55 8B EC 81 C4 00 FF FF FF 53 56 8B F2 8B D8 FF 75 0C FF 75 08 8D 85 00 FF FF FF E8 ?? ?? ?? ?? 8D 95 00 FF FF FF 8B C6 E8 ?? ?? ?? ?? EB 0E 8B 0E 8B C6 BA ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 06 E8 ?? ?? ?? ?? 33 D2 8A D3 3B C2 72 E3 5E 5B 8B E5 5D C2 08 00 }
+        		$c1 = { 53 48 83 EC 20 48 89 CB 48 85 D2 7D 10 48 89 D9 48 F7 DA 41 B0 01 E8 ?? ?? ?? ?? EB 0B 48 89 D9 4D 33 C0 E8 ?? ?? ?? ?? 48 89 D8 48 83 C4 20 5B C3 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Delphi_StrToInt {
+    meta:
+        author = "_pusher_"
+		description = "Look for StrToInt function"
+		date = "2016-06"
+		version = "0.1"
+    strings:
+        $c0 = { 53 56 83 C4 F4 8B D8 8B D4 8B C3 E8 ?? ?? ?? ?? 8B F0 83 3C 24 00 74 19 89 5C 24 04 C6 44 24 08 0B 8D 54 24 04 A1 ?? ?? ?? ?? 33 C9 E8 ?? ?? ?? ?? 8B C6 83 C4 0C 5E 5B C3 }
+        		$c1 = { 55 56 53 48 83 EC 40 48 8B EC 48 89 CB 48 89 D9 48 8D 55 3C E8 ?? ?? ?? ?? 89 C6 83 7D 3C 00 74 1B 48 89 5D 20 C6 45 28 11 48 8B 0D ?? ?? ?? ?? 48 8D 55 20 4D 33 C0 E8 ?? ?? ?? ?? 89 F0 48 8D 65 40 5B 5E 5D C3 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Unknown_Random {
+    meta:
+        author = "_pusher_"
+		description = "Look for Random function"
+		date = "2016-07"
+    strings:
+        $c0 = { 55 8B EC 52 8B 45 08 69 15 ?? ?? ?? ?? 05 84 08 08 42 89 15 ?? ?? ?? ?? F7 E2 8B C2 5A C9 C2 04 00 }
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule DCP_DES_EncryptECB {
+    meta:
+        author = "_pusher_"
+		description = "Look for DCP Des EncryptECB"
+		date = "2016-02"
+    strings:
+        $c0 = { 53 80 78 ?? 00 75 16 B9 ?? ?? ?? 00 B2 01 A1 ?? ?? ?? 00 E8 ?? ?? ?? FF E8 ?? ?? ?? FF 8D 58 ?? 53 E8 ?? ?? FF FF 5B C3 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Chacha_128_constant {
+    meta:
+        author = "spelissier"
+		description = "Look for 128-bit key Chacha stream cipher constant"
+		date = "2019-12"
+		reference = "https://www.ecrypt.eu.org/stream/salsa20pf.html"
+    strings:
+        $c0 = "expand 16-byte k"
+    condition:
+        $c0
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule Chacha_256_constant {
+    meta:
+        author = "spelissier"
+		description = "Look for 256-bit key Chacha stream cipher constant"
+		date = "2019-12"
+		reference = "https://tools.ietf.org/html/rfc8439#page-8"
+    strings:
+        $c0 = "expand 32-byte k"
+        		$split1 = "expand 3"
+        		$split2 = "2-byte k"
+    condition:
+        $c0 or ( $split1 and $split2 )
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/crypto_signature.yar license: GPL-2.0
+rule SipHash_big_endian_constants {
+    meta:
+        author = "spelissier"
+		description = "Look for SipHash constants in big endian"
+		date = "2020-07"
+		reference = "https://131002.net/siphash/siphash.pdf#page=6"
+    strings:
+        $c0 = "uespemos"
+        		$c1 = "modnarod"
+        		$c2 = "arenegyl"
+        		$c3 = "setybdet"
+    condition:
+        2 of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer_compiler_signatures.yar license: GPL-2.0
+rule IsNET_EXE {
+    condition:
+        pe.imports ("mscoree.dll","_CorExeMain")
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer_compiler_signatures.yar license: GPL-2.0
+rule IsNET_DLL {
+    condition:
+        pe.imports ("mscoree.dll","_CorDllMain")
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer_compiler_signatures.yar license: GPL-2.0
+rule free_pascal {
+    meta:
+        author = "_pusher_"
+		description = "Free Pascal"
+			date = "2015-08"
+			version = "0.1"
+    strings:
+        $c0 = { 55 89 E5 83 ?? ?? 89 5D FC B8 ?? ?? ?? ?? 50 E8 ?? ?? ?? ?? A0 ?? ?? ?? ?? 84 C0 75 0C 6A 00 E8 ?? ?? ?? ?? A3 ?? ?? ?? ?? A1 ?? ?? ?? ?? A3 }
+        		$c1 = { 55 89 E5 53 B8 ?? ?? ?? ?? 50 E8 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 75 0C 6A 00 E8 ?? ?? ?? ?? A3 ?? ?? ?? ?? A1 ?? ?? ?? ?? A3 ?? ?? ?? ?? B8 }
+        		$c2 = { 55 89 E5 83 EC 04 89 5D FC B8 ?? ?? ?? ?? 50 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? A0 ?? ?? ?? ?? 84 C0 75 05 E8 ?? ?? ?? ?? C7 05 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer_compiler_signatures.yar license: GPL-2.0
+rule borland_delphi_dll {
+    meta:
+        author = "_pusher_"
+		description = "Borland Delphi DLL"
+			date = "2015-08"
+			version = "0.1"
+		info = "one is at entrypoint"
+    strings:
+        $c0 = { BA ?? ?? ?? ?? 83 7D 0C 01 75 ?? 50 52 C6 05 ?? ?? ?? ?? ?? 8B 4D 08 89 0D ?? ?? ?? ?? 89 4A 04 }
+        		$c1 = { 55 8B EC 83 C4 ?? B8 ?? ?? ?? ?? E8 ?? ?? FF FF E8 ?? ?? FF FF 8D 40 00 }
+    condition:
+        any of them
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer_compiler_signatures.yar license: GPL-2.0
+rule AutoIt {
+    meta:
+        author = "_pusher_"
+			date = "2016-07"
+		description = "www.autoitscript.com/site/autoit/"
+    strings:
+        $aa0 = "AutoIt has detected the stack has become corrupt.\n\nStack corruption typically occurs when either the wrong calling convention is used or when the function is called with the wrong number of arguments.\n\nAutoIt supports the __stdcall (WINAPI) and __cdecl calling conventions.  The __stdcall (WINAPI) convention is used by default but __cdecl can be used instead.  See the DllCall() documentation for details on changing the calling convention." wide ascii nocase
+        		$aa1 = "AutoIt Error" wide ascii nocase
+        		$aa2 = "Missing right bracket ')' in expression." wide ascii nocase
+        		$aa3 = "Missing operator in expression." wide ascii nocase
+        		$aa4 = "Unbalanced brackets in expression." wide ascii nocase
+        		$aa5 = "Error parsing function call." wide ascii nocase
+        		$aa6 = ">>>AUTOIT NO CMDEXECUTE<<<" wide ascii nocase
+        		$aa7 = "#requireadmin" wide ascii nocase
+        		$aa8 = "#OnAutoItStartRegister" wide ascii nocase
+        		$aa9 = "#notrayicon" wide ascii nocase
+        		$aa10 = "Cannot parse #include" wide ascii nocase
+    condition:
+        5 of ($aa*)
+}
+
+// source: horsicq/Detect-It-Easy (https://github.com/horsicq/Detect-It-Easy) file: yara_rules/packer_compiler_signatures.yar license: GPL-2.0
+rule QtFrameWork {
+    meta:
+        author = "_pusher_"
+		date = "2016-08"
+    strings:
+        $aa0 = "\x00Qt5Core.dll\x00" ascii
+        		$aa1 = "\x00QtCore4.dll\x00" ascii
+    condition:
+        (any of ($aa*) )
+}
