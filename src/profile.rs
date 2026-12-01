@@ -1,0 +1,325 @@
+//! Behavior and family guess (HEURISTIC). Combines imports, strings, crypto constants and,
+//! optionally, the fake-environment emulator trace into a plain-language answer to
+//! "what does this file do, how does it encrypt, where does it write, what might it be".
+//! Static evidence only: a guess is a lead for the analyst, never a verdict.
+use crate::pe_info::Parsed;
+use serde::Serialize;
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Guess {
+    pub label: String,
+    /// "high" | "medium" | "low" - confidence in the heuristic, not in maliciousness
+    pub confidence: &'static str,
+    pub evidence: Vec<String>,
+}
+
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct Profile {
+    pub heuristic: bool,
+    pub type_guesses: Vec<Guess>,
+    pub family_guesses: Vec<Guess>,
+    pub encryption: Vec<String>,
+    pub writes: Vec<String>,
+    pub network: Vec<String>,
+    pub persistence: Vec<String>,
+    pub does: Vec<String>,
+}
+
+/// Well-known family or tool markers. A marker string match is a lead (strings can be copied,
+/// renamed or planted), so these are reported as "marker found", medium confidence at best.
+const FAMILY_MARKERS: &[(&str, &str, &str)] = &[
+    ("wanacrypt0r", "WannaCry-style ransomware", "ransomware"),
+    ("wncry", "WannaCry-style ransomware", "ransomware"),
+    ("your files have been encrypted", "ransomware note text", "ransomware"),
+    ("all your files are encrypted", "ransomware note text", "ransomware"),
+    ("lockbit", "LockBit-style ransomware", "ransomware"),
+    ("sekurlsa", "Mimikatz-style credential dumper", "credential theft"),
+    ("mimikatz", "Mimikatz-style credential dumper", "credential theft"),
+    ("stratum+tcp", "cryptocurrency miner (stratum pool)", "miner"),
+    ("xmrig", "XMRig-style miner", "miner"),
+    ("cobaltstrike", "Cobalt Strike-style beacon", "remote access"),
+    ("beacon.dll", "Cobalt Strike-style beacon", "remote access"),
+    ("meterpreter", "Metasploit Meterpreter-style payload", "remote access"),
+    ("njrat", "njRAT-style remote access trojan", "remote access"),
+    ("darkcomet", "DarkComet-style remote access trojan", "remote access"),
+    ("asyncrat", "AsyncRAT-style remote access trojan", "remote access"),
+    ("remcos", "Remcos-style remote access trojan", "remote access"),
+    ("agent tesla", "Agent Tesla-style stealer", "stealer"),
+    ("redline", "RedLine-style stealer", "stealer"),
+    ("raccoon", "Raccoon-style stealer", "stealer"),
+    ("emotet", "Emotet-style loader", "loader"),
+    ("trickbot", "TrickBot-style banking trojan", "stealer"),
+    ("qakbot", "QakBot-style loader", "loader"),
+];
+
+fn push_unique(v: &mut Vec<String>, s: String) {
+    if !v.contains(&s) {
+        v.push(s);
+    }
+}
+
+pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>) -> Profile {
+    let imps: Vec<String> = p.imports.iter().chain(p.delay_imports.iter()).map(|i| i.name.to_lowercase()).collect();
+    let low: Vec<String> = strings.iter().map(|s| s.to_lowercase()).collect();
+    let imp = |pat: &str| imps.iter().find(|n| n.contains(pat)).cloned();
+    let any_imp = |pats: &[&str]| -> Vec<String> { pats.iter().filter_map(|x| imp(x)).collect() };
+    let strip = |n: &str| -> String { let n = n.to_string(); if (n.ends_with('a') || n.ends_with('w')) && n.len() > 3 { n[..n.len() - 1].to_string() } else { n } };
+    let imp_exact = |pat: &str| imps.iter().any(|n| n == pat || strip(n) == pat);
+    let sfind = |pat: &str| low.iter().find(|s| s.contains(pat)).cloned();
+    let mut pr = Profile { heuristic: true, ..Default::default() };
+    // Go and Rust runtimes statically embed crypto/hash tables from their standard libraries
+    let runtime_embeds = low.iter().any(|s| s.contains("runtime.goexit") || s.contains("go build id") || s.contains("rust_begin_unwind") || s.contains("core::panicking") || s.contains("\\.cargo\\registry"));
+
+    // ---- encryption
+    let crypto = crate::crypto::scan(p);
+    if runtime_embeds {
+        push_unique(&mut pr.encryption, "this is a Go/Rust program: its runtime embeds standard-library crypto tables, so constants below are weak evidence of use".into());
+    }
+    for h in &crypto {
+        match h.kind {
+            "constant" => push_unique(&mut pr.encryption, format!("{} constants present in the file ({})", h.algo, h.detail)),
+            "import" => push_unique(&mut pr.encryption, format!("imports crypto API: {}", h.detail)),
+            _ => {}
+        }
+    }
+    let enc_apis = any_imp(&["cryptencrypt", "bcryptencrypt", "cryptgenkey", "cryptimportkey", "cryptderivekey", "bcryptgenerate", "cryptgenrandom", "rtlgenrandom"]);
+    for a in &enc_apis {
+        push_unique(&mut pr.encryption, format!("calls {a}"));
+    }
+    let has_rsa = crypto.iter().any(|h| h.algo.to_lowercase().contains("rsa")) || sfind("begin public key").is_some() || sfind("rsa1").is_some();
+    let has_aes = crypto.iter().any(|h| h.algo.to_lowercase().contains("aes"));
+    if runtime_embeds && enc_apis.is_empty() {
+        // no Windows crypto API and a runtime that embeds tables: do not claim a scheme
+    } else if has_rsa && has_aes {
+        pr.encryption.push("pattern: AES constants plus RSA material - consistent with hybrid encryption (symmetric file key wrapped by a public key)".into());
+    } else if has_aes {
+        pr.encryption.push("pattern: AES constants without RSA material - symmetric encryption with a key held or derived locally".into());
+    }
+
+    // ---- file activity: APIs and string paths
+    let file_enum = any_imp(&["findfirstfile", "findnextfile"]);
+    let file_write = any_imp(&["writefile", "createfile", "movefile", "copyfile", "deletefile", "setfileattributes"]);
+    if !file_enum.is_empty() && !file_write.is_empty() {
+        pr.writes.push("enumerates files and rewrites/moves/deletes them (FindFirstFile/FindNextFile with WriteFile/MoveFile/DeleteFile)".into());
+    } else if !file_write.is_empty() {
+        pr.writes.push(format!("file output APIs: {}", file_write.join(", ")));
+    }
+    for s in strings.iter().filter(|s| {
+        let l = s.to_lowercase();
+        (l.contains("\\appdata\\") || l.contains("%appdata%") || l.contains("%temp%") || l.contains("\\temp\\") || l.contains("\\programdata\\") || l.contains("\\startup\\") || l.contains("c:\\users\\public") || l.contains("\\windows\\system32\\drivers\\etc\\hosts"))
+            && s.len() < 200
+    }).take(8) {
+        push_unique(&mut pr.writes, format!("path string: {s}"));
+    }
+    if let Some(e) = emu {
+        for f in e.files.iter().filter(|f| matches!(f.op.as_str(), "write" | "create" | "delete" | "open")).take(12) {
+            push_unique(&mut pr.writes, format!("emulated {} {} (fake file system)", f.op, f.path));
+        }
+        for r in e.registry.iter().take(8) {
+            push_unique(&mut pr.persistence, format!("emulated registry {} {} (fake registry)", r.op, r.key));
+        }
+        for n in e.network.iter().take(8) {
+            push_unique(&mut pr.network, format!("emulated {} {} (faked)", n.op, n.target));
+        }
+        for c in &e.chains {
+            push_unique(&mut pr.does, format!("emulated behavior chain: {c}"));
+        }
+    }
+
+    // ---- persistence + network from imports/strings
+    for s in ["currentversion\\run", "currentversion\\runonce", "schtasks", "\\startup\\", "winlogon\\shell", "image file execution options"] {
+        if let Some(x) = sfind(s) {
+            push_unique(&mut pr.persistence, format!("string: {}", x.chars().take(100).collect::<String>()));
+        }
+    }
+    let run_key = pr.persistence.iter().any(|x| x.contains("currentversion") || x.contains("winlogon") || x.contains("startup") || x.contains("schtasks"));
+    for a in any_imp(&["createservice"]) {
+        push_unique(&mut pr.persistence, format!("imports {a}"));
+    }
+    if run_key {
+        for a in any_imp(&["regsetvalue", "regcreatekey"]) {
+            push_unique(&mut pr.persistence, format!("imports {a} (with an autorun location string)"));
+        }
+    }
+    for a in ["internetopen", "internetconnect", "httpsendrequest", "winhttpopen", "urldownloadtofile", "wsastartup", "connect", "send", "recv", "gethostbyname", "dnsquery", "getaddrinfo"] {
+        if imp_exact(a) { push_unique(&mut pr.network, format!("imports {a}")); }
+    }
+    for s in strings.iter().filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("tcp://")).take(6) {
+        push_unique(&mut pr.network, format!("URL string: {s}"));
+    }
+
+    // ---- type guesses
+    let inject_all = any_imp(&["writeprocessmemory", "createremotethread", "virtualallocex", "ntunmapviewofsection", "queueuserapc", "setthreadcontext"]);
+    // SetThreadContext/VirtualAllocEx alone are used by ordinary runtimes (Go preempts threads with SetThreadContext);
+    // require a core cross-process write/start API plus at least one more
+    let core_inject = any_imp(&["writeprocessmemory", "createremotethread", "ntunmapviewofsection", "queueuserapc"]);
+    let inject = if !core_inject.is_empty() && inject_all.len() >= 2 { inject_all } else { Vec::new() };
+    let ransom_strings: Vec<String> = ["your files", "bitcoin", " btc", "ransom", ".locked", ".encrypted", "how_to_decrypt", "tor browser", "vssadmin", "delete shadows", "decrypt your", "decrypt files", "unlock your files", ".wncry"]
+        .iter().filter_map(|k| sfind(k)).collect();
+    if (!enc_apis.is_empty() || has_aes || !crypto.is_empty()) && ransom_strings.len() >= 2 {
+        let mut ev: Vec<String> = Vec::new();
+        if !file_enum.is_empty() { ev.push("file enumeration APIs".to_string()); }
+        ev.extend(enc_apis.iter().map(|a| format!("crypto API {a}")));
+        let mut seen = std::collections::HashSet::new();
+        ev.extend(ransom_strings.iter().filter(|s| seen.insert((*s).clone())).take(4).map(|s| format!("string: {}", s.chars().take(80).collect::<String>())));
+        let rr = crate::ransom::analyze(p, strings);
+        let label = if rr.present && rr.variant != "no ransomware signals" { format!("ransomware-like: {}", rr.variant) } else { "ransomware-like".to_string() };
+        pr.type_guesses.push(Guess { label, confidence: if ransom_strings.len() >= 3 { "high" } else { "medium" }, evidence: ev });
+        pr.does.push("looks for files on disk, encrypts them, and shows or drops a ransom note".into());
+    }
+    let browser_paths: Vec<String> = ["login data", "\\google\\chrome", "\\mozilla\\firefox", "cookies.sqlite", "wallet.dat", "key4.db", "logins.json", "\\microsoft\\edge", "metamask", "passwords.txt"]
+        .iter().filter_map(|k| sfind(k)).collect();
+    if browser_paths.len() >= 2 || (browser_paths.len() == 1 && imp("cryptunprotectdata").is_some()) {
+        let mut ev: Vec<String> = browser_paths.iter().take(5).map(|s| format!("string: {}", s.chars().take(80).collect::<String>())).collect();
+        if imp("cryptunprotectdata").is_some() { ev.push("imports CryptUnprotectData (decrypts saved browser secrets)".into()); }
+        pr.type_guesses.push(Guess { label: "information stealer-like".into(), confidence: if browser_paths.len() >= 3 { "high" } else { "medium" }, evidence: ev });
+        pr.does.push("reads browser profile and wallet files and collects credentials".into());
+    }
+    if !inject.is_empty() {
+        pr.type_guesses.push(Guess { label: "process injector / loader-like".into(), confidence: if inject.len() >= 3 { "high" } else { "medium" }, evidence: inject.iter().map(|a| format!("imports {a}")).collect() });
+        pr.does.push("writes code into another process and starts it there".into());
+    }
+    let keylog = any_imp(&["setwindowshookex", "getasynckeystate", "getkeyboardstate", "getforegroundwindow"]);
+    if keylog.len() >= 2 && (imp("setwindowshookex").is_some() || imp("getasynckeystate").is_some()) {
+        pr.type_guesses.push(Guess { label: "keylogger-like".into(), confidence: "medium", evidence: keylog.iter().map(|a| format!("imports {a}")).collect() });
+        pr.does.push("watches keyboard input and the active window".into());
+    }
+    let dl = any_imp(&["urldownloadtofile", "internetreadfile", "winhttpreaddata"]);
+    let run = any_imp(&["createprocess", "shellexecute", "winexec"]);
+    if !dl.is_empty() && !run.is_empty() {
+        let mut ev: Vec<String> = dl.iter().map(|a| format!("imports {a}")).collect();
+        ev.extend(run.iter().map(|a| format!("imports {a}")));
+        pr.type_guesses.push(Guess { label: "downloader / dropper-like".into(), confidence: "medium", evidence: ev });
+        pr.does.push("fetches a file from the network and starts it".into());
+    }
+    let sock: Vec<String> = ["wsastartup", "socket", "connect", "recv"].iter().filter(|a| imp_exact(a)).map(|a| a.to_string()).collect();
+    if sock.len() >= 3 && (imp("createprocess").is_some() || sfind("cmd.exe").is_some()) && (imp("createpipe").is_some() || sfind("cmd.exe").is_some()) {
+        pr.type_guesses.push(Guess { label: "remote shell / backdoor-like".into(), confidence: "medium", evidence: sock.iter().map(|a| format!("imports {a}")).chain(std::iter::once("starts cmd.exe or a child process".to_string())).collect() });
+        pr.does.push("opens a network connection and runs commands received over it".into());
+    }
+    if sfind("stratum+tcp").is_some() || sfind("xmrig").is_some() || (sfind("monero").is_some() && sfind("pool").is_some()) {
+        pr.type_guesses.push(Guess { label: "cryptocurrency miner-like".into(), confidence: "high", evidence: vec!["mining pool / miner strings".into()] });
+        pr.does.push("uses the CPU to mine cryptocurrency for a pool".into());
+    }
+    if sfind("sekurlsa").is_some() || (imp("lsass").is_some() || sfind("lsass.exe").is_some()) && imp("minidumpwritedump").is_some() {
+        pr.type_guesses.push(Guess { label: "credential dumper-like".into(), confidence: "medium", evidence: vec!["LSASS / MiniDumpWriteDump or sekurlsa strings".into()] });
+        pr.does.push("reads credentials out of the LSASS process".into());
+    }
+    if pr.type_guesses.is_empty() {
+        pr.type_guesses.push(Guess { label: "ordinary program: no malicious pattern matched".into(), confidence: "low", evidence: vec!["no combination of imports/strings matched a known behavior class (a miss is not proof of safety)".into()] });
+    }
+
+    // ---- family markers
+    for (m, label, class) in FAMILY_MARKERS {
+        let word = |s: &String| -> bool {
+            s.match_indices(m).any(|(i, _)| {
+                let before = s[..i].chars().next_back().map(|c| c.is_alphanumeric()).unwrap_or(false);
+                let after = s[i + m.len()..].chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false);
+                !before && !after
+            })
+        };
+        if let Some(s) = low.iter().find(|s| word(s)).cloned() {
+            if pr.family_guesses.iter().any(|g| g.label == *label) { continue; }
+            let corroborated = pr.type_guesses.iter().any(|g| g.label.starts_with(class) || g.label.contains(class.split(' ').next().unwrap_or("")));
+            pr.family_guesses.push(Guess {
+                label: (*label).to_string(),
+                confidence: if corroborated { "medium" } else { "low" },
+                evidence: vec![format!("marker string found: {}", s.chars().take(80).collect::<String>()), if corroborated { "agrees with the behavior class above".into() } else { "no matching behavior class corroborates it".into() }],
+            });
+        }
+    }
+    pr
+}
+
+pub fn print_human(pr: &Profile) {
+    println!("Behavior and family guess (HEURISTIC - static evidence, a lead not a verdict)\n");
+    println!("Looks like:");
+    for g in &pr.type_guesses {
+        println!("  * {} [{} confidence]", g.label, g.confidence);
+        for e in &g.evidence { println!("      - {e}"); }
+    }
+    println!("\nFamily / tool markers:");
+    if pr.family_guesses.is_empty() { println!("  none found (no known family marker strings)"); }
+    for g in &pr.family_guesses {
+        println!("  * {} [{} confidence]", g.label, g.confidence);
+        for e in &g.evidence { println!("      - {e}"); }
+    }
+    let sect = |title: &str, v: &Vec<String>| {
+        println!("\n{title}:");
+        if v.is_empty() { println!("  nothing found"); }
+        for s in v { println!("  - {s}"); }
+    };
+    sect("What it does", &pr.does);
+    sect("How it encrypts", &pr.encryption);
+    sect("Where it writes", &pr.writes);
+    sect("Network", &pr.network);
+    sect("Persistence", &pr.persistence);
+}
+
+pub fn to_markdown(pr: &Profile) -> String {
+    let mut s = String::from("## Behavior and family guess (heuristic)\n\nStatic evidence only: a lead for the analyst, not a verdict.\n\n");
+    s.push_str("**Looks like:**\n");
+    for g in &pr.type_guesses {
+        s.push_str(&format!("- {} ({} confidence): {}\n", g.label, g.confidence, g.evidence.join("; ")));
+    }
+    s.push_str("\n**Family / tool markers:**\n");
+    if pr.family_guesses.is_empty() { s.push_str("- none found\n"); }
+    for g in &pr.family_guesses {
+        s.push_str(&format!("- {} ({} confidence): {}\n", g.label, g.confidence, g.evidence.join("; ")));
+    }
+    for (t, v) in [("What it does", &pr.does), ("How it encrypts", &pr.encryption), ("Where it writes", &pr.writes), ("Network", &pr.network), ("Persistence", &pr.persistence)] {
+        s.push_str(&format!("\n**{t}:**\n"));
+        if v.is_empty() { s.push_str("- nothing found\n"); }
+        for x in v { s.push_str(&format!("- {x}\n")); }
+    }
+    s
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn vt_md(v: &crate::vt::VtReport) -> String {
+    if !v.found {
+        return format!("## VirusTotal (hash lookup)\n\nVirusTotal does not know this file (sha256 {}). Nothing was uploaded.\n", v.sha256);
+    }
+    let mut s = format!("## VirusTotal (hash lookup)\n\n**{}/{}** engines flag this file as malicious ({} suspicious). Looked up by sha256 only; the file was not uploaded.\n\n", v.malicious, v.total, v.suspicious);
+    if !v.threat_label.is_empty() { s.push_str(&format!("- threat label: {}\n", v.threat_label)); }
+    if !v.names.is_empty() { s.push_str(&format!("- names: {}\n", v.names.iter().take(6).cloned().collect::<Vec<_>>().join(", "))); }
+    if !v.tags.is_empty() { s.push_str(&format!("- tags: {}\n", v.tags.join(", "))); }
+    s.push_str(&format!("- first seen: {}, last seen: {}\n- community votes: {} harmless / {} malicious\n", v.first_seen, v.last_seen, v.votes_harmless, v.votes_malicious));
+    for x in v.vendors.iter().filter(|x| x.category == "malicious").take(30) {
+        s.push_str(&format!("- {}: {}\n", x.engine, x.result));
+    }
+    s.push_str(&format!("\n{}\n", v.gui_link));
+    s
+}
+
+/// Sections added to every report: heuristic profile, ransomware variant (only when present),
+/// and the VirusTotal hash lookup when the user asked for it. No API key is ever included.
+pub fn append_markdown(md: &str, pr: &Profile, rr: &crate::ransom::RansomReport, vt: Option<&crate::vt::VtReport>) -> String {
+    let mut s = md.to_string();
+    s.push_str("\n");
+    s.push_str(&to_markdown(pr));
+    if rr.present { s.push('\n'); s.push_str(&crate::ransom::to_markdown(rr)); }
+    if let Some(v) = vt { s.push('\n'); s.push_str(&vt_md(v)); }
+    s
+}
+
+pub fn append_html(html: &str, pr: &Profile, rr: &crate::ransom::RansomReport, vt: Option<&crate::vt::VtReport>) -> String {
+    let mut body = to_markdown(pr);
+    if rr.present { body.push('\n'); body.push_str(&crate::ransom::to_markdown(rr)); }
+    if let Some(v) = vt { body.push('\n'); body.push_str(&vt_md(v)); }
+    let mut h = html.to_string();
+    h.push_str(&format!("<h2>Behavior, family guess and lookups</h2><pre style=\"white-space:pre-wrap\">{}</pre>", esc(&body)));
+    h
+}
+
+pub fn merge_json(json: &str, pr: &Profile, rr: &crate::ransom::RansomReport, vt: Option<&crate::vt::VtReport>) -> String {
+    let mut j: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    if j.is_null() { return json.to_string(); }
+    j["profile"] = serde_json::to_value(pr).unwrap_or_default();
+    j["ransomware_variant"] = serde_json::to_value(rr).unwrap_or_default();
+    if let Some(v) = vt { j["virustotal"] = serde_json::to_value(v).unwrap_or_default(); }
+    serde_json::to_string_pretty(&j).unwrap_or_else(|_| json.to_string())
+}

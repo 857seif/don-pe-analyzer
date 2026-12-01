@@ -1,0 +1,445 @@
+//! Live system inspection: processes, their network connections, and memory maps.
+//!
+//! This module is DYNAMIC analysis: it looks at running processes. It never
+//! runs the file under analysis itself. The process you inspect was started
+//! by you, at your own risk (run unknown samples in a VM!).
+//!
+//! Implemented for Windows (Win32 API) and Linux (/proc). The Linux path is
+//! what the test screenshots were made with.
+
+use serde::Serialize;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct NetConn {
+    pub pid: u32,
+    pub process: String,
+    pub protocol: String, // TCP / UDP / TCP6 / UDP6
+    pub local: String,
+    pub remote: String,
+    pub state: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct MemRegion {
+    pub start: u64,
+    pub end: u64,
+    pub perms: String,
+    pub name: String,
+}
+
+// ------------------------------------------------------------------ Linux
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use std::collections::HashMap;
+
+    pub fn processes() -> Vec<ProcessInfo> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let Ok(pid) = name.parse::<u32>() else { continue };
+                let comm = std::fs::read_to_string(e.path().join("comm"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let path = std::fs::read_link(e.path().join("exe"))
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                out.push(ProcessInfo { pid, name: comm, path });
+            }
+        }
+        out.sort_by_key(|p| p.pid);
+        out
+    }
+
+    fn inode_pids() -> HashMap<u64, u32> {
+        // socket inode -> pid, from /proc/*/fd symlinks
+        let mut map = HashMap::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+                if let Ok(fds) = std::fs::read_dir(e.path().join("fd")) {
+                    for fd in fds.flatten() {
+                        if let Ok(link) = std::fs::read_link(fd.path()) {
+                            let s = link.to_string_lossy();
+                            if let Some(inner) = s.strip_prefix("socket:[").and_then(|x| x.strip_suffix(']')) {
+                                if let Ok(ino) = inner.parse::<u64>() {
+                                    map.insert(ino, pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    fn hex_ip(h: &str, v6: bool) -> String {
+        if v6 {
+            // 32 hex chars, little-endian 32-bit words
+            let Ok(mut b) = (0..16).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())).collect::<Result<Vec<u8>, String>>() else {
+                return h.to_string();
+            };
+            for w in 0..4 {
+                b[w * 4..w * 4 + 4].reverse();
+            }
+            let a: [u8; 16] = b.try_into().unwrap_or([0; 16]);
+            std::net::Ipv6Addr::from(a).to_string()
+        } else {
+            let Ok(v) = u32::from_str_radix(h, 16) else { return h.to_string() };
+            std::net::Ipv4Addr::from(v.to_le_bytes()).to_string()
+        }
+    }
+
+    fn tcp_state(code: &str) -> &'static str {
+        match code {
+            "01" => "ESTABLISHED",
+            "02" => "SYN_SENT",
+            "03" => "SYN_RECV",
+            "04" => "FIN_WAIT1",
+            "05" => "FIN_WAIT2",
+            "06" => "TIME_WAIT",
+            "07" => "CLOSE",
+            "08" => "CLOSE_WAIT",
+            "09" => "LAST_ACK",
+            "0A" => "LISTEN",
+            "0B" => "CLOSING",
+            _ => "UNKNOWN",
+        }
+    }
+
+    fn parse_net_file(path: &str, proto: &str, v6: bool, inodes: &HashMap<u64, u32>, names: &HashMap<u32, String>, out: &mut Vec<NetConn>) {
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 {
+                continue;
+            }
+            let (la, ra, st, ino) = (f[1], f[2], f[3], f[9]);
+            let split = |a: &str| -> (String, String) {
+                let mut it = a.split(':');
+                let ip = hex_ip(it.next().unwrap_or(""), v6);
+                let port = u16::from_str_radix(it.next().unwrap_or("0"), 16).unwrap_or(0);
+                (ip, port.to_string())
+            };
+            let (lip, lport) = split(la);
+            let (rip, rport) = split(ra);
+            let Ok(inode) = ino.parse::<u64>() else { continue };
+            let pid = inodes.get(&inode).copied().unwrap_or(0);
+            let state = if proto.starts_with("TCP") { tcp_state(st).to_string() } else { "-".to_string() };
+            out.push(NetConn {
+                pid,
+                process: names.get(&pid).cloned().unwrap_or_else(|| if pid == 0 { "?".into() } else { format!("pid {pid}") }),
+                protocol: proto.to_string(),
+                local: format!("{lip}:{lport}"),
+                remote: format!("{rip}:{rport}"),
+                state,
+            });
+        }
+    }
+
+    pub fn connections() -> Vec<NetConn> {
+        let procs = processes();
+        let names: HashMap<u32, String> = procs.iter().map(|p| (p.pid, p.name.clone())).collect();
+        let inodes = inode_pids();
+        let mut out = Vec::new();
+        parse_net_file("/proc/net/tcp", "TCP", false, &inodes, &names, &mut out);
+        parse_net_file("/proc/net/tcp6", "TCP6", true, &inodes, &names, &mut out);
+        parse_net_file("/proc/net/udp", "UDP", false, &inodes, &names, &mut out);
+        parse_net_file("/proc/net/udp6", "UDP6", true, &inodes, &names, &mut out);
+        out
+    }
+
+    pub fn memory_map(pid: u32) -> Vec<MemRegion> {
+        let mut out = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+            for line in text.lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.is_empty() {
+                    continue;
+                }
+                let mut it = f[0].split('-');
+                let (Ok(start), Ok(end)) = (
+                    u64::from_str_radix(it.next().unwrap_or("0"), 16),
+                    u64::from_str_radix(it.next().unwrap_or("0"), 16),
+                ) else { continue };
+                out.push(MemRegion {
+                    start,
+                    end,
+                    perms: f.get(1).copied().unwrap_or("").to_string(),
+                    name: f.get(5).copied().unwrap_or("").to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Read bytes from a process memory region (needs ptrace permission).
+    pub fn read_memory(pid: u32, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        let f = format!("/proc/{pid}/mem");
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&f).map_err(|e| format!("cannot open {f}: {e} (need ptrace permission)"))?;
+        file.seek(SeekFrom::Start(addr)).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; len.min(1 << 20)];
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+}
+
+// ------------------------------------------------------------------ Windows
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+        MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Memory::{
+        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOPY,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    pub fn processes() -> Vec<ProcessInfo> {
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut e) != 0 {
+                loop {
+                    let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                    let name = String::from_utf16_lossy(&e.szExeFile[..len]);
+                    out.push(ProcessInfo { pid: e.th32ProcessID, name, path: String::new() });
+                    if Process32NextW(snap, &mut e) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        out.sort_by_key(|p| p.pid);
+        out
+    }
+
+    fn v4(a: u32, port: u16) -> (String, String) {
+        (Ipv4Addr::from(a.to_le_bytes()).to_string(), u16::from_be(port).to_string())
+    }
+
+    pub fn connections() -> Vec<NetConn> {
+        let procs = processes();
+        let names: HashMap<u32, String> = procs.iter().map(|p| (p.pid, p.name.clone())).collect();
+        let pname = |pid: u32| names.get(&pid).cloned().unwrap_or_else(|| format!("pid {pid}"));
+        let mut out = Vec::new();
+        unsafe {
+            // TCP v4
+            let mut size = 0u32;
+            GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0);
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0) == 0 {
+                    let t = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(t.table.as_ptr() as *const MIB_TCPROW_OWNER_PID, t.dwNumEntries as usize);
+                    for r in rows {
+                        let (lip, lport) = v4(r.dwLocalAddr, (r.dwLocalPort & 0xffff) as u16);
+                        let (rip, rport) = v4(r.dwRemoteAddr, (r.dwRemotePort & 0xffff) as u16);
+                        let state = match r.dwState {
+                            1 => "CLOSED", 2 => "LISTEN", 3 => "SYN_SENT", 4 => "SYN_RECV",
+                            5 => "ESTABLISHED", 6 => "FIN_WAIT1", 7 => "FIN_WAIT2", 8 => "CLOSE_WAIT",
+                            9 => "CLOSING", 10 => "LAST_ACK", 11 => "TIME_WAIT", _ => "?",
+                        };
+                        out.push(NetConn {
+                            pid: r.dwOwningPid,
+                            process: pname(r.dwOwningPid),
+                            protocol: "TCP".into(),
+                            local: format!("{lip}:{lport}"),
+                            remote: format!("{rip}:{rport}"),
+                            state: state.into(),
+                        });
+                    }
+                }
+            }
+            // TCP v6
+            let mut size = 0u32;
+            GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0);
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0) == 0 {
+                    let t = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(t.table.as_ptr() as *const MIB_TCP6ROW_OWNER_PID, t.dwNumEntries as usize);
+                    for r in rows {
+                        let lip = Ipv6Addr::from(r.ucLocalAddr).to_string();
+                        let rip = Ipv6Addr::from(r.ucRemoteAddr).to_string();
+                        let state = match r.dwState {
+                            1 => "CLOSED", 2 => "LISTEN", 3 => "SYN_SENT", 4 => "SYN_RECV",
+                            5 => "ESTABLISHED", 6 => "FIN_WAIT1", 7 => "FIN_WAIT2", 8 => "CLOSE_WAIT",
+                            9 => "CLOSING", 10 => "LAST_ACK", 11 => "TIME_WAIT", _ => "?",
+                        };
+                        out.push(NetConn {
+                            pid: r.dwOwningPid,
+                            process: pname(r.dwOwningPid),
+                            protocol: "TCP6".into(),
+                            local: format!("{lip}:{}", u16::from_be((r.dwLocalPort & 0xffff) as u16)),
+                            remote: format!("{rip}:{}", u16::from_be((r.dwRemotePort & 0xffff) as u16)),
+                            state: state.into(),
+                        });
+                    }
+                }
+            }
+            // UDP v4
+            let mut size = 0u32;
+            GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0);
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0) == 0 {
+                    let t = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(t.table.as_ptr() as *const MIB_UDPROW_OWNER_PID, t.dwNumEntries as usize);
+                    for r in rows {
+                        let (lip, lport) = v4(r.dwLocalAddr, (r.dwLocalPort & 0xffff) as u16);
+                        out.push(NetConn {
+                            pid: r.dwOwningPid,
+                            process: pname(r.dwOwningPid),
+                            protocol: "UDP".into(),
+                            local: format!("{lip}:{lport}"),
+                            remote: "*:*".into(),
+                            state: "-".into(),
+                        });
+                    }
+                }
+            }
+            // UDP v6
+            let mut size = 0u32;
+            GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0);
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0) == 0 {
+                    let t = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(t.table.as_ptr() as *const MIB_UDP6ROW_OWNER_PID, t.dwNumEntries as usize);
+                    for r in rows {
+                        let lip = Ipv6Addr::from(r.ucLocalAddr).to_string();
+                        out.push(NetConn {
+                            pid: r.dwOwningPid,
+                            process: pname(r.dwOwningPid),
+                            protocol: "UDP6".into(),
+                            local: format!("{lip}:{}", u16::from_be((r.dwLocalPort & 0xffff) as u16)),
+                            remote: "*:*".into(),
+                            state: "-".into(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn prot(p: u32) -> String {
+        match p {
+            PAGE_NOACCESS => "---",
+            PAGE_READONLY => "r--",
+            PAGE_READWRITE => "rw-",
+            PAGE_WRITECOPY => "rw-",
+            PAGE_EXECUTE => "--x",
+            PAGE_EXECUTE_READ => "r-x",
+            PAGE_EXECUTE_READWRITE => "rwx",
+            PAGE_EXECUTE_WRITECOPY => "rwx",
+            _ => "???",
+        }
+        .to_string()
+    }
+
+    pub fn memory_map(pid: u32) -> Vec<MemRegion> {
+        let mut out = Vec::new();
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut addr = 0usize;
+            loop {
+                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                let n = VirtualQueryEx(h, addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
+                if n == 0 {
+                    break;
+                }
+                if mbi.State == MEM_COMMIT {
+                    out.push(MemRegion {
+                        start: mbi.BaseAddress as u64,
+                        end: mbi.BaseAddress as u64 + mbi.RegionSize as u64,
+                        perms: prot(mbi.Protect),
+                        name: String::new(),
+                    });
+                }
+                addr = mbi.BaseAddress as usize + mbi.RegionSize;
+                if addr == 0 {
+                    break;
+                }
+            }
+            CloseHandle(h);
+        }
+        out
+    }
+
+    pub fn read_memory(pid: u32, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        unsafe {
+            let h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return Err("OpenProcess failed (need permission; try running as administrator)".into());
+            }
+            let mut buf = vec![0u8; len.min(1 << 20)];
+            let mut read = 0usize;
+            let ok = ReadProcessMemory(h, addr as *const _, buf.as_mut_ptr() as *mut _, buf.len(), &mut read);
+            CloseHandle(h);
+            if ok == 0 {
+                Err("ReadProcessMemory failed (protected region?)".into())
+            } else {
+                buf.truncate(read);
+                Ok(buf)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ other OSes
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+mod imp {
+    use super::*;
+    pub fn processes() -> Vec<ProcessInfo> {
+        Vec::new()
+    }
+    pub fn connections() -> Vec<NetConn> {
+        Vec::new()
+    }
+    pub fn memory_map(_pid: u32) -> Vec<MemRegion> {
+        Vec::new()
+    }
+    pub fn read_memory(_pid: u32, _addr: u64, _len: usize) -> Result<Vec<u8>, String> {
+        Err("not supported on this OS".into())
+    }
+}
+
+pub use imp::*;

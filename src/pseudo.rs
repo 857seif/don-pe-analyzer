@@ -1,0 +1,1643 @@
+//! Phase 3: simplified pseudo-C with structure recovery.
+//!
+//! What this does on top of the linear translation:
+//! - names stack variables ([rbp-0x10] -> var_10) and declares them at the top
+//! - recovers call arguments (rcx/rdx/r8/r9 on x64, pushed args on x86)
+//! - structures simple if / if-else / while regions from the control-flow graph
+//!
+//! Still NOT a real decompiler: no type recovery, no do-while, no switch
+//! recovery; anything irreducible falls back to goto + labels. Unknown
+//! instructions stay as `/* asm */` comments so nothing is silently dropped.
+use crate::disasm::{Disassembler, Function};
+use iced_x86::{ConditionCode, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+// ---------------------------------------------------------------- frame / vars
+
+#[derive(Clone, Debug)]
+enum Frame {
+    None,
+    Rbp,           // classic push rbp; mov rbp, rsp frame
+    Rsp { size: u64 }, // rsp-relative frame of `size` bytes
+}
+
+fn detect_frame(f: &Function, bits: u32) -> Frame {
+    let (bp, sp) = if bits == 64 { (Register::RBP, Register::RSP) } else { (Register::EBP, Register::ESP) };
+    let mut rsp_size: Option<u64> = None;
+    let mut uses_rbp = false;
+    if let Some(entry) = f.blocks.first() {
+        for i in entry.insns.iter().take(25) {
+            if i.mnemonic() == Mnemonic::Mov
+                && i.op0_register() == bp
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register() == sp
+            {
+                uses_rbp = true;
+            }
+            if i.mnemonic() == Mnemonic::Sub
+                && i.op0_register() == sp
+                && matches!(
+                    i.op1_kind(),
+                    OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate64
+                    | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32to64
+                )
+            {
+                rsp_size = Some(i.immediate(1));
+            }
+            if matches!(i.flow_control(), FlowControl::Call | FlowControl::Return) {
+                break;
+            }
+        }
+    }
+    if uses_rbp {
+        Frame::Rbp
+    } else if let Some(size) = rsp_size {
+        Frame::Rsp { size }
+    } else {
+        Frame::None
+    }
+}
+
+/// (C lvalue text, variable name, size in bytes) for a stack memory operand.
+fn mem_name(i: &Instruction, frame: &Frame, bits: u32) -> Option<(String, String, u32)> {
+    if !matches!(i.op0_kind(), OpKind::Memory)
+        && !matches!(i.op1_kind(), OpKind::Memory)
+        && i.memory_base() == Register::None
+    {
+        return None;
+    }
+    if i.memory_index() != Register::None {
+        return None;
+    }
+    let base = i.memory_base();
+    let disp = i.memory_displacement64() as i64;
+    let size = i.memory_size().size() as u32;
+    let ty = match size {
+        1 => "u8",
+        2 => "u16",
+        4 => "u32",
+        8 => "u64",
+        _ => "u32",
+    };
+    let name = match frame {
+        Frame::Rbp if base == Register::RBP || base == Register::EBP => {
+            let arg_base: i64 = if bits == 64 { 0x10 } else { 0x8 };
+            if disp < 0 {
+                format!("var_{:x}", -disp)
+            } else if disp >= arg_base {
+                format!("arg_{:x}", (disp - arg_base) / if bits == 64 { 8 } else { 4 })
+            } else {
+                return None;
+            }
+        }
+        Frame::Rsp { size } if base == Register::RSP || base == Register::ESP => {
+            let s = *size as i64;
+            if disp >= 0 && disp < s {
+                format!("var_{:x}", s - disp)
+            } else if bits == 32 && disp > s {
+                format!("arg_{:x}", (disp - s - 4) / 4)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some((format!("*({ty}*){name}"), name, size))
+}
+
+// ---------------------------------------------------------------- stmt rendering
+
+#[derive(Clone)]
+struct CmpState {
+    a: String,
+    b: String,
+    is_test: bool,
+}
+
+struct Ctx<'a> {
+    frame: &'a Frame,
+    bits: u32,
+    env: HashMap<String, String>,
+    pushes: Vec<String>,
+    vars: BTreeMap<String, u32>, // name -> size bytes
+}
+
+fn op(fm: &mut IntelFormatter, i: &Instruction, n: u32, ctx: &mut Ctx) -> String {
+    if (n == 0 && i.op0_kind() == OpKind::Memory) || (n == 1 && i.op1_kind() == OpKind::Memory) {
+        if let Some((lv, name, size)) = mem_name(i, ctx.frame, ctx.bits) {
+            ctx.vars.insert(name, size);
+            return lv;
+        }
+    }
+    let mut s = String::new();
+    if fm.format_operand(i, &mut s, n).is_err() {
+        return "?".into();
+    }
+    deref(&s)
+}
+
+/// "&x" form for LEA when the memory operand is a named variable.
+fn lea_target(fm: &mut IntelFormatter, i: &Instruction, ctx: &mut Ctx) -> String {
+    if i.op1_kind() == OpKind::Memory {
+        if let Some((lv, name, size)) = mem_name(i, ctx.frame, ctx.bits) {
+            ctx.vars.insert(name.clone(), size);
+            let _ = lv;
+            return format!("&{name}");
+        }
+    }
+    let mut s = String::new();
+    if fm.format_operand(i, &mut s, 1).is_err() {
+        return "?".into();
+    }
+    deref(&s).trim_start_matches('*').trim_start_matches('(').trim_end_matches(')').to_string()
+}
+
+/// "dword ptr [rbp-0x10]" -> "*(u32*)(rbp-0x10)"
+fn deref(s: &str) -> String {
+    for (pfx, ty) in [("byte ptr ", "u8"), ("word ptr ", "u16"), ("dword ptr ", "u32"), ("qword ptr ", "u64"), ("xmmword ptr ", "u128")] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            return format!("*({ty}*){}", paren(rest));
+        }
+    }
+    if s.starts_with('[') {
+        return format!("*{}", paren(s));
+    }
+    s.to_string()
+}
+fn paren(s: &str) -> String {
+    if s.starts_with('[') && s.ends_with(']') {
+        format!("({})", &s[1..s.len() - 1])
+    } else {
+        s.to_string()
+    }
+}
+
+fn reg_name(r: Register) -> String {
+    format!("{r:?}").to_lowercase()
+}
+
+fn env_get(ctx: &Ctx, regs: &[&str]) -> Option<String> {
+    regs.iter().find_map(|r| ctx.env.get(*r).cloned())
+}
+
+/// All names of the same physical register (`ecx` is the low half of `rcx`, `cl` its low byte).
+fn reg_family(name: &str) -> Vec<String> {
+    let legacy = [("a", "ax"), ("b", "bx"), ("c", "cx"), ("d", "dx")];
+    for (l, w) in legacy {
+        let (r, e, lo, hi) = (format!("r{w}"), format!("e{w}"), format!("{l}l"), format!("{l}h"));
+        if [&r, &e, &lo, &hi].iter().any(|x| x.as_str() == name) || name == w {
+            return vec![r, e, w.to_string(), lo, hi];
+        }
+    }
+    for (r, e, w, b) in [("rsi", "esi", "si", "sil"), ("rdi", "edi", "di", "dil"), ("rbp", "ebp", "bp", "bpl"), ("rsp", "esp", "sp", "spl")] {
+        if [r, e, w, b].contains(&name) {
+            return vec![r.into(), e.into(), w.into(), b.into()];
+        }
+    }
+    if let Some(rest) = name.strip_prefix('r') {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && rest[digits.len()..].chars().all(|c| matches!(c, 'd' | 'w' | 'b')) {
+            return vec![format!("r{digits}"), format!("r{digits}d"), format!("r{digits}w"), format!("r{digits}b")];
+        }
+    }
+    vec![name.to_string()]
+}
+
+fn env_kill(ctx: &mut Ctx, name: &str) {
+    let fam = reg_family(name);
+    for n in &fam {
+        ctx.env.remove(n);
+    }
+    // a remembered value that mentions the overwritten register is stale: the earlier
+    // register still holds the old value, so show that register instead of the expression
+    ctx.env.retain(|_, v| !words(v).any(|w| fam.iter().any(|f| f == w)));
+}
+
+fn env_set(ctx: &mut Ctx, name: String, val: String) {
+    env_kill(ctx, &name);
+    ctx.env.insert(name, val);
+}
+
+fn clobber_caller_saved(ctx: &mut Ctx) {
+    for r in [
+        "rax", "eax", "ax", "al", "rcx", "ecx", "cx", "cl", "rdx", "edx", "dx", "dl", "r8", "r8d", "r9", "r9d",
+        "r10", "r10d", "r11", "r11d", "rsi", "esi", "rdi", "edi",
+    ] {
+        env_kill(ctx, r);
+    }
+}
+
+fn cond_text(cc: ConditionCode, c: &Option<CmpState>) -> String {
+    use ConditionCode as C;
+    let Some(c) = c else { return format!("flags({cc:?})") };
+    if c.is_test {
+        let expr = if c.a == c.b { c.a.clone() } else { format!("({} & {})", c.a, c.b) };
+        return match cc {
+            C::e => format!("{expr} == 0"),
+            C::ne => format!("{expr} != 0"),
+            C::s => format!("(int){expr} < 0"),
+            C::ns => format!("(int){expr} >= 0"),
+            _ => format!("flags({cc:?}) after test {expr}"),
+        };
+    }
+    let (x, y) = (&c.a, &c.b);
+    match cc {
+        C::e => format!("{x} == {y}"),
+        C::ne => format!("{x} != {y}"),
+        C::l => format!("(int){x} < (int){y}"),
+        C::ge => format!("(int){x} >= (int){y}"),
+        C::le => format!("(int){x} <= (int){y}"),
+        C::g => format!("(int){x} > (int){y}"),
+        C::b => format!("(uint){x} < (uint){y}"),
+        C::ae => format!("(uint){x} >= (uint){y}"),
+        C::be => format!("(uint){x} <= (uint){y}"),
+        C::a => format!("(uint){x} > (uint){y}"),
+        C::s => format!("({x} - {y}) < 0"),
+        C::ns => format!("({x} - {y}) >= 0"),
+        _ => format!("flags({cc:?}) after cmp {x}, {y}"),
+    }
+}
+
+fn negate_cc(cc: ConditionCode) -> ConditionCode {
+    use ConditionCode as C;
+    match cc {
+        C::e => C::ne,
+        C::ne => C::e,
+        C::l => C::ge,
+        C::ge => C::l,
+        C::le => C::g,
+        C::g => C::le,
+        C::b => C::ae,
+        C::ae => C::b,
+        C::be => C::a,
+        C::a => C::be,
+        C::s => C::ns,
+        C::ns => C::s,
+        other => other,
+    }
+}
+
+/// Render one non-terminator instruction; returns None when it only sets flags.
+fn one(
+    d: &Disassembler,
+    fm: &mut IntelFormatter,
+    i: &Instruction,
+    cmp: &mut Option<CmpState>,
+    ret: &str,
+    ctx: &mut Ctx,
+) -> Option<String> {
+    use Mnemonic::*;
+    let m = i.mnemonic();
+    let two = i.op_count() == 2;
+    let is_reg0 = i.op0_kind() == OpKind::Register;
+    let reg0 = || reg_name(i.op0_register());
+    Some(match m {
+        Nop | Int3 => return None,
+        // stack-pointer bookkeeping is frame noise once variables are named
+        Add | Sub if is_reg0 && matches!(i.op0_register(), Register::RSP | Register::ESP) => return None,
+        Mov if two && i.op0_register() == Register::RBP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::RSP => return None,
+        Mov if two && i.op0_register() == Register::EBP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::ESP => return None,
+        Push if matches!(i.op0_kind(), OpKind::Register) && matches!(i.op0_register(), Register::RBP | Register::EBP) && matches!(ctx.frame, Frame::Rbp) => return None,
+        Mov | Movzx | Movsx | Movsxd if two => {
+            let dst = op(fm, i, 0, ctx);
+            let src = op(fm, i, 1, ctx);
+            if is_reg0 {
+                env_set(ctx, reg0(), src.clone());
+            }
+            format!("{dst} = {src};")
+        }
+        Lea if two => {
+            let dst = op(fm, i, 0, ctx);
+            let t = lea_target(fm, i, ctx);
+            if is_reg0 {
+                env_set(ctx, reg0(), t.clone());
+            }
+            format!("{dst} = {t};")
+        }
+        Xor if two && is_reg0 && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register() => {
+            let r = reg0();
+            env_set(ctx, r.clone(), "0".into());
+            format!("{r} = 0;")
+        }
+        Xor if two => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} ^= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        Add if two => {
+            if is_reg0 && matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64) {
+                let r = reg0();
+                let imm = i.immediate(1);
+                let e = ctx.env.get(&r).cloned().unwrap_or_else(|| r.clone());
+                env_set(ctx, r.clone(), format!("({e} + 0x{imm:x})"));
+            } else if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} += {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        Sub if two => {
+            if is_reg0 && matches!(i.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64) {
+                let r = reg0();
+                let imm = i.immediate(1);
+                let e = ctx.env.get(&r).cloned().unwrap_or_else(|| r.clone());
+                env_set(ctx, r.clone(), format!("({e} - 0x{imm:x})"));
+            } else if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} -= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        And if two => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} &= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        Or if two => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} |= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        Shl if two => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} <<= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        Shr | Sar if two => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} >>= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        Imul if two => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} *= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
+        }
+        Inc => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{}++;", op(fm, i, 0, ctx))
+        }
+        Dec => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{}--;", op(fm, i, 0, ctx))
+        }
+        Neg => format!("{0} = -{0};", op(fm, i, 0, ctx)),
+        Not => format!("{0} = ~{0};", op(fm, i, 0, ctx)),
+        Push => {
+            let v = op(fm, i, 0, ctx);
+            ctx.pushes.push(v.clone());
+            format!("push({v});")
+        }
+        Pop => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{} = pop();", op(fm, i, 0, ctx))
+        }
+        Leave => "leave();  // mov rsp, rbp; pop rbp".to_string(),
+        Cmp if two => {
+            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: false });
+            return None;
+        }
+        Test if two => {
+            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: true });
+            return None;
+        }
+        Call => {
+            let target = if let Some(imp) = d.import_target(i) {
+                imp
+            } else if matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) {
+                d.name_of(i.near_branch_target())
+            } else {
+                format!("(*{})(/* indirect */)", op(fm, i, 0, ctx))
+            };
+            let args = call_args(ctx);
+            ctx.pushes.clear();
+            clobber_caller_saved(ctx);
+            format!("{ret} = {target}({args});")
+        }
+        _ if i.flow_control() == FlowControl::ConditionalBranch => {
+            format!("if ({}) goto loc_{:x};", cond_text(i.condition_code(), cmp), i.near_branch_target())
+        }
+        _ => {
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            let mut t = String::new();
+            fm.format(i, &mut t);
+            format!("/* {t} */")
+        }
+    })
+}
+
+/// Best-effort call arguments from the linear env of this block.
+fn call_args(ctx: &Ctx) -> String {
+    if ctx.bits == 64 {
+        let mut args = Vec::new();
+        for regs in [
+            ["rcx", "ecx"].as_slice(),
+            ["rdx", "edx"].as_slice(),
+            ["r8", "r8d"].as_slice(),
+            ["r9", "r9d"].as_slice(),
+        ] {
+            match env_get(ctx, regs) {
+                Some(v) => args.push(v),
+                None => args.push(regs[0].to_string()),
+            }
+        }
+        for p in &ctx.pushes {
+            args.push(p.clone());
+        }
+        // trim trailing raw-register placeholders
+        while matches!(args.last().map(|s| s.as_str()), Some("rcx") | Some("rdx") | Some("r8") | Some("r9")) {
+            args.pop();
+        }
+        args.join(", ")
+    } else {
+        ctx.pushes.iter().rev().cloned().collect::<Vec<_>>().join(", ")
+    }
+}
+
+// ---------------------------------------------------------------- blocks & tails
+
+#[derive(Clone)]
+enum Tail {
+    Ret(String),
+    Fall(u64),
+    Goto(u64),
+    Indirect(String),
+    Cond { cc: ConditionCode, cmp: Option<CmpState>, t: u64, f: u64 },
+}
+
+#[derive(Clone)]
+struct PBlock {
+    start: u64,
+    stmts: Vec<String>,
+    tail: Tail,
+}
+
+#[derive(Clone)]
+enum Region {
+    Block(PBlock),
+    Seq(Vec<Region>),
+    If { addr: u64, cond: String, then: Box<Region>, els: Option<Box<Region>> },
+    While { addr: u64, cond: String, forever: bool, body: Box<Region> },
+}
+
+fn first_addr(r: &Region) -> u64 {
+    match r {
+        Region::Block(b) => b.start,
+        Region::Seq(v) => v.first().map(first_addr).unwrap_or(0),
+        Region::If { addr, .. } | Region::While { addr, .. } => *addr,
+    }
+}
+
+fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, PBlock> {
+    let mut fm = Disassembler::formatter();
+    let ret = if d.bits == 64 { "rax" } else { "eax" };
+    let mut out = HashMap::new();
+    for b in &f.blocks {
+        let mut ctx = Ctx { frame, bits: d.bits, env: HashMap::new(), pushes: Vec::new(), vars: BTreeMap::new() };
+        let mut cmp: Option<CmpState> = None;
+        let mut stmts = Vec::new();
+        let n = b.insns.len();
+        for (k, insn) in b.insns.iter().enumerate() {
+            let last = k + 1 == n;
+            if last {
+                // terminator
+                let tail = match insn.flow_control() {
+                    FlowControl::Return => Tail::Ret(format!("return {ret};")),
+                    FlowControl::UnconditionalBranch => {
+                        if matches!(insn.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) {
+                            Tail::Goto(insn.near_branch_target())
+                        } else if let Some(imp) = d.import_target(insn) {
+                            Tail::Ret(format!("return {imp}(/* tail call */);"))
+                        } else {
+                            Tail::Indirect(format!("goto *{};  // indirect", op(&mut fm, insn, 0, &mut ctx)))
+                        }
+                    }
+                    FlowControl::IndirectBranch if d.import_target(insn).is_some() => {
+                        Tail::Ret(format!("return {}(/* tail call through the import table */);", d.import_target(insn).unwrap_or_default()))
+                    }
+                    FlowControl::IndirectBranch if matches!(insn.mnemonic(), Mnemonic::Jmp) => {
+                        let target = op(&mut fm, insn, 0, &mut ctx);
+                            let table = b.insns.iter().filter(|i| i.is_ip_rel_memory_operand()).find_map(|i| crate::switch::table_at(d.p, i.ip_rel_memory_address()));
+                            match table {
+                                Some(jt) => {
+                                    let mut s = format!("switch_jump({target}) {{  // jump table @ {:#x}: {} cases, {}\n", jt.table_va, jt.entries, jt.kind);
+                                    for (i, t) in jt.targets.iter().take(24).enumerate() {
+                                        s.push_str(&format!("    case {i}: goto loc_{t:x};\n"));
+                                    }
+                                    if jt.targets.len() > 24 {
+                                        s.push_str(&format!("    /* ... {} more cases */\n", jt.targets.len() - 24));
+                                    }
+                                    s.push_str("}  // pseudo-syntax: the index is the value used to read the table; targets are not turned into real C cases");
+                                    Tail::Indirect(s)
+                                }
+                                None => Tail::Indirect(format!("goto *{target};  // indirect (no jump table found in this block)")),
+                            }
+                    }
+                    FlowControl::ConditionalBranch => Tail::Cond {
+                        cc: insn.condition_code(),
+                        cmp: cmp.clone(),
+                        t: insn.near_branch_target(),
+                        f: insn.next_ip(),
+                    },
+                    _ if insn.mnemonic() == Mnemonic::Int3 => Tail::Ret("/* int3 */ return;".into()),
+                    _ => {
+                        if let Some(l) = one(d, &mut fm, insn, &mut cmp, ret, &mut ctx) {
+                            stmts.push(l);
+                        }
+                        Tail::Fall(insn.next_ip())
+                    }
+                };
+                out.insert(b.start, PBlock { start: b.start, stmts: prune_arg_setup(prune_dead_ret(stmts.clone(), ret)).into_iter().map(|l| annotate_api(annotate_strings(d, l))).collect(), tail });
+                stmts.clear();
+            } else if let Some(l) = one(d, &mut fm, insn, &mut cmp, ret, &mut ctx) {
+                stmts.push(l);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- structurizer
+
+struct Graph {
+    regions: HashMap<u64, Region>,
+    succ: HashMap<u64, Vec<u64>>,
+}
+
+impl Graph {
+    fn preds(&self) -> HashMap<u64, Vec<u64>> {
+        let mut p: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (n, ss) in &self.succ {
+            for s in ss {
+                p.entry(*s).or_default().push(*n);
+            }
+        }
+        p
+    }
+
+    #[allow(dead_code)]
+    fn reachable(&self, from: u64, avoid: &[u64]) -> BTreeSet<u64> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![from];
+        while let Some(n) = stack.pop() {
+            if avoid.contains(&n) || !self.regions.contains_key(&n) || !seen.insert(n) {
+                continue;
+            }
+            for s in self.succ.get(&n).cloned().unwrap_or_default() {
+                stack.push(s);
+            }
+        }
+        seen
+    }
+
+    fn dominators(&self, entry: u64) -> HashMap<u64, BTreeSet<u64>> {
+        let nodes: BTreeSet<u64> = self.regions.keys().copied().collect();
+        let preds = self.preds();
+        let mut dom: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+        for &n in &nodes {
+            dom.insert(n, if n == entry { [n].into() } else { nodes.clone() });
+        }
+        loop {
+            let mut changed = false;
+            for &n in &nodes {
+                if n == entry {
+                    continue;
+                }
+                let ps = preds.get(&n).cloned().unwrap_or_default();
+                let mut new: BTreeSet<u64> = nodes.clone();
+                for p in &ps {
+                    if let Some(dp) = dom.get(p) {
+                        new = new.intersection(dp).copied().collect();
+                    }
+                }
+                new.insert(n);
+                if new != dom[&n] {
+                    dom.insert(n, new);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return dom;
+            }
+        }
+    }
+
+    /// Immediate post-dominator via a virtual exit node (handles functions
+    /// that never return, e.g. CRT entry points that end in ExitProcess).
+    fn ipdom(&self) -> HashMap<u64, u64> {
+        const EXIT: u64 = u64::MAX;
+        let mut nodes: BTreeSet<u64> = self.regions.keys().copied().collect();
+        nodes.insert(EXIT);
+        // exit nodes: no alive successors, or an unconditional Ret/Indirect tail
+        let is_exit = |n: u64| -> bool {
+            let alive: Vec<u64> = self.succ.get(&n).cloned().unwrap_or_default().into_iter().filter(|s| self.regions.contains_key(s)).collect();
+            alive.is_empty()
+        };
+        let succ_of = |n: u64| -> Vec<u64> {
+            if n == EXIT {
+                return Vec::new();
+            }
+            let alive: Vec<u64> = self.succ.get(&n).cloned().unwrap_or_default().into_iter().filter(|s| self.regions.contains_key(s)).collect();
+            if alive.is_empty() {
+                vec![EXIT]
+            } else {
+                alive
+            }
+        };
+        let mut pdom: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+        for &n in &nodes {
+            pdom.insert(n, if n == EXIT { [EXIT].into() } else { nodes.clone() });
+        }
+        loop {
+            let mut changed = false;
+            for &n in &nodes {
+                if n == EXIT {
+                    continue;
+                }
+                let mut new: BTreeSet<u64> = nodes.clone();
+                for s in succ_of(n) {
+                    if let Some(ds) = pdom.get(&s) {
+                        new = new.intersection(ds).copied().collect();
+                    }
+                }
+                new.insert(n);
+                if new != pdom[&n] {
+                    pdom.insert(n, new);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let _ = is_exit;
+        let mut out = HashMap::new();
+        for &n in &nodes {
+            if n == EXIT {
+                continue;
+            }
+            let strict: Vec<u64> = pdom[&n].iter().copied().filter(|&d| d != n && d != EXIT).collect();
+            // immediate = the strict postdom that every other strict postdom post-dominates
+            'cand: for &c in &strict {
+                for &o in &strict {
+                    if o != c && !pdom[&c].contains(&o) {
+                        continue 'cand;
+                    }
+                }
+                out.insert(n, c);
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Structurize one (sub)graph with the given entry; returns the region tree.
+fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
+    if depth > 32 {
+        return finish_linear(g, entry);
+    }
+    loop {
+        let preds = g.preds();
+        let mut changed = false;
+
+        // ---- 1. sequence collapse: A -> B, B's only pred is A
+        let mut cand: Vec<u64> = g.regions.keys().copied().collect();
+        cand.sort_unstable();
+        for a in cand {
+            let ss = g.succ.get(&a).cloned().unwrap_or_default();
+            if ss.len() != 1 {
+                continue;
+            }
+            let b = ss[0];
+            if b == a || !g.regions.contains_key(&b) {
+                continue;
+            }
+            if preds.get(&b).map(|p| p.as_slice()) != Some(&[a][..]) {
+                continue;
+            }
+            // A must not end in a conditional (that would lose the other edge)
+            if matches!(g.regions.get(&a), Some(Region::Block(pb)) if matches!(pb.tail, Tail::Cond{..})) {
+                continue;
+            }
+            let ra = g.regions.remove(&a).unwrap();
+            let rb = g.regions.remove(&b).unwrap();
+            let merged = match ra {
+                Region::Seq(mut v) => {
+                    v.push(rb);
+                    Region::Seq(v)
+                }
+                other => Region::Seq(vec![other, rb]),
+            };
+            g.regions.insert(a, merged);
+            g.succ.insert(a, g.succ.get(&b).cloned().unwrap_or_default());
+            g.succ.remove(&b);
+            changed = true;
+            break;
+        }
+
+        // ---- 2. if / if-else collapse
+        if !changed {
+            let ipd = g.ipdom();
+            let mut cands: Vec<u64> = g
+                .regions
+                .iter()
+                .filter(|(_, r)| matches!(r, Region::Block(pb) if matches!(pb.tail, Tail::Cond{..})))
+                .map(|(a, _)| *a)
+                .collect();
+            cands.sort_unstable();
+            for c in cands {
+                let Some(Region::Block(pb)) = g.regions.get(&c) else { continue };
+                let Tail::Cond { cc, cmp, t, f } = pb.tail.clone() else { continue };
+                let Some(&m) = ipd.get(&c) else { continue };
+                if m == c {
+                    continue; // self loop, handled by loop pass
+                }
+                let cond = cond_text(cc, &cmp);
+                let ncond = cond_text(negate_cc(cc), &cmp);
+                // Conservative shapes only: single-block then/else whose only exit is
+                // the merge. Anything more complex stays as goto + labels, which is
+                // always correct. (Region escapes can lose labels; do not risk it.)
+                let single_to = |g: &Graph, n: u64, want: u64| -> bool {
+                    let ss = g.succ.get(&n).cloned().unwrap_or_default();
+                    ss.iter().all(|&s| s == want)
+                };
+                if m == f && t != f && g.regions.contains_key(&t) && single_to(&g, t, f) {
+                    let body = take_sub(&mut g, &[t].into_iter().collect(), t, depth);
+                    g.regions.insert(c, Region::If { addr: c, cond, then: Box::new(body), els: None });
+                    g.succ.insert(c, vec![f]);
+                    changed = true;
+                    break;
+                }
+                if m == t && t != f && g.regions.contains_key(&f) && single_to(&g, f, t) {
+                    let body = take_sub(&mut g, &[f].into_iter().collect(), f, depth);
+                    g.regions.insert(c, Region::If { addr: c, cond: ncond, then: Box::new(body), els: None });
+                    g.succ.insert(c, vec![t]);
+                    changed = true;
+                    break;
+                }
+                if m != t && m != f && g.regions.contains_key(&m) && single_to(&g, t, m) && single_to(&g, f, m) {
+                    let then_r = take_sub(&mut g, &[t].into_iter().collect(), t, depth);
+                    let els_r = take_sub(&mut g, &[f].into_iter().collect(), f, depth);
+                    g.regions.insert(c, Region::If { addr: c, cond, then: Box::new(then_r), els: Some(Box::new(els_r)) });
+                    g.succ.insert(c, vec![m]);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        // ---- 3. loop collapse (natural loops over back edges)
+        if !changed {
+            let dom = g.dominators(entry);
+            let mut backedges: Vec<(u64, u64)> = Vec::new();
+            for (n, ss) in &g.succ {
+                for s in ss {
+                    if n != s && dom.get(n).map(|d| d.contains(s)).unwrap_or(false) {
+                        backedges.push((*n, *s));
+                    }
+                }
+            }
+            // self loops count too
+            for (n, ss) in &g.succ {
+                if ss.contains(n) {
+                    backedges.push((*n, *n));
+                }
+            }
+            backedges.sort_unstable();
+            'outer: for (s, h) in backedges {
+                if !matches!(g.regions.get(&h), Some(Region::Block(_))) {
+                    continue;
+                }
+                // natural loop of back edge s -> h
+                let mut lset: BTreeSet<u64> = [h].into();
+                if s != h {
+                    lset.insert(s);
+                    let mut stack = vec![s];
+                    let preds = g.preds();
+                    while let Some(m) = stack.pop() {
+                        for p in preds.get(&m).cloned().unwrap_or_default() {
+                            if lset.insert(p) {
+                                stack.push(p);
+                            }
+                        }
+                    }
+                }
+                // body nodes (except h) must have all preds inside the loop
+                let preds = g.preds();
+                for &n in &lset {
+                    if n == h {
+                        continue;
+                    }
+                    for p in preds.get(&n).cloned().unwrap_or_default() {
+                        if !lset.contains(&p) {
+                            continue 'outer;
+                        }
+                    }
+                }
+                let Some(Region::Block(hb)) = g.regions.get(&h).cloned() else { continue };
+                let (cond, forever, body_entry, header_exit) = match &hb.tail {
+                    Tail::Cond { cc, cmp, t, f } => {
+                        let t_in = lset.contains(t);
+                        let f_in = lset.contains(f);
+                        if t_in && !f_in {
+                            (cond_text(*cc, cmp), false, Some(*t), vec![*f])
+                        } else if f_in && !t_in {
+                            (cond_text(negate_cc(*cc), cmp), false, Some(*f), vec![*t])
+                        } else {
+                            continue; // both in or both out: too complex
+                        }
+                    }
+                    Tail::Goto(t) if lset.contains(t) => ("1".into(), true, Some(*t), Vec::new()),
+                    Tail::Fall(t) if lset.contains(t) => ("1".into(), true, Some(*t), Vec::new()),
+                    _ => continue,
+                };
+                let body_set: BTreeSet<u64> = lset.iter().copied().filter(|&n| n != h).collect();
+                // conservative: the body must not escape except through the header's exit
+                let mut escapes = false;
+                for &n in &body_set {
+                    for x in g.succ.get(&n).cloned().unwrap_or_default() {
+                        if !lset.contains(&x) {
+                            escapes = true;
+                        }
+                    }
+                }
+                if escapes {
+                    continue;
+                }
+                // collect exit targets for graph consistency
+                let mut exits: Vec<u64> = header_exit;
+                for &n in &body_set {
+                    for x in g.succ.get(&n).cloned().unwrap_or_default() {
+                        if !lset.contains(&x) && g.regions.contains_key(&x) && !exits.contains(&x) {
+                            exits.push(x);
+                        }
+                    }
+                }
+                let body = if body_set.is_empty() {
+                    Region::Seq(vec![])
+                } else if let Some(be) = body_entry {
+                    if body_set.contains(&be) {
+                        take_sub(&mut g, &body_set, be, depth)
+                    } else {
+                        Region::Seq(vec![])
+                    }
+                } else {
+                    Region::Seq(vec![])
+                };
+                g.regions.insert(h, Region::While { addr: h, cond, forever, body: Box::new(body) });
+                g.succ.insert(h, exits);
+                changed = true;
+                break;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+    finish_linear(g, entry)
+}
+
+/// Move `set` out of g into a sub-graph, structurize it, return the region.
+fn take_sub(g: &mut Graph, set: &BTreeSet<u64>, entry: u64, depth: u32) -> Region {
+    let mut regions = HashMap::new();
+    let mut succ = HashMap::new();
+    for &n in set {
+        if let Some(r) = g.regions.remove(&n) {
+            regions.insert(n, r);
+        }
+        let ss: Vec<u64> = g.succ.get(&n).cloned().unwrap_or_default().into_iter().filter(|x| set.contains(x)).collect();
+        succ.insert(n, ss);
+        g.succ.remove(&n);
+    }
+    structurize(Graph { regions, succ }, entry, depth + 1)
+}
+
+/// Whatever is left alive becomes a Seq in (entry, then address) order.
+fn finish_linear(mut g: Graph, entry: u64) -> Region {
+    let mut addrs: Vec<u64> = g.regions.keys().copied().collect();
+    addrs.sort_unstable();
+    addrs.sort_by_key(|&a| (a != entry, a));
+    let mut v = Vec::new();
+    for a in addrs {
+        if let Some(r) = g.regions.remove(&a) {
+            v.push(r);
+        }
+    }
+    Region::Seq(v)
+}
+
+#[allow(dead_code)]
+fn single_entry(g: &Graph, set: &BTreeSet<u64>, from: u64) -> bool {
+    let preds = g.preds();
+    for &n in set {
+        for p in preds.get(&n).cloned().unwrap_or_default() {
+            if p != from && !set.contains(&p) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- rendering
+
+/// First pass: collect every goto target so labels can be printed.
+fn collect_labels(r: &Region, out: &mut BTreeSet<u64>) {
+    match r {
+        Region::Block(b) => match &b.tail {
+            Tail::Goto(t) | Tail::Fall(t) => {
+                out.insert(*t);
+            }
+            Tail::Cond { t, f, .. } => {
+                out.insert(*t);
+                out.insert(*f);
+            }
+            _ => {}
+        },
+        Region::Seq(v) => {
+            for (k, x) in v.iter().enumerate() {
+                // fallthrough into the next seq element needs no label
+                if let (Region::Block(b), Some(next)) = (x, v.get(k + 1)) {
+                    let nt = first_addr(next);
+                    match &b.tail {
+                        Tail::Fall(t) if *t == nt => {}
+                        Tail::Goto(t) if *t == nt => {}
+                        Tail::Cond { t, f, .. } => {
+                            out.insert(*t);
+                            if *f != nt {
+                                out.insert(*f);
+                            }
+                        }
+                        _ => collect_labels(x, out),
+                    }
+                    continue;
+                }
+                if let Region::Block(b) = x {
+                    // last element: a Cond's fallthrough continues outside the Seq
+                    if let Tail::Cond { t, f, .. } = &b.tail {
+                        out.insert(*t);
+                        out.insert(*f);
+                        continue;
+                    }
+                }
+                collect_labels(x, out);
+            }
+        }
+        Region::If { then, els, .. } => {
+            collect_labels(then, out);
+            if let Some(e) = els {
+                collect_labels(e, out);
+            }
+        }
+        Region::While { body, .. } => collect_labels(body, out),
+    }
+}
+
+fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, out: &mut String) {
+    let pad = "    ".repeat(ind);
+    match r {
+        Region::Block(b) => {
+            render_block(b, ind, labels, present, out, false);
+        }
+        Region::Seq(v) => {
+            for (k, x) in v.iter().enumerate() {
+                if let Region::Block(b) = x {
+                    let suppress = match (v.get(k + 1), &b.tail) {
+                        (Some(next), Tail::Fall(t)) | (Some(next), Tail::Goto(t)) => first_addr(next) == *t,
+                        (Some(next), Tail::Cond { f, .. }) => first_addr(next) == *f,
+                        _ => false,
+                    };
+                    render_block(b, ind, labels, present, out, suppress);
+                } else {
+                    render_region(x, ind, labels, present, out);
+                }
+            }
+        }
+        Region::If { addr, cond, then, els, .. } => {
+            if labels.contains(addr) {
+                out.push_str(&format!("{pad}loc_{addr:x}:\n"));
+            }
+            out.push_str(&format!("{pad}if ({cond}) {{\n"));
+            render_region(then, ind + 1, labels, present, out);
+            if let Some(e) = els {
+                out.push_str(&format!("{pad}}} else {{\n"));
+                render_region(e, ind + 1, labels, present, out);
+            }
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        Region::While { addr, cond, forever, body, .. } => {
+            if labels.contains(addr) {
+                out.push_str(&format!("{pad}loc_{addr:x}:\n"));
+            }
+            if *forever {
+                out.push_str(&format!("{pad}while (1) {{  // loop; exits below are gotos\n"));
+            } else {
+                out.push_str(&format!("{pad}while ({cond}) {{\n"));
+            }
+            render_region(body, ind + 1, labels, present, out);
+            out.push_str(&format!("{pad}}}\n"));
+        }
+    }
+}
+
+fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, out: &mut String, suppress_tail: bool) {
+    let pad = "    ".repeat(ind);
+    if labels.contains(&b.start) {
+        out.push_str(&format!("{pad}loc_{:x}:\n", b.start));
+    }
+    for s in &b.stmts {
+        out.push_str(&format!("{pad}{s}\n"));
+    }
+    if suppress_tail {
+        return;
+    }
+    match &b.tail {
+        Tail::Ret(r) => out.push_str(&format!("{pad}{r}\n")),
+        Tail::Fall(t) | Tail::Goto(t) => {
+            if present.contains(t) {
+                out.push_str(&format!("{pad}goto loc_{t:x};\n"));
+            } else {
+                out.push_str(&format!("{pad}/* branch to 0x{t:x}: outside decoded code (undecodable or data) */\n"));
+            }
+        }
+        Tail::Indirect(s) => out.push_str(&format!("{pad}{s}\n")),
+        Tail::Cond { cc, cmp, t, f } => {
+            if present.contains(t) {
+                out.push_str(&format!("{pad}if ({}) goto loc_{t:x};\n", cond_text(*cc, cmp)));
+            } else {
+                out.push_str(&format!("{pad}/* if ({}) goto 0x{t:x} (outside decoded code) */\n", cond_text(*cc, cmp)));
+            }
+            if !suppress_tail {
+                if present.contains(f) {
+                    out.push_str(&format!("{pad}goto loc_{f:x};\n"));
+                }
+            }
+        }
+    }
+}
+
+/// Render the whole function as pseudo-C.
+pub fn render(d: &Disassembler, f: &Function) -> String {
+    let frame = detect_frame(f, d.bits);
+    let pblocks = build_pblocks(d, f, &frame);
+    let mut regions: HashMap<u64, Region> = HashMap::new();
+    let mut succ: HashMap<u64, Vec<u64>> = HashMap::new();
+    let present: BTreeSet<u64> = pblocks.keys().copied().collect();
+    for (a, pb) in pblocks {
+        regions.insert(a, Region::Block(pb));
+    }
+    for b in &f.blocks {
+        let ss: Vec<u64> = b.succ.iter().copied().filter(|s| present.contains(s)).collect();
+        succ.insert(b.start, ss);
+    }
+    let tree = structurize(Graph { regions, succ }, f.start, 0);
+    let mut labels = BTreeSet::new();
+    collect_labels(&tree, &mut labels);
+
+    // variable declarations: re-walk for vars (build_pblocks collected per-block)
+    let mut fm = Disassembler::formatter();
+    let mut decl: BTreeMap<String, u32> = BTreeMap::new();
+    for b in &f.blocks {
+        let mut ctx = Ctx { frame: &frame, bits: d.bits, env: HashMap::new(), pushes: Vec::new(), vars: BTreeMap::new() };
+        let mut cmp = None;
+        let ret = if d.bits == 64 { "rax" } else { "eax" };
+        for i in &b.insns {
+            let _ = one(d, &mut fm, i, &mut cmp, ret, &mut ctx);
+        }
+        for (k, v) in ctx.vars {
+            decl.insert(k, v);
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("// {} @ 0x{:x}\nvoid {}(void) {{\n", f.name, f.start, f.name));
+    let mut decls: Vec<(String, u32)> = decl.into_iter().collect();
+    decls.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, size) in decls {
+        if name.starts_with("var_") {
+            let ty = match size {
+                1 => "u8",
+                2 => "u16",
+                8 => "u64",
+                _ => "u32",
+            };
+            out.push_str(&format!("    {ty} {name};\n"));
+        }
+    }
+    if !matches!(frame, Frame::None) {
+        out.push_str("    // stack variables named from the frame layout; args are incoming stack args\n");
+    }
+    render_region(&tree, 1, &labels, &present, &mut out);
+    out.push_str("}\n");
+    let tidy = tidy_gotos(&out);
+    tidy.lines().map(|l| name_globals(d, l.to_string())).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+fn mentions_ret(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| matches!(w, "rax" | "eax" | "ax" | "al" | "ah"))
+}
+
+/// `rax = f(..);` where the next write to rax happens before any read of it: the
+/// return value is unused, so show the call alone. Only fires inside one straight-line
+/// block, so a value that could flow to a later block is never dropped.
+fn prune_dead_ret(mut stmts: Vec<String>, ret: &str) -> Vec<String> {
+    let pfx = format!("{ret} = ");
+    for i in 0..stmts.len() {
+        let Some(rest) = stmts[i].strip_prefix(&pfx) else { continue };
+        let is_call = rest.ends_with(");")
+            && rest.find('(').map(|p| {
+                let name = &rest[..p];
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '!' || c == '.')
+            }).unwrap_or(false);
+        if !is_call {
+            continue;
+        }
+        let mut dead = false;
+        for nxt in &stmts[i + 1..] {
+            let (lhs, rhs) = match nxt.split_once(" = ") {
+                Some((l, r)) => (l, r),
+                None => ("", nxt.as_str()),
+            };
+            if mentions_ret(rhs) {
+                break;
+            }
+            if !lhs.is_empty() && lhs.trim() == ret {
+                dead = true;
+                break;
+            }
+            if mentions_ret(lhs) {
+                break;
+            }
+        }
+        if dead {
+            stmts[i] = rest.to_string();
+        }
+    }
+    stmts
+}
+
+/// Read a printable ASCII (>= 4 chars) or UTF-16LE (>= 4 chars) string at `va`, if the
+/// address is in a non-executable section.
+fn string_at(d: &Disassembler, va: u64) -> Option<String> {
+    if va < d.base || va - d.base > u32::MAX as u64 || d.is_exec(va) {
+        return None;
+    }
+    let rva = (va - d.base) as u32;
+    d.p.section_of_rva(rva)?;
+    let b = d.p.bytes_at_rva(rva)?;
+    let b = &b[..b.len().min(160)];
+    let ascii: Vec<u8> = b.iter().copied().take_while(|&c| (0x20..0x7f).contains(&c)).collect();
+    if ascii.len() >= 4 && b.get(ascii.len()).map_or(true, |&c| c == 0) {
+        return Some(String::from_utf8_lossy(&ascii).into_owned());
+    }
+    let mut wide = String::new();
+    for ch in b.chunks_exact(2) {
+        let u = u16::from_le_bytes([ch[0], ch[1]]);
+        if (0x20..0x7f).contains(&u) {
+            wide.push(u as u8 as char);
+        } else {
+            break;
+        }
+    }
+    if wide.len() >= 4 && b.len() >= wide.len() * 2 + 2 && b[wide.len() * 2] == 0 && b[wide.len() * 2 + 1] == 0 {
+        return Some(wide);
+    }
+    None
+}
+
+/// Append `/* "text" */` when a statement carries an absolute address that points at a string.
+fn annotate_strings(d: &Disassembler, line: String) -> String {
+    if line.trim_start().starts_with("//") || line.contains("/* \"") {
+        return line;
+    }
+    let mut found: Vec<String> = Vec::new();
+    for tok in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(h) = tok.strip_prefix("0x") {
+            if h.len() >= 5 && h.len() <= 16 {
+                if let Ok(va) = u64::from_str_radix(h, 16) {
+                    if let Some(t) = string_at(d, va) {
+                        let t: String = t.chars().take(48).collect::<String>().replace('"', "'").replace("*/", "* /");
+                        if !found.contains(&t) {
+                            found.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        line
+    } else {
+        format!("{line} /* {} */", found.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", "))
+    }
+}
+
+const ARG_FAMILIES: [&[&str]; 4] = [
+    &["rcx", "ecx", "cx", "cl", "ch"],
+    &["rdx", "edx", "dx", "dl", "dh"],
+    &["r8", "r8d", "r8w", "r8b"],
+    &["r9", "r9d", "r9w", "r9b"],
+];
+
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty())
+}
+
+fn is_call_stmt(st: &str) -> bool {
+    let body = st.strip_prefix("rax = ").or_else(|| st.strip_prefix("eax = ")).unwrap_or(st);
+    let Some(p) = body.find('(') else { return false };
+    let name = &body[..p];
+    !name.is_empty()
+        && name.chars().next().map_or(false, |c| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '!' || c == '.')
+        && !matches!(name, "push" | "pop" | "leave" | "if" | "while" | "return" | "goto")
+        && body.contains(");")
+}
+
+/// `rcx = X;` right before a call whose argument list already shows X is setup noise.
+/// Only straight-line, same-block: the register must not be read between the assignment
+/// and the call, and the assigned value must not depend on the register itself.
+fn prune_arg_setup(stmts: Vec<String>) -> Vec<String> {
+    let mut drop = vec![false; stmts.len()];
+    for i in 0..stmts.len() {
+        let st = &stmts[i];
+        let Some((lhs, rhs)) = st.split_once(" = ") else { continue };
+        let Some(fam) = ARG_FAMILIES.iter().find(|f| f.contains(&lhs)) else { continue };
+        if !st.ends_with(';') && !st.contains("; /*") {
+            continue;
+        }
+        if words(rhs).any(|w| fam.contains(&w)) || rhs.contains('(') && !rhs.starts_with('(') && !rhs.starts_with("*(") {
+            continue;
+        }
+        // find the consuming call; every statement in between must not touch the family
+        let mut ok = false;
+        for (j, nxt) in stmts.iter().enumerate().skip(i + 1) {
+            if is_call_stmt(nxt) {
+                // the call text must not still show the raw register name (then the value was not folded in)
+                let args = nxt.split_once('(').map(|x| x.1).unwrap_or("");
+                ok = !words(args).any(|w| fam.contains(&w));
+                let _ = j;
+                break;
+            }
+            let (l, r) = nxt.split_once(" = ").unwrap_or(("", nxt.as_str()));
+            if words(r).any(|w| fam.contains(&w)) || (fam.contains(&l) && false) {
+                break;
+            }
+            if words(l).any(|w| fam.contains(&w)) && !fam.contains(&l) {
+                break;
+            }
+            if fam.contains(&l) {
+                // overwritten before the call: this assignment is dead anyway but leave it to the reader
+                break;
+            }
+        }
+        if ok {
+            drop[i] = true;
+        }
+    }
+    stmts.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(s, _)| s).collect()
+}
+
+/// Remove `goto L;` when `L:` is the very next line (pure fall-through), then drop labels nothing jumps to.
+fn tidy_gotos(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep: Vec<bool> = vec![true; lines.len()];
+    for i in 0..lines.len() {
+        let t = lines[i].trim();
+        if let Some(l) = t.strip_prefix("goto ").and_then(|x| x.strip_suffix(';')) {
+            if let Some(next) = lines.get(i + 1) {
+                if next.trim().strip_suffix(':') == Some(l) {
+                    keep[i] = false;
+                }
+            }
+        }
+    }
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for (i, l) in lines.iter().enumerate() {
+        if keep[i] {
+            for w in words(l) {
+                if w.starts_with("loc_") {
+                    used.insert(w.to_string());
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        let t = l.trim();
+        if let Some(lab) = t.strip_suffix(':') {
+            if lab.starts_with("loc_") && !lab.contains(' ') {
+                // label line itself matches `used` only if referenced elsewhere
+                let referenced = lines.iter().enumerate().any(|(j, x)| j != i && keep[j] && words(x).any(|w| w == lab));
+                if !referenced {
+                    continue;
+                }
+            }
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    let _ = used;
+    out
+}
+
+// ---------------------------------------------------------------- API parameter annotation
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fl {
+    None,
+    Prot,
+    Alloc,
+    ProcAccess,
+    FileAccess,
+    Disposition,
+}
+
+type Sig = (&'static str, &'static [(&'static str, Fl)]);
+
+const fn p(n: &'static str) -> (&'static str, Fl) {
+    (n, Fl::None)
+}
+
+const SIGS: &[Sig] = &[
+    ("VirtualAlloc", &[p("lpAddress"), p("dwSize"), ("flAllocationType", Fl::Alloc), ("flProtect", Fl::Prot)]),
+    ("VirtualAllocEx", &[p("hProcess"), p("lpAddress"), p("dwSize"), ("flAllocationType", Fl::Alloc), ("flProtect", Fl::Prot)]),
+    ("VirtualProtect", &[p("lpAddress"), p("dwSize"), ("flNewProtect", Fl::Prot), p("lpflOldProtect")]),
+    ("VirtualProtectEx", &[p("hProcess"), p("lpAddress"), p("dwSize"), ("flNewProtect", Fl::Prot), p("lpflOldProtect")]),
+    ("VirtualFree", &[p("lpAddress"), p("dwSize"), p("dwFreeType")]),
+    ("OpenProcess", &[("dwDesiredAccess", Fl::ProcAccess), p("bInheritHandle"), p("dwProcessId")]),
+    ("CreateFile", &[p("lpFileName"), ("dwDesiredAccess", Fl::FileAccess), p("dwShareMode"), p("lpSecurityAttributes"), ("dwCreationDisposition", Fl::Disposition), p("dwFlagsAndAttributes"), p("hTemplateFile")]),
+    ("WriteProcessMemory", &[p("hProcess"), p("lpBaseAddress"), p("lpBuffer"), p("nSize"), p("lpNumberOfBytesWritten")]),
+    ("ReadProcessMemory", &[p("hProcess"), p("lpBaseAddress"), p("lpBuffer"), p("nSize"), p("lpNumberOfBytesRead")]),
+    ("CreateRemoteThread", &[p("hProcess"), p("lpThreadAttributes"), p("dwStackSize"), p("lpStartAddress"), p("lpParameter"), p("dwCreationFlags"), p("lpThreadId")]),
+    ("CreateThread", &[p("lpThreadAttributes"), p("dwStackSize"), p("lpStartAddress"), p("lpParameter"), p("dwCreationFlags"), p("lpThreadId")]),
+    ("LoadLibrary", &[p("lpLibFileName")]),
+    ("LoadLibraryEx", &[p("lpLibFileName"), p("hFile"), p("dwFlags")]),
+    ("GetProcAddress", &[p("hModule"), p("lpProcName")]),
+    ("GetModuleHandle", &[p("lpModuleName")]),
+    ("CreateProcess", &[p("lpApplicationName"), p("lpCommandLine"), p("lpProcessAttributes"), p("lpThreadAttributes"), p("bInheritHandles"), p("dwCreationFlags"), p("lpEnvironment"), p("lpCurrentDirectory"), p("lpStartupInfo"), p("lpProcessInformation")]),
+    ("WinExec", &[p("lpCmdLine"), p("uCmdShow")]),
+    ("ShellExecute", &[p("hwnd"), p("lpOperation"), p("lpFile"), p("lpParameters"), p("lpDirectory"), p("nShowCmd")]),
+    ("RegOpenKeyEx", &[p("hKey"), p("lpSubKey"), p("ulOptions"), p("samDesired"), p("phkResult")]),
+    ("RegSetValueEx", &[p("hKey"), p("lpValueName"), p("Reserved"), p("dwType"), p("lpData"), p("cbData")]),
+    ("InternetOpen", &[p("lpszAgent"), p("dwAccessType"), p("lpszProxy"), p("lpszProxyBypass"), p("dwFlags")]),
+    ("InternetOpenUrl", &[p("hInternet"), p("lpszUrl"), p("lpszHeaders"), p("dwHeadersLength"), p("dwFlags"), p("dwContext")]),
+    ("URLDownloadToFile", &[p("pCaller"), p("szURL"), p("szFileName"), p("dwReserved"), p("lpfnCB")]),
+    ("socket", &[p("af"), p("type"), p("protocol")]),
+    ("connect", &[p("s"), p("name"), p("namelen")]),
+    ("send", &[p("s"), p("buf"), p("len"), p("flags")]),
+    ("recv", &[p("s"), p("buf"), p("len"), p("flags")]),
+    ("MessageBox", &[p("hWnd"), p("lpText"), p("lpCaption"), p("uType")]),
+    ("WaitForSingleObject", &[p("hHandle"), p("dwMilliseconds")]),
+    ("Sleep", &[p("dwMilliseconds")]),
+    ("ExitProcess", &[p("uExitCode")]),
+    ("TerminateProcess", &[p("hProcess"), p("uExitCode")]),
+    ("SetWindowsHookEx", &[p("idHook"), p("lpfn"), p("hmod"), p("dwThreadId")]),
+];
+
+fn parse_num(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(h) = t.strip_prefix("0x") {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        t.parse().ok()
+    }
+}
+
+fn decode_flags(kind: Fl, v: u64) -> Option<String> {
+    let table: &[(u64, &str)] = match kind {
+        Fl::Prot => {
+            // the low byte is ONE protection value, not a bit set; 0x100+ are modifiers
+            let base = match v & 0xff {
+                0x80 => "PAGE_EXECUTE_WRITECOPY",
+                0x40 => "PAGE_EXECUTE_READWRITE",
+                0x20 => "PAGE_EXECUTE_READ",
+                0x10 => "PAGE_EXECUTE",
+                0x08 => "PAGE_WRITECOPY",
+                0x04 => "PAGE_READWRITE",
+                0x02 => "PAGE_READONLY",
+                0x01 => "PAGE_NOACCESS",
+                _ => return None,
+            };
+            let mut n = vec![base.to_string()];
+            for (bit, m) in [(0x100u64, "PAGE_GUARD"), (0x200, "PAGE_NOCACHE"), (0x400, "PAGE_WRITECOMBINE")] {
+                if v & bit != 0 {
+                    n.push(m.to_string());
+                }
+            }
+            if v & !0x7ff != 0 {
+                return None;
+            }
+            return Some(n.join("|"));
+        }
+        Fl::Alloc => {
+            const T: &[(u64, &str)] = &[(0x1000, "MEM_COMMIT"), (0x2000, "MEM_RESERVE"), (0x80000, "MEM_RESET"), (0x100000, "MEM_TOP_DOWN"), (0x20000000, "MEM_LARGE_PAGES")];
+            T
+        }
+        Fl::ProcAccess => {
+            if v == 0x1fffff || v == 0x1f0fff {
+                return Some("PROCESS_ALL_ACCESS".into());
+            }
+            const T: &[(u64, &str)] = &[(0x1000, "PROCESS_QUERY_LIMITED_INFORMATION"), (0x400, "PROCESS_QUERY_INFORMATION"), (0x40, "PROCESS_DUP_HANDLE"), (0x20, "PROCESS_VM_WRITE"), (0x10, "PROCESS_VM_READ"), (0x08, "PROCESS_VM_OPERATION"), (0x02, "PROCESS_CREATE_THREAD"), (0x01, "PROCESS_TERMINATE")];
+            T
+        }
+        Fl::FileAccess => {
+            const T: &[(u64, &str)] = &[(0x8000_0000, "GENERIC_READ"), (0x4000_0000, "GENERIC_WRITE"), (0x2000_0000, "GENERIC_EXECUTE"), (0x1000_0000, "GENERIC_ALL")];
+            T
+        }
+        Fl::Disposition => {
+            return match v {
+                1 => Some("CREATE_NEW".into()),
+                2 => Some("CREATE_ALWAYS".into()),
+                3 => Some("OPEN_EXISTING".into()),
+                4 => Some("OPEN_ALWAYS".into()),
+                5 => Some("TRUNCATE_EXISTING".into()),
+                _ => None,
+            }
+        }
+        Fl::None => return None,
+    };
+    let mut rest = v;
+    let mut names = Vec::new();
+    for (bit, n) in table {
+        if rest & bit == *bit && *bit != 0 {
+            names.push(n.to_string());
+            rest &= !bit;
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    if rest != 0 {
+        names.push(format!("{rest:#x}"));
+    }
+    Some(names.join("|"))
+}
+
+fn split_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut depth, mut cur) = (0i32, String::new());
+    for c in args.chars() {
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                cur.push(c)
+            }
+            ')' | ']' => {
+                depth -= 1;
+                cur.push(c)
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur).trim().to_string()),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// `DLL!Api(a, b, c);` -> append `/* param=value, ... */`, decoding well-known flag values.
+/// Parameter names come from the documented Win32 signature; values are only what the
+/// pseudo-C already shows (a bare register means the value was not tracked).
+fn annotate_api(line: String) -> String {
+    let body = line.strip_prefix("rax = ").or_else(|| line.strip_prefix("eax = ")).unwrap_or(&line);
+    let Some(bang) = body.find('!') else { return line };
+    let Some(open) = body.find('(') else { return line };
+    if bang > open || !body.contains(");") {
+        return line;
+    }
+    let api = &body[bang + 1..open];
+    let sig = SIGS.iter().find(|(n, _)| *n == api).or_else(|| {
+        let base = api.strip_suffix('A').or_else(|| api.strip_suffix('W')).or_else(|| api.strip_suffix("Ex").filter(|_| false))?;
+        SIGS.iter().find(|(n, _)| *n == base)
+    });
+    let Some((_, params)) = sig else { return line };
+    let Some(close) = body.rfind(");") else { return line };
+    if close < open {
+        return line;
+    }
+    let args = split_args(&body[open + 1..close]);
+    if args.is_empty() {
+        return line;
+    }
+    let mut parts = Vec::new();
+    let mut decoded = false;
+    for (i, a) in args.iter().enumerate() {
+        let Some((name, kind)) = params.get(i) else { break };
+        let mut val = a.clone();
+        if val.chars().count() > 24 {
+            val = format!("{}...", val.chars().take(21).collect::<String>());
+        }
+        if let Some(sym) = parse_num(a).and_then(|v| decode_flags(*kind, v)) {
+            val = format!("{val} = {sym}");
+            decoded = true;
+        }
+        parts.push(format!("{name}={}", val.replace("*/", "* /")));
+    }
+    if args.len() < 2 && !decoded {
+        return line; // a single plain argument adds nothing the call does not already say
+    }
+    format!("{line} /* {} */", parts.join(", "))
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+
+    #[test]
+    fn virtualalloc_flags_are_decoded() {
+        let l = annotate_api("rax = KERNEL32.dll!VirtualAlloc(0, 0x1000, 0x3000, 0x40);".into());
+        assert!(l.contains("flAllocationType=0x3000 = MEM_COMMIT|MEM_RESERVE"), "{l}");
+        assert!(l.contains("flProtect=0x40 = PAGE_EXECUTE_READWRITE"), "{l}");
+        assert!(l.contains("lpAddress=0"), "{l}");
+    }
+
+    #[test]
+    fn wide_and_ansi_variants_share_a_signature() {
+        let l = annotate_api("rax = KERNEL32.dll!CreateFileW(rcx, 0x80000000, 1, 0, 3, 0x80, 0);".into());
+        assert!(l.contains("dwDesiredAccess=0x80000000 = GENERIC_READ"), "{l}");
+        assert!(l.contains("dwCreationDisposition=3 = OPEN_EXISTING"), "{l}");
+    }
+
+    #[test]
+    fn untracked_and_unknown_calls_are_left_alone() {
+        assert_eq!(annotate_api("sub_140001000(1, 2);".into()), "sub_140001000(1, 2);");
+        assert_eq!(annotate_api("rax = KERNEL32.dll!ExitProcess(1);".into()), "rax = KERNEL32.dll!ExitProcess(1);");
+        let l = annotate_api("rax = KERNEL32.dll!OpenProcess(0x1fffff, 0, rdx);".into());
+        assert!(l.contains("PROCESS_ALL_ACCESS"), "{l}");
+    }
+
+    #[test]
+    fn partial_flags_keep_unknown_bits() {
+        assert_eq!(decode_flags(Fl::Prot, 0x44), None);
+        assert_eq!(decode_flags(Fl::Prot, 0x140).as_deref(), Some("PAGE_EXECUTE_READWRITE|PAGE_GUARD"));
+        assert_eq!(decode_flags(Fl::Alloc, 0x3001).as_deref(), Some("MEM_COMMIT|MEM_RESERVE|0x1"));
+    }
+}
+
+/// `*(u32*)(0x1400153e0)` -> `g_u32_1400153e0` when the absolute address is in a data section.
+/// Untyped `*(0xADDR)` becomes `g_ADDR`. Code addresses and unmapped addresses are left alone.
+fn name_globals(d: &Disassembler, line: String) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < line.len() {
+        if b[i] == b'*' {
+            let rest = &line[i + 1..];
+            let (ty, after) = match rest.strip_prefix('(') {
+                Some(r) => {
+                    if let Some(end) = r.find("*)") {
+                        let t = &r[..end];
+                        if matches!(t, "u8" | "u16" | "u32" | "u64" | "u128") { (Some(t), &r[end + 2..]) } else { (None, rest) }
+                    } else {
+                        (None, rest)
+                    }
+                }
+                None => (None, rest),
+            };
+            // after: "(0x...)" 
+            if let Some(inner) = after.strip_prefix('(') {
+                if let Some(close) = inner.find(')') {
+                    let hex = &inner[..close];
+                    if let Some(h) = hex.strip_prefix("0x") {
+                        if h.len() >= 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+                            if let Ok(va) = u64::from_str_radix(h, 16) {
+                                if va >= d.base && va - d.base <= u32::MAX as u64 && !d.is_exec(va) && d.p.section_of_rva((va - d.base) as u32).is_some() {
+                                    match ty {
+                                        Some(t) => out.push_str(&format!("g_{t}_{h}")),
+                                        None => out.push_str(&format!("g_{h}")),
+                                    }
+                                    i = line.len() - (inner.len() - close - 1);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
