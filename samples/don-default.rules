@@ -1,0 +1,184 @@
+// don bundled ruleset - GENERIC HEURISTICS, family-agnostic.
+// These match byte patterns and import tables. A hit means "worth a look",
+// never proof of malicious behavior. Legitimate software trips some of these
+// (installers, debuggers, anti-cheat, backup tools).
+
+rule process_injection_chain {
+  meta:
+    description = "classic remote-process injection trio imported together"
+    severity = "high"
+    weight = "55"
+  condition:
+    pe.imports("kernel32.dll", "VirtualAllocEx") and
+    pe.imports("kernel32.dll", "WriteProcessMemory") and
+    pe.imports("kernel32.dll", "CreateRemoteThread")
+}
+
+rule apc_injection {
+  meta:
+    description = "APC-based injection primitives (QueueUserAPC + cross-process write)"
+    severity = "warn"
+  condition:
+    pe.imports("kernel32.dll", "QueueUserAPC") and
+    pe.imports("kernel32.dll", "WriteProcessMemory")
+}
+
+rule process_hollowing {
+  meta:
+    description = "hollowing primitive: unmap a suspended process image and rewrite it"
+    severity = "warn"
+  condition:
+    pe.imports("ntdll.dll", "NtUnmapViewOfSection") and
+    pe.imports("kernel32.dll", "WriteProcessMemory")
+}
+
+rule shellcode_loader {
+  meta:
+    description = "memory permission change plus thread creation - common shellcode staging"
+    severity = "warn"
+  condition:
+    pe.imports("kernel32.dll", "VirtualProtect") and
+    pe.imports("kernel32.dll", "CreateThread")
+}
+
+rule persistence_run_key {
+  meta:
+    description = "writes to a Run registry key (survives reboot)"
+    severity = "warn"
+  strings:
+    $run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run" nocase
+  condition:
+    $run and (pe.imports("advapi32.dll", "RegSetValueExA") or pe.imports("advapi32.dll", "RegSetValueExW"))
+}
+
+rule service_persistence {
+  meta:
+    description = "creates and starts a Windows service"
+    severity = "warn"
+  condition:
+    pe.imports("advapi32.dll", "CreateServiceA") or pe.imports("advapi32.dll", "CreateServiceW")
+}
+
+rule scheduled_task_cli {
+  meta:
+    description = "schedules tasks via schtasks.exe command line"
+    severity = "info"
+  strings:
+    $s1 = "schtasks" nocase
+    $s2 = "/create"
+  condition:
+    all of them
+}
+
+rule anti_debug_imports {
+  meta:
+    description = "imports multiple debugger checks"
+    severity = "info"
+    weight = "15"
+  condition:
+    pe.imports("kernel32.dll", "IsDebuggerPresent") and
+    pe.imports("kernel32.dll", "CheckRemoteDebuggerPresent")
+}
+
+rule anti_vm_strings {
+  meta:
+    description = "references VM / sandbox artifacts (2+ of the list)"
+    severity = "info"
+    weight = "15"
+  strings:
+    $v1 = "VMware" nocase
+    $v2 = "VirtualBox" nocase
+    $v3 = "vboxservice" nocase
+    $v4 = "qemu" nocase
+    $v5 = "wireshark" nocase
+    $v6 = "procmon" nocase
+    $v7 = "sandboxie" nocase
+  condition:
+    2 of them
+}
+
+rule keylogger_primitives {
+  meta:
+    description = "keyboard hook + async key state polling - keylogger building blocks"
+    severity = "high"
+    weight = "45"
+  condition:
+    (pe.imports("user32.dll", "SetWindowsHookExA") or pe.imports("user32.dll", "SetWindowsHookExW")) and
+    pe.imports("user32.dll", "GetAsyncKeyState")
+}
+
+rule screen_capture {
+  meta:
+    description = "screen capture primitives (BitBlt + device context)"
+    severity = "info"
+    weight = "15"
+  condition:
+    pe.imports("gdi32.dll", "BitBlt") and pe.imports("user32.dll", "GetDC")
+}
+
+rule lsass_access {
+  meta:
+    description = "references lsass plus memory-dump capability - possible credential dumping"
+    severity = "high"
+    weight = "45"
+  strings:
+    $l = "lsass" nocase
+  condition:
+    $l and pe.imports("dbghelp.dll", "MiniDumpWriteDump")
+}
+
+rule ransomware_language {
+  meta:
+    description = "ransom-note phrasing (also appears in jokes/docs - manual review needed)"
+    severity = "warn"
+  strings:
+    $r1 = "files have been encrypted" nocase
+    $r2 = "decrypt your files" nocase
+    $r3 = "pay the ransom" nocase
+    $r4 = "bitcoin wallet" nocase
+  condition:
+    any of them
+}
+
+rule http_beaconing {
+  meta:
+    description = "WinINet request primitives (possible beaconing / download)"
+    severity = "info"
+    weight = "15"
+  condition:
+    pe.imports("wininet.dll", "InternetOpenA") and pe.imports("wininet.dll", "HttpSendRequestA") or
+    pe.imports("wininet.dll", "InternetOpenW") and pe.imports("wininet.dll", "HttpSendRequestW")
+}
+
+rule upx_packer {
+  meta:
+    description = "UPX packer markers (open packer, unpack with: don unpack)"
+    severity = "info"
+    weight = "10"
+  strings:
+    $u1 = "UPX!"
+    $u2 = "UPX0"
+    $u3 = "UPX1"
+  condition:
+    any of them
+}
+
+rule dynamic_api_resolution {
+  meta:
+    description = "resolves APIs at runtime (hides the real call graph from static import lists)"
+    severity = "info"
+    weight = "10"
+  condition:
+    pe.imports("kernel32.dll", "GetProcAddress") and pe.imports("kernel32.dll", "LoadLibraryA") or
+    pe.imports("kernel32.dll", "GetProcAddress") and pe.imports("kernel32.dll", "LoadLibraryW")
+}
+
+rule embedded_pe {
+  meta:
+    description = "contains a second embedded PE header (dropped payload or bundled binary); one hit = the file's own header"
+    severity = "warn"
+  strings:
+    $mz = { 4D 5A 90 00 03 00 00 00 }
+  condition:
+    #mz >= 2
+}

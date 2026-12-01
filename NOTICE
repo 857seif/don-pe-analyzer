@@ -1,0 +1,103 @@
+Don third-party notices
+=======================
+
+UPX / UCL (src/gpl/upx.rs)
+  Portions ported from UPX 5.0.2 (https://github.com/upx/upx),
+  GPL-2.0-or-later. (c) Markus Oberhumer, Laszlo Molnar & John Reiser.
+
+pedump ASPack LZX decoder (src/aspack_lzx.rs)
+  Ported from https://github.com/zed-0xff/pedump, misc/aspack/lzxdec.c,
+  MIT license; based on ASPack Unpacker v1.00 by Dr.Golova.
+
+RetDec MPRESS plugin + LZMAT decoder (src/mpress.rs)
+  Ported from Avast RetDec (https://github.com/avast/retdec),
+  src/unpackertool/plugins/mpress and
+  src/unpacker/decompression/lzmat, (c) 2017 Avast Software, MIT license.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
+lzma-rs (dependency crate)
+  https://github.com/gendx/lzma-rs, MIT license, (c) G. Endignoux.
+
+orcastor/unpack (src/packrec.rs)
+  Adapted from https://github.com/orcastor/unpack,
+  Copyright (c) 2024 orca-zhang, MIT license.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
+Community YARA rule bundle (embedded rules, src/data/ and samples/community-rules/)
+  Filtered rule subsets, each rule prefixed with a `// source:` comment, original author meta kept.
+  Per-source counts and full license texts: samples/community-rules/SOURCES.md.
+  - Neo23x0/signature-base          https://github.com/Neo23x0/signature-base          Detection Rule License 1.1
+  - elastic/protections-artifacts   https://github.com/elastic/protections-artifacts   Elastic License 2.0
+  - InQuest/yara-rules              https://github.com/InQuest/yara-rules              MIT
+  - tenable/yara-rules              https://github.com/tenable/yara-rules              BSD-3-Clause
+  - volexity/threat-intel           https://github.com/volexity/threat-intel           BSD-2-Clause
+  - MalGamy/YARA_Rules              https://github.com/MalGamy/YARA_Rules              Detection Rule License 1.1
+  - reversinglabs/reversinglabs-yara-rules https://github.com/reversinglabs/reversinglabs-yara-rules MIT (0 rules embedded)
+  - horsicq/Detect-It-Easy yara_rules https://github.com/horsicq/Detect-It-Easy        GPL-2.0 (86 rules, kept as the separate
+    data file src/data/die-yara-gpl.rules with full text in samples/community-rules/LICENSE-GPL-2.0.txt;
+    included on the project owner's explicit instruction of 2026-11-30; Don's own code stays MIT)
+
+Detect It Easy signature data and scripts (bundled DIE database)
+  https://github.com/horsicq/Detect-It-Easy, MIT, (c) 2012-2026 horsicq and contributors;
+  full text in assets/DIE-LICENSE.txt.
+
+UPX binary (tools/upx.exe, optional fallback; Don decodes UPX natively without it)
+  Official UPX win64 release from https://github.com/upx/upx, GPL-2.0-or-later with the UPX exception;
+  license texts in tools/COPYING-UPX.txt and tools/LICENSE-UPX.txt.
+
+Fonts (assets/)
+  Inter, (c) 2016 The Inter Project Authors, https://github.com/rsms/inter, SIL Open Font License 1.1: assets/Inter-OFL.txt
+  JetBrains Mono, (c) 2020 The JetBrains Mono Project Authors, https://github.com/JetBrains/JetBrainsMono, SIL OFL 1.1: assets/JetBrainsMono-OFL.txt
+  The egui crate also embeds its default fonts (licenses declared in its Cargo metadata: MIT/Apache-2.0, OFL-1.1, Ubuntu Font License 1.0).
+
+Rust crate dependencies (Cargo.lock)
+  Checked with `cargo metadata` for the GUI build: every dependency declares a permissive or dual license
+  (MIT, Apache-2.0, Zlib, BSD, ISC, Unicode-3.0, Unlicense, 0BSD, CC0-1.0, BSL-1.0, OFL-1.1/Ubuntu fonts via egui).
+  One crate offers LGPL-2.1-or-later only as an alternative next to MIT OR Apache-2.0, so it is used under MIT.
+  No GPL-3.0-only code is included.
+
+EXCLUDED FROM THIS PACKAGE - JCALG1 (PECompact v2 default codec)
+  A Rust port of Jeremy Collake's JCALG1 reference decoder
+  (https://github.com/jeremycollake/jcalg1) was developed but is WITHHELD from
+  this distribution: the repository license.txt permits use subject to (a)
+  notification to the author and (b) attribution with a link, and condition
+  (a) is unresolved (https://bitsum.com/portfolio/jcalg1/ separately describes
+  JCALG1 as MIT - the conflict is not settled). The codec returns only after
+  the redistribution terms are satisfied or resolved. PECompact v2
+  IDENTIFICATION in this package is original work from Bitsum's public
+  AV-interop document (https://bitsum.com/pec2av.htm) and carries no JCALG1
+  material.
