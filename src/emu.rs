@@ -1390,19 +1390,27 @@ impl Emu {
                 let write = !matches!(m, Mnemonic::Cmp | Mnemonic::Test);
                 let r = match m {
                     Mnemonic::Add | Mnemonic::Adc => {
-                        if m == Mnemonic::Adc && self.cpu.cf { b = (b + 1) & mask; }
-                        let (r, c1) = a.overflowing_add(b);
-                        let r = r & mask;
-                        self.cpu.cf = c1 || (r < a && (a & mask) + (b & mask) > mask);
-                        self.cpu.of = ((a ^ r) & (b ^ r)) >> (bits - 1) & 1 == 1;
+                        let (am, bm) = (a & mask, b & mask);
+                        let carry = u64::from(m == Mnemonic::Adc && self.cpu.cf);
+                        let (s1, o1) = am.overflowing_add(bm);
+                        let c1 = o1 || s1 > mask;
+                        let (s2, o2) = s1.overflowing_add(carry);
+                        let c2 = o2 || s2 > mask;
+                        let r = s2 & mask;
+                        self.cpu.cf = c1 || c2;
+                        let be = bm.wrapping_add(carry) & mask;
+                        self.cpu.of = ((am ^ r) & (be ^ r)) >> (bits - 1) & 1 == 1;
                         r
                     }
                     Mnemonic::Sub | Mnemonic::Sbb | Mnemonic::Cmp => {
-                        if m == Mnemonic::Sbb && self.cpu.cf { b = (b + 1) & mask; }
-                        let r = a.wrapping_sub(b) & mask;
-                        self.cpu.cf = (a & mask) < (b & mask);
-                        self.cpu.of = ((a ^ b) & (a ^ r)) >> (bits - 1) & 1 == 1;
-                        r
+                        let (am, bm) = (a & mask, b & mask);
+                        let borrow = u64::from(m == Mnemonic::Sbb && self.cpu.cf);
+                        let (d1, b1) = am.overflowing_sub(bm);
+                        let (r, b2) = d1.overflowing_sub(borrow);
+                        self.cpu.cf = b1 || b2;
+                        let be = bm.wrapping_add(borrow) & mask;
+                        self.cpu.of = ((am ^ be) & (am ^ r)) >> (bits - 1) & 1 == 1;
+                        r & mask
                     }
                     Mnemonic::And | Mnemonic::Test => { self.cpu.cf = false; self.cpu.of = false; a & b }
                     Mnemonic::Or => { self.cpu.cf = false; self.cpu.of = false; a | b }
@@ -3362,6 +3370,17 @@ mod tests {
         assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x80, "add al,1 must wrap to 0x80");
         assert!(e.cpu.of, "add 0x7f+1 must set of");
         assert!(e.cpu.sf, "add 0x7f+1 must set sf");
+    }
+
+    #[test]
+    fn adc_and_sbb_keep_the_carry_when_the_operand_wraps() {
+        let e = run32(&[0xF9, 0xB2, 0xFF, 0x12, 0xD2, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RDX] & 0xFF, 0xFF, "adc dl,dl on 0xff with cf must leave 0xff");
+        assert!(e.cpu.cf, "adc 0xff+0xff+1 must set cf: the carry in makes the sum overflow");
+
+        let e = run32(&[0xF9, 0xB2, 0x00, 0x1A, 0xFF, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RDX] & 0xFF, 0x00, "sbb dl,0xff with cf must leave 0x00");
+        assert!(e.cpu.cf, "sbb 0-0xff-1 must set cf: the borrow in makes the difference negative");
     }
 
     #[test]
