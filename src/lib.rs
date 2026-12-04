@@ -77,6 +77,7 @@ pub mod switch;
 pub mod sys;
 pub mod triage;
 pub mod verdict;
+pub mod vmprotect;
 pub mod xrefs;
 pub mod xstrings;
 
