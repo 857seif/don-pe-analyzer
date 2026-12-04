@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-04 - real packed files are no longer rejected as damaged headers
+
+Six real pre-packed samples from corpus 2 were tried, and five of them never reached their own unpack path: the PE reader refused the file outright. Four failed on an attribute-certificate entry that points past the end of the file, and MEW sets its PE header pointer to 0xc, inside the DOS header, which the strict reader rejects even though the PE signature is right there.
+
+The reader now falls back to a permissive pass that skips attribute certificates and recovers from malformed fields, only when the strict pass fails, and it keeps the strict error in the message when both fail. That turned five rejections into five real results:
+
+- ASPack, PEtite, NSPack, MEW and PECompact each reach their own recovery and stop at "no verifiable original entry point".
+- MPRESS reaches its full-unpack attempt, notes that its import hints sit outside the unpacked content, falls back to structural recovery, and stops at the same place.
+
+So the limit for these families is the entry point, not the header, which is a different problem and a much more tractable one. Full suite: 392 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - a Themida file now reports what the packed file actually shows
 
 The protector verdict was one generic paragraph for every commercial protector. On a real Themida file it printed section names as runs of spaces and said nothing about the structure that makes the file recognisable.
