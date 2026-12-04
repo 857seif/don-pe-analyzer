@@ -1869,18 +1869,39 @@ impl Emu {
                 let bits = 8 * size as u32;
                 let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
                 let a = self.op_value(ins, 0)? & mask;
-                let n = (self.op_value(ins, 1)? & 63) as u32;
+                let n = (self.op_value(ins, 1)? & if size >= 8 { 63 } else { 31 }) as u32;
                 let n_eff = n % bits.max(1);
+                let over = n >= bits && !matches!(m, Mnemonic::Rol | Mnemonic::Ror);
+                let sign = a & (1u64 << (bits - 1)) != 0;
                 let r = match m {
-                    Mnemonic::Shl | Mnemonic::Sal => (a << n_eff) & mask,
-                    Mnemonic::Shr => a >> n_eff,
-                    Mnemonic::Sar => {
-                        let sign = a & (1u64 << (bits - 1)) != 0;
-                        let mut r = a >> n_eff;
-                        if sign && n_eff > 0 {
-                            r |= mask << (bits - n_eff);
+                    Mnemonic::Shl | Mnemonic::Sal => {
+                        if over {
+                            0
+                        } else {
+                            (a << n_eff) & mask
                         }
-                        r & mask
+                    }
+                    Mnemonic::Shr => {
+                        if over {
+                            0
+                        } else {
+                            a >> n_eff
+                        }
+                    }
+                    Mnemonic::Sar => {
+                        if over {
+                            if sign {
+                                mask
+                            } else {
+                                0
+                            }
+                        } else {
+                            let mut r = a >> n_eff;
+                            if sign && n_eff > 0 {
+                                r |= mask << (bits - n_eff);
+                            }
+                            r & mask
+                        }
                     }
                     Mnemonic::Rol => ((a << n_eff) | (a >> (bits - n_eff).max(1) % bits.max(1))) & mask,
                     Mnemonic::Ror => ((a >> n_eff) | (a << (bits - n_eff).max(1) % bits.max(1))) & mask,
@@ -1889,6 +1910,7 @@ impl Emu {
                 if n > 0 {
                     self.set_szp(r, size);
                     self.cpu.cf = match m {
+                        _ if over => false,
                         Mnemonic::Shl | Mnemonic::Sal => (a >> (bits - n_eff)) & 1 == 1,
                         Mnemonic::Shr | Mnemonic::Sar => (a >> (n_eff - 1)) & 1 == 1,
                         Mnemonic::Rol => r & 1 == 1,
@@ -4104,6 +4126,20 @@ mod tests {
             e.step();
         }
         e
+    }
+
+    #[test]
+    fn a_shift_count_past_the_operand_width_empties_the_operand() {
+        let e = run32(&[0x66, 0xB8, 0x7F, 0x8A, 0x66, 0xC1, 0xE0, 0x14, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0, "shl ax by 20 shifts every bit out");
+        let e = run32(&[0x66, 0xB8, 0x7F, 0x8A, 0x66, 0xC1, 0xE0, 0x2F, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0x8000, "a count of 0x2f is masked to 0x0f for a 16-bit operand");
+        let e = run32(&[0x66, 0xB8, 0xFF, 0xFF, 0x66, 0xC1, 0xE8, 0x10, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0, "shr ax by 16 empties the operand");
+        let e = run32(&[0x66, 0xB8, 0x00, 0x80, 0x66, 0xC1, 0xF8, 0x14, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0xFFFF, "sar ax by 20 fills with the sign");
+        let e = run32(&[0xB0, 0x81, 0xC0, 0xC0, 0x09, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x03, "rol al by 9 rotates by one bit");
     }
 
     #[test]
