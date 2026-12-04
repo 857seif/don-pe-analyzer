@@ -268,12 +268,20 @@ fn table_facts(md: &[u8], streams: &[Stream]) -> Option<TableFacts> {
         }
     }
     let mut obfuscation: Vec<String> = Vec::new();
-    let odd = types.iter().filter(|t| {
-        let n = &t.name;
-        n.chars().any(|c| !c.is_ascii() || (c as u32) < 0x20) || (n.len() <= 2 && !n.is_empty())
-    }).count();
-    if !types.is_empty() && odd * 100 / types.len() >= 40 {
-        obfuscation.push(format!("{odd} of {} type names are non-ASCII, control characters or 1-2 characters: typical of a name-mangling obfuscator", types.len()));
+    let mut odd = 0usize;
+    let mut named = 0usize;
+    for r in 0..rows[0x02] {
+        let n = tb.read_col(0x02, r, 1).map(&name_of).unwrap_or_default();
+        if n.is_empty() {
+            continue;
+        }
+        named += 1;
+        if n.chars().any(|c| !c.is_ascii() || (c as u32) < 0x20) || n.chars().count() <= 2 {
+            odd += 1;
+        }
+    }
+    if named > 0 && odd * 100 / named >= 40 {
+        obfuscation.push(format!("{odd} of {named} type names are non-ASCII, control characters or 1-2 characters: typical of a name-mangling obfuscator"));
     }
     for marker in ["ConfuserEx", "Confuser", "Obfuscar", "SmartAssembly", "Dotfuscator", "Eazfuscator", ".NET Reactor", "Babel", "Agile.NET", "KoiVM"] {
         let seen = strings.map(|h| h.windows(marker.len()).any(|w| w == marker.as_bytes())).unwrap_or(false);
@@ -530,4 +538,36 @@ mod tests {
         assert!(parse_metadata(b"not metadata at all").is_none());
         assert!(parse_metadata(b"BSJB").is_none());
     }
+}
+
+pub fn apphost_hint(p: &crate::pe_info::Parsed, path: &str) -> Option<String> {
+    if p.clr.is_some() {
+        return None;
+    }
+    let has = |needle: &[u8]| p.bytes.windows(needle.len()).any(|w| w == needle);
+    let wide = |text: &str| -> Vec<u8> { text.chars().flat_map(|c| [c as u8, 0]).collect() };
+    let marks = ["hostfxr.dll", "hostpolicy.dll", "coreclr.dll"];
+    if !has(b"hostfxr_main") && !marks.iter().any(|m| has(&wide(m)) || has(m.as_bytes())) {
+        return None;
+    }
+    let mut o = String::from(
+        "this is a native .NET apphost, not a .NET assembly: it is the small launcher the SDK emits, and it loads hostfxr.dll to start the runtime",
+    );
+    let raw = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut stem = raw.to_string();
+    for suffix in ["-apphost", "-win-x64", "-win-x86", "-win-arm64", "-win-arm"] {
+        if let Some(t) = stem.strip_suffix(suffix) {
+            stem = t.to_string();
+        }
+    }
+    let stem = stem.as_str();
+    if !stem.is_empty() {
+        let cand = std::path::Path::new(path).with_file_name(format!("{stem}.dll"));
+        if cand.exists() {
+            o.push_str(&format!("; the managed half is {} next to it", cand.display()));
+        } else {
+            o.push_str(&format!("; the managed half is normally {stem}.dll next to it"));
+        }
+    }
+    Some(o)
 }

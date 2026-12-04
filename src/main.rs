@@ -1406,7 +1406,10 @@ fn main() -> Result<()> {
         Cmd::Relocs => if cli.json { println!("{}", serde_json::to_string_pretty(&p.relocs)?) } else { print_relocs(&p) },
         Cmd::Il { raw } => print!("{}", don::dotnet_il::render(&p, raw)),
         Cmd::Dotnet => match don::dotnet::info(&p) {
-            None => println!("not a .NET file (no CLR header) or the metadata could not be read"),
+            None => match don::dotnet::apphost_hint(&p, &cli.file) {
+                Some(h) => println!("{h}"),
+                None => println!("not a .NET file (no CLR header) or the metadata could not be read"),
+            },
             Some(d) => {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&d)?);
