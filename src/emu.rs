@@ -480,6 +480,8 @@ pub struct EmuReport {
     pub ea_log: Vec<(u64, u64)>,
     /// writes after load: (rip, address, value)
     pub write_log: Vec<(u64, u64, u64)>,
+    /// the last few instructions that changed each register: (index, rip, value)
+    pub reg_last: Vec<(usize, u64, u64)>,
 }
 
 // ---------------------------------------------------------------- emulator
@@ -535,6 +537,8 @@ pub struct Emu {
     spin_streak: u64,
     recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
     ea_log: std::cell::RefCell<std::collections::VecDeque<(u64, u64)>>,
+    reg_last: [std::collections::VecDeque<(u64, u64)>; 16],
+    prev_regs: [u64; 16],
 }
 
 fn fake_bait() -> Vec<(String, Vec<u8>)> {
@@ -653,6 +657,7 @@ impl Emu {
                 map_events: Vec::new(),
                 ea_log: Vec::new(),
                 write_log: Vec::new(),
+                reg_last: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -686,6 +691,8 @@ impl Emu {
             spin_streak: 0,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
+            prev_regs: [0; 16],
         };
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
@@ -788,6 +795,12 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.reg_last = self
+            .reg_last
+            .iter()
+            .enumerate()
+            .flat_map(|(i, hist)| hist.iter().map(move |(rip, val)| (i, *rip, *val)))
+            .collect();
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
@@ -851,6 +864,12 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.reg_last = self
+            .reg_last
+            .iter()
+            .enumerate()
+            .flat_map(|(i, hist)| hist.iter().map(move |(rip, val)| (i, *rip, *val)))
+            .collect();
         r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
         r.summary = summarize(&r);
@@ -1020,6 +1039,17 @@ impl Emu {
                 self.report.unsupported.push(msg.clone());
             }
             self.stop = Some(format!("unsupported instruction - coverage limit: {msg}"));
+        }
+        for i in 0..16 {
+            let v = self.cpu.regs[i];
+            if v != self.prev_regs[i] {
+                let h = &mut self.reg_last[i];
+                h.push_back((rip, v));
+                if h.len() > 4 {
+                    h.pop_front();
+                }
+                self.prev_regs[i] = v;
+            }
         }
         if self.mem.writes != writes_before {
             self.last_write_step = self.steps;
@@ -2813,6 +2843,7 @@ mod tests {
                 map_events: Vec::new(),
                 ea_log: Vec::new(),
                 write_log: Vec::new(),
+                reg_last: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -2840,6 +2871,8 @@ mod tests {
             spin_streak: 0,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
+            prev_regs: [0; 16],
         };
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();

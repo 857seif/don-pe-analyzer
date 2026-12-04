@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 - the stopped run also shows which instruction set each register
+
+The backward walk from a fault needed one more step: which instruction put a small value in a register. The report now keeps the last four writes per register and prints the chain for any register that ends up holding a value under 0x100000, with the address of each write.
+
+On the aegis VMProtect sample that gives rdx = 0x67bb5 from 0x14082a8e7 and r11 = 0x48 from 0x1408923d1, and shows r11 passing through 0x5aa72 and 0x7c89bd3 before it - the VM reuses that register for indices as well as pointers, which is why the value it stores in its frame slot is a small offset and not an address.
+
+Full suite: 392 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - the stopped run names the instruction that produced the bad pointer
 
 The report already showed where a run stopped and what the last operands addressed. It now answers the next question too: for the slots those operands came from, which instruction last wrote them and what value it stored. On the aegis VMProtect sample that closes the loop from "write to unmapped 0x48" to `0x1408757da` storing 0x48 into the stack slot at 0x1ff560.
