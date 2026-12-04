@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04 - a stuck run now says so in one line instead of burning the budget
+
+This morning's stall - a rotate handler that returned before advancing the instruction pointer, so one address re-executed for 20 million steps - was only visible because the trace was read by hand. The emulator now watches for the shape itself: the same address with the same eight registers, 500 times in a row, stops the run with the address, the count and the reason. A `jmp $` fixture stops in under 1000 steps and says which address repeated.
+
+Full suite: 391 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - the interpreter no longer stalls on a rotate by zero, and the VMProtect run gets 88 times further
 
 Running the VMProtect stub for 20 million steps reported 256 distinct instructions executed, which is a spin, not coverage. The trace showed the same address forever with the same registers. The cause: the rotate handler returned early when the count was zero, before the step advanced the instruction pointer, so `rcl reg, cl` with `cl == 0` re-executed itself until the budget ran out. The double-shift handler had the same shape and the same stall. Both now fall through to the advance.
