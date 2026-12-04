@@ -32,6 +32,15 @@ pub struct Diff {
     pub domains_removed: Vec<String>,
     pub ips_added: Vec<String>,
     pub ips_removed: Vec<String>,
+    pub entry: (String, String),
+    pub packer: (String, String),
+    pub shared_blocks_pct: f64,
+    pub section_detail: Vec<String>,
+    pub summary: Vec<String>,
+}
+
+fn block_hashes(b: &[u8]) -> BTreeSet<[u8; 16]> {
+    b.chunks(4096).map(hashes::md5).collect()
 }
 
 fn set(v: Vec<String>) -> BTreeSet<String> {
@@ -72,9 +81,63 @@ pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
         .filter(|n| hash_of(&ha, n) != hash_of(&hb, n))
         .cloned()
         .collect();
+    let ba = block_hashes(&a.bytes);
+    let bb = block_hashes(&b.bytes);
+    let shared_blocks_pct = if ba.is_empty() {
+        0.0
+    } else {
+        ba.intersection(&bb).count() as f64 / ba.len() as f64 * 100.0
+    };
+    let entry_of = |p: &Parsed| -> String {
+        let rva = p.headers.entry_rva as u64;
+        let sec = p
+            .sections
+            .iter()
+            .find(|s| rva >= s.virtual_address as u64 && rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "no section".into());
+        format!("{rva:#x} in {sec}")
+    };
+    let packer_of = |p: &Parsed| crate::packers::detect(p).first().map(|h| h.name.clone()).unwrap_or_else(|| "none".into());
+    let pa = packer_of(a);
+    let pb = packer_of(b);
+    let mut summary: Vec<String> = Vec::new();
+    let mut section_detail: Vec<String> = Vec::new();
+    for name in &sections_changed {
+        let sa = a.sections.iter().find(|x| &x.name == name);
+        let sb = b.sections.iter().find(|x| &x.name == name);
+        if let (Some(sa), Some(sb)) = (sa, sb) {
+            section_detail.push(format!(
+                "{name}: {} -> {} bytes, entropy {:.2} -> {:.2}",
+                sa.raw_size, sb.raw_size, sa.entropy, sb.entropy
+            ));
+        }
+    }
     let (urls_added, urls_removed) = delta(&set(ia.urls), &set(ib.urls));
     let (domains_added, domains_removed) = delta(&set(ia.domains), &set(ib.domains));
     let (ips_added, ips_removed) = delta(&set(ia.ips), &set(ib.ips));
+    summary.push(format!("{shared_blocks_pct:.0}% of A's 4 KiB blocks are byte-identical in B"));
+    if im_a == im_b && ex_a == ex_b {
+        summary.push("imports and exports are identical: the same program shape, rebuilt".into());
+    }
+    if !imports_added.is_empty() {
+        let injects = imports_added.iter().any(|i| {
+            let l = i.to_ascii_lowercase();
+            l.contains("createremotethread") || l.contains("writeprocessmemory") || l.contains("virtualallocex") || l.contains("queueuserapc") || l.contains("ntmapviewofsection")
+        });
+        if injects {
+            summary.push(format!("B gains cross-process primitives: {}", imports_added.join(", ")));
+        }
+    }
+    if pa != pb {
+        summary.push(format!("packer changed: {pa} -> {pb}"));
+    }
+    if !urls_added.is_empty() || !urls_removed.is_empty() {
+        summary.push(format!("{} URL(s) added, {} removed: the hosts changed", urls_added.len(), urls_removed.len()));
+    }
+    if !sections_changed.is_empty() && sections_added.is_empty() && sections_removed.is_empty() {
+        summary.push(format!("section layout is the same; {} section(s) carry different bytes", sections_changed.len()));
+    }
     Diff {
         file_a: path_a.into(),
         file_b: path_b.into(),
@@ -102,6 +165,11 @@ pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
         domains_removed,
         ips_added,
         ips_removed,
+        entry: (entry_of(a), entry_of(b)),
+        packer: (pa, pb),
+        shared_blocks_pct,
+        section_detail,
+        summary,
     }
 }
 
@@ -135,11 +203,21 @@ pub fn print_human(d: &Diff) {
     if d.verdict.0 != d.verdict.1 {
         println!("verdict: {} -> {}", d.verdict.0, d.verdict.1);
     }
+    println!("shared bytes: {:.0}% of A's 4 KiB blocks are identical in B", d.shared_blocks_pct);
+    if d.entry.0 != d.entry.1 {
+        println!("entry point: {} -> {}", d.entry.0, d.entry.1);
+    }
+    if d.packer.0 != d.packer.1 {
+        println!("packer: {} -> {}", d.packer.0, d.packer.1);
+    }
     list_changes("sections", &d.sections_added, &d.sections_removed);
     if !d.sections_changed.is_empty() {
         println!("sections with changed bytes (same name, different SHA-256):");
         for s in &d.sections_changed {
             println!("  ~ {s}");
+        }
+        for s in &d.section_detail {
+            println!("    {s}");
         }
     }
     list_changes("imports", &d.imports_added, &d.imports_removed);
@@ -153,5 +231,36 @@ pub fn print_human(d: &Diff) {
         && d.domains_removed.is_empty() && d.ips_added.is_empty() && d.ips_removed.is_empty()
     {
         println!("no structural differences in sections/imports/exports/indicators (code bytes still differ)");
+    }
+    if !d.summary.is_empty() {
+        println!();
+        for line in &d.summary {
+            println!("{line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_one_byte_change_shows_up_as_a_shared_block_ratio_and_a_named_section() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mpress-real.exe");
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let original = std::fs::read(path).unwrap();
+        let pa = crate::pe_info::parse(original.clone()).unwrap();
+        let mut changed = original;
+        changed[0x1000] ^= 0xFF;
+        let pb = crate::pe_info::parse(changed).unwrap();
+        let d = diff("a", &pa, "b", &pb);
+        assert!(!d.same_file);
+        assert!(d.shared_blocks_pct > 80.0 && d.shared_blocks_pct < 100.0, "{}", d.shared_blocks_pct);
+        assert_eq!(d.sections_changed, vec![".MPRESS1".to_string()]);
+        assert!(d.section_detail[0].contains("90112 -> 90112"), "{:?}", d.section_detail);
+        assert!(d.summary.iter().any(|s| s.contains("byte-identical")), "{:?}", d.summary);
+        assert!(d.summary.iter().any(|s| s.contains("imports and exports are identical")), "{:?}", d.summary);
     }
 }
