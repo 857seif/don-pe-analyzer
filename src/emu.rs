@@ -54,6 +54,8 @@ pub struct Memory {
     cur_rip: u64,
     /// pages mapped after load, with the instruction that mapped them
     map_log: Vec<(u64, u64)>,
+    /// writes after load: (rip, address, first eight bytes as a value)
+    write_log: Vec<(u64, u64, u64)>,
 }
 
 impl Memory {
@@ -74,6 +76,13 @@ impl Memory {
         self.pages.get_mut(&(va / PAGE))
     }
     pub fn write(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
+        if self.cur_rip != 0 && self.write_log.len() < 200_000 {
+            let mut v = 0u64;
+            for (i, b) in data.iter().take(8).enumerate() {
+                v |= (*b as u64) << (8 * i);
+            }
+            self.write_log.push((self.cur_rip, va, v));
+        }
         for (i, b) in data.iter().enumerate() {
             let a = va + i as u64;
             let pg = self.page(a).ok_or_else(|| format!("write to unmapped {a:#x}"))?;
@@ -469,6 +478,8 @@ pub struct EmuReport {
     pub map_events: Vec<(u64, u64)>,
     /// the last effective addresses of memory operands: (rip, address)
     pub ea_log: Vec<(u64, u64)>,
+    /// writes after load: (rip, address, value)
+    pub write_log: Vec<(u64, u64, u64)>,
 }
 
 // ---------------------------------------------------------------- emulator
@@ -641,6 +652,7 @@ impl Emu {
                 recent: Vec::new(),
                 map_events: Vec::new(),
                 ea_log: Vec::new(),
+                write_log: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -775,6 +787,7 @@ impl Emu {
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
+        r.write_log = self.mem.write_log.clone();
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
@@ -837,6 +850,7 @@ impl Emu {
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
+        r.write_log = self.mem.write_log.clone();
         r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
         r.summary = summarize(&r);
@@ -2798,6 +2812,7 @@ mod tests {
                 recent: Vec::new(),
                 map_events: Vec::new(),
                 ea_log: Vec::new(),
+                write_log: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
