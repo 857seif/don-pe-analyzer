@@ -232,6 +232,21 @@ fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(line)
 }
 
+fn push_emulated(out: &mut String, report: &crate::emu::EmuReport) {
+    if !report.seh.is_empty() {
+        out.push_str("\n32-bit exception dispatch, emulated: the handler ran in the interpreter, not in a real Windows dispatcher");
+        for line in report.seh.iter().take(8) {
+            out.push_str(&format!("\n  {line}"));
+        }
+    }
+    if !report.synthetic.is_empty() {
+        out.push_str("\nsynthetic values the run had to invent (an API call behind them failed, so they are not what a real system would return):");
+        for line in report.synthetic.iter().take(8) {
+            out.push_str(&format!("\n  {line}"));
+        }
+    }
+}
+
 fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
     let mut parts: Vec<(String, usize, usize)> = Vec::new();
     for s in &p.sections {
@@ -323,6 +338,7 @@ fn recovered_without_oep(
     if let Some(line) = sec_exec_line(report) {
         out.push_str(&line);
     }
+    push_emulated(&mut out, report);
     if let Some(line) = recent_line(report) {
         out.push_str(&line);
     }
@@ -549,6 +565,14 @@ pub fn unpack_emu_facts(
         }
         if let Some(line) = rewritten_line(&p, &dump) {
             out.push_str(&format!("\n{line}"));
+        }
+        push_emulated(&mut out, &report);
+    }
+    if oep.is_none() {
+        if let Some(va) = report.oep_own_section {
+            out.push_str(&format!(
+                "\nno OEP candidate: the only code the stub wrote and then ran is at {va:#x}, inside the section that holds its own entry point, so it is the stub's patched code and not the original entry point"
+            ));
         }
     }
     // The payoff: the stub wrote a decrypted image into memory. Look for a PE

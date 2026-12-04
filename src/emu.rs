@@ -32,6 +32,7 @@ const HEAP_BASE: u64 = 0x500_0000;
 const TEB_VA: u64 = 0x7F00_0000;
 const PEB_VA: u64 = 0x7F01_0000;
 const EXIT_SENTINEL: u64 = 0xDEAD_0000;
+const SEH_RETURN: u64 = 0xDEAD_1000;
 
 pub fn is_stack_region(va: u64) -> bool {
     va >= STACK_BASE && va < STACK_TOP
@@ -215,6 +216,38 @@ const RSP: usize = 4;
 const RBP: usize = 5;
 const RSI: usize = 6;
 const RDI: usize = 7;
+
+const REG_NAMES: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+];
+
+const POINTER_APIS: &[&str] = &[
+    "VirtualAlloc",
+    "VirtualAllocEx",
+    "VirtualAllocExNuma",
+    "GetProcAddress",
+    "LoadLibraryA",
+    "LoadLibraryW",
+    "LoadLibraryExA",
+    "LoadLibraryExW",
+    "GetModuleHandleA",
+    "GetModuleHandleW",
+    "HeapAlloc",
+    "LocalAlloc",
+    "GlobalAlloc",
+    "MapViewOfFile",
+    "CreateFileMappingA",
+    "CreateFileMappingW",
+    "CreateFileA",
+    "CreateFileW",
+    "CreateToolhelp32Snapshot",
+    "FindFirstFileA",
+    "FindFirstFileW",
+    "OpenProcess",
+    "CreateThread",
+    "GlobalLock",
+    "LocalLock",
+];
 
 #[derive(Default)]
 pub struct Cpu {
@@ -453,6 +486,12 @@ pub struct EmuReport {
     pub unpack_events: Vec<String>,
     pub mem_events: Vec<MemEvent>,
     pub unsupported: Vec<String>,
+    /// values the run had to invent because an API it called returned failure
+    pub synthetic: Vec<String>,
+    /// 32-bit exception dispatches the emulator performed itself
+    pub seh: Vec<String>,
+    /// code the stub wrote and ran inside its own section: not an entry point
+    pub oep_own_section: Option<u64>,
     /// multi-API behavior chains detected after the run (injection, hollowing, persistence)
     pub chains: Vec<String>,
     pub summary: Vec<String>,
@@ -535,6 +574,16 @@ pub struct Emu {
     last_rip: u64,
     last_regs: [u64; 8],
     spin_streak: u64,
+    zero_api: Option<(u64, String)>,
+    synthetic_used: usize,
+    seh_used: usize,
+    seh_last: Option<(u64, u64)>,
+    seh_context: u64,
+    seh_fault_rip: u64,
+    seh_tried: Vec<u64>,
+    oep_own_section: Option<u64>,
+    seh_handlers: Vec<u64>,
+    in_handler: bool,
     recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
     ea_log: std::cell::RefCell<std::collections::VecDeque<(u64, u64)>>,
     reg_last: [std::collections::VecDeque<(u64, u64)>; 16],
@@ -646,6 +695,9 @@ impl Emu {
                 unpack_events: Vec::new(),
                 mem_events: Vec::new(),
                 unsupported: Vec::new(),
+                synthetic: Vec::new(),
+                seh: Vec::new(),
+                oep_own_section: None,
                 chains: Vec::new(),
                 summary: Vec::new(),
                 trace_capped: false,
@@ -689,6 +741,16 @@ impl Emu {
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            zero_api: None,
+            synthetic_used: 0,
+            seh_used: 0,
+            seh_last: None,
+            seh_context: 0,
+            seh_fault_rip: 0,
+            seh_tried: Vec::new(),
+            oep_own_section: None,
+            seh_handlers: Vec::new(),
+            in_handler: false,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
@@ -789,6 +851,7 @@ impl Emu {
         r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
         r.api_stubs.sort_by_key(|(va, _, _)| *va);
         r.returned_after_oep = self.returned_after_oep;
+        r.oep_own_section = self.oep_own_section;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
         r.recent = self.recent.iter().copied().collect();
@@ -933,6 +996,10 @@ impl Emu {
             self.last_rip = rip;
             self.last_regs = regs;
         }
+        if rip == SEH_RETURN {
+            self.finish_seh();
+            return;
+        }
         if rip == EXIT_SENTINEL {
             self.stop = Some("returned from entry point (clean exit)".into());
             return;
@@ -942,6 +1009,9 @@ impl Emu {
             self.arg_seen.set(0);
             let logged = self.report.api_calls.len();
             self.dispatch_api(&dll, &name);
+            if self.cpu.regs[RAX] == 0 && POINTER_APIS.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+                self.zero_api = Some((self.steps, format!("{dll}!{name}")));
+            }
             if self.report.api_calls.len() == logged && !self.report.trace_capped && self.report.api_calls.len() < 5000 {
                 let ret = format!("{:#x}", self.cpu.regs[RAX]);
                 self.report.api_calls.push(ApiCall { step: self.steps, dll: dll.clone(), name: name.clone(), args: String::new(), ret });
@@ -975,17 +1045,26 @@ impl Emu {
             if self.oep_step.is_none() {
                 self.oep_step = Some(self.steps);
             }
-            self.oep_va = Some(rip);
-            self.oep_precise = true;
-            self.oep_outside_entry = match self.entry_span {
+            let outside = match self.entry_span {
                 Some((lo, hi)) => !(rip >= lo && rip < hi),
                 None => true,
-            };
-            self.report.unpack_events.push(if refined {
-                format!("write-then-execute: first executed byte the program wrote itself is {rip:#x} - OEP refined from the earlier dirty-page guess (step {})", self.steps)
+            } && !self.seh_handlers.contains(&rip) && !self.in_handler;
+            self.oep_precise = true;
+            self.oep_outside_entry = outside;
+            if outside {
+                self.oep_va = Some(rip);
+                self.report.unpack_events.push(if refined {
+                    format!("write-then-execute: first executed byte the program wrote itself is {rip:#x} - OEP refined from the earlier dirty-page guess (step {})", self.steps)
+                } else {
+                    format!("write-then-execute: executing code at {rip:#x} that the program wrote itself (step {})", self.steps)
+                });
             } else {
-                format!("write-then-execute: executing code at {rip:#x} that the program wrote itself (step {})", self.steps)
-            });
+                self.oep_own_section = Some(rip);
+                self.report.unpack_events.push(format!(
+                    "write-then-execute: the first code the program wrote and then ran is at {rip:#x} (step {}), inside the section that holds the entry point or entered as an exception handler - that is the stub's own code, not an entry point",
+                    self.steps
+                ));
+            }
         }
         let pg = rip / PAGE;
         if self.mem.dirty.contains(&pg) && self.executed_dirty.insert(pg) {
@@ -993,7 +1072,15 @@ impl Emu {
                 "write-then-execute: code at {rip:#x} was written by the program earlier - classic unpack/decrypt-in-memory behavior (step {})", self.steps));
             if self.oep_step.is_none() && !self.oep_precise {
                 self.oep_step = Some(self.steps);
-                self.oep_va = Some(rip);
+                let outside = match self.entry_span {
+                    Some((lo, hi)) => !(rip >= lo && rip < hi),
+                    None => true,
+                } && !self.seh_handlers.contains(&rip) && !self.in_handler;
+                if outside {
+                    self.oep_va = Some(rip);
+                } else {
+                    self.oep_own_section = Some(rip);
+                }
             }
         }
         if let Some(os) = self.oep_step {
@@ -1003,8 +1090,8 @@ impl Emu {
             // write - with a hard ceiling so a write loop cannot run forever.
             if self.unpack_armed && self.oep_precise && self.steps >= os + 100_000 {
                 self.stop = Some(format!(
-                    "the stub handed control to code it wrote itself at {:#x} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
-                    self.oep_va.unwrap_or(0),
+                    "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
+                    self.oep_label(),
                     self.steps - os
                 ));
                 return;
@@ -1014,8 +1101,8 @@ impl Emu {
                 let ceiling = os + 5_000_000;
                 if quiet >= 2000 {
                     self.stop = Some(format!(
-                        "unpacking heuristic: stopped 2000 steps after the last memory write (OEP candidate {:#x}, {} steps total, decryption window extended while writes continued)",
-                        self.oep_va.unwrap_or(0), self.steps));
+                        "unpacking heuristic: stopped 2000 steps after the last memory write (OEP candidate {}, {} steps total, decryption window extended while writes continued)",
+                        self.oep_label(), self.steps));
                     return;
                 }
                 if self.steps >= ceiling {
@@ -1034,6 +1121,16 @@ impl Emu {
         let writes_before = self.mem.writes;
         if let Err(e) = self.exec(&ins) {
             let text = fmt_insn(&ins);
+            if self.recover_synthetic(&e, rip, &text) {
+                return;
+            }
+            if self.bits == 32 {
+                if let Some(fault) = fault_addr(&e) {
+                    if self.dispatch_seh(fault, rip, &text) {
+                        return;
+                    }
+                }
+            }
             let msg = format!("{e} at {rip:#x} (`{text}`)");
             if self.report.unsupported.len() < 32 {
                 self.report.unsupported.push(msg.clone());
@@ -1918,6 +2015,171 @@ impl Emu {
             out = out.replace(&format!("%{k}%"), v);
         }
         out
+    }
+}
+
+fn fault_addr(err: &str) -> Option<u64> {
+    let rest = err.split("unmapped 0x").nth(1)?;
+    u64::from_str_radix(rest.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16).ok()
+}
+
+impl Emu {
+    fn dispatch_seh(&mut self, fault: u64, rip: u64, text: &str) -> bool {
+        if self.seh_used >= 8 {
+            return false;
+        }
+        let mut list = match self.mem.read_int(self.cpu.fs_base, 4) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let mut frames: Vec<(u64, u64)> = Vec::new();
+        while list != 0 && list != u32::MAX as u64 && frames.len() < 8 {
+            let next = match self.mem.read_int(list, 4) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let handler = match self.mem.read_int(list + 4, 4) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if handler == 0 || self.mem.read(handler, 1).is_err() {
+                break;
+            }
+            frames.push((list, handler));
+            list = next;
+        }
+        if frames.is_empty() {
+            return false;
+        }
+        let walked = frames.len();
+        frames.retain(|(_, h)| !self.seh_tried.contains(h));
+        if frames.is_empty() {
+            self.stop = Some(format!(
+                "every handler in the chain ({walked} frame(s)) was tried for the fault at {fault:#x} and none of them continued execution - the emulated 32-bit dispatch stops here"
+            ));
+            return true;
+        }
+        let (frame, handler) = frames[0];
+        let rsp = self.cpu.regs[RSP];
+        let record = (rsp.saturating_sub(0x200)) & !0xF;
+        let context = record + 0x50;
+        let mut sp = context + 0xCC + 0x20;
+        self.mem.map(record & !0xFFF, 0x400);
+        let _ = self.mem.write_int(record, 0xC000_0005, 4);
+        let _ = self.mem.write_int(record + 4, 0, 4);
+        let _ = self.mem.write_int(record + 8, 0, 4);
+        let _ = self.mem.write_int(record + 0xc, rip, 4);
+        let _ = self.mem.write_int(record + 0x10, 2, 4);
+        let _ = self.mem.write_int(record + 0x14, 1, 4);
+        let _ = self.mem.write_int(record + 0x18, fault, 4);
+        let _ = self.mem.write_int(context, 0x10007, 4);
+        for (off, idx) in [(0x9c, RDI), (0xa0, RSI), (0xa4, RBX), (0xa8, RDX), (0xac, RCX), (0xb0, RAX), (0xb4, RBP)] {
+            let _ = self.mem.write_int(context + off, self.cpu.regs[idx] & 0xFFFF_FFFF, 4);
+        }
+        let _ = self.mem.write_int(context + 0xb8, rip, 4);
+        let _ = self.mem.write_int(context + 0xc0, 0x202, 4);
+        let _ = self.mem.write_int(context + 0xc4, rsp, 4);
+        for v in [0u64, context, frame, record, SEH_RETURN] {
+            sp -= 4;
+            if self.mem.write_int(sp, v, 4).is_err() {
+                return false;
+            }
+        }
+        self.cpu.regs[RSP] = sp;
+        self.cpu.rip = handler;
+        self.seh_handlers.push(handler);
+        self.in_handler = true;
+        self.seh_used += 1;
+        self.seh_last = Some((fault, handler));
+        self.seh_tried.push(handler);
+        self.seh_context = context;
+        self.seh_fault_rip = rip;
+        self.report.seh.push(format!(
+            "fault {fault:#x} at {rip:#x} (`{text}`) handed to the handler at {handler:#x} from frame {frame:#x} ({} frame(s) walked from fs:[0]); the 32-bit dispatch is emulated, not a real exception dispatcher",
+            frames.len()
+        ));
+        true
+    }
+
+    fn finish_seh(&mut self) {
+        self.in_handler = false;
+        let ctx = self.seh_context;
+        let eax = self.cpu.regs[RAX] & 0xFFFF_FFFF;
+        if eax == u32::MAX as u64 {
+            for (off, idx) in [(0x9c, RDI), (0xa0, RSI), (0xa4, RBX), (0xa8, RDX), (0xac, RCX), (0xb0, RAX), (0xb4, RBP)] {
+                if let Ok(v) = self.mem.read_int(ctx + off, 4) {
+                    self.cpu.regs[idx] = v;
+                }
+            }
+            if let Ok(eip) = self.mem.read_int(ctx + 0xb8, 4) {
+                self.cpu.rip = eip;
+            }
+            if let Ok(esp) = self.mem.read_int(ctx + 0xc4, 4) {
+                self.cpu.regs[RSP] = esp;
+            }
+            self.report.seh.push(format!(
+                "the handler returned CONTINUE_EXECUTION and patched the context: the run resumes at {:#x}, the faulting instruction was at {:#x}",
+                self.cpu.rip, self.seh_fault_rip
+            ));
+            self.seh_last = None;
+        } else {
+            self.report.seh.push(format!(
+                "the handler returned {eax} (CONTINUE_SEARCH): the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
+                self.seh_fault_rip
+            ));
+            self.cpu.rip = self.seh_fault_rip;
+        }
+    }
+}
+
+impl Emu {
+    fn oep_label(&self) -> String {
+        match (self.oep_va, self.oep_own_section) {
+            (Some(v), _) => format!("{v:#x}"),
+            (None, Some(v)) => format!("{v:#x}, inside the stub's own section"),
+            _ => "unknown".to_string(),
+        }
+    }
+
+    fn recover_synthetic(&mut self, err: &str, rip: u64, text: &str) -> bool {
+        if self.synthetic_used >= 8 {
+            return false;
+        }
+        let Some(rest) = err.split("unmapped 0x").nth(1) else {
+            return false;
+        };
+        let Ok(addr) = u64::from_str_radix(rest.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16) else {
+            return false;
+        };
+        if addr >= 0x1_0000 {
+            return false;
+        }
+        let Some((step, api)) = self.zero_api.clone() else {
+            return false;
+        };
+        if self.steps.saturating_sub(step) > 500 {
+            return false;
+        }
+        let base = self.heap_next;
+        self.heap_next += PAGE;
+        self.mem.map(base, PAGE);
+        let mut moved: Vec<String> = Vec::new();
+        for i in 0..16 {
+            if self.cpu.regs[i] == addr {
+                self.cpu.regs[i] = base;
+                moved.push(REG_NAMES[i].to_string());
+            }
+        }
+        if moved.is_empty() {
+            return false;
+        }
+        self.synthetic_used += 1;
+        self.zero_api = None;
+        self.report.synthetic.push(format!(
+            "{api} returned 0 at step {step}, so {addr:#x} at {rip:#x} (`{text}`) came from that failed call: {} set to synthetic {base:#x} (one page, invented, not what a real system would return) and the run continued",
+            moved.join(", ")
+        ));
+        true
     }
 
     fn dispatch_api(&mut self, dll: &str, name: &str) {
@@ -2835,6 +3097,8 @@ mod tests {
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
+                seh: vec![], synthetic: vec![],
+                oep_own_section: None,
                 api_stubs: Vec::new(),
                 returned_after_oep: false,
                 sec_exec: Vec::new(),
@@ -2869,6 +3133,16 @@ mod tests {
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            zero_api: None,
+            synthetic_used: 0,
+            seh_used: 0,
+            seh_last: None,
+            seh_context: 0,
+            seh_fault_rip: 0,
+            seh_tried: Vec::new(),
+            oep_own_section: None,
+            seh_handlers: Vec::new(),
+            in_handler: false,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
@@ -2924,6 +3198,68 @@ mod tests {
         assert!(r.stop_reason.contains("direct syscall"), "{}", r.stop_reason);
         assert!(r.stop_reason.contains("kernel-level tracing"), "{}", r.stop_reason);
         assert_eq!(r.syscalls.len(), 1, "{:?}", r.syscalls);
+    }
+
+    fn blob_emu32(code: &[u8]) -> Emu {
+        let mut mem = Memory::default();
+        mem.map(0x0040_0000, 0x1_0000);
+        mem.write_at_load(0x0040_1000, code).unwrap();
+        mem.map(STACK_BASE, STACK_SIZE);
+        mem.map(TEB_VA, PAGE * 4);
+        mem.map(EXIT_SENTINEL, PAGE);
+        let mut e = blob_emu(code);
+        e.bits = 32;
+        e.mem = mem;
+        e.cpu.rip = 0x0040_1000;
+        e.cpu.fs_base = TEB_VA;
+        e.cpu.regs[RSP] = STACK_TOP - 0x1000;
+        e
+    }
+
+    #[test]
+    fn a_32_bit_fault_is_dispatched_to_the_stub_handler_and_resumes_at_the_patched_eip() {
+        let mut code: Vec<u8> = vec![
+            0x68, 0x00, 0x11, 0x40, 0x00, // push 0x401100
+            0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00, // push dword [fs:0]
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // mov [fs:0], esp
+            0x33, 0xC0, // xor eax, eax
+            0x89, 0x08, // mov [eax], ecx
+        ];
+        code.resize(0x100, 0x90);
+        code.extend_from_slice(&[
+            0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0xc] (context)
+            0xC7, 0x80, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x12, 0x40, 0x00, // mov dword [eax+0xb8], 0x401200
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // mov eax, -1 (CONTINUE_EXECUTION)
+            0xC3, // ret
+        ]);
+        code.resize(0x200, 0x90);
+        code.extend_from_slice(&[
+            0xB8, 0x34, 0x12, 0x00, 0x00, // mov eax, 0x1234
+            0x68, 0x00, 0x00, 0xAD, 0xDE, // push EXIT_SENTINEL
+            0xC3, // ret
+        ]);
+        let mut e = blob_emu32(&code);
+        let r = e.run();
+        assert_eq!(r.seh.len(), 2, "{:?}", r.seh);
+        assert!(r.seh[0].contains("handed to the handler at 0x401100"), "{:?}", r.seh);
+        assert!(r.seh[1].contains("CONTINUE_EXECUTION"), "{:?}", r.seh);
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_zero_from_an_api_is_replaced_by_a_marked_synthetic_page_instead_of_stopping() {
+        let code: &[u8] = &[
+            0x33, 0xC0, // xor eax, eax
+            0x89, 0x08, // mov [eax], ecx
+            0x68, 0x00, 0x00, 0xAD, 0xDE, // push EXIT_SENTINEL
+            0xC3, // ret
+        ];
+        let mut e = blob_emu32(code);
+        e.zero_api = Some((0, "kernel32!GetProcAddress".into()));
+        let r = e.run();
+        assert_eq!(r.synthetic.len(), 1, "{:?}", r.stop_reason);
+        assert!(r.synthetic[0].contains("GetProcAddress returned 0"), "{:?}", r.synthetic);
+        assert!(r.synthetic[0].contains("synthetic"), "{:?}", r.synthetic);
     }
 
     fn run_and_dump_captures_written_code() {
