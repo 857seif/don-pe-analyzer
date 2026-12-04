@@ -216,7 +216,7 @@ fn stdcall_args(name: &str, seen: usize) -> usize {
 }
 
 fn stdcall_table(name: &str) -> usize {
-    const TABLE: [(&str, usize); 40] = [
+    const TABLE: &[(&str, usize)] = &[
         ("VirtualAlloc", 4),
         ("VirtualProtect", 4),
         ("VirtualFree", 3),
@@ -257,6 +257,77 @@ fn stdcall_table(name: &str) -> usize {
         ("HeapCreate", 3),
         ("RtlMoveMemory", 3),
         ("RtlZeroMemory", 2),
+        ("SetUnhandledExceptionFilter", 1),
+        ("UnhandledExceptionFilter", 1),
+        ("SetErrorMode", 1),
+        ("SetThreadExecutionState", 1),
+        ("EnterCriticalSection", 1),
+        ("LeaveCriticalSection", 1),
+        ("TryEnterCriticalSection", 1),
+        ("InitializeCriticalSection", 1),
+        ("DeleteCriticalSection", 1),
+        ("FreeLibrary", 1),
+        ("FindClose", 1),
+        ("FlushFileBuffers", 1),
+        ("FreeEnvironmentStringsA", 1),
+        ("FreeEnvironmentStringsW", 1),
+        ("FlsAlloc", 1),
+        ("FlsFree", 1),
+        ("FlsGetValue", 1),
+        ("FlsSetValue", 2),
+        ("TlsAlloc", 0),
+        ("TlsFree", 1),
+        ("TlsGetValue", 1),
+        ("TlsSetValue", 2),
+        ("HeapFree", 3),
+        ("HeapDestroy", 1),
+        ("HeapSize", 3),
+        ("HeapValidate", 3),
+        ("HeapQueryInformation", 4),
+        ("HeapSetInformation", 4),
+        ("HeapReAlloc", 4),
+        ("InitializeSListHead", 1),
+        ("InterlockedFlushSList", 1),
+        ("GetSystemMetrics", 1),
+        ("GetVersionExA", 1),
+        ("GetVersionExW", 1),
+        ("GetWindowTextA", 3),
+        ("GetWindowTextW", 3),
+        ("GetLocaleInfoA", 3),
+        ("GetLocaleInfoW", 3),
+        ("GetLocaleInfoEx", 3),
+        ("GetStringTypeA", 5),
+        ("GetStringTypeW", 4),
+        ("GetStringTypeExA", 5),
+        ("GetStringTypeExW", 5),
+        ("GetDriveTypeA", 1),
+        ("GetDriveTypeW", 1),
+        ("GetKeyboardLayout", 1),
+        ("GetAsyncKeyState", 1),
+        ("GetClipboardData", 1),
+        ("GetConsoleMode", 2),
+        ("SetConsoleMode", 2),
+        ("GetCPInfo", 2),
+        ("IsValidCodePage", 1),
+        ("IsValidLocale", 2),
+        ("IsProcessorFeaturePresent", 1),
+        ("LCMapStringA", 6),
+        ("LCMapStringW", 6),
+        ("LCMapStringEx", 9),
+        ("LockFile", 5),
+        ("UnlockFile", 5),
+        ("SetEndOfFile", 1),
+        ("SetFilePointer", 4),
+        ("SetFilePointerEx", 4),
+        ("RegCloseKey", 1),
+        ("ReleaseDC", 2),
+        ("ReleaseMutex", 1),
+        ("WaitForSingleObject", 2),
+        ("InternetCloseHandle", 1),
+        ("_initterm", 2),
+        ("_initterm_e", 2),
+        ("_guard_check_icall", 1),
+        ("__security_check_cookie", 1),
     ];
     TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c).unwrap_or(0)
 }
@@ -735,7 +806,12 @@ impl Emu {
         // API stub?
         if let Some((dll, name)) = self.apis.get(&rip).cloned() {
             self.arg_seen.set(0);
+            let logged = self.report.api_calls.len();
             self.dispatch_api(&dll, &name);
+            if self.report.api_calls.len() == logged && !self.report.trace_capped && self.report.api_calls.len() < 5000 {
+                let ret = format!("{:#x}", self.cpu.regs[RAX]);
+                self.report.api_calls.push(ApiCall { step: self.steps, dll: dll.clone(), name: name.clone(), args: String::new(), ret });
+            }
             // emulate `ret`: pop return address
             let width = self.word();
             let cleanup = if self.bits == 32 { width as u64 * stdcall_args(&name, self.arg_seen.get()) as u64 } else { 0 };
