@@ -2131,6 +2131,26 @@ impl Emu {
                         self.cpu.regs[RAX] = (snum / sd) as i32 as u32 as u64;
                         self.cpu.regs[RDX] = (snum % sd) as i32 as u32 as u64;
                     }
+                } else if size == 1 {
+                    let ax = self.cpu.regs[RAX] & 0xFFFF;
+                    let d = dv & 0xFF;
+                    if m == Mnemonic::Div {
+                        let q = ax / d;
+                        let r = ax % d;
+                        if q > 0xFF {
+                            return Err("divide overflow".into());
+                        }
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | (r << 8) | q;
+                    } else {
+                        let sx = ax as u16 as i16 as i32;
+                        let sd = (d as u8 as i8) as i32;
+                        let q = sx / sd;
+                        let r = sx % sd;
+                        if !(-128..=127).contains(&q) {
+                            return Err("divide overflow".into());
+                        }
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | (((r as u8 as u64) << 8) | (q as u8 as u64));
+                    }
                 } else {
                     return Err(format!("div/idiv with size {size} not implemented"));
                 }
@@ -4274,6 +4294,14 @@ mod tests {
             r.seh
         );
         assert_eq!(r.stop_reason, "returned from entry point (clean exit)", "{:?}", r.seh);
+    }
+
+    #[test]
+    fn div_and_idiv_split_a_sixteen_bit_dividend_into_ah_and_al() {
+        let e = run32(&[0xB8, 0x07, 0x00, 0x00, 0x00, 0xBB, 0x03, 0x00, 0x00, 0x00, 0xF6, 0xF3, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0x0102, "7 / 3 leaves quotient 2 in al and remainder 1 in ah");
+        let e = run32(&[0xB8, 0xF9, 0xFF, 0x00, 0x00, 0xBB, 0x03, 0x00, 0x00, 0x00, 0xF6, 0xFB, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0xFFFE, "-7 idiv 3 leaves quotient -2 in al and remainder -1 in ah");
     }
 
     #[test]
