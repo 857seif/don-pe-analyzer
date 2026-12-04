@@ -264,9 +264,94 @@ pub struct Cpu {
 }
 
 /// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
+const FAKE_MODULE_SIZE: u64 = 0x10000;
+const EXPORT_RVA: u64 = 0x400;
+
+fn fake_module_bases(wide: bool) -> (u64, u64) {
+    if wide { (0x7FEF_F000_0000, 0x7FEF_F100_0000) } else { (0x7E00_0000, 0x7E10_0000) }
+}
+
+fn write_fake_pe_header(mem: &mut Memory, base: u64, wide: bool) -> Result<(), String> {
+    mem.write_at_load(base, b"MZ")?;
+    mem.write_at_load(base + 0x3C, &0x80u32.to_le_bytes())?;
+    let nt = base + 0x80;
+    mem.write_at_load(nt, b"PE\0\0")?;
+    let machine: u16 = if wide { 0x8664 } else { 0x014C };
+    let opt_size: u16 = if wide { 0xF0 } else { 0xE0 };
+    mem.write_at_load(nt + 4, &machine.to_le_bytes())?;
+    mem.write_at_load(nt + 20, &opt_size.to_le_bytes())?;
+    mem.write_at_load(nt + 22, &0x2022u16.to_le_bytes())?;
+    let opt = nt + 24;
+    let magic: u16 = if wide { 0x20B } else { 0x10B };
+    mem.write_at_load(opt, &magic.to_le_bytes())?;
+    mem.write_at_load(opt + 0x38, &(FAKE_MODULE_SIZE as u32).to_le_bytes())?;
+    let (count_off, dir_off) = if wide { (0x6C, 0x70) } else { (0x5C, 0x60) };
+    mem.write_at_load(opt + count_off, &16u32.to_le_bytes())?;
+    mem.write_at_load(opt + dir_off, &(EXPORT_RVA as u32).to_le_bytes())?;
+    Ok(())
+}
+
+fn build_peb_ldr(mem: &mut Memory, bits: u8, exe_base: u64, exe_size: u64) -> Result<(), String> {
+    let wide = bits != 32;
+    let w: u64 = if wide { 8 } else { 4 };
+    let (ntdll_base, k32_base): (u64, u64) = fake_module_bases(wide);
+    let mods: [(u64, u64, &str); 3] = [
+        (exe_base, exe_size, "image.exe"),
+        (ntdll_base, FAKE_MODULE_SIZE, "ntdll.dll"),
+        (k32_base, FAKE_MODULE_SIZE, "kernel32.dll"),
+    ];
+    for (b, _, _) in &mods[1..] {
+        mem.map(*b, FAKE_MODULE_SIZE);
+        write_fake_pe_header(mem, *b, wide)?;
+    }
+    let put = |mem: &mut Memory, va: u64, v: u64| -> Result<(), String> {
+        mem.write_at_load(va, &v.to_le_bytes()[..w as usize])
+    };
+    let (ldr_off, ldr_lists, e_mem, e_init, e_base, e_size, e_full, e_name): (u64, u64, u64, u64, u64, u64, u64, u64) =
+        if wide { (0x18, 0x10, 0x10, 0x20, 0x30, 0x40, 0x48, 0x58) } else { (0x0C, 0x0C, 0x08, 0x10, 0x18, 0x20, 0x24, 0x2C) };
+    let ldr = PEB_VA + 0x200;
+    let entry_at = |i: u64| PEB_VA + 0x300 + i * 0x100;
+    let str_at = |i: u64| PEB_VA + 0x700 + i * 0x40;
+    put(mem, PEB_VA + ldr_off, ldr)?;
+    put(mem, TEB_VA + if wide { 0x60 } else { 0x30 }, PEB_VA)?;
+    put(mem, PEB_VA + if wide { 0x10 } else { 0x08 }, exe_base)?;
+    mem.write_at_load(ldr, &0x30u32.to_le_bytes())?;
+    mem.write_at_load(ldr + 4, &1u32.to_le_bytes())?;
+    for list in 0..3u64 {
+        let head = ldr + ldr_lists + list * 2 * w;
+        let off = [0, e_mem, e_init][list as usize];
+        let links = |i: u64| entry_at(i) + off;
+        let n = mods.len() as u64;
+        put(mem, head, links(0))?;
+        put(mem, head + w, links(n - 1))?;
+        for i in 0..n {
+            let next = if i + 1 < n { links(i + 1) } else { head };
+            let prev = if i > 0 { links(i - 1) } else { head };
+            put(mem, links(i), next)?;
+            put(mem, links(i) + w, prev)?;
+        }
+    }
+    for (i, (b, size, name)) in mods.iter().enumerate() {
+        let i = i as u64;
+        let e = entry_at(i);
+        put(mem, e + e_base, *b)?;
+        put(mem, e + e_size, *size)?;
+        let utf16: Vec<u8> = name.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        mem.write_at_load(str_at(i), &utf16)?;
+        for field in [e_full, e_name] {
+            let us = e + field;
+            mem.write_at_load(us, &(utf16.len() as u16).to_le_bytes())?;
+            mem.write_at_load(us + 2, &(utf16.len() as u16 + 2).to_le_bytes())?;
+            put(mem, us + if wide { 8 } else { 4 }, str_at(i))?;
+        }
+    }
+    Ok(())
+}
+
 const CDECL_APIS: &[&str] = &[
     "malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp",
-    "_initterm", "_initterm_e",
+    "_initterm", "_initterm_e", "__iob_func", "__acrt_iob_func",
+    "strlen", "wcslen", "strcmp", "wcscmp", "strncmp", "wcsncmp", "_stricmp", "_strnicmp", "_wcsicmp", "_wcsnicmp", "strcpy", "wcscpy", "strcat", "wcscat", "strncpy", "strchr", "strrchr", "wcschr", "wcsrchr", "_errno", "_lock", "_unlock", "_onexit", "atexit",
 ];
 
 fn stdcall_args(name: &str, seen: usize) -> usize {
@@ -277,121 +362,122 @@ fn stdcall_args(name: &str, seen: usize) -> usize {
     known.max(seen)
 }
 
+const STDCALL_TABLE: &[(&str, usize)] = &[
+    ("VirtualAlloc", 4),
+    ("VirtualProtect", 4),
+    ("VirtualFree", 3),
+    ("VirtualAllocEx", 5),
+    ("VirtualProtectEx", 5),
+    ("VirtualFreeEx", 4),
+    ("WriteProcessMemory", 5),
+    ("ReadProcessMemory", 5),
+    ("CreateRemoteThread", 7),
+    ("OpenProcess", 3),
+    ("LoadLibraryA", 1),
+    ("LoadLibraryW", 1),
+    ("LoadLibraryExA", 3),
+    ("LoadLibraryExW", 3),
+    ("GetProcAddress", 2),
+    ("GetModuleHandleA", 1),
+    ("GetModuleHandleW", 1),
+    ("CreateFileA", 7),
+    ("CreateFileW", 7),
+    ("ReadFile", 5),
+    ("WriteFile", 5),
+    ("CloseHandle", 1),
+    ("Sleep", 1),
+    ("ExitProcess", 1),
+    ("GetModuleFileNameA", 3),
+    ("GetModuleFileNameW", 3),
+    ("CreateToolhelp32Snapshot", 2),
+    ("Process32First", 2),
+    ("Process32Next", 2),
+    ("GetSystemInfo", 1),
+    ("IsDebuggerPresent", 0),
+    ("GetTickCount", 0),
+    ("GetLastError", 0),
+    ("SetLastError", 1),
+    ("GlobalAlloc", 2),
+    ("GlobalFree", 1),
+    ("HeapAlloc", 3),
+    ("HeapCreate", 3),
+    ("RtlMoveMemory", 3),
+    ("RtlZeroMemory", 2),
+    ("SetUnhandledExceptionFilter", 1),
+    ("UnhandledExceptionFilter", 1),
+    ("SetErrorMode", 1),
+    ("SetThreadExecutionState", 1),
+    ("EnterCriticalSection", 1),
+    ("LeaveCriticalSection", 1),
+    ("TryEnterCriticalSection", 1),
+    ("InitializeCriticalSection", 1),
+    ("InitializeCriticalSectionEx", 3),
+    ("InitializeCriticalSectionAndSpinCount", 2),
+    ("DeleteCriticalSection", 1),
+    ("FreeLibrary", 1),
+    ("FindClose", 1),
+    ("FlushFileBuffers", 1),
+    ("FreeEnvironmentStringsA", 1),
+    ("FreeEnvironmentStringsW", 1),
+    ("FlsAlloc", 1),
+    ("FlsFree", 1),
+    ("FlsGetValue", 1),
+    ("FlsSetValue", 2),
+    ("TlsAlloc", 0),
+    ("TlsFree", 1),
+    ("TlsGetValue", 1),
+    ("TlsSetValue", 2),
+    ("HeapFree", 3),
+    ("HeapDestroy", 1),
+    ("HeapSize", 3),
+    ("HeapValidate", 3),
+    ("HeapQueryInformation", 4),
+    ("HeapSetInformation", 4),
+    ("HeapReAlloc", 4),
+    ("InitializeSListHead", 1),
+    ("InterlockedFlushSList", 1),
+    ("GetSystemMetrics", 1),
+    ("GetVersionExA", 1),
+    ("GetVersionExW", 1),
+    ("GetWindowTextA", 3),
+    ("GetWindowTextW", 3),
+    ("GetLocaleInfoA", 3),
+    ("GetLocaleInfoW", 3),
+    ("GetLocaleInfoEx", 3),
+    ("GetStringTypeA", 5),
+    ("GetStringTypeW", 4),
+    ("GetStringTypeExA", 5),
+    ("GetStringTypeExW", 5),
+    ("GetDriveTypeA", 1),
+    ("GetDriveTypeW", 1),
+    ("GetKeyboardLayout", 1),
+    ("GetAsyncKeyState", 1),
+    ("GetClipboardData", 1),
+    ("GetConsoleMode", 2),
+    ("SetConsoleMode", 2),
+    ("GetCPInfo", 2),
+    ("IsValidCodePage", 1),
+    ("IsValidLocale", 2),
+    ("IsProcessorFeaturePresent", 1),
+    ("LCMapStringA", 6),
+    ("LCMapStringW", 6),
+    ("LCMapStringEx", 9),
+    ("LockFile", 5),
+    ("UnlockFile", 5),
+    ("SetEndOfFile", 1),
+    ("SetFilePointer", 4),
+    ("SetFilePointerEx", 4),
+    ("RegCloseKey", 1),
+    ("ReleaseDC", 2),
+    ("ReleaseMutex", 1),
+    ("WaitForSingleObject", 2),
+    ("InternetCloseHandle", 1),
+    ("_guard_check_icall", 1),
+    ("__security_check_cookie", 1),
+];
+
 fn stdcall_table(name: &str) -> usize {
-    const TABLE: &[(&str, usize)] = &[
-        ("VirtualAlloc", 4),
-        ("VirtualProtect", 4),
-        ("VirtualFree", 3),
-        ("VirtualAllocEx", 5),
-        ("VirtualProtectEx", 5),
-        ("VirtualFreeEx", 4),
-        ("WriteProcessMemory", 5),
-        ("ReadProcessMemory", 5),
-        ("CreateRemoteThread", 7),
-        ("OpenProcess", 3),
-        ("LoadLibraryA", 1),
-        ("LoadLibraryW", 1),
-        ("LoadLibraryExA", 3),
-        ("LoadLibraryExW", 3),
-        ("GetProcAddress", 2),
-        ("GetModuleHandleA", 1),
-        ("GetModuleHandleW", 1),
-        ("CreateFileA", 7),
-        ("CreateFileW", 7),
-        ("ReadFile", 5),
-        ("WriteFile", 5),
-        ("CloseHandle", 1),
-        ("Sleep", 1),
-        ("ExitProcess", 1),
-        ("GetModuleFileNameA", 3),
-        ("GetModuleFileNameW", 3),
-        ("CreateToolhelp32Snapshot", 2),
-        ("Process32First", 2),
-        ("Process32Next", 2),
-        ("GetSystemInfo", 1),
-        ("IsDebuggerPresent", 0),
-        ("GetTickCount", 0),
-        ("GetLastError", 0),
-        ("SetLastError", 1),
-        ("GlobalAlloc", 2),
-        ("GlobalFree", 1),
-        ("HeapAlloc", 3),
-        ("HeapCreate", 3),
-        ("RtlMoveMemory", 3),
-        ("RtlZeroMemory", 2),
-        ("SetUnhandledExceptionFilter", 1),
-        ("UnhandledExceptionFilter", 1),
-        ("SetErrorMode", 1),
-        ("SetThreadExecutionState", 1),
-        ("EnterCriticalSection", 1),
-        ("LeaveCriticalSection", 1),
-        ("TryEnterCriticalSection", 1),
-        ("InitializeCriticalSection", 1),
-        ("InitializeCriticalSectionEx", 3),
-        ("InitializeCriticalSectionAndSpinCount", 2),
-        ("DeleteCriticalSection", 1),
-        ("FreeLibrary", 1),
-        ("FindClose", 1),
-        ("FlushFileBuffers", 1),
-        ("FreeEnvironmentStringsA", 1),
-        ("FreeEnvironmentStringsW", 1),
-        ("FlsAlloc", 1),
-        ("FlsFree", 1),
-        ("FlsGetValue", 1),
-        ("FlsSetValue", 2),
-        ("TlsAlloc", 0),
-        ("TlsFree", 1),
-        ("TlsGetValue", 1),
-        ("TlsSetValue", 2),
-        ("HeapFree", 3),
-        ("HeapDestroy", 1),
-        ("HeapSize", 3),
-        ("HeapValidate", 3),
-        ("HeapQueryInformation", 4),
-        ("HeapSetInformation", 4),
-        ("HeapReAlloc", 4),
-        ("InitializeSListHead", 1),
-        ("InterlockedFlushSList", 1),
-        ("GetSystemMetrics", 1),
-        ("GetVersionExA", 1),
-        ("GetVersionExW", 1),
-        ("GetWindowTextA", 3),
-        ("GetWindowTextW", 3),
-        ("GetLocaleInfoA", 3),
-        ("GetLocaleInfoW", 3),
-        ("GetLocaleInfoEx", 3),
-        ("GetStringTypeA", 5),
-        ("GetStringTypeW", 4),
-        ("GetStringTypeExA", 5),
-        ("GetStringTypeExW", 5),
-        ("GetDriveTypeA", 1),
-        ("GetDriveTypeW", 1),
-        ("GetKeyboardLayout", 1),
-        ("GetAsyncKeyState", 1),
-        ("GetClipboardData", 1),
-        ("GetConsoleMode", 2),
-        ("SetConsoleMode", 2),
-        ("GetCPInfo", 2),
-        ("IsValidCodePage", 1),
-        ("IsValidLocale", 2),
-        ("IsProcessorFeaturePresent", 1),
-        ("LCMapStringA", 6),
-        ("LCMapStringW", 6),
-        ("LCMapStringEx", 9),
-        ("LockFile", 5),
-        ("UnlockFile", 5),
-        ("SetEndOfFile", 1),
-        ("SetFilePointer", 4),
-        ("SetFilePointerEx", 4),
-        ("RegCloseKey", 1),
-        ("ReleaseDC", 2),
-        ("ReleaseMutex", 1),
-        ("WaitForSingleObject", 2),
-        ("InternetCloseHandle", 1),
-        ("_guard_check_icall", 1),
-        ("__security_check_cookie", 1),
-    ];
-    TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c).unwrap_or(0)
+    STDCALL_TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c).unwrap_or(0)
 }
 
 fn reg_part(r: Register) -> Option<(usize, u8, u8)> {
@@ -681,6 +767,7 @@ impl Emu {
         mem.write_at_load(TEB_VA + 0x10, &STACK_BASE.to_le_bytes())?; // stack limit
         mem.write_at_load(TEB_VA + 0x30, &PEB_VA.to_le_bytes())?; // PEB*
         mem.map(EXIT_SENTINEL, PAGE);
+        build_peb_ldr(&mut mem, p.headers.bits as u8, base, p.headers.size_of_image as u64)?;
 
         // the entry point's own section, used to tell "called and returned" from
         // "jumped and never came back"
@@ -794,7 +881,122 @@ impl Emu {
         emu.cpu.regs[RSP] = STACK_TOP - 0x100;
         let sentinel = if p.headers.bits == 32 { (EXIT_SENTINEL as u32).to_le_bytes().to_vec() } else { EXIT_SENTINEL.to_le_bytes().to_vec() };
         emu.mem.write_at_load(emu.cpu.regs[RSP], &sentinel)?;
+        emu.publish_exports()?;
         Ok(emu)
+    }
+
+    fn publish_exports(&mut self) -> Result<(), String> {
+        let (ntdll_base, k32_base) = fake_module_bases(self.bits != 32);
+        let mut names: Vec<&str> = STDCALL_TABLE.iter().map(|(n, _)| *n).chain(CDECL_APIS.iter().copied()).collect();
+        names.sort_unstable();
+        names.dedup();
+        for (base, dll, is_nt) in [(ntdll_base, "ntdll.dll", true), (k32_base, "kernel32.dll", false)] {
+            let list: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|n| (n.starts_with("Rtl") || n.starts_with("Nt") || n.starts_with("Zw") || n.starts_with("Ldr")) == is_nt)
+                .collect();
+            let n = list.len() as u64;
+            let dir = base + EXPORT_RVA;
+            let funcs = EXPORT_RVA + 0x28;
+            let ords = funcs + n * 4;
+            let name_ptrs = ords + n * 2;
+            let mut text = name_ptrs + n * 4;
+            let dll_name_rva = text;
+            self.mem.write_at_load(base + text, dll.as_bytes())?;
+            text += dll.len() as u64 + 1;
+            for (i, name) in list.iter().enumerate() {
+                let i = i as u64;
+                let stub = self.stub_for(dll, name);
+                self.mem.write_at_load(base + funcs + i * 4, &((stub - base) as u32).to_le_bytes())?;
+                self.mem.write_at_load(base + ords + i * 2, &(i as u16).to_le_bytes())?;
+                self.mem.write_at_load(base + name_ptrs + i * 4, &(text as u32).to_le_bytes())?;
+                self.mem.write_at_load(base + text, name.as_bytes())?;
+                text += name.len() as u64 + 1;
+            }
+            if text >= FAKE_MODULE_SIZE {
+                return Err("fake export table does not fit its module".into());
+            }
+            self.mem.write_at_load(dir + 12, &(dll_name_rva as u32).to_le_bytes())?;
+            self.mem.write_at_load(dir + 16, &1u32.to_le_bytes())?;
+            self.mem.write_at_load(dir + 20, &(n as u32).to_le_bytes())?;
+            self.mem.write_at_load(dir + 24, &(n as u32).to_le_bytes())?;
+            self.mem.write_at_load(dir + 28, &(funcs as u32).to_le_bytes())?;
+            self.mem.write_at_load(dir + 32, &(name_ptrs as u32).to_le_bytes())?;
+            self.mem.write_at_load(dir + 36, &(ords as u32).to_le_bytes())?;
+            let (_, dir_off) = if self.bits != 32 { (0, 0x70) } else { (0, 0x60) };
+            self.mem.write_at_load(base + 0x80 + 24 + dir_off + 4, &((text - EXPORT_RVA) as u32).to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn c_units(&self, va: u64, wide: bool) -> Vec<u16> {
+        let size = if wide { 2 } else { 1 };
+        let mut out = Vec::new();
+        while out.len() < 1 << 16 {
+            match self.mem.read(va + (out.len() * size) as u64, size) {
+                Ok(b) => {
+                    let u = if wide { u16::from_le_bytes([b[0], b[1]]) } else { b[0] as u16 };
+                    if u == 0 {
+                        break;
+                    }
+                    out.push(u);
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    fn crt_string(&mut self, name: &str) -> u64 {
+        let wide = name.starts_with("wcs") || name.starts_with("_wcs");
+        let size = if wide { 2usize } else { 1 };
+        let fold = |u: u16| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u };
+        match name {
+            "strlen" | "wcslen" => self.c_units(self.arg(0), wide).len() as u64,
+            "strcmp" | "wcscmp" | "strncmp" | "wcsncmp" | "_stricmp" | "_strnicmp" | "_wcsicmp" | "_wcsnicmp" => {
+                let limit = if name.contains('n') && name != "_stricmp" && name != "_wcsicmp" { self.arg(2) as usize } else { usize::MAX };
+                let ci = name.starts_with('_');
+                let mut a = self.c_units(self.arg(0), wide);
+                let mut b = self.c_units(self.arg(1), wide);
+                a.push(0);
+                b.push(0);
+                for i in 0..a.len().max(b.len()).min(limit) {
+                    let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+                    let (x, y) = if ci { (fold(x), fold(y)) } else { (x, y) };
+                    if x != y {
+                        return if x < y { u64::MAX } else { 1 };
+                    }
+                    if x == 0 {
+                        break;
+                    }
+                }
+                0
+            }
+            "strcpy" | "wcscpy" | "strncpy" | "strcat" | "wcscat" => {
+                let dst = self.arg(0);
+                let mut src = self.c_units(self.arg(1), wide);
+                let at = if name.ends_with("cat") { dst + (self.c_units(dst, wide).len() * size) as u64 } else { dst };
+                if name == "strncpy" {
+                    src.truncate(self.arg(2) as usize);
+                }
+                src.push(0);
+                let bytes: Vec<u8> = src.iter().flat_map(|u| if wide { u.to_le_bytes().to_vec() } else { vec![*u as u8] }).collect();
+                let _ = self.mem.write(at, &bytes);
+                dst
+            }
+            "strchr" | "wcschr" | "strrchr" | "wcsrchr" => {
+                let base = self.arg(0);
+                let want = (self.arg(1) & if wide { 0xFFFF } else { 0xFF }) as u16;
+                let mut units = self.c_units(base, wide);
+                units.push(0);
+                let hit = if name.contains("rchr") { units.iter().rposition(|u| *u == want) } else { units.iter().position(|u| *u == want) };
+                hit.map(|i| base + (i * size) as u64).unwrap_or(0)
+            }
+            "_errno" => PEB_VA + 0xA90,
+            "_onexit" => self.arg(0),
+            _ => 0,
+        }
     }
 
     fn stub_for(&mut self, dll: &str, name: &str) -> u64 {
@@ -2851,6 +3053,9 @@ impl Emu {
                 self.ret(a);
             }
             (_, "free") => { self.ret(0); }
+            (_, "strlen") | (_, "wcslen") | (_, "strcmp") | (_, "wcscmp") | (_, "strncmp") | (_, "wcsncmp") | (_, "_stricmp") | (_, "_strnicmp") | (_, "_wcsicmp") | (_, "_wcsnicmp") | (_, "strcpy") | (_, "wcscpy") | (_, "strcat") | (_, "wcscat") | (_, "strncpy") | (_, "strchr") | (_, "strrchr") | (_, "wcschr") | (_, "wcsrchr") | (_, "_errno") | (_, "_lock") | (_, "_unlock") | (_, "_onexit") | (_, "atexit") => { let r = self.crt_string(n); self.ret(r); }
+            (_, "__iob_func") => { self.ret(PEB_VA + 0xA00); }
+            (_, "__acrt_iob_func") => { let i = self.arg(0).min(2); self.ret(PEB_VA + 0xA00 + i * 0x30); }
             (_, "memcpy") | (_, "memmove") => {
                 let (d, sr, len) = (self.arg(0), self.arg(1), (self.arg(2) as usize).min(1 << 24));
                 if let Ok(b) = self.mem.read(sr, len) { let _ = self.mem.write(d, &b); }
