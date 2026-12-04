@@ -1124,7 +1124,31 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         n if n.contains("WinUpack") => "WinUpack",
         n if n.contains("MEW") => "MEW",
         n if n.contains("kkrunchy") => "kkrunchy",
-        n if n.contains("VMProtect") || n.contains("Themida") || n.contains("WinLicense") || n.contains("Enigma") || n.contains("ASProtect") || n.contains("Obsidium") => {
+        n if n.contains("VMProtect") => {
+            let mut text = protector_verdict(&p, n);
+            if let Some(rec) = crate::vmprotect::recover(bytes, &p) {
+                text.push_str(&format!("\nstatic section recovery: {} section(s) restored from LZMA streams in the file", rec.sections.len()));
+                for (i, (name, rva, size)) in rec.sections.iter().enumerate() {
+                    let off = rec.streams.get(i).copied().unwrap_or(0);
+                    let out_path = format!("{path}.vmp{name}.bin");
+                    let ok = crate::vmprotect::write_section(bytes, off, *size, &out_path);
+                    text.push_str(&format!(
+                        "\n  {name}: {size:#x} bytes from the stream at file offset {off:#x}{}",
+                        if ok { format!(" - written to {out_path}") } else { " - could not be written".to_string() }
+                    ));
+                }
+                if rec.missing.is_empty() {
+                    text.push_str("\n  every section that held no data was restored");
+                } else {
+                    text.push_str(&format!("\n  not restored: {} - no stream in the file produced their size", rec.missing.join(", ")));
+                }
+                text.push_str("\n  imports: not repaired - the import table is written back at runtime by the loader, and this recovery does not run it");
+                text.push_str("\n  original entry point: not restored - the file carries no record of it that this recovery can prove");
+                text.push_str("\n  state: partially recovered - sections only, not a working image");
+            }
+            return Ok(text);
+        }
+        n if n.contains("Themida") || n.contains("WinLicense") || n.contains("Enigma") || n.contains("ASProtect") || n.contains("Obsidium") => {
             return Ok(protector_verdict(&p, n))
         }
         n => bail!("{n} is detected but has no public static unpack method Don can use (try `unpack --emu` for a sandbox dump)"),
