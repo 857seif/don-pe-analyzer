@@ -18,7 +18,7 @@
 
 ## Contents
 
-1. What Don is · 2. Safety model · 3. Quick start · 4. Video guide · 5. Summary tab · 6. Structure tab · 7. Code tab · 8. Data tab · 9. Runtime tab · 10. Settings and VirusTotal · 11. The 13 Views · 12. Triage, exports, shortcuts · 13. CLI tab · 14. Command line reference · 15. Optional integrations · 16. Ransomware-like look-alike · 17. Other file types · 18. Compiled languages · 19. Concepts, glossary, FAQ · Appendix A. Complete help text · Appendix B. Extra real outputs
+1. What Don is · 2. Safety model · 3. Quick start · 4. Video guide · 5. Summary tab · 6. Structure tab · 7. Code tab · 8. Data tab · 9. Runtime tab · 10. Settings and VirusTotal · 11. The 13 Views · 12. Triage, exports, shortcuts · 13. CLI tab · 14. Command line reference · 15. Optional integrations · 16. Ransomware-like look-alike · 17. Other file types · 18. Compiled languages · 19. Concepts, glossary, FAQ · 20. Research references · Appendix A. Complete help text · Appendix B. Extra real outputs
 
 ---
 
@@ -2982,6 +2982,14 @@ The rule is simple: Windows programs get the full analysis whatever the language
 - Dynamic (CAPE), VM hand-off and VM correlate need your own infrastructure and were not tested against a real server or machine.
 - Rust or Linux-style C++ programs built for Windows were not tested.
 - Real malware can defeat static analysis. Use Don first, then an isolated environment for anything deeper.
+
+## 20. Research references
+
+The unpacker was designed after reading published unpacking tools. None of their code is in this repository; where one of their methods shaped ours, it is named here.
+
+- **ck0i/Demida** (MIT): the entry-point boundary. Take the ranges the original code should occupy as the target, treat the first transfer of control into them as the line between the stub and the payload it started, and rebuild the image and its data directories from the mapped result instead of trusting the packed headers. Demida reaches that boundary by driving the target under a debugger; Don reaches it inside its own interpreter, where nothing runs natively.
+- **notsnakesilent/VMPStatic** (MIT): the static side of VMProtect. Recognising its sections and stubs, and rebuilding a decompressed image from the file alone, with no execution.
+- **x86rc/unthemidator** (no license file published): the outline of universal Themida handling - a full PE rebuild, import decryption, entry-point location and protector version identification, all without running the target.
 
 ## Appendix A. Complete help text
 
