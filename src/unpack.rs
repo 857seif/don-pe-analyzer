@@ -31,6 +31,18 @@ fn emu_dump_spec() -> Option<(u64, usize)> {
     Some((hex(a)?, hex(b)? as usize))
 }
 
+fn emu_asm_spec() -> Option<(u64, usize)> {
+    let spec = std::env::var("DON_EMU_ASM").ok()?;
+    match spec.split_once(':') {
+        Some((a, b)) => {
+            let va = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
+            let n = b.trim().parse().ok()?;
+            Some((va, n))
+        }
+        None => Some((u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?, 8)),
+    }
+}
+
 fn emu_trace_from() -> Option<u64> {
     std::env::var("DON_EMU_TRACE_FROM")
         .ok()
@@ -661,6 +673,89 @@ fn emulate_inner_layer(path: &str, max_steps: u64) -> Option<String> {
     })
 }
 
+pub fn unpacked_name(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = p.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    let name = format!("{stem}_unpacked{ext}");
+    match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.join(name).to_string_lossy().into_owned(),
+        _ => name,
+    }
+}
+
+fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>) -> std::result::Result<String, String> {
+    let drop = |f: &str| {
+        if !f.is_empty() {
+            let _ = std::fs::remove_file(f);
+        }
+    };
+    match &facts.rebuilt {
+        Some((re_path, size, entry_rva, parses)) => {
+            std::fs::copy(re_path, out).map_err(|e| format!("could not write {out}: {e}"))?;
+            drop(re_path);
+            drop(&facts.output_path);
+            for (p, _, _) in &facts.recovered {
+                drop(p);
+            }
+            let mut o = format!("unpacked: {out}\nrebuilt PE: {size} bytes, entry RVA {entry_rva:#x}, headers parse: {}", if *parses { "yes" } else { "no" });
+            if let Some((m, f)) = facts.imports {
+                o.push_str(&format!("\nimports rebuilt: {f} function(s) in {m} module(s)"));
+            }
+            o.push_str(&format!(
+                "\nrecovered OEP: {}",
+                facts.oep_va.map(|v| format!("{v:#x}")).unwrap_or_else(|| "not confirmed".into())
+            ));
+            o.push_str(&format!("\nemulator: {} steps, stop: {}", facts.steps, facts.stop_reason));
+            o.push_str(&format!("\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"));
+            Ok(o)
+        }
+        None => {
+            drop(&facts.output_path);
+            for (p, _, _) in &facts.recovered {
+                drop(p);
+            }
+            let why = match res {
+                Ok(text) => text.lines().last().unwrap_or("nothing was recovered").to_string(),
+                Err(e) => e.to_string(),
+            };
+            Err(format!(
+                "nothing was recovered, so no file was written.\n{why}\nemulator: {} steps, stop: {}",
+                facts.steps, facts.stop_reason
+            ))
+        }
+    }
+}
+
+pub fn unpack_emu_for_gui(path: &str) -> std::result::Result<String, String> {
+    let out = unpacked_name(path);
+    let mut facts = UnpackFacts::default();
+    let res = unpack_emu_facts(path, None, 20_000_000, &mut facts);
+    keep_rebuilt(path, &out, &facts, &res)
+}
+
+pub fn unpack_for_gui(path: &str) -> std::result::Result<String, String> {
+    let out = unpacked_name(path);
+    let mut first = String::new();
+    match unpack(path, Some(&out)) {
+        Ok(m) => {
+            if std::fs::metadata(&out).map(|x| x.len() > 0).unwrap_or(false) {
+                return Ok(format!(
+                    "unpacked: {out}\nstatic recovery: {m}\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"
+                ));
+            }
+            first = format!("static recovery produced no file: {m}\n");
+        }
+        Err(e) => first = format!("static recovery recovered nothing: {e}\n"),
+    }
+    let mut facts = UnpackFacts::default();
+    let res = unpack_emu_facts(path, None, 20_000_000, &mut facts);
+    match keep_rebuilt(path, &out, &facts, &res) {
+        Ok(o) => Ok(format!("{first}{o}")),
+        Err(e) => Err(format!("{first}{e}")),
+    }
+}
+
 /// Emulator-assisted unpack, text report only (the GUI and the plain CLI use this).
 pub fn unpack_emu(path: &str, output: Option<&str>, max_steps: u64) -> Result<String> {
     let mut facts = UnpackFacts::default();
@@ -715,6 +810,7 @@ pub fn unpack_emu_facts(
     let e = crate::emu::Emu::load(&p, max_steps)
         .map_err(|e| anyhow::anyhow!(e))?
         .with_trace(emu_trace_on(), emu_trace_from())
+        .with_asm(emu_asm_spec())
         .with_debug(emu_trace_step(), emu_dump_spec());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
     let Some(dump) = dump else {
@@ -845,6 +941,12 @@ pub fn unpack_emu_facts(
     }
     if let Some(line) = watch_line(&report) {
         out.push_str(&line);
+    }
+    if !report.disasm.is_empty() {
+        out.push_str("\nlive instructions at the requested address, as they stood at the stop:");
+        for line in &report.disasm {
+            out.push_str(&format!("\n  {line}"));
+        }
     }
     if let Some(line) = stub_failure_line(&report) {
         out.push_str(&format!("\n{line}"));
