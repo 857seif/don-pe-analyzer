@@ -142,6 +142,24 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(format!("\nwhere the operands before the stop came from: {}", parts.join("; ")))
 }
 
+fn reg_last_line(report: &crate::emu::EmuReport) -> Option<String> {
+    const NAMES: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    let mut parts: Vec<String> = Vec::new();
+    for i in 0..16 {
+        let hist: Vec<&(usize, u64, u64)> = report.reg_last.iter().filter(|(r, _, _)| *r == i).collect();
+        let Some(last) = hist.last() else { continue };
+        if last.2 >= 0x10_0000 {
+            continue;
+        }
+        let chain: Vec<String> = hist.iter().map(|(_, rip, v)| format!("{v:#x} at {rip:#x}")).collect();
+        parts.push(format!("{} = {}", NAMES[i], chain.join(" then ")));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("\nsmall register values and where they came from: {}", parts.join("; ")))
+}
+
 fn map_line(report: &crate::emu::EmuReport) -> Option<String> {
     if report.map_events.is_empty() {
         return None;
@@ -274,6 +292,9 @@ fn recovered_without_oep(
         out.push_str(&line);
     }
     if let Some(line) = write_origin_line(report) {
+        out.push_str(&line);
+    }
+    if let Some(line) = reg_last_line(report) {
         out.push_str(&line);
     }
     if !report.ea_log.is_empty() {
