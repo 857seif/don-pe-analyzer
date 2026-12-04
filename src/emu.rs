@@ -635,6 +635,8 @@ pub struct EmuReport {
     pub reg_last: Vec<(usize, u64, u64)>,
     /// live memory at the end of the run, when DON_EMU_DUMP asked for it
     pub dump: Option<(u64, Vec<u8>)>,
+    /// live instructions decoded at the end of the run, when DON_EMU_ASM asked
+    pub disasm: Vec<String>,
 }
 
 // ---------------------------------------------------------------- emulator
@@ -680,6 +682,7 @@ pub struct Emu {
     trace_from: Option<u64>,
     trace_step: u64,
     dump_spec: Option<(u64, usize)>,
+    asm_spec: Option<(u64, usize)>,
     ring: Vec<(u64, [u64; 8])>,
     /// the entry point's own section, as (lo, hi) virtual addresses
     entry_span: Option<(u64, u64)>,
@@ -761,6 +764,11 @@ impl Emu {
     pub fn with_debug(mut self, trace_step: u64, dump: Option<(u64, usize)>) -> Self {
         self.trace_step = trace_step;
         self.dump_spec = dump;
+        self
+    }
+
+    pub fn with_asm(mut self, spec: Option<(u64, usize)>) -> Self {
+        self.asm_spec = spec;
         self
     }
 
@@ -846,6 +854,7 @@ impl Emu {
                 write_log: Vec::new(),
                 reg_last: Vec::new(),
                 dump: None,
+                disasm: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -864,6 +873,7 @@ impl Emu {
             trace_from: None,
             trace_step: 0,
             dump_spec: None,
+            asm_spec: None,
             ring: Vec::new(),
             entry_span,
             oep_outside_entry: false,
@@ -1190,6 +1200,8 @@ impl Emu {
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
+        let ds = self.disasm_now();
+        r.disasm = ds;
         r.reg_last = self
             .reg_last
             .iter()
@@ -1251,7 +1263,9 @@ impl Emu {
             self.step();
             self.steps += 1;
         }
+        let ds = self.disasm_now();
         let mut r = self.report;
+        r.disasm = ds;
         r.steps = self.steps;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
@@ -2531,6 +2545,32 @@ impl Emu {
         if self.cpu.of { w |= 0x800; }
         if self.cpu.df { w |= 0x400; }
         w
+    }
+}
+
+
+impl Emu {
+    fn disasm_now(&self) -> Vec<String> {
+        let Some((va, n)) = self.asm_spec else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut at = va;
+        for _ in 0..n {
+            let bytes = match self.mem.read(at, 16) {
+                Ok(b) if !b.is_empty() => b,
+                _ => break,
+            };
+            let mut dec = Decoder::with_ip(self.bits as u32, &bytes, at, DecoderOptions::NONE);
+            let ins = dec.decode();
+            if ins.is_invalid() {
+                out.push(format!("{at:#x}  (undecodable)"));
+                break;
+            }
+            out.push(format!("{at:#x}  {}", fmt_insn(&ins)));
+            at = at.wrapping_add(ins.len() as u64);
+        }
+        out
     }
 }
 
@@ -3907,6 +3947,7 @@ mod tests {
                 write_log: Vec::new(),
                 reg_last: Vec::new(),
                 dump: None,
+                disasm: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -3923,6 +3964,7 @@ mod tests {
             trace_from: None,
             trace_step: 0,
             dump_spec: None,
+            asm_spec: None,
             ring: Vec::new(),
             entry_span: None,
             oep_outside_entry: false,
