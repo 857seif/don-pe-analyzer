@@ -1462,7 +1462,7 @@ impl Emu {
                         ((wide >> n) | (wide << (total - n))) & ((1u64 << total) - 1)
                     };
                     self.cpu.cf = if m == Mnemonic::Rcl {
-                        (wide >> (total - n)) & 1 == 1
+                        (wide >> (bits - n)) & 1 == 1
                     } else {
                         (wide >> (n - 1)) & 1 == 1
                     };
@@ -3428,6 +3428,33 @@ mod tests {
         let e = run32(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xAC, 0xD0, 0x01, 0xC3], 3);
         assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0x8000_0000, "shrd eax,edx,1 must shift the low bit of edx in at the top");
         assert!(e.cpu.cf, "shrd must set cf from the last bit shifted out");
+    }
+
+    #[test]
+    fn narrow_and_multi_bit_rotates_and_double_shifts_match_x86() {
+        let e = run32(&[0xF9, 0xB0, 0x81, 0xC0, 0xD0, 0x03, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x0E, "rcl al,3 with cf set on 0x81 rotates nine bits");
+        assert!(!e.cpu.cf, "rcl al,3 on 0x81 with cf set ends with cf clear");
+
+        let e = run32(&[0xF9, 0xB0, 0x81, 0xC0, 0xD8, 0x03, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x70, "rcr al,3 with cf set on 0x81 rotates nine bits");
+        assert!(!e.cpu.cf, "rcr al,3 on 0x81 with cf set ends with cf clear");
+
+        let e = run32(&[0x66, 0xB8, 0x00, 0x80, 0xF8, 0x66, 0xD1, 0xD0, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0, "rcl ax,1 on 0x8000 with cf clear gives zero");
+        assert!(e.cpu.cf, "rcl ax,1 moves bit 15 into cf");
+
+        let e = run32(&[0x66, 0xB8, 0x34, 0x12, 0x66, 0xBA, 0xCD, 0xAB, 0x66, 0x0F, 0xA4, 0xD0, 0x04, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0x234A, "shld ax,dx,4 brings the top nibble of dx in");
+        assert!(e.cpu.cf, "shld ax,dx,4 leaves bit 12 of ax in cf");
+
+        let e = run32(&[0xB8, 0x78, 0x56, 0x34, 0x12, 0xBA, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0xAC, 0xD0, 0x04, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0xF123_4567, "shrd eax,edx,4 brings the low nibble of edx in at the top");
+        assert!(e.cpu.cf, "shrd eax,edx,4 leaves bit 3 of eax in cf");
+
+        let e = run32(&[0xF9, 0xB8, 0x05, 0x00, 0x00, 0x00, 0xBA, 0x07, 0x00, 0x00, 0x00, 0x0F, 0xA4, 0xD0, 0x00, 0xC3], 4);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 5, "shld by zero leaves the destination alone");
+        assert!(e.cpu.cf, "shld by zero leaves cf alone");
     }
 
     #[test]
