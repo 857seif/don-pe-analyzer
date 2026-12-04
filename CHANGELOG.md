@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04 - loop, jecxz, salc and MMX operands no longer stop the interpreter
+
+The kkrunchy sample stopped three times on instructions the interpreter did not have. `loop`/`loope`/`loopne` and `jecxz`/`jrcxz` now count the register down and branch the way x86 does, `salc` sets al from the carry flag, and instructions with an MMX operand are skipped and counted with the SSE ones instead of ending the run.
+
+Measured on kkrunchy_k7.exe: 16,668 steps at the first stop, 22,855 after `loop`, 128,609 after `salc`, 138,395 after the MMX skip, and now the run reaches the 3,000,000-step limit with 446 distinct instructions executed instead of stopping on an unknown instruction. A test drives `loop` and `salc` and fails without them. Suite: 64 test binaries, 396 passed, 0 failed.
+
 ## 2026-12-04 - a partial run prints the same instruments a stopped run does
 
 When the emulator dumped an image but the run had stopped early, the output said the result was partial and then gave nothing about where the run died. The last instructions, the register origins and the write origins now print in that case too, which is what turned the MEW and FSG boundaries from a decoded instruction into evidence: MEW stops at 0x466238 having walked to the end of its raw data, FSG stops inside a decompression loop at 0x43408b on a `rep movsb` whose source sits 0x389d below the image base.

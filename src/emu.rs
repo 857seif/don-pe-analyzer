@@ -1579,6 +1579,28 @@ impl Emu {
                     return Ok(());
                 }
             }
+            Mnemonic::Jecxz | Mnemonic::Jrcxz => {
+                let mask = if self.bits == 32 { 0xFFFF_FFFF } else { u64::MAX };
+                if self.cpu.regs[RCX] & mask == 0 {
+                    self.cpu.rip = self.target(ins)?;
+                    return Ok(());
+                }
+            }
+            Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne => {
+                let mask = if self.bits == 32 { 0xFFFF_FFFF } else { u64::MAX };
+                let n = (self.cpu.regs[RCX] & mask).wrapping_sub(1) & mask;
+                self.cpu.regs[RCX] = (self.cpu.regs[RCX] & !mask) | n;
+                let take = n != 0
+                    && match m {
+                        Mnemonic::Loope => self.cpu.zf,
+                        Mnemonic::Loopne => !self.cpu.zf,
+                        _ => true,
+                    };
+                if take {
+                    self.cpu.rip = self.target(ins)?;
+                    return Ok(());
+                }
+            }
             Mnemonic::Seta | Mnemonic::Setae | Mnemonic::Setb | Mnemonic::Setbe | Mnemonic::Sete
             | Mnemonic::Setg | Mnemonic::Setge | Mnemonic::Setl | Mnemonic::Setle | Mnemonic::Setne
             | Mnemonic::Setno | Mnemonic::Setnp | Mnemonic::Setns | Mnemonic::Seto | Mnemonic::Setp | Mnemonic::Sets => {
@@ -1924,6 +1946,10 @@ impl Emu {
                     }
                 }
             }
+            Mnemonic::Salc => {
+                let al = if self.cpu.cf { 0xFF } else { 0 };
+                self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFF) | al;
+            }
             Mnemonic::Cld => self.cpu.df = false,
             Mnemonic::Std => self.cpu.df = true,
             Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 => {}
@@ -1943,7 +1969,10 @@ impl Emu {
             other => {
                 // SSE/AVX: no vector register file is modeled. Skipping keeps the
                 // scalar execution going; the count is reported as a coverage limit.
-                let vector = (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_vector_register());
+                let vector = (0..ins.op_count()).any(|i| {
+                    ins.op_kind(i) == OpKind::Register
+                        && (ins.op_register(i).is_vector_register() || ins.op_register(i).is_mm())
+                });
                 if vector {
                     self.report.vector_skipped += 1;
                 } else {
@@ -3277,6 +3306,30 @@ mod tests {
         assert_eq!(d, vec![0xAA, 0xBB], "downward copy must fill 0x140003000 with AA BB");
         assert_eq!(e.cpu.regs[RSI], 0x140001FFF, "rsi must move down");
         assert_eq!(e.cpu.regs[RDI], 0x140002FFF, "rdi must move down");
+    }
+
+    #[test]
+    fn loop_and_salc_follow_the_real_rules() {
+        // mov ecx,3; loop_target: inc eax; loop loop_target; salc; ret
+        let code: &[u8] = &[
+            0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
+            0x40, // inc eax
+            0xE2, 0xFD, // loop -3 (back to inc eax)
+            0x6A, 0x01, // push 1
+            0x58, // pop eax -> al = 1
+            0x3C, 0x02, // cmp al, 2 -> cf = 1
+            0xD6, // salc -> al = 0xFF
+            0xC3, // ret
+        ];
+        let mut e = blob_emu32(code);
+        for _ in 0..12 {
+            e.step();
+            if e.cpu.rip == EXIT_SENTINEL {
+                break;
+            }
+        }
+        assert_eq!(e.cpu.regs[RCX] & 0xFFFF_FFFF, 0, "loop must count ecx down to zero");
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0xFF, "salc must set al from the carry flag");
     }
 
     fn blob_emu32(code: &[u8]) -> Emu {
