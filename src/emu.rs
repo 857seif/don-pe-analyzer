@@ -2722,7 +2722,10 @@ impl Emu {
             (_, "TlsGetValue") | (_, "FlsGetValue") => { self.ret(0); }
             (_, "TlsFree") | (_, "FlsFree") => { self.ret(1); }
             (_, "GetStartupInfoA") | (_, "GetStartupInfoW") => {
-                let _ = self.mem.write_int(self.arg(0), 104, 4);
+                let size: usize = if self.bits == 32 { 68 } else { 104 };
+                let base = self.arg(0);
+                let _ = self.mem.write(base, &vec![0u8; size]);
+                let _ = self.mem.write_int(base, size as u64, 4);
                 self.log_api(dll, n, "".into(), "(zeroed fake STARTUPINFO)".into());
             }
             (_, "GetStdHandle") => { let h = self.handle(); self.ret(h); }
