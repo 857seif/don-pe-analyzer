@@ -1511,6 +1511,23 @@ mod emu32_tests {
     }
 
     #[test]
+    fn apis_that_ignore_their_arguments_still_clean_the_stack() {
+        let path = "tests/fixtures/crypt32-ignored.exe";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let p = crate::pe_info::parse(std::fs::read(path).unwrap()).expect("fixture parses");
+        let e = crate::emu::Emu::load(&p, 400_000).expect("emulator loads a 32-bit image");
+        let r = e.run();
+        assert!(r.stop_reason.contains("ExitProcess"), "{}", r.stop_reason);
+        for want in ["SetUnhandledExceptionFilter", "VirtualFree", "VirtualAlloc"] {
+            assert!(r.api_calls.iter().any(|c| c.name == want), "missing {want}");
+        }
+        let alloc = r.api_calls.iter().find(|c| c.name == "VirtualAlloc").expect("alloc call");
+        assert!(alloc.args.contains("size 0x1000"), "{}", alloc.args);
+    }
+
+    #[test]
     fn a_32bit_crypter_runs_in_the_interpreter_and_gives_its_payload() {
         let path = "tests/fixtures/crypt32-xor.exe";
         if !std::path::Path::new(path).exists() {
