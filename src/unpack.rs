@@ -410,7 +410,7 @@ fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) ->
 
 fn header_suffix(steps: u64) -> &'static str {
     if steps > 0 {
-        "the run proceeded as a loader would map it"
+        "Windows refuses such an image outright, so the run used a reconstruction of the layout, not the one the system would build"
     } else {
         "the stub was not emulated"
     }
