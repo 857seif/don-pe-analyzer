@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04 - a blanked section name prints as [blank #n]
+
+Packed files routinely blank their section names, and the emulator's per-section report printed those as empty strings: "never executed: , , , , , ," on the PEtite sample. The report now names them by position, so the line reads "never executed: [blank #0], [blank #1], ..." and a reader can tell seven sections apart.
+
 ## 2026-12-04 - PEtite is measured instead of dying in its own allocator
 
 The PEtite sample stopped after 20 steps with every handler in its exception chain tried and declined. The reason was not the dispatcher: the stub asked GlobalAlloc for its working buffer, the interpreter had no case for it and returned 0, the stub stored that zero in esp, and the next push faulted on a stack pointer of zero. The handler then ran against a wrecked stack and declined, which reads like a mysterious handler and was really a missing API.
