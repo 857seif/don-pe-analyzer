@@ -14,7 +14,7 @@ pub struct PackerHit {
 /// (needles, matched against lowercase section names) -> (name, kind)
 const SECTION_SIGS: &[(&[&str], &str, &str)] = &[
     (&["upx0", "upx1", "upx2", "upx!", ".upx"], "UPX", "packer"),
-    (&[".themida", "themida", ".winlice", ".oreans", ".twin"], "Themida / WinLicense (Oreans)", "protector"),
+    (&[".themida", "themida", ".winlice", ".oreans", ".twin", ".vlizer", ".vdata", ".boot"], "Themida / WinLicense (Oreans)", "protector"),
     (&[".vmp0", ".vmp1", ".vmp2"], "VMProtect", "protector"),
     (&[".enigma1", ".enigma2", ".enigma", ".epbox", "epbox0"], "Enigma Protector", "protector"),
     (&[".aspack", ".adata"], "ASPack", "packer"),
@@ -90,11 +90,26 @@ pub fn detect(p: &Parsed) -> Vec<PackerHit> {
             .map(|s| format!("section name \"{}\"", s.name))
             .collect();
         if !matched.is_empty() {
+            let mut ev = matched.clone();
+            for sec in p.sections.iter() {
+                let n = sec.name.to_lowercase();
+                let n = n.strip_prefix('.').unwrap_or(&n);
+                let named = needles.iter().any(|nd| {
+                    let nd = nd.strip_prefix('.').unwrap_or(nd);
+                    n.starts_with(nd) || n == nd
+                });
+                if named && (sec.entropy >= 7.0 || (sec.writable && sec.executable)) {
+                    ev.push(format!(
+                        "section shape: \"{}\" entropy {:.2}, writable {}, executable {}",
+                        sec.name, sec.entropy, sec.writable, sec.executable
+                    ));
+                }
+            }
             hits.push(PackerHit {
                 name: name.to_string(),
                 kind: kind.to_string(),
                 confidence: "high".into(),
-                evidence: matched,
+                evidence: ev,
             });
         }
     }
@@ -167,7 +182,7 @@ for (needle, name, kind, conf) in BODY_SIGS {
             // claimed expansion is within what UPX really does.
             let upx_shaped = p.sections.iter().any(|s| {
                 let l = s.name.to_ascii_lowercase();
-                l.starts_with("upx") || (s.raw_size == 0 && s.virtual_size > 0x1000) || (s.writable && s.executable)
+                l.starts_with("upx") || (s.raw_size == 0 && s.virtual_size > 0x1000)
             });
             let ratio_ok = ph.u_len >= ph.c_len && ph.c_len >= 64 && ph.u_len / ph.c_len.max(1) <= 32 && ph.u_len <= 512 * 1024 * 1024;
             if upx_shaped && ratio_ok {
@@ -270,6 +285,35 @@ for (needle, name, kind, conf) in BODY_SIGS {
             confidence: if ev.len() >= 5 { "medium".into() } else { "low".into() },
             evidence: ev,
         });
+    }
+    for h in hits.iter_mut() {
+        if h.kind == "compiler" || h.kind == "linker" {
+            continue;
+        }
+        let mut classes: Vec<u8> = Vec::new();
+        for e in &h.evidence {
+            let c = if e.starts_with("section name") || e.starts_with("DIE sig: section name") {
+                0
+            } else if e.starts_with("file contains marker string") {
+                1
+            } else if e.starts_with("entry-point bytes") || e.starts_with("DIE sig: EP bytes") {
+                2
+            } else if e.starts_with("section shape") {
+                4
+            } else {
+                3
+            };
+            if !classes.contains(&c) {
+                classes.push(c);
+            }
+        }
+        if classes.len() < 2 && h.confidence == "high" {
+            h.confidence = "low".into();
+            h.evidence.push(
+                "one signal only: naming a family needs two independent signals, so this is a lead, not a name"
+                    .into(),
+            );
+        }
     }
     hits
 }
