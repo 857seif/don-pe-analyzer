@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04 - a partial run prints the same instruments a stopped run does
+
+When the emulator dumped an image but the run had stopped early, the output said the result was partial and then gave nothing about where the run died. The last instructions, the register origins and the write origins now print in that case too, which is what turned the MEW and FSG boundaries from a decoded instruction into evidence: MEW stops at 0x466238 having walked to the end of its raw data, FSG stops inside a decompression loop at 0x43408b on a `rep movsb` whose source sits 0x389d below the image base.
+
 ## 2026-12-04 - string moves follow the direction flag, and the suite count is one cargo run
 
 The string instructions ignored DF and always moved forward, so a `std; rep movsb` copied upward and walked off the end of the mapped image. DF is now tracked, set by `std`/`cld` and restored by `popf`, and the string instructions advance by -size when it is set. A test drives a downward `rep movsb` and fails without the fix. This was found while chasing an FSG sample, where it turned out not to be the cause: the FSG run is byte-for-byte identical before and after.
