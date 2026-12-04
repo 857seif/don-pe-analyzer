@@ -1169,6 +1169,22 @@ mod injector_tests {
     }
 
     #[test]
+    fn a_stub_that_opens_a_target_process_names_it_and_still_gives_the_payload() {
+        let path = "tests/fixtures/inject-openproc.exe";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let mut facts = UnpackFacts::default();
+        let out = unpack_emu_facts(path, Some("/tmp/don-openproc-test.bin"), 400_000, &mut facts).expect("report");
+        assert!(out.contains("injection shape"), "{out}");
+        assert!(out.contains("OpenProcess"), "{out}");
+        assert!(out.contains("injection target"), "{out}");
+        assert!(out.contains("pid 2116"), "{out}");
+        assert!(out.contains("kernel-level tracing"), "{out}");
+        assert!(facts.recovered.iter().any(|(p, _, _)| p.ends_with(".recovered1.exe")), "{:?}", facts.recovered);
+    }
+
+    #[test]
     fn an_opened_target_process_is_named_with_the_kernel_tracing_limit() {
         let mut report = crate::emu::EmuReport::default();
         report.steps = 40;
