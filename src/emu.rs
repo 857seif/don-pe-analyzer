@@ -2716,7 +2716,14 @@ impl Emu {
                 let (pbase, psize) = (self.arg(1), self.arg(3));
                 let want = self.mem.read_int(pbase, pw).unwrap_or(0);
                 let size = self.mem.read_int(psize, pw).unwrap_or(0).max(1);
-                let a = if want == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { want & !(PAGE - 1) };
+                let first = want & !(PAGE - 1);
+                let busy = want != 0 && (0..(size + PAGE - 1) / PAGE).any(|i| self.mem.is_mapped(first + i * PAGE));
+                if busy {
+                    self.log_api(dll, n, format!("base {want:#x}, size {size:#x}"), "STATUS_CONFLICTING_ADDRESSES".into());
+                    self.ret(0xC000_0018);
+                    return;
+                }
+                let a = if want == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { first };
                 self.mem.map(a, size);
                 let _ = self.mem.write_int(pbase, a, pw);
                 let _ = self.mem.write_int(psize, (size + PAGE - 1) / PAGE * PAGE, pw);
@@ -4203,6 +4210,20 @@ mod tests {
         assert!(e.mem.read(base, 16).is_ok());
         assert_eq!(e.arg(4), 0x3000);
         assert_eq!(e.arg(5), 0x04);
+    }
+
+    #[test]
+    fn ntdll_allocation_at_occupied_base_reports_conflict() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x300000, PAGE * 8);
+        e.cpu.regs[RSP] = 0x301000;
+        e.mem.write_int(0x302000, 0x140000000, 8).unwrap();
+        e.mem.write_int(0x302008, 0x2000, 8).unwrap();
+        e.cpu.regs[RDX] = 0x302000;
+        e.cpu.regs[9] = 0x302008;
+        e.dispatch_api("ntdll.dll", "ZwAllocateVirtualMemory");
+        assert_eq!(e.cpu.regs[RAX], 0xC000_0018);
+        assert_eq!(e.mem.read_int(0x302000, 8).unwrap(), 0x140000000);
     }
 
     #[test]
