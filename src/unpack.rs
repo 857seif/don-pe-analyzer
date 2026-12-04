@@ -281,6 +281,20 @@ fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(line)
 }
 
+fn api_tail_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if report.api_calls.is_empty() {
+        return None;
+    }
+    let tail: Vec<String> = report
+        .api_calls
+        .iter()
+        .rev()
+        .take(4)
+        .map(|c| format!("{}!{}({}) -> {}", c.dll, c.name, c.args, c.ret))
+        .collect();
+    Some(format!("the last API calls before the stop, newest first: {}", tail.join("; ")))
+}
+
 fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> Option<String> {
     let last = report.recent.last().map(|(rip, _, _, _)| *rip)?;
     let rva = last.checked_sub(p.headers.image_base)?;
@@ -751,6 +765,9 @@ pub fn unpack_emu_facts(
     }
     if let Some(note) = zero_fill_note(&p, &report) {
         out.push_str(&format!("\n{note}"));
+    }
+    if let Some(line) = api_tail_line(&report) {
+        out.push_str(&format!("\n{line}"));
     }
     if oep.is_none() {
         if let Some(va) = report.oep_own_section {
