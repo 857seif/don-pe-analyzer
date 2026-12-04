@@ -115,6 +115,48 @@ fn injection_calls(report: &crate::emu::EmuReport) -> Vec<String> {
     v
 }
 
+fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
+    let mut rows: Vec<(&str, u64, Option<u64>)> = report
+        .sec_exec
+        .iter()
+        .filter(|(_, n, _)| *n > 0)
+        .map(|(name, n, first)| (name.as_str(), *n, *first))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|(_, n, _)| std::cmp::Reverse(*n));
+    let total: u64 = rows.iter().map(|(_, n, _)| *n).sum();
+    let parts: Vec<String> = rows
+        .iter()
+        .take(5)
+        .map(|(name, n, first)| {
+            format!(
+                "{name} {} step(s) ({}%) from step {}",
+                n,
+                n * 100 / total.max(1),
+                first.map(|s| s.to_string()).unwrap_or_else(|| "?".into())
+            )
+        })
+        .collect();
+    let mut line = format!(
+        "\nwhere the run spent its {} steps: {} - {} distinct instruction(s) executed",
+        report.steps,
+        parts.join(", "),
+        report.distinct_exec
+    );
+    let idle: Vec<&str> = report
+        .sec_exec
+        .iter()
+        .filter(|(_, n, _)| *n == 0)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    if !idle.is_empty() {
+        line.push_str(&format!("\nnever executed: {}", idle.join(", ")));
+    }
+    Some(line)
+}
+
 fn recovered_without_oep(
     path: &str,
     output: Option<&str>,
@@ -159,6 +201,9 @@ fn recovered_without_oep(
     ));
     if !report.stop_reason.is_empty() {
         out.push_str(&format!("\nthe run stopped after {} steps: {}", report.steps, report.stop_reason));
+    }
+    if let Some(line) = sec_exec_line(report) {
+        out.push_str(&line);
     }
     let calls = injection_calls(report);
     if !calls.is_empty() {
