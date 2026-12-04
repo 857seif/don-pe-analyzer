@@ -208,6 +208,9 @@ enum Cmd {
         /// Output path (default: <file>.unpacked)
         #[arg(long)]
         output: Option<String>,
+        /// Instruction budget for `--emu` (default 20000000)
+        #[arg(long)]
+        steps: Option<u64>,
         /// Generic sandbox unpacking: run the stub in the CPU interpreter, take the
         /// original entry point from the first executed byte the stub wrote, dump the
         /// live image, rebuild a PE from it (with a real import directory) and re-read
@@ -1744,10 +1747,10 @@ fn main() -> Result<()> {
                 print_die(&die_hits);
             }
         }
-        Cmd::Unpack { output, emu } => {
+        Cmd::Unpack { output, emu, steps } => {
             if emu {
                 let mut facts = unpack::UnpackFacts::default();
-                match unpack::unpack_emu_facts(&cli.file, output.as_deref(), 20_000_000, &mut facts) {
+                match unpack::unpack_emu_facts(&cli.file, output.as_deref(), steps.unwrap_or(20_000_000), &mut facts) {
                     Ok(text) => {
                         if cli.json {
                             println!("{}", serde_json::to_string_pretty(&json!({

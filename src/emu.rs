@@ -447,6 +447,11 @@ pub struct EmuReport {
     /// OEP was hit in a different section: the stub called the recovered code
     /// and got control back, rather than jumping to it for good
     pub returned_after_oep: bool,
+    /// steps executed inside each section, and the step at which the section was
+    /// first entered: where the run actually spent its budget
+    pub sec_exec: Vec<(String, u64, Option<u64>)>,
+    /// distinct instruction addresses the run executed inside the image
+    pub distinct_exec: usize,
 }
 
 // ---------------------------------------------------------------- emulator
@@ -493,6 +498,10 @@ pub struct Emu {
     /// section means the stub called the payload instead of jumping to it
     oep_outside_entry: bool,
     returned_after_oep: bool,
+    sec_ranges: Vec<(String, u64, u64)>,
+    sec_steps: Vec<u64>,
+    sec_first: Vec<Option<u64>>,
+    exec_rips: HashSet<u64>,
 }
 
 fn fake_bait() -> Vec<(String, Vec<u8>)> {
@@ -605,6 +614,8 @@ impl Emu {
                 trace_capped: false,
                 api_stubs: Vec::new(),
                 returned_after_oep: false,
+                sec_exec: Vec::new(),
+                distinct_exec: 0,
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -625,6 +636,14 @@ impl Emu {
             entry_span,
             oep_outside_entry: false,
             returned_after_oep: false,
+            sec_ranges: p
+                .sections
+                .iter()
+                .map(|s| (s.name.clone(), base + s.virtual_address as u64, base + s.virtual_address as u64 + s.virtual_size as u64))
+                .collect(),
+            sec_steps: vec![0; p.sections.len()],
+            sec_first: vec![None; p.sections.len()],
+            exec_rips: HashSet::new(),
         };
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
@@ -721,6 +740,8 @@ impl Emu {
         r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
         r.api_stubs.sort_by_key(|(va, _, _)| *va);
         r.returned_after_oep = self.returned_after_oep;
+        r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
+        r.distinct_exec = self.exec_rips.len();
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
@@ -778,6 +799,8 @@ impl Emu {
         }
         let mut r = self.report;
         r.steps = self.steps;
+        r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
+        r.distinct_exec = self.exec_rips.len();
         r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
         r.summary = summarize(&r);
@@ -786,6 +809,19 @@ impl Emu {
 
     fn step(&mut self) {
         let rip = self.cpu.rip;
+        for i in 0..self.sec_ranges.len() {
+            let (_, lo, hi) = &self.sec_ranges[i];
+            if rip >= *lo && rip < *hi {
+                self.sec_steps[i] += 1;
+                if self.sec_first[i].is_none() {
+                    self.sec_first[i] = Some(self.steps);
+                }
+                if self.exec_rips.len() < 4_000_000 {
+                    self.exec_rips.insert(rip);
+                }
+                break;
+            }
+        }
         if self.trace {
             let r = &self.cpu.regs;
             let capture = match self.trace_from {
@@ -1152,24 +1188,23 @@ impl Emu {
                 let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
                 let a = self.op_value(ins, 0)? & mask;
                 let n = (self.op_value(ins, 1)? & 63) as u32 % (bits + 1);
-                if n == 0 {
-                    return Ok(());
+                if n != 0 {
+                    let total = bits + 1;
+                    let wide = a | ((if self.cpu.cf { 1u64 } else { 0 }) << bits);
+                    let r = if m == Mnemonic::Rcl {
+                        ((wide << n) | (wide >> (total - n))) & ((1u64 << total) - 1)
+                    } else {
+                        ((wide >> n) | (wide << (total - n))) & ((1u64 << total) - 1)
+                    };
+                    self.cpu.cf = if m == Mnemonic::Rcl {
+                        (wide >> (total - n)) & 1 == 1
+                    } else {
+                        (wide >> (n - 1)) & 1 == 1
+                    };
+                    let out = r & mask;
+                    self.set_szp(out, size);
+                    self.set_op(ins, 0, out)?;
                 }
-                let total = bits + 1;
-                let wide = a | ((if self.cpu.cf { 1u64 } else { 0 }) << bits);
-                let r = if m == Mnemonic::Rcl {
-                    ((wide << n) | (wide >> (total - n))) & ((1u64 << total) - 1)
-                } else {
-                    ((wide >> n) | (wide << (total - n))) & ((1u64 << total) - 1)
-                };
-                self.cpu.cf = if m == Mnemonic::Rcl {
-                    (wide >> (total - n)) & 1 == 1
-                } else {
-                    (wide >> (n - 1)) & 1 == 1
-                };
-                let out = r & mask;
-                self.set_szp(out, size);
-                self.set_op(ins, 0, out)?;
             }
             Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror => {
                 let size = self.op_size(ins, 0);
@@ -1222,7 +1257,40 @@ impl Emu {
                     self.cpu.of = ov;
                     self.set_op(ins, 0, r as u64)?;
                 } else {
-                    return Err("1-operand imul not implemented".into());
+                    let size = self.op_size(ins, 0);
+                    let v = self.op_value(ins, 0)?;
+                    if size == 8 {
+                        let r = (self.cpu.regs[RAX] as i64 as i128) * (v as i64 as i128);
+                        self.cpu.regs[RAX] = r as u64;
+                        self.cpu.regs[RDX] = (r >> 64) as u64;
+                        self.cpu.cf = r != (r as i64 as i128);
+                        self.cpu.of = self.cpu.cf;
+                    } else if size == 4 {
+                        let a = self.cpu.regs[RAX] as u32 as i32 as i64;
+                        let b = v as u32 as i32 as i64;
+                        let r = a * b;
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF_FFFF) | (r as u32 as u64);
+                        self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xFFFF_FFFF) | (((r >> 32) as u32) as u64);
+                        self.cpu.cf = r != (r as i32 as i64);
+                        self.cpu.of = self.cpu.cf;
+                    } else if size == 2 {
+                        let a = self.cpu.regs[RAX] as u16 as i16 as i32;
+                        let b = v as u16 as i16 as i32;
+                        let r = a * b;
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | (r as u16 as u64);
+                        self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xFFFF) | (((r >> 16) as u16) as u64);
+                        self.cpu.cf = r != (r as i16 as i32);
+                        self.cpu.of = self.cpu.cf;
+                    } else if size == 1 {
+                        let a = self.cpu.regs[RAX] as u8 as i8 as i16;
+                        let b = v as u8 as i8 as i16;
+                        let r = a * b;
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | (r as u16 as u64);
+                        self.cpu.cf = r != (r as i8 as i16);
+                        self.cpu.of = self.cpu.cf;
+                    } else {
+                        return Err(format!("imul with size {size} not implemented"));
+                    }
                 }
             }
             Mnemonic::Cmove | Mnemonic::Cmovne | Mnemonic::Cmovb | Mnemonic::Cmovae | Mnemonic::Cmovbe
@@ -1339,8 +1407,25 @@ impl Emu {
                     self.cpu.regs[RDX] = (r >> 64) as u64;
                     self.cpu.cf = r >> 64 != 0;
                     self.cpu.of = self.cpu.cf;
+                } else if size == 4 {
+                    let r = (self.cpu.regs[RAX] as u32 as u64) * (v as u32 as u64);
+                    self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF_FFFF) | (r as u32 as u64);
+                    self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xFFFF_FFFF) | ((r >> 32) as u32 as u64);
+                    self.cpu.cf = r >> 32 != 0;
+                    self.cpu.of = self.cpu.cf;
+                } else if size == 2 {
+                    let r = (self.cpu.regs[RAX] as u16 as u32) * (v as u16 as u32);
+                    self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | (r as u16 as u64);
+                    self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xFFFF) | ((r >> 16) as u16 as u64);
+                    self.cpu.cf = r >> 16 != 0;
+                    self.cpu.of = self.cpu.cf;
+                } else if size == 1 {
+                    let r = (self.cpu.regs[RAX] as u8 as u16) * (v as u8 as u16);
+                    self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | (r as u64);
+                    self.cpu.cf = r >> 8 != 0;
+                    self.cpu.of = self.cpu.cf;
                 } else {
-                    return Err("mul size < 64 not implemented".into());
+                    return Err(format!("mul with size {size} not implemented"));
                 }
             }
             Mnemonic::Cqo => {
@@ -1396,21 +1481,20 @@ impl Emu {
                 let dst = self.op_value(ins, 0)? & mask;
                 let src = self.op_value(ins, 1)? & mask;
                 let n = (self.op_value(ins, 2)? & 63) as u32 % bits;
-                if n == 0 {
-                    return Ok(());
+                if n != 0 {
+                    let r = if m == Mnemonic::Shld {
+                        ((dst << n) | (src >> (bits - n))) & mask
+                    } else {
+                        ((dst >> n) | (src << (bits - n))) & mask
+                    };
+                    self.cpu.cf = if m == Mnemonic::Shld {
+                        (dst >> (bits - n)) & 1 == 1
+                    } else {
+                        (dst >> (n - 1)) & 1 == 1
+                    };
+                    self.set_szp(r, size);
+                    self.set_op(ins, 0, r)?;
                 }
-                let r = if m == Mnemonic::Shld {
-                    ((dst << n) | (src >> (bits - n))) & mask
-                } else {
-                    ((dst >> n) | (src << (bits - n))) & mask
-                };
-                self.cpu.cf = if m == Mnemonic::Shld {
-                    (dst >> (bits - n)) & 1 == 1
-                } else {
-                    (dst >> (n - 1)) & 1 == 1
-                };
-                self.set_szp(r, size);
-                self.set_op(ins, 0, r)?;
             }
             Mnemonic::Bsf | Mnemonic::Bsr => {
                 let size = self.op_size(ins, 0);
@@ -2637,6 +2721,8 @@ mod tests {
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 api_stubs: Vec::new(),
                 returned_after_oep: false,
+                sec_exec: Vec::new(),
+                distinct_exec: 0,
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -2655,6 +2741,10 @@ mod tests {
             entry_span: None,
             oep_outside_entry: false,
             returned_after_oep: false,
+            sec_ranges: Vec::new(),
+            sec_steps: Vec::new(),
+            sec_first: Vec::new(),
+            exec_rips: HashSet::new(),
         };
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
@@ -2662,6 +2752,33 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_rotate_by_zero_still_advances() {
+        let code = [0xB1, 0x00, 0xD2, 0xD0, 0xD2, 0xC0, 0xC3];
+        let mut e = blob_emu(&code);
+        let r = e.run();
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_shift_by_zero_still_advances() {
+        let code = [0xB1, 0x00, 0x0F, 0xA4, 0xC8, 0x00, 0xC3];
+        let mut e = blob_emu(&code);
+        let r = e.run();
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_32_bit_multiply_keeps_the_high_half() {
+        let code = [
+            0xB8, 0x00, 0x00, 0x01, 0x00, 0xB9, 0x00, 0x00, 0x02, 0x00, 0xF7, 0xE1, 0x83, 0xFA, 0x02,
+            0x75, 0x01, 0xC3, 0x0F, 0x0B,
+        ];
+        let mut e = blob_emu(&code);
+        let r = e.run();
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
     #[test]
     fn a_direct_syscall_stops_with_an_honest_reason() {
         let code = [0x48, 0xC7, 0xC0, 0x3A, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3];
