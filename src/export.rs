@@ -169,3 +169,120 @@ pub fn case(bytes: &[u8], dir: &std::path::Path, label: &str) -> std::io::Result
     std::fs::write(dir.join("SUMMARY.txt"), summary)?; w.push("SUMMARY.txt".into());
     Ok(w)
 }
+
+#[derive(Serialize, Debug, Default)]
+pub struct FolderIocs {
+    pub folder: String,
+    pub files: Vec<(String, IocSet)>,
+    pub urls: Vec<(String, usize)>,
+    pub ips: Vec<(String, usize)>,
+    pub domains: Vec<(String, usize)>,
+    pub emails: Vec<(String, usize)>,
+}
+
+fn tally(map: &mut std::collections::BTreeMap<String, usize>, values: &[String]) {
+    for v in values {
+        *map.entry(v.clone()).or_insert(0) += 1;
+    }
+}
+
+pub fn folder_iocs(dir: &std::path::Path) -> std::io::Result<FolderIocs> {
+    let mut out = FolderIocs { folder: dir.to_string_lossy().into_owned(), ..Default::default() };
+    let mut urls = std::collections::BTreeMap::new();
+    let mut ips = std::collections::BTreeMap::new();
+    let mut domains = std::collections::BTreeMap::new();
+    let mut emails = std::collections::BTreeMap::new();
+    for path in crate::triage::list_files(dir)? {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        if bytes.is_empty() {
+            continue;
+        }
+        let set = collect(&bytes);
+        tally(&mut urls, &set.urls);
+        tally(&mut ips, &set.ips);
+        tally(&mut domains, &set.domains);
+        tally(&mut emails, &set.emails);
+        let name = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        out.files.push((name, set));
+    }
+    let rank = |m: std::collections::BTreeMap<String, usize>| -> Vec<(String, usize)> {
+        let mut v: Vec<(String, usize)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    };
+    out.urls = rank(urls);
+    out.ips = rank(ips);
+    out.domains = rank(domains);
+    out.emails = rank(emails);
+    Ok(out)
+}
+
+pub fn folder_iocs_text(f: &FolderIocs) -> String {
+    let mut o = format!("folder indicators: {} ({} file(s))\n", f.folder, f.files.len());
+    for (label, list) in [("URLs", &f.urls), ("IPv4", &f.ips), ("domains", &f.domains), ("emails", &f.emails)] {
+        o.push_str(&format!("\n{label} ({}):\n", list.len()));
+        if list.is_empty() {
+            o.push_str("  none\n");
+        }
+        for (v, n) in list.iter().take(200) {
+            o.push_str(&format!("  {v}  [{} file(s)]\n", n));
+        }
+        if list.len() > 200 {
+            o.push_str(&format!("  ... {} more (use --csv or --json for the full list)\n", list.len() - 200));
+        }
+    }
+    o.push_str("\nper file:\n");
+    for (name, s) in f.files.iter().take(500) {
+        o.push_str(&format!(
+            "  {name}  [{}]  {} url(s), {} ip(s), {} domain(s), {} email(s)  sha256 {}\n",
+            if s.file_type.is_empty() { "unknown" } else { &s.file_type },
+            s.urls.len(),
+            s.ips.len(),
+            s.domains.len(),
+            s.emails.len(),
+            &s.sha256[..16.min(s.sha256.len())]
+        ));
+    }
+    o.push_str("\nstatic extraction from strings and file structure; nothing was executed\n");
+    o
+}
+
+pub fn folder_iocs_csv(f: &FolderIocs) -> String {
+    let mut o = String::from("kind,value,files\n");
+    for (kind, list) in [("url", &f.urls), ("ipv4", &f.ips), ("domain", &f.domains), ("email", &f.emails)] {
+        for (v, n) in list {
+            let esc = if v.contains(',') || v.contains('"') { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.clone() };
+            o.push_str(&format!("{kind},{esc},{n}\n"));
+        }
+    }
+    o
+}
+
+pub fn folder_iocs_json(f: &FolderIocs) -> String {
+    serde_json::to_string_pretty(f).unwrap_or_else(|_| "{}".into())
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_rolls_its_indicators_up_by_count() {
+        let d = std::env::temp_dir().join(format!("don_folder_iocs_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), b"http://shared.test/x http://a.test/1\n").unwrap();
+        std::fs::write(d.join("b.txt"), b"http://shared.test/x 10.0.0.5\n").unwrap();
+        let f = folder_iocs(&d).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(f.files.len(), 2);
+        assert!(f.urls.iter().any(|(v, n)| v.contains("shared.test") && *n == 2), "{:?}", f.urls);
+        assert!(f.ips.iter().any(|(v, _)| v.contains("10.0.0.5")), "{:?}", f.ips);
+        let csv = folder_iocs_csv(&f);
+        assert!(csv.starts_with("kind,value,files\n"), "{csv}");
+        assert!(csv.contains("url,http://shared.test/x,2"), "{csv}");
+        let j = folder_iocs_json(&f);
+        assert!(j.contains("\"files\"") && j.contains("shared.test"), "{j}");
+        let t = folder_iocs_text(&f);
+        assert!(t.contains("folder indicators") && t.contains("[2 file(s)]"), "{t}");
+    }
+}

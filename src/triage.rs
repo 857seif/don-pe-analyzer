@@ -1245,7 +1245,7 @@ mod csv_tests {
 /// Set by `--recursive`: batch triage also walks sub-folders (depth 8, at most 5000 files).
 pub static RECURSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn list_files(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+pub(crate) fn list_files(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
     let rec = RECURSIVE.load(std::sync::atomic::Ordering::Relaxed);
     let mut out = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
