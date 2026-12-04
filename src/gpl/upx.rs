@@ -456,7 +456,55 @@ pub fn unpack_pe(bytes: &[u8]) -> Result<UpxUnpack, String> {
             return Ok(u);
         }
     }
+    for ph in altered_pack_header_candidates(bytes) {
+        if let Ok(mut u) = unpack_with_ph(bytes, ph.clone(), true) {
+            u.summary = format!(
+                "UPX PackHeader with altered fields recovered (header at file offset {:#x}, version, format, method and checksum bytes ignored, proven by adler32 of the decompressed data). {}",
+                ph.magic_off, u.summary
+            );
+            return Ok(u);
+        }
+    }
     Err("no valid UPX PackHeader found (not UPX, or a modified/protected stub)".into())
+}
+
+fn altered_pack_header_candidates(bytes: &[u8]) -> Vec<PackHeader> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 32 <= bytes.len() && out.len() < 24 {
+        let Some(rel) = bytes[at..].windows(4).position(|w| w == UPX_MAGIC) else { break };
+        let off = at + rel;
+        at = off + 1;
+        if off + 32 > bytes.len() {
+            break;
+        }
+        let p = &bytes[off..];
+        let (u_adler, c_adler, u_len, c_len, u_file_size) = (le32(p, 8), le32(p, 12), le32(p, 16), le32(p, 20), le32(p, 24));
+        if c_len < 2 || u_len < 2 || u_len > 1 << 31 || c_len > u_len.saturating_mul(2).max(1 << 16) || off + 32 + c_len as usize > bytes.len() {
+            continue;
+        }
+        for method in (M_NRV2B_LE32..=M_NRV2E_LE16).chain(std::iter::once(M_LZMA)) {
+            if !known_method(method) {
+                continue;
+            }
+            out.push(PackHeader {
+                version: p[4],
+                format: p[5],
+                method,
+                level: p[7],
+                u_adler,
+                c_adler,
+                u_len,
+                c_len,
+                u_file_size,
+                filter: p[28],
+                filter_cto: p[29],
+                magic_off: off,
+                hdr_size: 32,
+            });
+        }
+    }
+    out
 }
 
 fn unpack_with_ph(bytes: &[u8], ph: PackHeader, strict: bool) -> Result<UpxUnpack, String> {
