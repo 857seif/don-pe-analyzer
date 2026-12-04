@@ -68,6 +68,127 @@ pub struct UnpackFacts {
     pub inner_layers: Vec<String>,
 }
 
+
+fn shannon(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for b in data {
+        counts[*b as usize] += 1;
+    }
+    let n = data.len() as f64;
+    -counts
+        .iter()
+        .filter(|c| **c > 0)
+        .map(|c| {
+            let p = *c as f64 / n;
+            p * p.log2()
+        })
+        .sum::<f64>()
+}
+
+fn injection_calls(report: &crate::emu::EmuReport) -> Vec<String> {
+    const NAMES: [&str; 15] = [
+        "NtWriteVirtualMemory",
+        "WriteProcessMemory",
+        "NtCreateThreadEx",
+        "CreateRemoteThread",
+        "RtlCreateUserThread",
+        "QueueUserAPC",
+        "SetThreadContext",
+        "NtResumeThread",
+        "NtMapViewOfSection",
+        "VirtualAllocEx",
+        "NtAllocateVirtualMemory",
+        "NtProtectVirtualMemory",
+        "VirtualProtectEx",
+        "OpenProcess",
+        "NtOpenProcess",
+    ];
+    let mut v: Vec<String> = Vec::new();
+    for c in &report.api_calls {
+        if NAMES.contains(&c.name.as_str()) && !v.contains(&c.name) {
+            v.push(c.name.clone());
+        }
+    }
+    v
+}
+
+fn recovered_without_oep(
+    path: &str,
+    output: Option<&str>,
+    report: &crate::emu::EmuReport,
+    extra: &[(u64, Vec<u8>)],
+    facts: &mut UnpackFacts,
+) -> Result<String> {
+    let mut regions: Vec<&(u64, Vec<u8>)> = extra.iter().filter(|(_, b)| !b.is_empty()).collect();
+    regions.sort_by_key(|(_, b)| std::cmp::Reverse(b.len()));
+    let (va, bytes) = (regions[0].0, &regions[0].1);
+    let out_path = match output {
+        Some(o) => o.to_string(),
+        None => format!("{path}.recovered.bin"),
+    };
+    std::fs::write(&out_path, bytes)?;
+    facts.file = path.to_string();
+    facts.output_path = out_path.clone();
+    facts.output_bytes = bytes.len();
+    facts.steps = report.steps;
+    facts.stop_reason = report.stop_reason.clone();
+    facts.oep_va = None;
+    facts.oep_rva = None;
+    facts.oep_shape = "the decrypted data was never executed inside the sample".into();
+    let mut out = format!(
+        "no OEP in the sample's own image, but the stub did the decrypt: {} byte(s) written into memory it allocated itself at {va:#x} (entropy {:.2})",
+        bytes.len(),
+        shannon(bytes)
+    );
+    out.push_str(&format!(
+        "\nwrote {out_path} ({} bytes) - what the stub produced, structurally read, never run",
+        bytes.len()
+    ));
+    let calls = injection_calls(report);
+    if !calls.is_empty() {
+        out.push_str(&format!("\ninjection shape: the stub called {}", calls.join(", ")));
+        out.push_str("\nthe payload was prepared for another process instead of being executed here, which is why there is no OEP to report");
+    }
+    for c in &report.chains {
+        out.push_str(&format!("\nchain: {c}"));
+    }
+    for (rva, b) in regions.iter().skip(1).take(3) {
+        out.push_str(&format!("\nalso written: {rva:#x}, {} byte(s), entropy {:.2}", b.len(), shannon(b)));
+    }
+    let mut queue: Vec<Vec<u8>> = find_pe_images(bytes, 0);
+    for (_rva, b) in regions.iter().skip(1).take(3) {
+        queue.extend(find_pe_images(b, 0));
+    }
+    let mut written = 0usize;
+    while let Some(img) = queue.pop() {
+        if written >= 4 {
+            break;
+        }
+        written += 1;
+        let rp = format!("{path}.recovered{written}.exe");
+        let parses = crate::pe_info::parse(img.clone()).is_ok();
+        if std::fs::write(&rp, &img).is_ok() {
+            facts.recovered.push((rp.clone(), img.len(), "a region the stub wrote".into()));
+            out.push_str(&format!(
+                "\nwrote {rp} ({} bytes, re-parses as a PE: {parses}) - the payload the stub produced, never run",
+                img.len()
+            ));
+        }
+    }
+    let inner = recover_inside(bytes, 1, false);
+    if facts.recovered.is_empty() && inner.is_empty() {
+        out.push_str("\nno PE image inside the written data: the payload is either decrypted in stages this run did not reach, or the run stopped early");
+    }
+    for line in &inner {
+        out.push_str(&format!("\n{line}"));
+    }
+    facts.inner_layers = inner;
+    Ok(out)
+}
+
 /// Emulator-assisted unpack, text report only (the GUI and the plain CLI use this).
 pub fn unpack_emu(path: &str, output: Option<&str>, max_steps: u64) -> Result<String> {
     let mut facts = UnpackFacts::default();
@@ -95,7 +216,10 @@ pub fn unpack_emu_facts(
         .with_trace(emu_trace_on(), emu_trace_from());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
     let Some(dump) = dump else {
-        bail!("no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}", report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
+        if extra.is_empty() {
+            bail!("no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}", report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
+        }
+        return recovered_without_oep(path, output, &report, &extra, facts);
     };
     let out_path = match output {
         Some(o) => o.to_string(),
@@ -958,6 +1082,47 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         Err(e) => {
             bail!("{engine} recovery failed ({e}). Try `unpack --emu` for generic sandbox unpacking")
         }
+    }
+}
+
+#[cfg(test)]
+mod no_oep_tests {
+    use super::*;
+
+    #[test]
+    fn a_written_buffer_without_oep_still_reports_the_injection_calls() {
+        let mut report = crate::emu::EmuReport::default();
+        report.steps = 120;
+        report.stop_reason = "step limit reached (20000 instructions)".into();
+        report.api_calls.push(crate::emu::ApiCall {
+            step: 1,
+            dll: "kernel32.dll".into(),
+            name: "VirtualAlloc".into(),
+            args: String::new(),
+            ret: String::new(),
+        });
+        report.api_calls.push(crate::emu::ApiCall {
+            step: 9,
+            dll: "kernel32.dll".into(),
+            name: "WriteProcessMemory".into(),
+            args: String::new(),
+            ret: String::new(),
+        });
+        let mut blob = vec![0x5Au8; 64];
+        blob[0] = b'M';
+        blob[1] = b'Z';
+        let extra = vec![(0x500_0000u64, blob)];
+        let mut facts = UnpackFacts::default();
+        let dir = std::env::temp_dir().join("don-no-oep-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.exe");
+        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, &extra, &mut facts).unwrap();
+        assert!(out.contains("no OEP in the sample's own image"), "{out}");
+        assert!(out.contains("injection shape"), "{out}");
+        assert!(out.contains("WriteProcessMemory"), "{out}");
+        assert!(out.contains("0x5000000"), "{out}");
+        assert_eq!(facts.output_bytes, 64);
+        assert!(facts.oep_va.is_none());
     }
 }
 
