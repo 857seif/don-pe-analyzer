@@ -68,7 +68,7 @@ fn fake_uuid(seed: &str) -> String {
 }
 
 fn now_iso() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = crate::wallclock::unix_now() as i64;
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // civil from days (Howard Hinnant)
     let z = days + 719468; let era = z.div_euclid(146097); let doe = z.rem_euclid(146097);

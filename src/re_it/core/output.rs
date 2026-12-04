@@ -31,10 +31,7 @@ impl Printer {
 
     fn prefix(&self) -> String {
         if self.timestamps {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() % 86_400;
+            let now = crate::wallclock::unix_now() % 86_400;
             format!("[{:02}:{:02}:{:02}] ", now / 3600, (now / 60) % 60, now % 60)
         } else {
             String::new()

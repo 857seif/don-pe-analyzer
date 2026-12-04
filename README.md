@@ -100,7 +100,22 @@ cargo build --release
 
 The binaries land in `target/release/` (`don` and `don-gui`). Always pass `--release`: a debug build is several times larger and much slower, and it is not what you want to hand to anyone. The release profile in `Cargo.toml` already strips symbols, uses thin LTO and builds one codegen unit, so a release build is a single self-contained executable with no runtime to install.
 
-Don needs Windows 10 or newer (or a current Linux/macOS) because it is built with a current Rust toolchain, whose standard library targets Windows 10+. Windows 7 and 8 are below that floor.
+A release build works on Windows 10 or newer, and on Linux and macOS. Windows 7 needs the extra step in 3.4.
+
+### 3.4 Windows 7
+
+Don's own code uses nothing newer than `GetSystemTimeAsFileTime`, which exists since Windows 2000. The obstacle is the standard library: a current Rust toolchain targets Windows 10+, and its `SystemTime` imports `GetSystemTimePreciseAsFileTime`, which Windows 7 does not have. The fix is to build the standard library for the Windows 7 target:
+
+```
+rustup toolchain install nightly
+rustup component add rust-src --toolchain nightly
+rustup target add x86_64-win7-windows-msvc --toolchain nightly
+cargo +nightly build --release -Z build-std --target x86_64-win7-windows-msvc
+```
+
+`x86_64-win7-windows-msvc` is a tier 3 target: it has no prebuilt standard library and no automated testing, which is why `-Z build-std` compiles std from source. The Visual Studio C++ workload must be installed, because the target links with the MSVC linker. The binaries land in `target/x86_64-win7-windows-msvc/release/`.
+
+This has not been run on Windows 7 here, so treat it as a recipe, not a tested result: only a run on the target machine proves it.
 
 ## 4. Video guide
 
