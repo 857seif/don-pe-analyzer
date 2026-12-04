@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-04 - A stub that decrypts and hands off is no longer silence
+
+`unpack --emu` gave up whenever the stub never executed what it decrypted: "no write-then-execute behavior observed ... the stub did not unpack in the sandbox". That is the injector shape, and the run had already recovered the payload when it threw the result away.
+
+Now, when the stub wrote into memory it allocated but never jumped there, the report keeps the result:
+- the largest written region is dumped next to the sample (`<file>.recovered.bin`) with its address, size and entropy;
+- every PE image inside it is written out as `<file>.recoveredN.exe` and re-parsed;
+- the calls the stub made are listed (VirtualAlloc, WriteProcessMemory, CreateRemoteThread, QueueUserAPC, NtWriteVirtualMemory and the rest) with the plain statement that the payload was prepared for another process instead of being executed here, which is why there is no OEP to report;
+- when no PE sits inside the written data, the report says that too rather than claiming success.
+
+The other four shapes are unchanged: decrypt in place, section hop, call and return, and decrypt-into-allocated-then-jump. crypt-xor2alloc.exe still recovers both layers, including http://layer2.evil.icu/drop.
+
+Full suite: 371 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A named packer drives the verdict instead of sitting beside it
 
 `don FILE packed` printed "named detection: Themida / WinLicense (Oreans) [protector, high confidence]" and then called the same file "suspicious (score 3)", because the named detection never reached the score. A high-confidence named packer or protector now adds five points, so the verdict agrees with the name it just printed.
