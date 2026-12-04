@@ -2105,6 +2105,11 @@ impl Emu {
                 self.cpu.regs[RSP] += w as u64;
                 self.cpu.regs[RBP] = v;
             }
+            Mnemonic::Movsd | Mnemonic::Cmpsd if (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_vector_register()) => {
+                if !self.vector_exec(ins, m)? {
+                    self.report.vector_skipped += 1;
+                }
+            }
             Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
             | Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq => {
                 let size = match m {
@@ -2374,6 +2379,19 @@ impl Emu {
             | Mnemonic::Vmovdqu | Mnemonic::Vmovdqa | Mnemonic::Vmovups | Mnemonic::Vmovaps | Mnemonic::Lddqu => {
                 let v = self.vec_read(ins, 1)?;
                 self.vec_write(ins, 0, v, 16)?;
+            }
+            Mnemonic::Movsd if ins.op_count() == 2 => {
+                let mem_src = ins.op_kind(1) == OpKind::Memory;
+                let v = self.vec_read(ins, 1)? & u64::MAX as u128;
+                if mem_src {
+                    self.vec_write(ins, 0, v, 8)?;
+                } else if ins.op_kind(0) == OpKind::Register {
+                    let r = ins.op_register(0);
+                    let keep = self.cpu.xmm[r.number()] & !(u64::MAX as u128);
+                    self.cpu.xmm[r.number()] = keep | v;
+                } else {
+                    self.vec_write(ins, 0, v, 8)?;
+                }
             }
             Mnemonic::Movq | Mnemonic::Vmovq => {
                 let v = self.vec_read(ins, 1)? & u64::MAX as u128;
@@ -4354,6 +4372,22 @@ mod tests {
         e.dispatch_api("ntdll.dll", "RtlInsertInvertedFunctionTable");
         assert_eq!(e.cpu.regs[RAX], 0);
         assert_eq!(e.apis[&(0x7FEF_F000_0000 + INVERTED_TABLE_RVA)].1, "RtlInsertInvertedFunctionTable");
+    }
+
+    #[test]
+    fn scalar_movsd_is_not_the_string_move() {
+        let mut e = blob_emu(&[0xF2, 0x0F, 0x10, 0x30, 0xF2, 0x0F, 0x11, 0x70, 0x10, 0xA5]);
+        e.cpu.regs[RAX] = 0x140002000;
+        e.cpu.regs[RSI] = 0x140002100;
+        e.cpu.regs[7] = 0x140002200;
+        e.mem.write_at_load(0x140002000, &0x1122334455667788u64.to_le_bytes()).unwrap();
+        e.mem.write_at_load(0x140002100, &0xAABBCCDDu32.to_le_bytes()).unwrap();
+        e.step();
+        e.step();
+        assert_eq!(e.mem.read_int(0x140002010, 8).unwrap(), 0x1122334455667788);
+        e.step();
+        assert_eq!(e.mem.read_int(0x140002200, 4).unwrap(), 0xAABBCCDD);
+        assert_eq!(e.report.vector_skipped, 0);
     }
 
     #[test]
