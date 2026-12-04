@@ -59,7 +59,7 @@ pub struct Memory {
     /// pages mapped after load, with the instruction that mapped them
     map_log: Vec<(u64, u64)>,
     /// writes after load: (rip, address, first eight bytes as a value)
-    write_log: Vec<(u64, u64, u64)>,
+    write_log: Vec<(u64, u64, u64, u64)>,
 }
 
 impl Memory {
@@ -85,7 +85,7 @@ impl Memory {
             for (i, b) in data.iter().take(8).enumerate() {
                 v |= (*b as u64) << (8 * i);
             }
-            self.write_log.push((self.cur_rip, va, v));
+            self.write_log.push((self.cur_rip, va, v, data.len() as u64));
         }
         for (i, b) in data.iter().enumerate() {
             let a = va + i as u64;
@@ -632,8 +632,10 @@ pub struct EmuReport {
     pub map_events: Vec<(u64, u64)>,
     /// the last effective addresses of memory operands: (rip, address)
     pub ea_log: Vec<(u64, u64)>,
-    /// writes after load: (rip, address, value)
-    pub write_log: Vec<(u64, u64, u64)>,
+    /// writes after load: (rip, address, value, byte count)
+    pub write_log: Vec<(u64, u64, u64, u64)>,
+    /// every store the run attempted, including the ones the log dropped
+    pub writes: u64,
     /// the last few instructions that changed each register: (index, rip, value)
     pub reg_last: Vec<(usize, u64, u64)>,
     /// live memory at the end of the run, when DON_EMU_DUMP asked for it
@@ -831,6 +833,7 @@ impl Emu {
             steps: 0,
             max_steps,
             report: EmuReport {
+                writes: 0,
                 stop_reason: String::new(),
                 steps: 0,
                 api_calls: Vec::new(),
@@ -1230,6 +1233,7 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         let ds = self.disasm_now();
         r.disasm = ds;
@@ -1304,6 +1308,7 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         r.reg_last = self
             .reg_last
@@ -4077,6 +4082,7 @@ mod tests {
             steps: 0,
             max_steps: 100_000,
             report: EmuReport {
+                writes: 0,
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],

@@ -157,11 +157,11 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     }
     let mut parts: Vec<String> = Vec::new();
     for slot in slots {
-        let hits: Vec<&(u64, u64, u64)> = report.write_log.iter().filter(|(_, addr, _)| *addr == slot).collect();
+        let hits: Vec<&(u64, u64, u64, u64)> = report.write_log.iter().filter(|(_, addr, _, _)| *addr == slot).collect();
         if hits.is_empty() {
             parts.push(format!("{slot:#x} was never written after load"));
         } else {
-            let w: Vec<String> = hits.iter().rev().take(2).map(|(rip, _, v)| format!("{rip:#x} stored {v:#x}")).collect();
+            let w: Vec<String> = hits.iter().rev().take(2).map(|(rip, _, v, _)| format!("{rip:#x} stored {v:#x}")).collect();
             parts.push(format!("{slot:#x}: {}", w.join(", ")));
         }
     }
@@ -171,10 +171,10 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
 fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     let spec = std::env::var("DON_EMU_WATCH").ok()?;
     let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
-    let hits: Vec<&(u64, u64, u64)> = report
+    let hits: Vec<&(u64, u64, u64, u64)> = report
         .write_log
         .iter()
-        .filter(|(_, a, _)| (*a <= want && want < a.saturating_add(8)) || (*a >= want && *a < want.saturating_add(8)))
+        .filter(|(_, a, _, len)| *a <= want && want < a.saturating_add((*len).max(1)))
         .collect();
     if hits.is_empty() {
         let readers: Vec<String> = report
@@ -197,14 +197,14 @@ fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
             readers.iter().rev().take(3).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    let first = hits.first().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
-    let last = hits.last().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
+    let first = hits.first().map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))")).unwrap_or_default();
+    let last = hits.last().map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))")).unwrap_or_default();
     let mut line = format!("\nwatch {want:#x}: {} write(s) landed on it; first {first}; last {last}", hits.len());
     if hits.len() > 2 {
         let all: Vec<String> = hits
             .iter()
             .take(12)
-            .map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}"))
+            .map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))"))
             .collect();
         line.push_str(&format!("\n  every write, oldest first: {}", all.join("; ")));
     }
@@ -271,7 +271,7 @@ fn stuck_loop_line(report: &crate::emu::EmuReport) -> Option<String> {
     let outside = report
         .write_log
         .iter()
-        .filter(|(_, a, _)| !crate::emu::is_stack_region(*a))
+        .filter(|(_, a, _, _)| !crate::emu::is_stack_region(*a))
         .count();
     let mut line = format!("\nthe run did not finish: it stays inside one loop at {lo:#x}-{hi:#x} consuming input");
     if outside == 0 {
@@ -2232,7 +2232,7 @@ mod injector_tests {
         for i in 0..12u64 {
             report.recent.push((0x5e7d6a + i * 8, 0, 0, 0));
         }
-        report.write_log.push((0x5e7d70, 0x1ff000, 0x41));
+        report.write_log.push((0x5e7d70, 0x1ff000, 0x41, 8));
         let line = stuck_loop_line(&report).expect("a loop that never leaves its range must be reported");
         assert!(line.contains("did not finish"), "{line}");
         assert!(line.contains("0x5e7d6a-0x5e7dc2"), "{line}");
@@ -2252,7 +2252,7 @@ mod injector_tests {
         assert!(stuck_loop_line(&report).is_none(), "only a step limit means the run did not finish");
 
         report.stop_reason = "step limit reached (30000000 instructions)".into();
-        report.write_log.push((0x5e7d70, 0x5e1000, 0x41));
+        report.write_log.push((0x5e7d70, 0x5e1000, 0x41, 8));
         let line = stuck_loop_line(&report).unwrap();
         assert!(line.contains("writes 1 byte(s) outside the stack"), "{line}");
         assert!(line.contains("none of it executed as new code"), "{line}");
