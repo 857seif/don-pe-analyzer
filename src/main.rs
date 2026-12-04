@@ -1541,7 +1541,14 @@ fn main() -> Result<()> {
                 let named: Vec<String> = packers::detect(&p)
                     .into_iter()
                     .filter(|h| h.confidence == "high")
-                    .map(|h| format!("{} [{}, {} confidence]", h.name, h.kind, h.confidence))
+                    .map(|h| {
+                        let ev = h.evidence.first().cloned().unwrap_or_default();
+                        if ev.is_empty() {
+                            format!("{} [{}, {} confidence]", h.name, h.kind, h.confidence)
+                        } else {
+                            format!("{} [{}, {} confidence] - {ev}", h.name, h.kind, h.confidence)
+                        }
+                    })
                     .collect();
                 if !named.is_empty() {
                     println!("named detection: {}", named.join(", "));

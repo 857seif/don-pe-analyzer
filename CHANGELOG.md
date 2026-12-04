@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-04 - 32-bit packed files get an answer, and a named packer shows its evidence
+
+- `unpack --emu` refused 32-bit files with "emulator-assisted unpacking is 64-bit only ... use stream carving", which is a pointer, not a result. The 32-bit case now carves the file itself and reports what is inside: every embedded payload with its offset, size, encoding and md5, plus the plain sentence that carving is not decryption, so a payload the stub decrypts at runtime is not in the list and recovering it needs a 32-bit interpreter or an isolated VM. When carving finds nothing, it says that instead of handing over a command name.
+- `don FILE packed` prints the evidence behind a named detection now: "VMProtect [protector, high confidence] - section name \".vmp0\"". A name-only match used to look exactly like a byte-signature match, which overstated what had been found.
+
+Checked: packed32-embed.exe (a PE32 whose .text carries a PE inside) reports the payload at 0x201, 2048 bytes, md5 8d41f7f0d76d8bb7b63b2a37334f3931. vmprotect-like.exe, themida-like.exe and t64-upx.exe each show their section-name evidence.
+
+Full suite: 373 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A direct syscall stops the run with a reason instead of a shrug
 
 The interpreter had no case for the `syscall` instruction, so a sample that issues its own kernel calls ended on the generic "unsupported instruction" line with nothing said about what had been recovered or what blocked the run.

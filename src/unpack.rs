@@ -215,7 +215,35 @@ pub fn unpack_emu_facts(
     let bytes = std::fs::read(path)?;
     let p = crate::pe_info::parse(bytes)?;
     if p.headers.bits != 64 {
-        bail!("emulator-assisted unpacking is 64-bit only (interpreter limit); for 32-bit packed files use stream carving or the DIE/packers identification");
+        let found = crate::carve::carve(&p.bytes);
+        facts.file = path.to_string();
+        facts.stop_reason = "not emulated: the interpreter is 64-bit only".into();
+        facts.steps = 0;
+        if found.is_empty() {
+            bail!(
+                "the interpreter is 64-bit only, so this 32-bit file was not emulated, and static carving found no embedded payload inside it. Nothing was recovered; the packed verdict above is all the evidence there is"
+            );
+        }
+        let mut out = format!(
+            "the interpreter is 64-bit only, so this 32-bit file was not emulated. Static carving found {} embedded payload(s) in the file itself:",
+            found.len()
+        );
+        for (i, pl) in found.iter().take(6).enumerate() {
+            out.push_str(&format!(
+                "\n  {}. {} at {:#x}, {} bytes, {} encoding, md5 {}",
+                i + 1,
+                pl.kind,
+                pl.offset,
+                pl.size,
+                pl.encoding,
+                pl.md5
+            ));
+            if !pl.note.is_empty() {
+                out.push_str(&format!(" ({})", pl.note));
+            }
+        }
+        out.push_str("\nthis is static carving, not decryption: a payload the stub decrypts at runtime is not in this list, and recovering that needs either a 32-bit interpreter or a run in an isolated VM");
+        return Ok(out);
     }
     let base = p.headers.image_base;
     let spans: Vec<(u64, u64)> = std::iter::once((base, 0x400u64))
