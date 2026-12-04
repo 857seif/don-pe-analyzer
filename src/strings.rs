@@ -383,7 +383,7 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
                 }
                 continue;
             }
-            if is_domain(tok) && parse_ipv4(tok).is_none() && !looks_like_symbol_or_file(tok) {
+            if is_domain(tok) && parse_ipv4(tok).is_none() && !looks_like_symbol_or_file(tok) && !is_lang_symbol(tok) {
                 doms.insert(tok.to_ascii_lowercase());
             }
         }
@@ -429,7 +429,26 @@ fn version_shaped(ip: &str) -> bool {
     if parts.len() != 4 {
         return false;
     }
-    parts[0] <= 12 && parts[1] <= 12 && parts[2] <= 12
+    parts[0] <= 12 && parts[1] <= 12 && parts[2] <= 12 && parts[3] <= 12
+}
+
+fn is_lang_symbol(tok: &str) -> bool {
+    const PKG: &[&str] = &[
+        "runtime", "reflect", "errors", "sync", "internal", "vendor", "syscall", "unsafe", "strings",
+        "bytes", "sort", "fmt", "math", "crypto", "encoding", "unicode", "hash", "context", "strconv",
+        "testing", "atomic", "bufio", "regexp", "exec", "signal", "debug", "goroutine", "filepath",
+        "time", "map", "type", "struct", "chan", "func", "interface", "range", "nil", "main", "init",
+    ];
+    const COMMERCIAL: &[&str] = &["com", "net", "org", "io", "co", "tech", "dev", "app", "ru", "cn", "info", "biz"];
+    if !tok.chars().all(|c| c.is_ascii_lowercase() || c == '.') {
+        return false;
+    }
+    let first = tok.split('.').next().unwrap_or("");
+    let tld = tok.rsplit('.').next().unwrap_or("");
+    if tld.is_empty() || COMMERCIAL.contains(&tld) {
+        return false;
+    }
+    PKG.contains(&first)
 }
 
 /// Is this token a hostname worth reporting as a domain indicator?
