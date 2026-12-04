@@ -1378,7 +1378,21 @@ fn main() -> Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&d)?);
                 } else {
-                    println!(".NET metadata, runtime {}. Static listing only: IL is NOT decompiled and type/method tables are not parsed.", d.runtime_version);
+                    println!(".NET metadata, runtime {}. Static listing only: IL bodies are not decompiled.", d.runtime_version);
+                    if let Some(a) = &d.assembly { println!("assembly  : {a}"); }
+                    println!("types     : {} ({} methods)", d.types_total, d.methods_total);
+                    let counts: Vec<String> = d.tables.iter().filter(|(n, c)| *c > 0 && n != "Reserved").map(|(n, c)| format!("{n} {c}")).collect();
+                    if !counts.is_empty() { println!("tables    : {}", counts.join(", ")); }
+                    if !d.resources.is_empty() { println!("resources : {}", d.resources.join(", ")); }
+                    for t in &d.obfuscation { println!("obfuscation: {t}"); }
+                    if !d.types.is_empty() {
+                        println!("types and methods:");
+                        for t in d.types.iter().take(60) {
+                            let full = if t.namespace.is_empty() { t.name.clone() } else { format!("{}.{}", t.namespace, t.name) };
+                            let ms = if t.methods.is_empty() { "-".to_string() } else { t.methods.join(", ") };
+                            println!("  {full}  ::  {ms}");
+                        }
+                    }
                     for s in &d.streams { println!("  stream {:<10} offset {:#x} size {}", s.name, s.offset, s.size); }
                     println!("{} string literal(s) (#US):", d.user_strings_total);
                     for s in d.user_strings.iter().take(100) { println!("  {:?}", s); }

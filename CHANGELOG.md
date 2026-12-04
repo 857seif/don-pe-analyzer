@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - .NET files get their types, methods and assembly name, not just a stream list
+
+The .NET view listed the metadata streams and dumped every name from `#Strings` as one flat list, so a file's structure was invisible: no types, no owning methods, no assembly identity, no idea whether the names had been mangled.
+
+The metadata tables are parsed now. `don FILE dotnet` prints the assembly name, the type and method counts, the non-empty table row counts, embedded resource names, the types with their methods, and obfuscation signs: a large share of non-ASCII or 1-2 character type names, a known obfuscator named in the string heap (ConfuserEx, Obfuscar, SmartAssembly, Dotfuscator, Eazfuscator, .NET Reactor, Agile.NET, KoiVM), and an assembly with only a handful of methods for its types. `--json` carries the same facts. The table layout is read from the header (heap sizes, row counts, coded index widths), so it works on any metadata version rather than a fixed sample.
+
+Checked by test: a metadata blob built in the test with Module, TypeDef, MethodDef, Assembly and ManifestResource rows parses to assembly `MsilAssembly`, 2 types, 2 methods, `Program :: Main, DownloadFile`, namespace `Evil` for the second type, and resource `payload.bin`. No real .NET assembly exists on this machine, so the parser is proven against constructed metadata rather than a compiler's output - that is the honest limit.
+
+Full suite: 382 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A version diff says how much is shared and what changed
 
 Diffing two builds of a family listed added and removed sections, imports and indicators, which answers "what is different" but not "how different" - a one-byte patch and a rebuild from new source produced the same shape of output.
