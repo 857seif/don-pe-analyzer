@@ -241,6 +241,23 @@ fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(line)
 }
 
+fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> Option<String> {
+    let last = report.recent.last().map(|(rip, _, _, _)| *rip)?;
+    let rva = last.checked_sub(p.headers.image_base)?;
+    let s = p.sections.iter().find(|s| {
+        let lo = s.virtual_address as u64;
+        rva >= lo && rva < lo + s.virtual_size.max(s.raw_size) as u64
+    })?;
+    let raw_end = s.virtual_address as u64 + s.raw_size as u64;
+    if rva < raw_end {
+        return None;
+    }
+    Some(format!(
+        "the run reached RVA {rva:#x}, past the end of the file's raw data for section {} (which ends at RVA {raw_end:#x}): everything from there to the section's declared size is the zero fill a loader supplies, so the stub ran into memory the file never wrote",
+        s.name.trim()
+    ))
+}
+
 fn sections_point_into_headers(p: &crate::pe_info::Parsed) -> Option<String> {
     let b = &p.bytes;
     if b.len() < 0x40 {
@@ -622,6 +639,9 @@ pub fn unpack_emu_facts(
             out.push_str(&format!("\n{line}"));
         }
         push_emulated(&mut out, &report);
+    }
+    if let Some(note) = zero_fill_note(&p, &report) {
+        out.push_str(&format!("\n{note}"));
     }
     if oep.is_none() {
         if let Some(va) = report.oep_own_section {
