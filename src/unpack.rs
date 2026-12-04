@@ -415,6 +415,33 @@ fn stub_failure_line(report: &crate::emu::EmuReport) -> Option<String> {
     ))
 }
 
+fn header_stream_reads(log: &[(u64, u64)], writes: &[(u64, u64, u64, u64)], base: u64) -> Vec<u64> {
+    let hi = base + 0x1000;
+    log.iter()
+        .rev()
+        .take(256)
+        .map(|(_, ea)| *ea)
+        .filter(|ea| *ea >= base && *ea < hi)
+        .filter(|ea| {
+            !writes
+                .iter()
+                .any(|(_, a, _, len)| *a <= *ea && *ea < a.saturating_add((*len).max(1)))
+        })
+        .collect()
+}
+
+fn stub_input_line(base: u64, report: &crate::emu::EmuReport) -> Option<String> {
+    let reads = header_stream_reads(&report.ea_log, &report.write_log, base);
+    if reads.len() < 2 {
+        return None;
+    }
+    let lo = reads.iter().min().copied()?;
+    let hi = reads.iter().max().copied()?;
+    Some(format!(
+        "the input it was reading came from the image's own header area ({lo:#x}-{hi:#x}), which the program never wrote: the stub was reading the file's headers as a data stream instead of decoding a payload"
+    ))
+}
+
 fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> Option<String> {
     let last = report.recent.last().map(|(rip, _, _, _)| *rip)?;
     let rva = last.checked_sub(p.headers.image_base)?;
@@ -1013,6 +1040,9 @@ pub fn unpack_emu_facts(
     }
     if let Some(line) = stub_failure_line(&report) {
         out.push_str(&format!("\n{line}"));
+        if let Some(more) = stub_input_line(p.headers.image_base as u64, &report) {
+            out.push_str(&format!("\n{more}"));
+        }
     }
     if let Some(line) = api_tail_line(&report) {
         out.push_str(&format!("\n{line}"));
@@ -2506,6 +2536,20 @@ mod recovery_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_stream_reads_ignore_bytes_the_program_wrote() {
+        let log = vec![
+            (0x44830au64, 0x400001u64),
+            (0x44830a, 0x400002),
+            (0x44830a, 0x400000),
+            (0x44830a, 0x446f6c),
+        ];
+        let writes = vec![(0x448217u64, 0x400000u64, 0x0u64, 1u64)];
+        let reads = header_stream_reads(&log, &writes, 0x400000);
+        assert_eq!(reads, vec![0x400002, 0x400001], "the byte the stub wrote itself is not counted");
+        assert!(header_stream_reads(&log[3..], &writes, 0x400000).is_empty(), "a read outside the header area is not a header stream");
+    }
+
     #[test]
     fn watch_hits_narrows_by_address_range_and_value_floor() {
         let log = vec![
