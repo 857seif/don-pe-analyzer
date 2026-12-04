@@ -261,6 +261,7 @@ pub struct Cpu {
     pub pf: bool,
     pub fs_base: u64,
     pub last_error: u32,
+    pub xmm: [u128; 16],
 }
 
 /// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
@@ -366,6 +367,14 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("VirtualAlloc", 4),
     ("VirtualProtect", 4),
     ("VirtualFree", 3),
+    ("ZwAllocateVirtualMemory", 6),
+    ("ZwFreeVirtualMemory", 4),
+    ("ZwProtectVirtualMemory", 5),
+    ("NtAllocateVirtualMemory", 6),
+    ("NtFreeVirtualMemory", 4),
+    ("NtProtectVirtualMemory", 5),
+    ("RtlInitUnicodeString", 2),
+    ("LdrLoadDll", 4),
     ("VirtualAllocEx", 5),
     ("VirtualProtectEx", 5),
     ("VirtualFreeEx", 4),
@@ -1035,7 +1044,7 @@ impl Emu {
             1 => self.cpu.regs[RDX],
             2 => self.cpu.regs[8],
             3 => self.cpu.regs[9],
-            _ => self.mem.read_int(self.cpu.regs[RSP] + 0x20 + 8 * (n as u64 - 4), 8).unwrap_or(0),
+            _ => self.mem.read_int(self.cpu.regs[RSP] + 0x28 + 8 * (n as u64 - 4), 8).unwrap_or(0),
         }
     }
 
@@ -2211,6 +2220,7 @@ impl Emu {
             | Mnemonic::Ldmxcsr | Mnemonic::Stmxcsr | Mnemonic::Emms
             | Mnemonic::Fninit | Mnemonic::Fnclex | Mnemonic::Wait | Mnemonic::Fldcw => {}
             Mnemonic::Fnstcw => { self.set_op(ins, 0, 0x037F)?; }
+            other if self.vector_exec(ins, other)? => {}
             other => {
                 // SSE/AVX: no vector register file is modeled. Skipping keeps the
                 // scalar execution going; the count is reported as a coverage limit.
@@ -2227,6 +2237,112 @@ impl Emu {
         }
         self.cpu.rip = next;
         Ok(())
+    }
+
+    fn vec_read(&self, ins: &Instruction, n: u32) -> Result<u128, String> {
+        match ins.op_kind(n) {
+            OpKind::Register => {
+                let r = ins.op_register(n);
+                if r.is_xmm() { Ok(self.cpu.xmm[r.number()]) } else { Ok(self.cpu.read_reg(r)? as u128) }
+            }
+            OpKind::Memory => {
+                let (addr, _) = self.mem_op(ins)?;
+                let size = ins.memory_size().size().clamp(1, 16);
+                let b = self.mem.read(addr, size)?;
+                let mut a = [0u8; 16];
+                a[..size].copy_from_slice(&b);
+                Ok(u128::from_le_bytes(a))
+            }
+            k => Err(format!("unsupported vector operand kind {k:?}")),
+        }
+    }
+
+    fn vec_write(&mut self, ins: &Instruction, n: u32, v: u128, bytes: usize) -> Result<(), String> {
+        match ins.op_kind(n) {
+            OpKind::Register => {
+                let r = ins.op_register(n);
+                if r.is_xmm() {
+                    self.cpu.xmm[r.number()] = v;
+                    Ok(())
+                } else {
+                    self.cpu.write_reg(r, v as u64)
+                }
+            }
+            OpKind::Memory => {
+                let (addr, _) = self.mem_op(ins)?;
+                self.mem.write(addr, &v.to_le_bytes()[..bytes])
+            }
+            k => Err(format!("unsupported vector destination kind {k:?}")),
+        }
+    }
+
+    fn vector_exec(&mut self, ins: &Instruction, m: Mnemonic) -> Result<bool, String> {
+        let xmm_only = (0..ins.op_count()).all(|i| ins.op_kind(i) != OpKind::Register || !ins.op_register(i).is_vector_register() || ins.op_register(i).is_xmm());
+        if !xmm_only || ins.op_count() == 0 {
+            return Ok(false);
+        }
+        let lanes = |a: u128, b: u128, w: usize, f: &dyn Fn(u64, u64) -> u64| -> u128 {
+            let bits = w * 8;
+            let mask: u128 = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+            let mut out = 0u128;
+            for i in 0..(128 / bits) {
+                let sh = i * bits;
+                let r = f(((a >> sh) & mask) as u64, ((b >> sh) & mask) as u64) as u128 & mask;
+                out |= r << sh;
+            }
+            out
+        };
+        match m {
+            Mnemonic::Movdqu | Mnemonic::Movdqa | Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movupd | Mnemonic::Movapd
+            | Mnemonic::Vmovdqu | Mnemonic::Vmovdqa | Mnemonic::Vmovups | Mnemonic::Vmovaps | Mnemonic::Lddqu => {
+                let v = self.vec_read(ins, 1)?;
+                self.vec_write(ins, 0, v, 16)?;
+            }
+            Mnemonic::Movq | Mnemonic::Vmovq => {
+                let v = self.vec_read(ins, 1)? & u64::MAX as u128;
+                self.vec_write(ins, 0, v, 8)?;
+            }
+            Mnemonic::Movd | Mnemonic::Vmovd => {
+                let v = self.vec_read(ins, 1)? & u32::MAX as u128;
+                self.vec_write(ins, 0, v, 4)?;
+            }
+            Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pand | Mnemonic::Andps | Mnemonic::Andpd
+            | Mnemonic::Por | Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Pandn | Mnemonic::Andnps | Mnemonic::Andnpd
+            | Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
+            | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq => {
+                if ins.op_count() != 2 {
+                    return Ok(false);
+                }
+                let (a, b) = (self.vec_read(ins, 0)?, self.vec_read(ins, 1)?);
+                let r = match m {
+                    Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd => a ^ b,
+                    Mnemonic::Pand | Mnemonic::Andps | Mnemonic::Andpd => a & b,
+                    Mnemonic::Por | Mnemonic::Orps | Mnemonic::Orpd => a | b,
+                    Mnemonic::Pandn | Mnemonic::Andnps | Mnemonic::Andnpd => !a & b,
+                    Mnemonic::Paddb => lanes(a, b, 1, &|x, y| x.wrapping_add(y)),
+                    Mnemonic::Paddw => lanes(a, b, 2, &|x, y| x.wrapping_add(y)),
+                    Mnemonic::Paddd => lanes(a, b, 4, &|x, y| x.wrapping_add(y)),
+                    Mnemonic::Paddq => lanes(a, b, 8, &|x, y| x.wrapping_add(y)),
+                    Mnemonic::Psubb => lanes(a, b, 1, &|x, y| x.wrapping_sub(y)),
+                    Mnemonic::Psubw => lanes(a, b, 2, &|x, y| x.wrapping_sub(y)),
+                    Mnemonic::Psubd => lanes(a, b, 4, &|x, y| x.wrapping_sub(y)),
+                    _ => lanes(a, b, 8, &|x, y| x.wrapping_sub(y)),
+                };
+                self.vec_write(ins, 0, r, 16)?;
+            }
+            Mnemonic::Pshufd => {
+                let src = self.vec_read(ins, 1)?;
+                let imm = ins.immediate(2) as u8;
+                let mut out = 0u128;
+                for i in 0..4 {
+                    let sel = (imm >> (i * 2)) & 3;
+                    out |= ((src >> (sel as u32 * 32)) & u32::MAX as u128) << (i * 32);
+                }
+                self.vec_write(ins, 0, out, 16)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn advance(&mut self, reg: usize, size: usize) {
@@ -2594,6 +2710,49 @@ impl Emu {
                 self.report.mem_events.push(MemEvent { op: "VirtualProtect".into(), addr: self.arg(0), size: self.arg(1), detail: format!("new prot {:#x} (often: make unpacked code executable)", self.arg(2)) });
                 self.log_api(dll, n, format!("addr {:#x}, size {:#x}, new-prot {:#x} (often: make unpacked code executable)", self.arg(0), self.arg(1), self.arg(2)), "1".into());
                 self.ret(1);
+            }
+            (_, "ZwAllocateVirtualMemory") | (_, "NtAllocateVirtualMemory") => {
+                let pw = (self.bits / 8) as usize;
+                let (pbase, psize) = (self.arg(1), self.arg(3));
+                let want = self.mem.read_int(pbase, pw).unwrap_or(0);
+                let size = self.mem.read_int(psize, pw).unwrap_or(0).max(1);
+                let a = if want == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { want & !(PAGE - 1) };
+                self.mem.map(a, size);
+                let _ = self.mem.write_int(pbase, a, pw);
+                let _ = self.mem.write_int(psize, (size + PAGE - 1) / PAGE * PAGE, pw);
+                self.report.mem_events.push(MemEvent { op: n.to_string(), addr: a, size, detail: format!("prot {:#x}", self.arg(5)) });
+                self.log_api(dll, n, format!("base {want:#x}, size {size:#x}, prot {:#x}", self.arg(5)), format!("{a:#x}"));
+                self.ret(0);
+            }
+            (_, "ZwProtectVirtualMemory") | (_, "NtProtectVirtualMemory") => {
+                let pw = (self.bits / 8) as usize;
+                let addr = self.mem.read_int(self.arg(1), pw).unwrap_or(0);
+                let size = self.mem.read_int(self.arg(2), pw).unwrap_or(0);
+                self.report.mem_events.push(MemEvent { op: n.to_string(), addr, size, detail: format!("new prot {:#x}", self.arg(3)) });
+                self.log_api(dll, n, format!("addr {addr:#x}, size {size:#x}, new-prot {:#x}", self.arg(3)), "0".into());
+                if self.arg(4) != 0 { let _ = self.mem.write_int(self.arg(4), 0x04, 4); }
+                self.ret(0);
+            }
+            (_, "ZwFreeVirtualMemory") | (_, "NtFreeVirtualMemory") => { self.ret(0); }
+            (_, "RtlInitUnicodeString") => {
+                let pw = (self.bits / 8) as usize;
+                let (us, src) = (self.arg(0), self.arg(1));
+                let len = if src == 0 { 0 } else { self.c_units(src, true).len() as u64 * 2 };
+                let _ = self.mem.write_int(us, len, 2);
+                let _ = self.mem.write_int(us + 2, if src == 0 { 0 } else { len + 2 }, 2);
+                let _ = self.mem.write_int(us + pw as u64, src, pw);
+                self.ret(0);
+            }
+            (_, "LdrLoadDll") => {
+                let pw = (self.bits / 8) as usize;
+                let us = self.arg(2);
+                let buf = self.mem.read_int(us + pw as u64, pw).unwrap_or(0);
+                let name = self.mem.read_cstr(buf, true, 260);
+                let (ntdll_base, k32_base) = fake_module_bases(self.bits != 32);
+                let h = if name.to_ascii_lowercase().starts_with("ntdll") { ntdll_base } else { k32_base };
+                let _ = self.mem.write_int(self.arg(3), h, pw);
+                self.log_api(dll, n, format!("\"{name}\""), format!("{h:#x}"));
+                self.ret(0);
             }
             (_, "VirtualFree") => { self.ret(1); }
             (_, "GetProcessHeap") => { self.ret(0x50000); }
@@ -3875,15 +4034,9 @@ mod tests {
 
     #[test]
     fn sse_instructions_are_skipped_not_fatal() {
-        // xorps xmm15,xmm15; pxor xmm0,xmm0; mov ebx,7; ret
-        let code: &[u8] = &[
-            0x45, 0x0F, 0x57, 0xFF, // xorps xmm15, xmm15
-            0x66, 0x0F, 0xEF, 0xC0, // pxor xmm0, xmm0
-            0xBB, 7, 0, 0, 0,       // mov ebx, 7
-            0xC3,
-        ];
+        let code: &[u8] = &[0x66, 0x0F, 0x74, 0xC0, 0x66, 0x0F, 0x74, 0xC9, 0xBB, 7, 0, 0, 0, 0xC3];
         let mut e = blob_emu(code);
-        for _ in 0..4 {
+        for _ in 0..3 {
             e.step();
         }
         assert_eq!(e.cpu.regs[RBX], 7);
@@ -4013,6 +4166,94 @@ mod tests {
     }
 
     #[test]
+    fn vector_moves_and_integer_adds() {
+        let mut e = blob_emu(&[
+            0xF3, 0x0F, 0x6F, 0x00, 0x66, 0x0F, 0xEF, 0xC9, 0x66, 0x0F, 0xFE, 0xC8, 0x66, 0x0F, 0xFE, 0xC8, 0xF3, 0x0F, 0x7F, 0x48, 0x10,
+        ]);
+        e.cpu.regs[RAX] = 0x140002000;
+        let src: Vec<u8> = [1u32, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        e.mem.write_at_load(0x140002000, &src).unwrap();
+        for _ in 0..5 {
+            e.step();
+        }
+        let out: Vec<u8> = [2u32, 4, 6, 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(e.mem.read(0x140002010, 16).unwrap(), out);
+        assert_eq!(e.report.vector_skipped, 0);
+    }
+
+    #[test]
+    fn ntdll_virtual_memory_apis_use_stack_args_at_entry_offsets() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x300000, PAGE * 8);
+        e.cpu.regs[RSP] = 0x301000;
+        e.mem.write_int(0x302000, 0, 8).unwrap();
+        e.mem.write_int(0x302008, 0x2000, 8).unwrap();
+        e.mem.write_int(0x301028, 0x04, 8).unwrap();
+        e.mem.write_int(0x301030, 0x04, 8).unwrap();
+        e.cpu.regs[RCX] = u64::MAX;
+        e.cpu.regs[RDX] = 0x302000;
+        e.cpu.regs[8] = 0;
+        e.cpu.regs[9] = 0x302008;
+        e.mem.write_int(0x301028, 0x3000, 8).unwrap();
+        e.mem.write_int(0x301030, 0x04, 8).unwrap();
+        e.dispatch_api("ntdll.dll", "ZwAllocateVirtualMemory");
+        assert_eq!(e.cpu.regs[RAX], 0);
+        let base = e.mem.read_int(0x302000, 8).unwrap();
+        assert_ne!(base, 0);
+        assert!(e.mem.read(base, 16).is_ok());
+        assert_eq!(e.arg(4), 0x3000);
+        assert_eq!(e.arg(5), 0x04);
+    }
+
+    #[test]
+    fn peb_ldr_walk_finds_ntdll_exports_matching_stubs() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(TEB_VA, PAGE * 4);
+        e.mem.map(PEB_VA, PAGE * 4);
+        build_peb_ldr(&mut e.mem, 64, 0x140000000, 0x1000).unwrap();
+        e.publish_exports().unwrap();
+        let rd = |e: &Emu, va: u64, n: usize| e.mem.read_int(va, n).unwrap();
+        let peb = rd(&e, TEB_VA + 0x60, 8);
+        let ldr = rd(&e, peb + 0x18, 8);
+        let head = ldr + 0x20;
+        let mut link = rd(&e, head, 8);
+        let mut found = None;
+        let mut seen = 0;
+        while link != head && seen < 8 {
+            let entry = link - 0x10;
+            let buf = rd(&e, entry + 0x58 + 8, 8);
+            if e.mem.read_cstr(buf, true, 64).eq_ignore_ascii_case("ntdll.dll") {
+                found = Some(rd(&e, entry + 0x30, 8));
+            }
+            link = rd(&e, link, 8);
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
+        let base = found.expect("ntdll in InMemoryOrder list");
+        let nt = base + rd(&e, base + 0x3C, 4);
+        assert_eq!(rd(&e, nt, 4), 0x4550);
+        let dir = base + rd(&e, nt + 0x88, 4);
+        let count = rd(&e, dir + 24, 4);
+        let funcs = base + rd(&e, dir + 28, 4);
+        let names = base + rd(&e, dir + 32, 4);
+        let ords = base + rd(&e, dir + 36, 4);
+        let mut prev = String::new();
+        let mut hit = false;
+        for i in 0..count {
+            let name = e.mem.read_cstr(base + rd(&e, names + i * 4, 4), false, 128);
+            assert!(name > prev);
+            if name == "ZwProtectVirtualMemory" {
+                let ord = rd(&e, ords + i * 2, 2);
+                let va = base + rd(&e, funcs + ord * 4, 4);
+                assert_eq!(va, e.stub_for("ntdll.dll", &name));
+                hit = true;
+            }
+            prev = name;
+        }
+        assert!(hit);
+    }
+
+    #[test]
     fn beta72_crt_and_locale_stubs() {
         let mut e = blob_emu(&[0xC3]);
         e.mem.map(0x300000, PAGE * 8);
@@ -4021,11 +4262,10 @@ mod tests {
         assert_eq!(e.cpu.regs[RAX], 2);
         e.dispatch_api("kernel32.dll", "IsValidCodePage");
         assert_eq!(e.cpu.regs[RAX], 1);
-        // MultiByteToWideChar(cp, flags, "hi", -1, dst, 16): args 4,5 on the stack
         e.mem.write_at_load(0x300000, b"hi\0").unwrap();
         e.cpu.regs[RSP] = 0x301000;
-        e.mem.write_int(0x301020, 0x302000, 8).unwrap();
-        e.mem.write_int(0x301028, 16, 8).unwrap();
+        e.mem.write_int(0x301028, 0x302000, 8).unwrap();
+        e.mem.write_int(0x301030, 16, 8).unwrap();
         e.cpu.regs[RCX] = 0;
         e.cpu.regs[RDX] = 0;
         e.cpu.regs[8] = 0x300000;
