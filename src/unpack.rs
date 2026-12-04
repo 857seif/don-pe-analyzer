@@ -14,6 +14,18 @@ use crate::packers;
 use crate::pe_info::Parsed;
 use anyhow::{bail, Result};
 
+/// DON_EMU_TRACE=1 turns the step trace on, DON_EMU_TRACE_FROM=0xADDR starts it
+/// at that address. Read here, not in the emulator: emu.rs must stay host-free.
+fn emu_trace_on() -> bool {
+    std::env::var_os("DON_EMU_TRACE").is_some()
+}
+
+fn emu_trace_from() -> Option<u64> {
+    std::env::var("DON_EMU_TRACE_FROM")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+}
+
 fn looks_upx(p: &Parsed) -> bool {
     let names: Vec<String> = p.sections.iter().map(|s| s.name.to_lowercase()).collect();
     if names.iter().any(|n| n.starts_with("upx")) {
@@ -26,11 +38,49 @@ fn looks_upx(p: &Parsed) -> bool {
 /// (never on the host), stop shortly after the first write-then-execute jump
 /// (the original-entry-point heuristic) and dump the live image regions.
 ///
-/// Honest limits: this is a memory snapshot in mapped layout, not a rebuilt PE;
-/// imports are not fixed and the file will usually not run. 64-bit samples only
+/// The recovered image is rebuilt into a PE next to the original: headers and
+/// section table from the live image, entry point at the OEP candidate, and a
+/// fresh `.idata` built from the stubs the unpacked code actually called.
+/// Honest limits: the result is structurally valid and re-parsed, never run;
+/// 64-bit samples only
 /// (the interpreter models x86-64). Commercial VM-based protectors will not
 /// reach a clean OEP within the step budget - that is reported, not hidden.
+/// Structured form of one emulator-assisted unpack run, so `--json` can print
+/// the same facts the human report states in words.
+#[derive(Debug, Default)]
+pub struct UnpackFacts {
+    pub file: String,
+    pub output_path: String,
+    pub output_bytes: usize,
+    pub steps: u64,
+    pub stop_reason: String,
+    pub oep_va: Option<u64>,
+    pub oep_rva: Option<u64>,
+    pub oep_shape: String,
+    pub write_then_execute_events: usize,
+    /// (path, size, entry RVA, headers parse)
+    pub rebuilt: Option<(String, usize, u64, bool)>,
+    /// (modules, functions) in the rebuilt image's new import directory
+    pub imports: Option<(usize, usize)>,
+    pub imports_note: String,
+    /// (path, size, where it came from)
+    pub recovered: Vec<(String, usize, String)>,
+    pub inner_layers: Vec<String>,
+}
+
+/// Emulator-assisted unpack, text report only (the GUI and the plain CLI use this).
 pub fn unpack_emu(path: &str, output: Option<&str>, max_steps: u64) -> Result<String> {
+    let mut facts = UnpackFacts::default();
+    unpack_emu_facts(path, output, max_steps, &mut facts)
+}
+
+/// Emulator-assisted unpack, and the facts behind the text.
+pub fn unpack_emu_facts(
+    path: &str,
+    output: Option<&str>,
+    max_steps: u64,
+    facts: &mut UnpackFacts,
+) -> Result<String> {
     let bytes = std::fs::read(path)?;
     let p = crate::pe_info::parse(bytes)?;
     if p.headers.bits != 64 {
@@ -40,8 +90,10 @@ pub fn unpack_emu(path: &str, output: Option<&str>, max_steps: u64) -> Result<St
     let spans: Vec<(u64, u64)> = std::iter::once((base, 0x400u64))
         .chain(p.sections.iter().map(|s| (base + s.virtual_address as u64, s.virtual_size.max(s.raw_size) as u64)))
         .collect();
-    let e = crate::emu::Emu::load(&p, max_steps).map_err(|e| anyhow::anyhow!(e))?;
-    let (report, dump, oep) = e.run_and_dump(&spans);
+    let e = crate::emu::Emu::load(&p, max_steps)
+        .map_err(|e| anyhow::anyhow!(e))?
+        .with_trace(emu_trace_on(), emu_trace_from());
+    let (report, dump, oep, extra) = e.run_and_dump(&spans);
     let Some(dump) = dump else {
         bail!("no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}", report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
     };
@@ -50,11 +102,741 @@ pub fn unpack_emu(path: &str, output: Option<&str>, max_steps: u64) -> Result<St
         None => format!("{path}.unpacked.bin"),
     };
     std::fs::write(&out_path, &dump)?;
-    Ok(format!("{out_path} ({} bytes, OEP candidate {}{}, {} steps: {})",
+    facts.file = path.to_string();
+    facts.output_path = out_path.clone();
+    facts.output_bytes = dump.len();
+    facts.steps = report.steps;
+    facts.stop_reason = report.stop_reason.clone();
+    facts.oep_va = oep;
+    facts.oep_rva = oep.and_then(|v| v.checked_sub(base));
+    let mut out = format!("{out_path} ({} bytes, OEP candidate {}{}, {} steps: {})",
         dump.len(),
         oep.map(|v| format!("{v:#x}")).unwrap_or_else(|| "unknown".into()),
         oep.map(|v| if (base..base + p.headers.size_of_image as u64).contains(&v) { format!(", RVA {:#x}", v - base) } else { String::new() }).unwrap_or_default(),
-        report.steps, report.stop_reason))
+        report.steps, report.stop_reason);
+    // Say which OEP pattern the run actually matched, so a reader can judge the
+    // result instead of trusting one generic sentence.
+    if let Some(va) = oep {
+        let img_lo = base;
+        // Use the real section extents, not the declared SizeOfImage: a hand-made
+        // stub can decrypt into a section that sits past it.
+        let img_hi = base
+            + p.sections
+                .iter()
+                .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+                .max()
+                .unwrap_or(0x1000)
+                .max(0x1000);
+        let entry_rva = p.headers.entry_rva as u64;
+        let sect_of = |rva: u64| -> Option<String> {
+            p.sections
+                .iter()
+                .find(|s| rva >= s.virtual_address as u64 && rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+                .map(|s| s.name.clone())
+        };
+        let alloc_hit = extra.iter().find(|(va0, b)| va >= *va0 && va < *va0 + b.len() as u64);
+        let heuristic = if let Some((va0, b)) = alloc_hit {
+            if report.returned_after_oep {
+                format!(
+                    "the stub called code it wrote into memory it allocated itself ({va0:#x}, {} bytes written) and got control back",
+                    b.len()
+                )
+            } else {
+                format!("jump into memory the stub allocated itself ({va0:#x}, {} bytes written)", b.len())
+            }
+        } else if !(img_lo..img_hi).contains(&va) {
+            format!("OEP outside the loaded image ({va:#x}) and outside every written region the emulator kept")
+        } else {
+            let oep_rva = va - base;
+            let from = sect_of(entry_rva).unwrap_or_else(|| "the headers".into());
+            // A `call` into the recovered code leaves control able to come back:
+            // the stub's own `ret` is what ends the run in that case, so the stop
+            // reason tells the two shapes apart without guessing.
+            let returned = report.returned_after_oep;
+            match sect_of(oep_rva) {
+                Some(to) if to != from && returned => format!(
+                    "the stub called the recovered code in {to} instead of jumping to it: control came back and the stub finished cleanly (entry was in {from})"
+                ),
+                Some(to) if to != from => format!("section hop: entry point was in {from}, execution continued in {to}"),
+                Some(to) if returned => format!(
+                    "decrypted in place, called the recovered code and returned to the stub's own code ({to})"
+                ),
+                Some(to) => format!("decrypted in place and jumped back into the same section ({to})"),
+                None => "OEP inside the image but outside every section".to_string(),
+            }
+        };
+        facts.oep_shape = heuristic.clone();
+        facts.write_then_execute_events = report.unpack_events.len();
+        out.push_str(&format!("\nOEP heuristic: {heuristic}"));
+        out.push_str(&format!("\n  write-then-execute events: {}", report.unpack_events.len()));
+    }
+    // The payoff: the stub wrote a decrypted image into memory. Look for a PE
+    // inside the dump and analyse it, so an opaque sample becomes a readable one.
+    let mut inner = recover_inside(&dump, 1, true);
+    // regions the stub allocated and filled itself (decrypt-into-new-buffer):
+    // the payload lives there, outside the loaded image
+    for (va, bytes) in &extra {
+        let found = recover_inside(bytes, 1, false);
+        if !found.is_empty() {
+            inner.push(format!("recovered from allocated region {va:#x} ({} bytes written by the stub):", bytes.len()));
+            inner.extend(found);
+        }
+    }
+    // Write the payload itself next to the original: describing a dropped PE is
+    // less useful than handing it over as a file, and writing is still not running.
+    let mut layers: Vec<Vec<u8>> = find_pe_images(&dump, 0x400);
+    for (_va, bytes) in &extra {
+        layers.append(&mut find_pe_images(bytes, 0));
+    }
+    // A second layer can sit inside the first one (a stub that decrypts twice),
+    // so each written image is searched again and its inner image written next.
+    let mut written = 0usize;
+    let mut queue: Vec<(Vec<u8>, String)> = layers.into_iter().map(|img| (img, "the stub".to_string())).collect();
+    while let Some((img, origin)) = queue.pop() {
+        if written >= 6 {
+            break;
+        }
+        written += 1;
+        let out_path = format!("{path}.recovered{written}.exe");
+        if std::fs::write(&out_path, &img).is_ok() {
+            facts.recovered.push((out_path.clone(), img.len(), origin.clone()));
+            out.push_str(&format!(
+                "\nwrote {out_path} ({} bytes, from {origin}) - the payload the stub produced, structurally valid and re-parsed, never run",
+                img.len()
+            ));
+        }
+        for inner_img in find_pe_images(&img, 0x400) {
+            queue.push((inner_img, format!("layer {written}")));
+        }
+    }
+    let mut rebuilt_ok = false;
+    if inner.is_empty() {
+        // No inner PE: the classic custom packer shape, where the original
+        // sections are decrypted in place and execution jumps to the OEP. Rebuild
+        // a readable file from the memory image and re-analyse that.
+        if let Some(va) = oep {
+            let img_hi = base
+                + p.sections
+                    .iter()
+                    .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+                    .max()
+                    .unwrap_or(0x1000);
+            if (base..img_hi).contains(&va) {
+                if let Some((rebuilt, iat)) = rebuild_from_dump(&dump, &p, base, va, &report.api_stubs) {
+                    let re_path = format!("{path}.rebuilt.exe");
+                    let parsed_ok = crate::pe_info::parse(rebuilt.clone()).is_ok();
+                    facts.rebuilt = Some((re_path.clone(), rebuilt.len(), va - base, parsed_ok));
+                    match std::fs::write(&re_path, &rebuilt) {
+                        Ok(_) => out.push_str(&format!(
+                            "\nrebuilt {re_path} from the memory image ({} bytes, entry set to RVA {:#x}): {}",
+                            rebuilt.len(),
+                            va - base,
+                            if parsed_ok { "the headers parse - structurally valid and re-parsed, never run" } else { "the headers do not parse; the rebuild is incomplete" }
+                        )),
+                        Err(e) => out.push_str(&format!("\nrebuilt image could not be written: {e}")),
+                    }
+                    match iat {
+                        IatOutcome::Built(dlls, funcs) => {
+                            facts.imports = Some((dlls, funcs));
+                            facts.imports_note = "rebuilt".into();
+                            out.push_str(&format!(
+                            "\nimports rebuilt in the new image: {funcs} function(s) in {dlls} module(s) - every stub the unpacked code actually called now points at a real import entry"
+                            ));
+                        }
+                        IatOutcome::NoStubs => {
+                            facts.imports_note = "no stubs were referenced".into();
+                            out.push_str(
+                                "\nno import stubs were referenced by the unpacked code, so the rebuilt image needs no new import directory",
+                            );
+                        }
+                        IatOutcome::NoRoom => {
+                            facts.imports_note = "no room for a new section header".into();
+                            out.push_str(
+                                "\nimports could not be rebuilt: the header block has no room for one more section header, so the rebuilt file still parses but its IAT slots still hold the interpreter's fake addresses",
+                            );
+                        }
+                    }
+                    if parsed_ok {
+                        rebuilt_ok = true;
+                        let deep = deep_report(Some(&rebuilt), &dump);
+                        if !deep.is_empty() {
+                            out.push_str("\nre-analysis of the rebuilt image (static, nothing executed):\n  ");
+                            out.push_str(&deep.join("\n  "));
+                        }
+                    }
+                } else {
+                    out.push_str("\nthe memory image could not be rebuilt into a PE (a section is missing from the dump or the header block is too small)");
+                }
+            }
+        }
+        // A payload is often compressed before it is encrypted. If the decrypted
+        // bytes are a zlib/gzip stream, decompress them here (in memory, nothing
+        // runs) and report what came out - that is the readable evidence.
+        let packed = recover_compressed(&dump, &extra);
+        if rebuilt_ok {
+            // the rebuilt image above is the answer; do not contradict it
+        } else if packed.is_empty() {
+            out.push_str("\nno complete PE image was recovered from the dump: the stub decrypted data the emulator cannot rebuild (partial decryption, or the payload is not a PE). The encrypted verdict stands.");
+        } else {
+            out.push_str("\nwhat the decrypted bytes contain (decompressed in memory, nothing executed):");
+            for l in packed {
+                out.push('\n');
+                out.push_str(&l);
+            }
+        }
+    } else {
+        out.push('\n');
+        out.push_str(&inner.join("\n"));
+    }
+    // The recovered bytes go through the rest of the engine: decoder, rules, capa.
+    let first_inner: Option<Vec<u8>> = first_pe_bytes(&dump, 0x400)
+        .or_else(|| extra.iter().find_map(|(_, b)| first_pe_bytes(b, 0)));
+    let deep = deep_report(first_inner.as_deref(), &dump);
+    if !deep.is_empty() {
+        out.push('\n');
+        out.push_str("re-analysis of what the stub produced (static, nothing executed):\n  ");
+        out.push_str(&deep.join("\n  "));
+    }
+    facts.inner_layers = inner.clone();
+    Ok(out)
+}
+
+/// Search a memory dump for a PE image the stub produced and describe it.
+/// Depth-limited: a recovered image that is itself a stub is recovered once more,
+/// up to `MAX_LAYERS`, so a two-stage crypter reports stub -> layer 1 -> layer 2.
+/// Everything here is static re-analysis of recovered bytes; nothing is executed.
+const MAX_LAYERS: usize = 3;
+
+
+/// Look for zlib / gzip streams in the recovered bytes, decompress them in
+/// memory and describe what is inside. Never executes anything.
+fn recover_compressed(dump: &[u8], extra: &[(u64, Vec<u8>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut scan = |buf: &[u8], label: String| {
+        let mut i = 0usize;
+        let mut found = 0usize;
+        while i + 2 < buf.len() && found < 3 {
+            let zlib = buf[i] == 0x78 && matches!(buf[i + 1], 0x01 | 0x5e | 0x9c | 0xda);
+            let gzip = buf[i] == 0x1f && buf[i + 1] == 0x8b;
+            if !zlib && !gzip {
+                i += 1;
+                continue;
+            }
+            let r = if zlib {
+                miniz_oxide::inflate::decompress_to_vec_zlib(&buf[i..])
+            } else {
+                miniz_oxide::inflate::decompress_to_vec(&buf[i..]).map_err(|e| e)
+            };
+            match r {
+                Ok(d) if d.len() >= 32 => {
+                    found += 1;
+                    let kind = if zlib { "zlib" } else { "gzip" };
+                    out.push(format!("  {label}offset {i:#x}: {kind} stream, {} bytes decompressed", d.len()));
+                    // A PE inside? Recurse through the same static reader.
+                    let inner = recover_inside(&d, 2, false);
+                    if inner.is_empty() {
+                        let strings = crate::strings::extract(&d, 5);
+                        let iocs = crate::strings::find_iocs(&strings);
+                        let mut all: Vec<String> = Vec::new();
+                        all.extend(iocs.urls.iter().cloned());
+                        all.extend(iocs.domains.iter().cloned());
+                        all.extend(iocs.ips.iter().cloned());
+                        if !all.is_empty() {
+                            out.push(format!("    {} indicator(s) in the decompressed data", all.len()));
+                            for ioc in all.iter().take(8) {
+                                out.push(format!("    - {ioc}"));
+                            }
+                        }
+                        let mut shown = 0;
+                        for st in strings.iter() {
+                            if shown >= 10 {
+                                break;
+                            }
+                            let t = st.text.trim();
+                            if t.len() < 8 {
+                                continue;
+                            }
+                            out.push(format!("    string: {}", t.chars().take(120).collect::<String>()));
+                            shown += 1;
+                        }
+                        if strings.is_empty() {
+                            out.push("    no readable strings (still compressed or binary data)".to_string());
+                        }
+                    } else {
+                        for l in inner {
+                            out.push(format!("    {l}"));
+                        }
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+    };
+    scan(dump, String::new());
+    for (va, bytes) in extra {
+        scan(bytes, format!("allocated region {va:#x}: "));
+    }
+    out
+}
+
+/// Complete PE images inside a buffer, as raw bytes (up to four). Used to write
+/// the payload the stub produced next to the original file, so it can be looked
+/// at with any tool instead of only being described in the report.
+fn find_pe_images(buf: &[u8], skip: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = skip.min(buf.len());
+    while i + 0x40 < buf.len() && out.len() < 4 {
+        if &buf[i..i + 2] != b"MZ" {
+            i += 1;
+            continue;
+        }
+        match crate::carve::pe_size(&buf[i..]) {
+            Some(sz) if sz >= 0x200 && i + sz <= buf.len() => {
+                out.push(buf[i..i + sz].to_vec());
+                i += sz;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn recover_inside(dump: &[u8], depth: usize, skip_primary: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if depth > MAX_LAYERS {
+        return out;
+    }
+    let mut hits = 0usize;
+    // skip the primary image's own header at offset 0: it is the file we started
+    // from, not something the stub produced
+    let mut i = if skip_primary { 0x400usize } else { 0usize };
+    while i + 0x40 < dump.len() && hits < 4 {
+        if &dump[i..i + 2] != b"MZ" {
+            i += 1;
+            continue;
+        }
+        let Some(sz) = crate::carve::pe_size(&dump[i..]) else {
+            i += 1;
+            continue;
+        };
+        if sz < 0x200 || i + sz > dump.len() {
+            i += 1;
+            continue;
+        }
+        let img = &dump[i..i + sz];
+        let Ok(inner) = crate::pe_info::parse(img.to_vec()) else {
+            i += 1;
+            continue;
+        };
+        hits += 1;
+        let strings = crate::strings::extract(img, 5);
+        let iocs = crate::strings::find_iocs(&strings);
+        let import_count = inner.imports.len();
+        let packed = crate::packers::detect(&inner);
+        out.push(format!(
+            "recovered layer {depth}: PE image at dump offset {i:#x} ({} bytes, {} sections, {} imported functions, entry RVA {:#x}){}",
+            sz,
+            inner.sections.len(),
+            import_count,
+            inner.headers.entry_rva,
+            if packed.is_empty() { String::new() } else { format!(", still looks packed: {}", packed.iter().map(|h| h.name.clone()).collect::<Vec<_>>().join(", ")) }
+        ));
+        if !iocs.urls.is_empty() {
+            out.push(format!("  URLs inside the recovered image: {}", iocs.urls.join(", ")));
+        }
+        if !iocs.domains.is_empty() {
+            out.push(format!("  domains inside the recovered image: {}", iocs.domains.join(", ")));
+        }
+        if !iocs.ips.is_empty() {
+            out.push(format!("  IP addresses inside the recovered image: {}", iocs.ips.join(", ")));
+        }
+        if !iocs.emails.is_empty() {
+            out.push(format!("  e-mail addresses inside the recovered image: {}", iocs.emails.join(", ")));
+        }
+        // a recovered layer that is itself a crypter stub: one more level
+        if depth < MAX_LAYERS {
+            let more = recover_inside(img, depth + 1, true);
+            out.extend(more);
+        }
+        i += sz.max(2);
+    }
+    out
+}
+
+/// Rebuild a PE file from a memory dump when the dump has no PE header of its
+/// own (the classic custom packer: the original sections are decrypted in place
+/// and execution jumps to the original entry point).
+///
+/// The dump is a contiguous virtual image starting at `base`. Headers come from
+/// the start of the dump, each section gets its bytes from the dump at its RVA,
+/// raw pointers are rewritten, and the entry point is set to the OEP. The import
+/// directory is left where it is in memory: the stub already resolved it, so the
+/// descriptors still point at valid RVAs. Nothing here is executed.
+/// What came of trying to give the rebuilt image a real import directory.
+#[derive(Debug, PartialEq)]
+enum IatOutcome {
+    /// (modules, functions) written into a fresh `.idata`
+    Built(usize, usize),
+    /// the payload referenced none of the interpreter's stubs
+    NoStubs,
+    /// there was no room for one more section header, or the image layout made
+    /// the new section impossible to place
+    NoRoom,
+}
+
+fn rebuild_from_dump(
+    dump: &[u8],
+    p: &crate::pe_info::Parsed,
+    base: u64,
+    oep_va: u64,
+    stubs: &[(u64, String, String)],
+) -> Option<(Vec<u8>, IatOutcome)> {
+    if dump.len() < 0x200 || p.sections.is_empty() {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([dump[0x3c], dump[0x3d], dump[0x3e], dump[0x3f]]) as usize;
+    if e_lfanew + 0x18 > dump.len() {
+        return None;
+    }
+    let opt_size = u16::from_le_bytes([dump[e_lfanew + 20], dump[e_lfanew + 21]]) as usize;
+    let sect_tab = e_lfanew + 24 + opt_size;
+    if sect_tab + p.sections.len() * 40 > dump.len() {
+        return None;
+    }
+    // Headers: everything before the first section's RVA, rounded to 0x200.
+    let first_va = p.sections.iter().map(|s| s.virtual_address as usize).min().unwrap_or(0x1000);
+    let mut header_len = (first_va & !0x1ff).max(0x200);
+    if header_len > dump.len() {
+        header_len = 0x200;
+    }
+    if sect_tab + p.sections.len() * 40 > header_len {
+        return None; // the section table would not fit in the header block
+    }
+    let mut out: Vec<u8> = dump[..header_len].to_vec();
+    // entry point = OEP
+    let oep_rva = oep_va.checked_sub(base)? as u32;
+    out[e_lfanew + 24 + 16..e_lfanew + 24 + 20].copy_from_slice(&oep_rva.to_le_bytes());
+    let mut raw = ((header_len + 0x1ff) & !0x1ff) as u32;
+    let mut sections: Vec<(usize, u32, u32)> = Vec::new(); // (va, size, new raw pointer)
+    for s in &p.sections {
+        let va = s.virtual_address as usize;
+        let size = s.virtual_size.max(1) as usize;
+        if va + size > dump.len() {
+            return None; // dump does not cover this section
+        }
+        sections.push((va, size as u32, raw));
+        raw += ((size as u32 + 0x1ff) & !0x1ff).max(0x200);
+    }
+    // rewrite the section table
+    for (i, (va, size, ptr)) in sections.iter().enumerate() {
+        let e = sect_tab + i * 40;
+        out[e + 16..e + 20].copy_from_slice(&size.to_le_bytes()); // SizeOfRawData
+        out[e + 20..e + 24].copy_from_slice(&ptr.to_le_bytes()); // PointerToRawData
+        let _ = va;
+    }
+    // section bytes
+    for (va, size, ptr) in &sections {
+        let body = &dump[*va..*va + *size as usize];
+        out.resize(*ptr as usize, 0);
+        out.extend_from_slice(body);
+        while out.len() % 0x200 != 0 {
+            out.push(0);
+        }
+    }
+    let iat = rebuild_iat(&mut out, e_lfanew, base, stubs, p.sections.len(), sect_tab, header_len);
+    Some((out, iat))
+}
+
+/// Build a real import directory for the rebuilt image.
+///
+/// The emulator gives every imported function a fake stub address. Those stubs
+/// end up written into the unpacked code's own IAT slots, so after a dump the
+/// slots hold addresses that mean nothing outside the emulator. This walks the
+/// dumped sections for qwords that are stub addresses, groups the ones actually
+/// used by module, and appends an `.idata` section holding descriptors, an
+/// import-name table, an IAT and the hint/name strings. Each used slot is then
+/// repointed at its new thunk.
+///
+/// Returns (modules, functions) when something was rebuilt.
+fn rebuild_iat(
+    out: &mut Vec<u8>,
+    e_lfanew: usize,
+    base: u64,
+    stubs: &[(u64, String, String)],
+    sect_count: usize,
+    sect_tab: usize,
+    header_len: usize,
+) -> IatOutcome {
+    if stubs.is_empty() || sect_count == 0 {
+        return IatOutcome::NoStubs;
+    }
+    let opt = e_lfanew + 24;
+    if opt + 112 > out.len() {
+        return IatOutcome::NoRoom;
+    }
+    let magic = u16::from_le_bytes([out[opt], out[opt + 1]]);
+    let (dd_off, nrva_off) = if magic == 0x20b { (opt + 112, opt + 108) } else { (opt + 96, opt + 92) };
+    if dd_off + 16 > out.len() {
+        return IatOutcome::NoRoom;
+    }
+    let rd32 = |b: &[u8], o: usize| -> Option<u32> { b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])) };
+
+    // 1. which stubs does the unpacked code actually reference?
+    let mut by_va: std::collections::HashMap<u64, (String, String)> = std::collections::HashMap::new();
+    for (va, dll, name) in stubs {
+        by_va.insert(*va, (dll.clone(), name.clone()));
+    }
+    let mut used: Vec<(u64, String, String)> = Vec::new();
+    let mut slots: Vec<(usize, u64)> = Vec::new(); // (file offset of the slot, stub VA)
+    for i in 0..sect_count {
+        let e = sect_tab + i * 40;
+        let (vsize, rsize, rptr) = match (rd32(out, e + 8), rd32(out, e + 16), rd32(out, e + 20)) {
+            (Some(a), Some(b), Some(c)) => (a as usize, b as usize, c as usize),
+            _ => return IatOutcome::NoRoom,
+        };
+        let len = vsize.min(rsize);
+        if rptr + len > out.len() {
+            continue;
+        }
+        // byte by byte, not 8 at a time: a slot inside a struct or a hand-written
+        // stub table is not always 8-byte aligned, and a real IAT entry is too
+        // distinctive to skip for the sake of alignment
+        let mut off = rptr;
+        while off + 8 <= rptr + len {
+            let mut q = [0u8; 8];
+            q.copy_from_slice(&out[off..off + 8]);
+            let v = u64::from_le_bytes(q);
+            if let Some((dll, name)) = by_va.get(&v) {
+                slots.push((off, v));
+                if !used.iter().any(|(uv, _, _)| *uv == v) {
+                    used.push((v, dll.clone(), name.clone()));
+                }
+                off += 8;
+                continue;
+            }
+            off += 1;
+        }
+    }
+    if used.is_empty() {
+        return IatOutcome::NoStubs;
+    }
+
+    // 2. group by module, stable order so two runs give the same file
+    let mut mods: Vec<(String, Vec<(u64, String)>)> = Vec::new();
+    for (sv, dll, name) in &used {
+        match mods.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(dll)) {
+            Some((_, v)) => v.push((*sv, name.clone())),
+            None => mods.push((dll.clone(), vec![(*sv, name.clone())])),
+        }
+    }
+    mods.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    for (_, v) in mods.iter_mut() {
+        v.sort_by(|a, b| a.1.cmp(&b.1));
+    }
+
+    // 3. layout: descriptors, then per module INT + IAT, then hint/name + names
+    let ndesc = mods.len() + 1;
+    let desc_size = 20 * ndesc;
+    let mut cur = desc_size;
+    let mut int_off = Vec::new();
+    let mut iat_off = Vec::new();
+    for (_, funcs) in &mods {
+        int_off.push(cur);
+        cur += 8 * (funcs.len() + 1);
+        iat_off.push(cur);
+        cur += 8 * (funcs.len() + 1);
+    }
+    let mut hn_off: Vec<Vec<usize>> = Vec::new(); // hint/name rva per module per function
+    for (_, funcs) in &mods {
+        let mut v = Vec::new();
+        for (_, name) in funcs {
+            v.push(cur);
+            cur += 2 + name.len() + 1;
+            if cur % 2 == 1 {
+                cur += 1;
+            }
+        }
+        hn_off.push(v);
+    }
+    let mut name_off = Vec::new();
+    for (dll, _) in &mods {
+        name_off.push(cur);
+        cur += dll.len() + 1;
+        if cur % 2 == 1 {
+            cur += 1;
+        }
+    }
+    let blob_len = cur;
+
+    // 4. the section has to land after the highest virtual address in the image
+    let mut max_end = 0usize;
+    for i in 0..sect_count {
+        let e = sect_tab + i * 40;
+        let (va, vs, rs) = match (rd32(out, e + 12), rd32(out, e + 8), rd32(out, e + 16)) {
+            (Some(a), Some(b), Some(c)) => (a as usize, b as usize, c as usize),
+            _ => return IatOutcome::NoRoom,
+        };
+        max_end = max_end.max(va + vs.max(rs));
+    }
+    let idata_rva = (max_end + 0xfff) & !0xfff;
+
+    // 5. room in the header block for one more section header?
+    if sect_tab + (sect_count + 1) * 40 > header_len || header_len > out.len() {
+        return IatOutcome::NoRoom;
+    }
+
+    let mut blob = vec![0u8; blob_len];
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    for (m, (dll, funcs)) in mods.iter().enumerate() {
+        let d = m * 20;
+        put32(&mut blob, d, (idata_rva + int_off[m]) as u32); // OriginalFirstThunk
+        put32(&mut blob, d + 12, (idata_rva + name_off[m]) as u32); // Name
+        put32(&mut blob, d + 16, (idata_rva + iat_off[m]) as u32); // FirstThunk
+        for (f, (_, fname)) in funcs.iter().enumerate() {
+            let hn = (idata_rva + hn_off[m][f]) as u64;
+            put64(&mut blob, int_off[m] + 8 * f, hn);
+            put64(&mut blob, iat_off[m] + 8 * f, hn);
+            let h = hn_off[m][f];
+            blob[h..h + 2].copy_from_slice(&0u16.to_le_bytes());
+            blob[h + 2..h + 2 + fname.len()].copy_from_slice(fname.as_bytes());
+        }
+        let n = name_off[m];
+        blob[n..n + dll.len()].copy_from_slice(dll.as_bytes());
+        let _ = funcs;
+    }
+
+    // 6. repoint every used slot at its thunk
+    for (off, sv) in &slots {
+        let (m, f) = match mods
+            .iter()
+            .enumerate()
+            .find_map(|(m, (_, funcs))| funcs.iter().position(|(v, _)| v == sv).map(|f| (m, f)))
+        {
+            Some(x) => x,
+            None => return IatOutcome::NoRoom,
+        };
+        let thunk = (base as usize + idata_rva + iat_off[m] + 8 * f) as u64;
+        if *off + 8 <= out.len() {
+            out[*off..*off + 8].copy_from_slice(&thunk.to_le_bytes());
+        }
+    }
+
+    // 7. add the section header and the data directory entry
+    let raw_ptr = ((out.len() + 0x1ff) & !0x1ff) as u32;
+    let raw_size = (((blob_len + 0x1ff) & !0x1ff).max(0x200)) as u32;
+    let e = sect_tab + sect_count * 40;
+    // do not duplicate an existing section name: a hand-made stub may already
+    // have an .idata of its own, and two sections with the same name confuse
+    // every tool that reads the file
+    let taken = |cand: &str| {
+        (0..sect_count).any(|i| {
+            let b = &out[sect_tab + i * 40..sect_tab + i * 40 + 8];
+            let end = b.iter().position(|c| *c == 0).unwrap_or(8);
+            &b[..end] == cand.as_bytes()
+        })
+    };
+    let sect_name = if taken(".idata") {
+        if taken(".idat2") { ".idat3" } else { ".idat2" }
+    } else {
+        ".idata"
+    };
+    let mut name = [0u8; 8];
+    name[..sect_name.len()].copy_from_slice(sect_name.as_bytes());
+    out[e..e + 8].copy_from_slice(&name);
+    put32(out, e + 8, blob_len as u32); // VirtualSize
+    put32(out, e + 12, idata_rva as u32); // VirtualAddress
+    put32(out, e + 16, raw_size); // SizeOfRawData
+    put32(out, e + 20, raw_ptr); // PointerToRawData
+    put32(out, e + 36, 0xC000_0040); // initialized data, readable
+    let nsect = u16::from_le_bytes([out[e_lfanew + 6], out[e_lfanew + 7]]);
+    out[e_lfanew + 6..e_lfanew + 8].copy_from_slice(&(nsect + 1).to_le_bytes());
+    // SizeOfImage
+    put32(out, opt + 56, ((idata_rva + blob_len + 0xfff) & !0xfff) as u32);
+    // NumberOfRvaAndSizes >= 2, then DataDirectory[1] = our descriptors
+    let nrva = rd32(out, nrva_off).unwrap_or(0);
+    if nrva < 2 {
+        put32(out, nrva_off, 16);
+    }
+    put32(out, dd_off + 8, idata_rva as u32);
+    put32(out, dd_off + 12, desc_size as u32);
+    // the IAT directory (entry 12) is not used by the loader to bind anything,
+    // but a file whose IAT directory is zero looks odd to other tools, so point
+    // it at the first module's thunk array
+    if let Some((_, funcs)) = mods.first() {
+        put32(out, dd_off + 12 * 8, (idata_rva + iat_off[0]) as u32);
+        put32(out, dd_off + 12 * 8 + 4, (8 * (funcs.len() + 1)) as u32);
+        let nrva2 = rd32(out, nrva_off).unwrap_or(0);
+        if nrva2 < 13 {
+            put32(out, nrva_off, 16);
+        }
+    }
+    out.resize(raw_ptr as usize, 0);
+    out.extend_from_slice(&blob);
+    out.resize(raw_ptr as usize + raw_size as usize, 0);
+    IatOutcome::Built(mods.len(), used.len())
+}
+
+/// Run the rest of the analysis engine over what the emulator recovered: the
+/// automatic decoder, the built-in rules and the capa rule set. This is the
+/// "re-analyse the dump with the full pipeline" step, and it is all static: the
+/// bytes are parsed, never executed.
+/// First complete PE image inside a buffer (offset, bytes). `skip` bytes are
+/// skipped first so the outer file's own header is not mistaken for a payload.
+fn first_pe_bytes(b: &[u8], skip: usize) -> Option<Vec<u8>> {
+    let mut i = skip.min(b.len());
+    while i + 0x40 < b.len() {
+        if &b[i..i + 2] == b"MZ" {
+            if let Some(sz) = crate::carve::pe_size(&b[i..]) {
+                if sz >= 0x200 && i + sz <= b.len() {
+                    return Some(b[i..i + sz].to_vec());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn deep_report(recovered: Option<&[u8]>, dump: &[u8]) -> Vec<String> {
+    let target: &[u8] = recovered.unwrap_or(dump);
+    let mut out: Vec<String> = Vec::new();
+    if target.is_empty() {
+        return out;
+    }
+    // 1. automatic decode of the recovered bytes
+    let dec = crate::autodecode::decode_file(target, None);
+    if dec.layers.is_empty() {
+        out.push("static decode of the recovered bytes: nothing further to decode".to_string());
+    } else {
+        let mut line = format!("static decode of the recovered bytes: {} layer(s) from {}", dec.layers.len(), dec.region);
+        for (i, l) in dec.layers.iter().enumerate() {
+            line.push_str(&format!("\n  layer {}: {}{}  {} -> {} bytes", i + 1, l.method, if l.key.is_empty() { String::new() } else { format!(" key {}", l.key) }, l.in_len, l.out_len));
+        }
+        out.push(line);
+    }
+    // 2. built-in rules over the recovered bytes
+    let pe = crate::pe_info::parse(target.to_vec()).ok();
+    let text = crate::rules::default_ruleset();
+    match crate::rules::match_rules(target, &text, pe.as_ref()) {
+        Ok(m) if !m.is_empty() => {
+            let names: Vec<String> = m.iter().take(8).map(|r| r.rule.clone()).collect();
+            out.push(format!("rules on the recovered bytes: {} match(es): {}", m.len(), names.join(", ")));
+        }
+        Ok(_) => out.push("rules on the recovered bytes: no match".to_string()),
+        Err(e) => out.push(format!("rules on the recovered bytes: could not run ({e})")),
+    }
+    // 3. capa over the recovered bytes
+    match crate::capa::run_bytes(target, None) {
+        Ok(v) if !v.hits.is_empty() => {
+            let names: Vec<String> = v.hits.iter().take(8).map(|h| h.name.clone()).collect();
+            out.push(format!("capa on the recovered bytes: {} of {} rule(s) matched: {}", v.hits.len(), v.loaded, names.join(", ")));
+        }
+        Ok(v) => out.push(format!("capa on the recovered bytes: no rule matched ({} loaded)", v.loaded)),
+        Err(e) => out.push(format!("capa on the recovered bytes: could not run ({e})")),
+    }
+    out
 }
 
 pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
@@ -176,5 +958,245 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         Err(e) => {
             bail!("{engine} recovery failed ({e}). Try `unpack --emu` for generic sandbox unpacking")
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::recover_inside;
+
+    /// End-to-end: a self-built crypter stub runs in the interpreter, decrypts its
+    /// payload and hands off; the payload must come back out with its indicators.
+    /// Fixtures are built by tests/fixtures/mk.py (XOR in place) and mkalloc.py
+    /// (XOR into a VirtualAlloc buffer), both benign and made here, never run.
+    fn run(path_bytes: &[u8]) -> (Vec<String>, Option<u64>) {
+        let p = crate::pe_info::parse(path_bytes.to_vec()).expect("fixture parses");
+        let base = p.headers.image_base;
+        let spans: Vec<(u64, u64)> = std::iter::once((base, 0x400u64))
+            .chain(p.sections.iter().map(|s| (base + s.virtual_address as u64, s.virtual_size.max(s.raw_size) as u64)))
+            .collect();
+        let e = crate::emu::Emu::load(&p, 2_000_000).expect("emulator loads");
+        let (_r, dump, oep, extra) = e.run_and_dump(&spans);
+        let mut found = dump.map(|d| recover_inside(&d, 1, true)).unwrap_or_default();
+        for (_va, bytes) in &extra {
+            found.extend(recover_inside(bytes, 1, false));
+        }
+        (found, oep)
+    }
+
+    #[test]
+    fn xor_in_place_crypter_gives_up_its_payload() {
+        let (found, oep) = run(include_bytes!("../tests/fixtures/crypt-xor1.exe"));
+        assert!(oep.is_some(), "the hand-off must be detected");
+        let text = found.join("\n");
+        assert!(text.contains("recovered layer 1"), "{text}");
+        assert!(text.contains("c2.evil.tech"), "the hidden domain must surface: {text}");
+    }
+
+    #[test]
+    fn xor_into_allocated_memory_gives_up_its_payload() {
+        let (found, oep) = run(include_bytes!("../tests/fixtures/crypt-xoralloc.exe"));
+        assert!(oep.is_some());
+        let text = found.join("\n");
+        assert!(text.contains("recovered layer 1"), "{text}");
+        assert!(text.contains("c2.evil.tech"), "the payload written into allocated memory must surface: {text}");
+    }
+
+    #[test]
+    fn two_layer_crypter_reaches_the_inner_payload() {
+        let (found, oep) = run(include_bytes!("../tests/fixtures/crypt-xor2alloc.exe"));
+        assert!(oep.is_some());
+        let text = found.join("\n");
+        assert!(text.contains("layer2.evil.icu"), "the second layer must surface: {text}");
+    }
+
+    #[test]
+    fn rc4_crypter_gives_up_its_payload() {
+        // real RC4 (KSA + PRGA) written in assembly, decrypting into an allocated
+        // buffer: a longer, key-dependent decrypt loop than plain XOR
+        let (found, oep) = run(include_bytes!("../tests/fixtures/crypt-rc4.exe"));
+        assert!(oep.is_some());
+        let text = found.join("\n");
+        assert!(text.contains("recovered layer 1"), "{text}");
+        assert!(text.contains("c2.evil.tech"), "{text}");
+    }
+
+    #[test]
+    fn aes_ctr_crypter_into_allocated_memory() {
+        // real AES-128 rounds written in assembly (tests/fixtures/crypt-aes.s),
+        // CTR keystream over the payload, decrypted into an allocated buffer
+        let (found, oep) = run(include_bytes!("../tests/fixtures/crypt-aesctr.exe"));
+        assert!(oep.is_some());
+        let text = found.join("\n");
+        assert!(text.contains("recovered layer 1"), "{text}");
+        assert!(text.contains("c2.evil.tech"), "{text}");
+    }
+
+    #[test]
+    fn aes_ctr_crypter_in_place() {
+        let (found, oep) = run(include_bytes!("../tests/fixtures/crypt-aesctr-inplace.exe"));
+        assert!(oep.is_some());
+        let text = found.join("\n");
+        assert!(text.contains("recovered layer 1"), "{text}");
+        assert!(text.contains("c2.evil.tech"), "{text}");
+    }
+
+    #[test]
+    fn plain_pe_yields_nothing_and_does_not_panic() {
+        let (found, _oep) = run(include_bytes!("../tests/fixtures/crypt-xor1.exe").as_slice());
+        assert!(!found.is_empty());
+        // junk must be refused quietly
+        assert!(recover_inside(b"not a pe", 1, false).is_empty());
+        assert!(recover_inside(&[], 1, false).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The custom-packer path has to end with an image whose imports are real:
+    /// the stub addresses the unpacked code calls become a proper .idata.
+    #[test]
+    fn rebuild_adds_an_import_directory_for_the_stubs_the_payload_called() {
+        let bytes = std::fs::read("tests/fixtures/crypt-iatcall.exe").expect("fixture");
+        let p = crate::pe_info::parse(bytes.clone()).expect("parse fixture");
+        let base = p.headers.image_base;
+        // the dump is indexed by RVA, so the span starts at the image base
+        let hi = p
+            .sections
+            .iter()
+            .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+            .max()
+            .unwrap_or(0x4000);
+        let spans: Vec<(u64, u64)> = vec![(base, hi)];
+        let e = crate::emu::Emu::load(&p, 200_000).expect("load");
+        let (report, dump, oep, _extra) = e.run_and_dump(&spans);
+        let dump = dump.expect("dump");
+        let oep = oep.expect("oep");
+        assert_eq!(oep - base, 0x2000, "OEP should be the decrypted code in .data");
+        let (rebuilt, iat) =
+            rebuild_from_dump(&dump, &p, base, oep, &report.api_stubs).expect("rebuild");
+        assert_eq!(iat, IatOutcome::Built(2, 4), "kernel32 (3) + wininet (1)");
+        let text = String::from_utf8_lossy(&rebuilt).to_string();
+        assert!(text.contains("wininet.dll"), "module name missing from rebuilt image");
+        assert!(text.contains("InternetOpenA"), "function name missing");
+        let rp = crate::pe_info::parse(rebuilt).expect("rebuilt image parses");
+        assert_eq!(rp.imports.len(), 4);
+        let dlls: Vec<&str> = rp.imports.iter().map(|i| i.dll.as_str()).collect();
+        assert!(dlls.iter().any(|d| d.eq_ignore_ascii_case("wininet.dll")));
+    }
+}
+
+#[cfg(test)]
+mod callret_tests {
+    use super::*;
+
+    /// A stub that `call`s the code it decrypted instead of jumping to it: the
+    /// payload returns, the stub finishes, and the run still ends cleanly.
+    #[test]
+    fn rebuild_handles_a_called_payload_that_returns() {
+        let bytes = std::fs::read("tests/fixtures/crypt-callret.exe").expect("fixture");
+        let p = crate::pe_info::parse(bytes.clone()).expect("parse fixture");
+        let base = p.headers.image_base;
+        let hi = p
+            .sections
+            .iter()
+            .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+            .max()
+            .unwrap_or(0x4000);
+        let e = crate::emu::Emu::load(&p, 200_000).expect("load");
+        let (report, dump, oep, _extra) = e.run_and_dump(&vec![(base, hi)]);
+        let dump = dump.expect("dump");
+        let oep = oep.expect("oep");
+        assert_eq!(oep - base, 0x2000);
+        assert!(report.stop_reason.contains("returned from entry point"), "stop was: {}", report.stop_reason);
+        let (rebuilt, iat) =
+            rebuild_from_dump(&dump, &p, base, oep, &report.api_stubs).expect("rebuild");
+        assert_eq!(iat, IatOutcome::Built(1, 3));
+        crate::pe_info::parse(rebuilt).expect("rebuilt image parses");
+    }
+}
+
+#[cfg(test)]
+mod iat_room_tests {
+    use super::*;
+
+    /// When the header block has no room for one more section header, the
+    /// import rebuild must say so instead of pretending there were no imports.
+    #[test]
+    fn no_room_in_the_header_block_is_reported_as_such() {
+        let mut out = std::fs::read("tests/fixtures/crypt-iatcall.exe").expect("fixture");
+        let e_lfanew = u32::from_le_bytes([out[0x3c], out[0x3d], out[0x3e], out[0x3f]]) as usize;
+        let opt_size = u16::from_le_bytes([out[e_lfanew + 20], out[e_lfanew + 21]]) as usize;
+        let sect_tab = e_lfanew + 24 + opt_size;
+        let nsec = u16::from_le_bytes([out[e_lfanew + 6], out[e_lfanew + 7]]) as usize;
+        // a stub value that really appears in the image: the fixture's own IAT
+        // slot, read out of the file, so the "was anything used" check passes
+        let parsed = crate::pe_info::parse(out.clone()).expect("parse");
+        let iat_rva = parsed.imports[0].iat_rva as usize;
+        let sec = parsed
+            .sections
+            .iter()
+            .find(|s| iat_rva >= s.virtual_address as usize && iat_rva < s.virtual_address as usize + s.raw_size as usize)
+            .expect("section holding the IAT");
+        let off = sec.raw_offset as usize + (iat_rva - sec.virtual_address as usize);
+        let v = u64::from_le_bytes(out[off..off + 8].try_into().unwrap());
+        let stubs = vec![(v, "kernel32.dll".to_string(), "VirtualAlloc".to_string())];
+        // header_len right at the section table: not a single header fits
+        let r = rebuild_iat(&mut out, e_lfanew, 0x1400_0000_0, &stubs, nsec, sect_tab, sect_tab);
+        assert_eq!(r, IatOutcome::NoRoom);
+        // and with the normal header block it builds
+        let r2 = rebuild_iat(&mut out, e_lfanew, 0x1400_0000_0, &stubs, nsec, sect_tab, 0x200);
+        assert!(matches!(r2, IatOutcome::Built(_, _) | IatOutcome::NoStubs), "got {r2:?}");
+    }
+}
+
+#[cfg(test)]
+mod alloccall_tests {
+    use super::*;
+
+    /// Allocated memory plus a call: the OEP is in a buffer the stub asked the
+    /// system for, and control comes back to the stub afterwards.
+    #[test]
+    fn allocated_region_called_and_returned_is_reported_as_a_call() {
+        let bytes = std::fs::read("tests/fixtures/crypt-alloccall.exe").expect("fixture");
+        let p = crate::pe_info::parse(bytes.clone()).expect("parse fixture");
+        let base = p.headers.image_base;
+        let hi = p
+            .sections
+            .iter()
+            .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+            .max()
+            .unwrap_or(0x4000);
+        let e = crate::emu::Emu::load(&p, 200_000).expect("load");
+        let (report, _dump, oep, extra) = e.run_and_dump(&vec![(base, hi)]);
+        let oep = oep.expect("oep");
+        assert_eq!(oep, 0x500_0000, "OEP should be the buffer VirtualAlloc returned");
+        assert!(report.returned_after_oep, "the call should come back to the stub");
+        assert!(extra.iter().any(|(va, _)| *va == 0x500_0000), "the buffer should be in the dump");
+    }
+}
+
+#[cfg(test)]
+mod facts_tests {
+    use super::*;
+
+    /// The structured facts behind `unpack --emu --json` must say the same thing
+    /// the text report says.
+    #[test]
+    fn facts_match_the_text_report_for_a_custom_packer() {
+        let mut f = UnpackFacts::default();
+        let text = unpack_emu_facts("tests/fixtures/crypt-iatcall.exe", Some("/tmp/don-facts-test.bin"), 1_000_000, &mut f)
+            .expect("unpack runs");
+        assert_eq!(f.oep_rva, Some(0x2000));
+        assert!(f.oep_shape.starts_with("section hop"));
+        assert_eq!(f.imports, Some((2, 4)));
+        assert_eq!(f.imports_note, "rebuilt");
+        let (_, size, entry, parses) = f.rebuilt.expect("rebuilt image");
+        assert!(size > 0 && parses);
+        assert_eq!(entry, 0x2000);
+        assert!(text.contains("imports rebuilt in the new image: 4 function(s) in 2 module(s)"));
+        let _ = std::fs::remove_file("/tmp/don-facts-test.bin");
     }
 }

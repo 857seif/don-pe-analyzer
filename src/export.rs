@@ -94,7 +94,14 @@ pub fn stix(s: &IocSet) -> serde_json::Value {
     add("file hash", format!("[file:hashes.'SHA-256' = '{}']", s.sha256), "SHA-256 of the analysed file (static analysis by Don; not a verdict)");
     add("file hash", format!("[file:hashes.MD5 = '{}']", s.md5), "MD5 of the analysed file");
     for u in &s.urls { add("url", format!("[url:value = '{}']", pat_escape(u)), "URL found as a string in the file"); }
-    for i in &s.ips { add("ip", format!("[ipv4-addr:value = '{}']", pat_escape(i)), "IPv4 address found as a string in the file"); }
+    for i in &s.ips {
+        // IPv6 addresses go out as ipv6-addr, not ipv4-addr
+        if i.contains(':') {
+            add("ip", format!("[ipv6-addr:value = '{}']", pat_escape(i)), "IPv6 address found as a string in the file");
+        } else {
+            add("ip", format!("[ipv4-addr:value = '{}']", pat_escape(i)), "IPv4 address found as a string in the file");
+        }
+    }
     for d in &s.domains { add("domain", format!("[domain-name:value = '{}']", pat_escape(d)), "domain found as a string in the file"); }
     for e in &s.emails { add("email", format!("[email-addr:value = '{}']", pat_escape(e)), "e-mail address found as a string in the file"); }
     for (k, v) in &s.config { if k == "mutex" { add("mutex", format!("[mutex:name = '{}']", pat_escape(v)), "mutex name found in the file"); } }

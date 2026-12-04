@@ -57,7 +57,13 @@ pub struct Anomaly {
     pub detail: String,
 }
 
-pub fn scan(p: &Parsed) -> Vec<Anomaly> {    let mut out = Vec::new();
+/// Cheap byte-marker test: true when any of these strings is in the file.
+fn has_marker(bytes: &[u8], markers: &[&[u8]]) -> bool {
+    markers.iter().any(|m| bytes.windows(m.len()).any(|w| w == *m))
+}
+
+pub fn scan(p: &Parsed) -> Vec<Anomaly> {
+    let mut out = Vec::new();
     let h = &p.headers;
 
     // writable+executable sections
@@ -204,11 +210,19 @@ pub fn scan(p: &Parsed) -> Vec<Anomaly> {    let mut out = Vec::new();
     }
 
     // timestamp
+    let go_like = has_marker(&p.bytes, &[b"Go build ID:", b"go.buildid", b"runtime.goexit", b"runtime.morestack"]);
+    let rust_like = has_marker(&p.bytes, &[b"rust_begin_unwind", b"rust_eh_personality", b"/rustc/"]);
     if h.timestamp == 0 {
         out.push(Anomaly {
             severity: "info",
             title: "zero compile timestamp".into(),
-            detail: "the linker timestamp was wiped - some packers and privacy-conscious builders do this".into(),
+            detail: if go_like {
+                "the Go linker writes a zero timestamp on purpose (reproducible builds), so this is normal for a Go program".into()
+            } else if rust_like {
+                "rustc does not fill the MSVC-style timestamp, so a zero here is normal for a Rust program".into()
+            } else {
+                "the linker timestamp was wiped - some packers and privacy-conscious builders do this".into()
+            },
         });
     } else {
         let now = std::time::SystemTime::now()
@@ -251,7 +265,11 @@ pub fn scan(p: &Parsed) -> Vec<Anomaly> {    let mut out = Vec::new();
         out.push(Anomaly {
             severity: "info",
             title: "COFF symbol table present".into(),
-            detail: "deprecated debug symbols were not stripped - rare in release builds".into(),
+            detail: if go_like {
+                "the Go linker keeps a COFF symbol table by design, so this is normal for a Go program and not a sign of an unstripped release".into()
+            } else {
+                "deprecated debug symbols were not stripped - rare in release builds".into()
+            },
         });
     }
 

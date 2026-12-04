@@ -160,10 +160,10 @@ pub fn classify(strings: &[Found]) -> Classified {
         if s.contains('@') && s.len() < 100 && !s.contains(' ') {
             let mut parts = s.split('@');
             if let (Some(u), Some(d)) = (parts.next(), parts.next()) {
-                let tld_ok = d.rsplit('.').next().map(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic())).unwrap_or(false);
+                // same hostname rule as the IOC list: a bare alphabetic suffix is
+                // not enough ("a@b.zz", "x@t.us" are junk, not addresses)
                 let user_ok = u.len() >= 2 && u.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
-                let labels_ok = d.split('.').all(|l| !l.is_empty());
-                if user_ok && tld_ok && labels_ok && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+                if user_ok && crate::strings::is_domain(d) {
                     push(&mut c.emails, s, &mut seen);
                     continue;
                 }

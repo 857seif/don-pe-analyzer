@@ -19,7 +19,6 @@ const CAT_TECHNIQUES: &[(&str, &str, &str)] = &[
     ("injection / keylogging", "T1056.001", "Input Capture: Keylogging"),
     ("process access", "T1055", "Process Injection"),
     ("memory protection change", "T1055", "Process Injection"),
-    ("memory allocation", "T1055", "Process Injection"),
     ("dynamic resolution", "T1027", "Obfuscated Files or Information"),
     ("anti-debug", "T1622", "Debugger Evasion"),
     ("anti-debug / info", "T1622", "Debugger Evasion"),
@@ -115,15 +114,30 @@ const CAT_WEIGHTS: &[(&str, u32)] = &[
 ];
 
 pub fn score(hits: &[ApiHit]) -> CapabilityScore {
-    let mut cats: Vec<&str> = hits.iter().map(|h| h.category).collect();
+    // A category carried only by common-capability imports (IsDebuggerPresent,
+    // GetProcAddress, VirtualProtect, service plumbing, ...) counts at half
+    // weight: those imports are in most modern executables, so on their own they
+    // are a capability, not evidence about this file.
+    let mut cats: Vec<(&str, bool)> = Vec::new();
+    for h in hits {
+        match cats.iter_mut().find(|(c, _)| *c == h.category) {
+            Some((_, notable)) => *notable |= !h.common,
+            None => cats.push((h.category, !h.common)),
+        }
+    }
     cats.sort();
-    cats.dedup();
     let mut total = 0u32;
     let mut contributions = Vec::new();
-    for c in cats {
+    for (c, notable) in cats {
         if let Some((_, w)) = CAT_WEIGHTS.iter().find(|(name, _)| *name == c) {
-            total += w;
-            contributions.push(format!("+{w}  {c}"));
+            if notable {
+                total += w;
+                contributions.push(format!("+{w}  {c}"));
+            } else {
+                let half = (*w / 2).max(1);
+                total += half;
+                contributions.push(format!("+{half}  {c}  (common capability only - half weight)"));
+            }
         }
     }
     let score = total.min(100);
@@ -155,5 +169,33 @@ pub fn print_human(hits: &[MitreHit], sc: &CapabilityScore) {
         if h.apis.len() > 8 {
             println!("    ... +{} more", h.apis.len() - 8);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(cat: &'static str, common: bool) -> ApiHit {
+        ApiHit { category: cat, dll: "KERNEL32.dll".into(), function: "X".into(), why: "", common }
+    }
+
+    #[test]
+    fn common_only_categories_count_half() {
+        // IsDebuggerPresent on its own: anti-debug is a capability every release
+        // build has, so it counts at half weight
+        let only_common = score(&[hit("anti-debug", true)]);
+        assert_eq!(only_common.score, 5);
+        assert!(only_common.contributions[0].contains("half weight"));
+        // the same category backed by a notable import counts in full
+        let notable = score(&[hit("anti-debug", true), hit("anti-debug", false)]);
+        assert_eq!(notable.score, 10);
+        assert!(!notable.contributions[0].contains("half weight"));
+    }
+
+    #[test]
+    fn notable_apis_are_not_diluted() {
+        let s = score(&[hit("process injection", false), hit("anti-debug", true)]);
+        assert_eq!(s.score, 25 + 5);
     }
 }

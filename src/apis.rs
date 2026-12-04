@@ -9,6 +9,62 @@ pub struct ApiHit {
     pub dll: String,
     pub function: String,
     pub why: &'static str,
+    /// Present in nearly every modern executable: a capability, not a signal on
+    /// its own. Kept, but reported apart from the notable APIs and counted at
+    /// half weight in the capability score.
+    pub common: bool,
+}
+
+/// Imports that ship inside ordinary, well-behaved programs: the CRT and
+/// Windows runtime, dynamic loading, debugger checks in release builds, file
+/// enumeration, service plumbing. A user on a real build made the point that
+/// flagging these per-API says almost nothing about a file, so they are grouped
+/// as "common capability" instead of being listed as findings.
+const COMMON: &[&str] = &[
+    "IsDebuggerPresent",
+    "CheckRemoteDebuggerPresent",
+    "OutputDebugString",
+    "GetProcAddress",
+    "LoadLibraryA",
+    "LoadLibraryW",
+    "LoadLibraryEx",
+    "GetModuleHandle",
+    "FindFirstFile",
+    "FindNextFile",
+    "VirtualProtect",
+    "VirtualAlloc",
+    "CreateThread",
+    "CreateProcessA",
+    "CreateProcessW",
+    "WinExec",
+    "ShellExecute",
+    "OpenSCManager",
+    "CreateService",
+    "StartService",
+    "RegOpenKey",
+    "RegSetValue",
+    "RegCreateKey",
+    "Process32First",
+    "Process32Next",
+    "EnumProcesses",
+    "GetLogicalDrives",
+    "GetKeyState",
+    "SetFileTime",
+    "MoveFileEx",
+];
+
+/// Names that start with a common one but are themselves specific: the "Ex"
+/// variants that write into another process are injection primitives, not
+/// everyday plumbing, so they stay in the notable list.
+const NOT_COMMON: &[&str] = &["VirtualProtectEx", "VirtualAllocEx", "WriteProcessMemory", "ReadProcessMemory"];
+
+/// True when an import is in the common-capability group. Matches the same way
+/// the rules table does, by prefix, so RegOpenKeyExA counts as RegOpenKey.
+fn is_common(name: &str) -> bool {
+    if NOT_COMMON.iter().any(|n| name.starts_with(n)) {
+        return false;
+    }
+    COMMON.iter().any(|c| name.starts_with(c))
 }
 
 const RULES: &[(&str, &str, &str)] = &[
@@ -112,7 +168,7 @@ pub fn scan(imports: &[Import], delay: &[Import]) -> Vec<ApiHit> {
             if i.name.starts_with(pat) {
                 let key = format!("{}!{}:{cat}", i.dll, i.name);
                 if seen.insert(key) {
-                    out.push(ApiHit { category: cat, dll: i.dll.clone(), function: i.name.clone(), why });
+                    out.push(ApiHit { category: cat, dll: i.dll.clone(), function: i.name.clone(), why, common: is_common(&i.name) });
                 }
             }
         }
@@ -120,7 +176,7 @@ pub fn scan(imports: &[Import], delay: &[Import]) -> Vec<ApiHit> {
             if i.name == *name {
                 let key = format!("{}!{}:{cat}", i.dll, i.name);
                 if seen.insert(key) {
-                    out.push(ApiHit { category: cat, dll: i.dll.clone(), function: i.name.clone(), why });
+                    out.push(ApiHit { category: cat, dll: i.dll.clone(), function: i.name.clone(), why, common: is_common(&i.name) });
                 }
             }
         }
@@ -134,6 +190,33 @@ mod tests {
     use super::*;
     fn imp(d: &str, n: &str) -> Import {
         Import { dll: d.into(), name: n.into(), ordinal: 0, iat_rva: 0 }
+    }
+    #[test]
+    fn common_capability_is_marked() {
+        let v = scan(
+            &[
+                imp("KERNEL32.dll", "IsDebuggerPresent"),
+                imp("KERNEL32.dll", "GetProcAddress"),
+                imp("KERNEL32.dll", "LoadLibraryW"),
+                imp("KERNEL32.dll", "FindFirstFileW"),
+                imp("KERNEL32.dll", "VirtualProtect"),
+                imp("ADVAPI32.dll", "OpenSCManagerW"),
+                imp("KERNEL32.dll", "CreateRemoteThread"),
+                imp("ADVAPI32.dll", "CryptEncrypt"),
+                imp("KERNEL32.dll", "VirtualProtectEx"),
+            ],
+            &[],
+        );
+        let common: Vec<&str> = v.iter().filter(|h| h.common).map(|h| h.function.as_str()).collect();
+        assert!(common.contains(&"IsDebuggerPresent"));
+        assert!(common.contains(&"GetProcAddress"));
+        assert!(common.contains(&"LoadLibraryW"));
+        assert!(common.contains(&"FindFirstFileW"));
+        assert!(common.contains(&"VirtualProtect"));
+        assert!(common.contains(&"OpenSCManagerW"));
+        assert!(!common.contains(&"CreateRemoteThread"));
+        assert!(!common.contains(&"CryptEncrypt"));
+        assert!(!common.contains(&"VirtualProtectEx"));
     }
     #[test]
     fn categorizes() {

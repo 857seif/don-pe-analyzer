@@ -1,0 +1,8 @@
+target/
+
+# outputs the tool writes next to a sample
+*.unpacked
+*.unpacked.bin
+*.rebuilt.exe
+*.recovered*.exe
+*.unpacked/*
