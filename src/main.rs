@@ -109,7 +109,16 @@ enum Cmd {
     /// One-screen triage: type, verdict, top reasons, next commands. Works on any file type
     Triage,
     /// Write a case folder (IOC json, STIX, YARA, summary, recovered source/layers). The sample is not copied
-    Case { #[arg(long)] out: String },
+    Case {
+        #[arg(long)]
+        out: String,
+        /// write one self-contained HTML report to this file instead of a folder of files
+        #[arg(long)]
+        single: Option<String>,
+        /// also unpack in the interpreter and include what it recovered
+        #[arg(long)]
+        unpack: bool,
+    },
     /// .NET: CIL method bodies as instruction list (--raw) or approximate pseudo-C#. Static only
     Il { #[arg(long)] raw: bool },
     /// Script: peel obfuscation layer by layer and print the readable text of each layer (static, nothing runs)
@@ -901,7 +910,7 @@ fn main() -> Result<()> {
     // no arguments (e.g. double-click): open the GUI
     #[cfg(feature = "gui")]
     if std::env::args_os().len() <= 1 {
-        if let Err(e) = don::gui::run(None) {
+        if let Err(e) = don::gui::run(None, None) {
             eprintln!("gui failed: {e}");
             std::process::exit(1);
         }
@@ -939,7 +948,31 @@ fn main() -> Result<()> {
         Some(Cmd::Py { raw }) => { print!("{}", don::python_scan::report(&bytes, *raw)); return Ok(()); }
         Some(Cmd::Elf) => { print!("{}", don::elf_scan::report(&bytes)); return Ok(()); }
         Some(Cmd::Deobf) => { print!("{}", don::script_deobf::layers_text(&bytes)); return Ok(()); }
-        Some(Cmd::Case { out }) => { let label = std::path::Path::new(&cli.file).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); let w = don::export::case(&bytes, std::path::Path::new(out), &label)?; println!("wrote {} files to {}: {}", w.len(), out, w.join(", ")); return Ok(()); }
+        Some(Cmd::Case { out, single, unpack }) => {
+            let label = std::path::Path::new(&cli.file).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(target) = single {
+                let mut unpacked = None;
+                if *unpack {
+                    let mut facts = don::unpack::UnpackFacts::default();
+                    match don::unpack::unpack_emu_facts(&cli.file, None, 400_000, &mut facts) {
+                        Ok(text) => unpacked = Some((text, facts.recovered.iter().map(|(p, n, _)| (p.clone(), *n)).collect::<Vec<_>>())),
+                        Err(e) => unpacked = Some((format!("unpacking was requested and did not produce a report: {e}"), Vec::new())),
+                    }
+                }
+                let facts = don::casereport::facts(&label, &bytes, unpacked);
+                if let Some(dir) = std::path::Path::new(target).parent() {
+                    if !dir.as_os_str().is_empty() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                }
+                std::fs::write(target, don::casereport::html(&facts))?;
+                println!("wrote one self-contained HTML report to {target} ({} bytes, nothing embedded but text and numbers)", std::fs::metadata(target).map(|m| m.len()).unwrap_or(0));
+                return Ok(());
+            }
+            let w = don::export::case(&bytes, std::path::Path::new(out), &label)?;
+            println!("wrote {} files to {}: {}", w.len(), out, w.join(", "));
+            return Ok(());
+        }
         Some(Cmd::Asar { extract }) => {
             let Some((entries, _)) = don::asar::parse(&bytes) else {
                 println!("not an Electron asar archive (true type: {})", don::filetype::true_type(&bytes));

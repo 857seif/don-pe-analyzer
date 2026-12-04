@@ -662,6 +662,7 @@ struct App {
     batch_rec: bool,
     batch_min: u32,
     batch_iocs: Option<crate::export::FolderIocs>,
+    batch_path_input: String,
     triage_explain: bool,
     triage_title: String,
     recent: Vec<String>,
@@ -760,7 +761,7 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, preload: Option<String>) -> Self {
+    fn new(cc: &eframe::CreationContext, preload: Option<String>, batch: Option<String>) -> Self {
         // bundled fonts: Inter for UI, JetBrains Mono for data
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert("Inter".into(), egui::FontData::from_static(include_bytes!("../assets/Inter.ttf")).into());
@@ -836,6 +837,7 @@ impl App {
             batch_rec: false,
             batch_min: 0,
             batch_iocs: None,
+            batch_path_input: std::env::var("DON_BATCH_DIR").unwrap_or_default(),
             triage_explain: false,
             triage_title: if std::env::var("DON_BATCH_DIR").is_ok() { "Batch triage".to_string() } else { "Triage".to_string() },
             recent: crate::recent::load(),
@@ -941,6 +943,15 @@ impl App {
         }
         if let Some(p) = preload {
             app.start_analysis(PathBuf::from(p));
+        }
+        if let Some(dir) = batch {
+            let d = PathBuf::from(dir);
+            if d.is_dir() {
+                app.batch_path_input = d.display().to_string();
+                app.triage_title = "Batch triage".into();
+                app.triage_text = Some(crate::triage::batch_min(&d, app.batch_min));
+                app.batch_dir = Some(d);
+            }
         }
         // deterministic tab selection for captures/tests: DON_TAB=<tab name prefix>
         if let Ok(t) = std::env::var("DON_TAB") {
@@ -1712,6 +1723,7 @@ impl eframe::App for App {
                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
                 .default_width(if self.triage_title == "Batch triage" { win_w.max(960.0) } else { win_w })
                 .min_width(if self.triage_title == "Batch triage" { win_w.max(960.0) } else { win_w })
+                .max_width((ctx.screen_rect().width() - 60.0).max(720.0))
                 .resizable(true)
                 .frame(egui::Frame::default().fill(card_bg()).stroke(Stroke::new(1.5_f32, ACCENT)).corner_radius(10u8).inner_margin(egui::Margin::same(12)))
                 .show(ctx, |ui| {
@@ -1738,11 +1750,31 @@ impl eframe::App for App {
                                 }
                             }
                         }
-                        if self.triage_title == "Batch triage" {
-                            if let Some(dir) = self.batch_dir.clone() {
-                                if ui.checkbox(&mut self.batch_rec, "include sub-folders").on_hover_text("also triage files inside sub-folders (depth 8, at most 5000 files)").changed() { rerun_batch = true; }
-                                ui.label(RichText::new("min score").color(muted()).size(12.0));
-                                if ui.add(egui::DragValue::new(&mut self.batch_min).range(0..=100).speed(1)).on_hover_text("show only files whose score is at least this value").changed() { rerun_batch = true; }
+                    });
+                    if self.triage_title == "Batch triage" {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("folder").color(muted()).size(12.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.batch_path_input).desired_width(360.0).hint_text("path to a folder of samples"));
+                            if ui.button("Triage").on_hover_text("triage every file in this folder: one row per file, nothing is run").clicked() {
+                                let d = PathBuf::from(self.batch_path_input.trim());
+                                if d.is_dir() {
+                                    crate::triage::RECURSIVE.store(self.batch_rec, std::sync::atomic::Ordering::Relaxed);
+                                    self.triage_text = Some(crate::triage::batch_min(&d, self.batch_min));
+                                    self.batch_dir = Some(d);
+                                    self.batch_iocs = None;
+                                }
+                            }
+                            if ui.button("Pick...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().set_title("choose a folder to triage").pick_folder() {
+                                    self.batch_path_input = p.display().to_string();
+                                }
+                            }
+                            ui.checkbox(&mut self.batch_rec, "include sub-folders").on_hover_text("also triage files inside sub-folders (depth 8, at most 5000 files)").changed().then(|| rerun_batch = true);
+                            ui.label(RichText::new("min score").color(muted()).size(12.0));
+                            if ui.add(egui::DragValue::new(&mut self.batch_min).range(0..=100).speed(1)).on_hover_text("show only files whose score is at least this value").changed() { rerun_batch = true; }
+                        });
+                        if let Some(dir) = self.batch_dir.clone() {
+                            ui.horizontal(|ui| {
                                 if ui.button("Save CSV...").on_hover_text("save this table as a .csv file (file, type, verdict, score, sha256) for Excel").clicked() {
                                     if let Some(out) = rfd::FileDialog::new().set_file_name("don-batch.csv").add_filter("csv", &["csv"]).save_file() {
                                         let _ = std::fs::write(&out, crate::triage::batch_csv_min(&dir, self.batch_min));
@@ -1756,41 +1788,41 @@ impl eframe::App for App {
                                 if ui.button("Collect indicators").on_hover_text("read every file in the folder and roll up its URLs, IPs, domains and emails, deduplicated with the number of files each appears in").clicked() {
                                     self.batch_iocs = Some(crate::export::folder_iocs(&dir).unwrap_or_default());
                                 }
-                                let ioc = self.batch_iocs.as_ref().map(|f| {
-                                    let mut lines: Vec<String> = Vec::new();
-                                    for (kind, list) in [("url", &f.urls), ("ipv4", &f.ips), ("domain", &f.domains), ("email", &f.emails)] {
-                                        for (v, n) in list.iter().take(3) {
-                                            lines.push(format!("{kind}  {v}  [{n}]"));
-                                        }
+                            });
+                            let ioc = self.batch_iocs.as_ref().map(|f| {
+                                let mut lines: Vec<String> = Vec::new();
+                                for (kind, list) in [("url", &f.urls), ("ipv4", &f.ips), ("domain", &f.domains), ("email", &f.emails)] {
+                                    for (v, n) in list.iter().take(3) {
+                                        lines.push(format!("{kind}  {v}  [{n}]"));
                                     }
-                                    (
-                                        format!("folder indicators: {} url(s), {} ipv4, {} domain(s), {} email(s) across {} file(s)", f.urls.len(), f.ips.len(), f.domains.len(), f.emails.len(), f.files.len()),
-                                        lines,
-                                        crate::export::folder_iocs_csv(f),
-                                        crate::export::folder_iocs_json(f),
-                                    )
-                                });
-                                if let Some((summary, lines, csv, json)) = ioc {
+                                }
+                                (
+                                    format!("folder indicators: {} url(s), {} ipv4, {} domain(s), {} email(s) across {} file(s)", f.urls.len(), f.ips.len(), f.domains.len(), f.emails.len(), f.files.len()),
+                                    lines,
+                                    crate::export::folder_iocs_csv(f),
+                                    crate::export::folder_iocs_json(f),
+                                )
+                            });
+                            if let Some((summary, lines, csv, json)) = ioc {
+                                ui.horizontal(|ui| {
                                     ui.label(RichText::new(summary).color(muted()).size(12.0));
-                                    for l in lines {
-                                        ui.label(RichText::new(l).size(11.5));
+                                    if ui.button("Save IOC CSV...").on_hover_text("kind,value,files - one row per indicator").clicked() {
+                                        if let Some(out) = rfd::FileDialog::new().set_file_name("don-iocs.csv").add_filter("csv", &["csv"]).save_file() {
+                                            let _ = std::fs::write(&out, &csv);
+                                        }
                                     }
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Save IOC CSV...").on_hover_text("kind,value,files - one row per indicator").clicked() {
-                                            if let Some(out) = rfd::FileDialog::new().set_file_name("don-iocs.csv").add_filter("csv", &["csv"]).save_file() {
-                                                let _ = std::fs::write(&out, &csv);
-                                            }
+                                    if ui.button("Save IOC JSON...").on_hover_text("the full set, with every file's own record").clicked() {
+                                        if let Some(out) = rfd::FileDialog::new().set_file_name("don-iocs.json").add_filter("json", &["json"]).save_file() {
+                                            let _ = std::fs::write(&out, &json);
                                         }
-                                        if ui.button("Save IOC JSON...").on_hover_text("the full set, with every file's own record").clicked() {
-                                            if let Some(out) = rfd::FileDialog::new().set_file_name("don-iocs.json").add_filter("json", &["json"]).save_file() {
-                                                let _ = std::fs::write(&out, &json);
-                                            }
-                                        }
-                                    });
+                                    }
+                                });
+                                for l in lines {
+                                    ui.label(RichText::new(l).size(11.5));
                                 }
                             }
                         }
-                    });
+                    }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("filter").color(muted()).size(12.0));
                         ui.add(egui::TextEdit::singleline(&mut self.triage_filter).desired_width(240.0).hint_text("show only lines containing..."));
@@ -5340,7 +5372,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
     });
 }
 
-pub fn run(preload: Option<String>) -> eframe::Result<()> {
+pub fn run(preload: Option<String>, batch: Option<String>) -> eframe::Result<()> {
     let mut native = eframe::NativeOptions::default();
     native.viewport = native.viewport.with_inner_size(Vec2::new(1360.0, 840.0)).with_min_inner_size(Vec2::new(1180.0, 700.0)).with_title("don — static PE analyzer");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
@@ -5349,7 +5381,7 @@ pub fn run(preload: Option<String>) -> eframe::Result<()> {
     eframe::run_native(
         "don",
         native,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, preload.clone())))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, preload.clone(), batch.clone())))),
     )
 }
 

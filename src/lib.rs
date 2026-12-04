@@ -14,6 +14,7 @@ pub mod capecfg;
 pub mod dotnet;
 pub mod dotnet_il;
 pub mod carve;
+pub mod casereport;
 pub mod cli_ref;
 pub mod re_it;
 pub mod apis;
