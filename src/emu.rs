@@ -34,6 +34,8 @@ const PEB_VA: u64 = 0x7F01_0000;
 const EXIT_SENTINEL: u64 = 0xDEAD_0000;
 const SEH_RETURN: u64 = 0xDEAD_1000;
 const INITTERM_RETURN: u64 = 0xDEAD_2000;
+const VEH_RETURN: u64 = 0xDEAD_3000;
+const VEH_SCRATCH: u64 = 0xDEAD_4000;
 
 pub fn is_stack_region(va: u64) -> bool {
     va >= STACK_BASE && va < STACK_TOP
@@ -702,6 +704,9 @@ pub struct Emu {
     zero_api: Option<(u64, String)>,
     synthetic_used: usize,
     seh_used: usize,
+    veh_handlers: Vec<u64>,
+    veh_used: usize,
+    veh_pending: bool,
     seh_last: Option<(u64, u64)>,
     seh_context: u64,
     seh_fault_rip: u64,
@@ -799,7 +804,7 @@ impl Emu {
         mem.write_at_load(TEB_VA + 0x08, &(STACK_TOP - 0x1000).to_le_bytes())?; // stack base
         mem.write_at_load(TEB_VA + 0x10, &STACK_BASE.to_le_bytes())?; // stack limit
         mem.write_at_load(TEB_VA + 0x30, &PEB_VA.to_le_bytes())?; // PEB*
-        mem.map(EXIT_SENTINEL, PAGE);
+        mem.map(EXIT_SENTINEL, PAGE * 4);
         build_peb_ldr(&mut mem, p.headers.bits as u8, base, p.headers.size_of_image as u64)?;
 
         // the entry point's own section, used to tell "called and returned" from
@@ -894,6 +899,9 @@ impl Emu {
             zero_api: None,
             synthetic_used: 0,
             seh_used: 0,
+            veh_handlers: Vec::new(),
+            veh_used: 0,
+            veh_pending: false,
             seh_last: None,
             seh_context: 0,
             seh_fault_rip: 0,
@@ -1392,6 +1400,10 @@ impl Emu {
             self.finish_seh();
             return;
         }
+        if rip == VEH_RETURN {
+            self.finish_veh();
+            return;
+        }
         if rip == EXIT_SENTINEL {
             self.stop = Some("returned from entry point (clean exit)".into());
             return;
@@ -1545,6 +1557,10 @@ impl Emu {
                     if self.dispatch_seh(fault, rip, &text) {
                         return;
                     }
+                }
+            } else if let Some(fault) = fault_addr(&e) {
+                if self.dispatch_veh(fault, rip, &text) {
+                    return;
                 }
             }
             if self.in_handler {
@@ -2781,6 +2797,81 @@ impl Emu {
         true
     }
 
+    fn dispatch_veh(&mut self, fault: u64, rip: u64, text: &str) -> bool {
+        if self.bits == 32 || self.veh_handlers.is_empty() || self.veh_used >= 4 || self.veh_pending {
+            return false;
+        }
+        let handler = self.veh_handlers[0];
+        self.mem.map(VEH_SCRATCH, PAGE * 2);
+        let record = VEH_SCRATCH;
+        let context = VEH_SCRATCH + 0x100;
+        let pointers = VEH_SCRATCH + 0x700;
+        let _ = self.mem.write_int(record, 0xC000_0005, 4);
+        let _ = self.mem.write_int(record + 4, 0, 4);
+        let _ = self.mem.write_int(record + 8, 0, 8);
+        let _ = self.mem.write_int(record + 0x10, rip, 8);
+        let _ = self.mem.write_int(record + 0x18, 2, 4);
+        let _ = self.mem.write_int(record + 0x1c, 0, 4);
+        let _ = self.mem.write_int(record + 0x20, 0, 8);
+        let _ = self.mem.write_int(record + 0x28, fault, 8);
+        let _ = self.mem.write_int(context, 0x0010_000F, 4);
+        let _ = self.mem.write_int(context + 0x34, 0x1F80, 4);
+        let _ = self.mem.write_int(context + 0x44, 0x202, 4);
+        for (off, idx) in [(0x78, RAX), (0x80, RCX), (0x88, RDX), (0x90, RBX), (0x98, RSP), (0xa0, RBP), (0xa8, RSI), (0xb0, RDI)] {
+            let v = self.cpu.regs[idx];
+            let _ = self.mem.write_int(context + off, v, 8);
+        }
+        for (i, off) in (0xb8..=0xf0).step_by(8).enumerate() {
+            let v = self.cpu.regs[8 + i];
+            let _ = self.mem.write_int(context + off, v, 8);
+        }
+        let _ = self.mem.write_int(context + 0xf8, rip, 8);
+        let _ = self.mem.write_int(pointers, record, 8);
+        let _ = self.mem.write_int(pointers + 8, context, 8);
+        let mut sp = self.cpu.regs[RSP] & !0xF;
+        sp -= 8;
+        if self.mem.write_int(sp, VEH_RETURN, 8).is_err() {
+            return false;
+        }
+        self.cpu.regs[RSP] = sp;
+        self.cpu.regs[RCX] = pointers;
+        self.cpu.rip = handler;
+        self.veh_pending = true;
+        self.veh_used += 1;
+        self.report.seh.push(format!(
+            "fault {fault:#x} at {rip:#x} (`{text}`) handed to the vectored exception handler at {handler:#x}, registered through AddVectoredExceptionHandler; the 64-bit dispatch is emulated, not a real exception dispatcher"
+        ));
+        true
+    }
+
+    fn finish_veh(&mut self) {
+        self.veh_pending = false;
+        let context = VEH_SCRATCH + 0x100;
+        let action = self.cpu.regs[RAX] as u32 as i32;
+        if action == -1 {
+            for (off, idx) in [(0x78, RAX), (0x80, RCX), (0x88, RDX), (0x90, RBX), (0x98, RSP), (0xa0, RBP), (0xa8, RSI), (0xb0, RDI)] {
+                if let Ok(v) = self.mem.read_int(context + off, 8) {
+                    self.cpu.regs[idx] = v;
+                }
+            }
+            for (i, off) in (0xb8..=0xf0).step_by(8).enumerate() {
+                if let Ok(v) = self.mem.read_int(context + off, 8) {
+                    self.cpu.regs[8 + i] = v;
+                }
+            }
+            if let Ok(v) = self.mem.read_int(context + 0xf8, 8) {
+                self.cpu.rip = v;
+            }
+            let rip = self.cpu.rip;
+            self.report.seh.push(format!("the vectored handler asked to continue execution and resumed at {rip:#x}"));
+        } else {
+            let handler = self.veh_handlers.first().copied().unwrap_or(0);
+            self.stop = Some(format!(
+                "the vectored exception handler at {handler:#x} returned {action} instead of continuing execution, so the run stops here"
+            ));
+        }
+    }
+
     fn finish_seh(&mut self) {
         self.in_handler = false;
         let ctx = self.seh_context;
@@ -3364,9 +3455,18 @@ impl Emu {
                 self.ret(1);
             }
             (_, "GetSysColorBrush") | (_, "CreateSolidBrush") | (_, "CreateBitmap") | (_, "CreateIconIndirect") | (_, "LoadIconW") | (_, "LoadIconA")
-            | (_, "LoadCursorW") | (_, "LoadCursorA") | (_, "CreateCompatibleDC") | (_, "CreateCompatibleBitmap") | (_, "SelectObject") | (_, "CreateWindowExW") | (_, "CreateWindowExA") | (_, "AddVectoredExceptionHandler") => {
+            | (_, "LoadCursorW") | (_, "LoadCursorA") | (_, "CreateCompatibleDC") | (_, "CreateCompatibleBitmap") | (_, "SelectObject") | (_, "CreateWindowExW") | (_, "CreateWindowExA") => {
                 let h = self.handle();
                 self.log_api(dll, n, String::new(), format!("{h:#x} (fake handle)"));
+                self.ret(h);
+            }
+            (_, "AddVectoredExceptionHandler") => {
+                let handler = self.arg(1);
+                if handler != 0 {
+                    self.veh_handlers.push(handler);
+                }
+                let h = self.handle();
+                self.log_api(dll, n, format!("handler {handler:#x}"), format!("{h:#x} (fake handle)"));
                 self.ret(h);
             }
             (_, "RegisterClassW") | (_, "RegisterClassA") | (_, "RegisterClassExW") | (_, "RegisterClassExA") => {
@@ -4025,6 +4125,9 @@ mod tests {
             zero_api: None,
             synthetic_used: 0,
             seh_used: 0,
+            veh_handlers: Vec::new(),
+            veh_used: 0,
+            veh_pending: false,
             seh_last: None,
             seh_context: 0,
             seh_fault_rip: 0,
@@ -4126,6 +4229,30 @@ mod tests {
             e.step();
         }
         e
+    }
+
+    #[test]
+    fn a_vectored_handler_can_resume_after_an_unmapped_write() {
+        let mut e = blob_emu(&[0x48, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x30, 0xC3]);
+        e.mem.map(VEH_RETURN, PAGE);
+        e.cpu.regs[RSP] = STACK_TOP - 0x100;
+        e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
+        e.veh_handlers.push(0x140002000);
+        let handler: &[u8] = &[
+            0x48, 0x8B, 0x49, 0x08, 0x48, 0xB8, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0x81,
+            0xF8, 0x00, 0x00, 0x00, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3,
+        ];
+        e.mem.map(0x140002000, PAGE);
+        e.mem.write_at_load(0x140002000, handler).unwrap();
+        e.mem.map(0x140003000, PAGE);
+        e.mem.write_at_load(0x140003000, &[0xC3]).unwrap();
+        let r = e.run();
+        assert!(
+            r.seh.iter().any(|s| s.contains("vectored exception handler")),
+            "{:?}",
+            r.seh
+        );
+        assert_eq!(r.stop_reason, "returned from entry point (clean exit)", "{:?}", r.seh);
     }
 
     #[test]
