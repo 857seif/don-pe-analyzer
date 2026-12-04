@@ -737,6 +737,7 @@ struct App {
     view_pending: Option<mpsc::Receiver<Result<String, String>>>,
     unpack_out: Option<Result<String, String>>,
     unpack_pending: Option<mpsc::Receiver<Result<String, String>>>,
+    emu_note: Option<String>,
     ai_provider: String,
     ai_model: String,
     ai_base: String,
@@ -908,6 +909,7 @@ impl App {
             view_pending: None,
             unpack_out: None,
             unpack_pending: None,
+            emu_note: None,
             ai_provider: "openrouter".to_string(),
             ai_model: String::new(),
             ai_base: String::new(),
@@ -2719,6 +2721,47 @@ fn run_cli_view(file: &str, cmd: &str, args: &[String]) -> Result<String, String
 fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>, unpack_pending: &mut Option<mpsc::Receiver<Result<String, String>>>, unpack_out: &mut Option<Result<String, String>>) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.columns(2, |cols| {
+        slot!(cols, |ui| {
+            heading(ui, "Unpack");
+            ui.label(RichText::new("Writes a new file next to the original named <name>_unpacked<ext> and leaves the original untouched. Built-in engines first (UPX, MPRESS, ASPack, packrec), then the emulator, which interprets the stub and rebuilds a PE from the image it produced. Nothing is ever executed on your computer. When nothing is recovered, no file is written and the reason is shown here.").color(muted()).size(12.0));
+            ui.add_space(4.0);
+            let busy = unpack_pending.is_some();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new("Unpack").size(15.0).strong())).on_hover_text("unpack the loaded file and write <name>_unpacked next to it").clicked() {
+                    let file = a.file.clone();
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_for_gui(&file)); });
+                    *unpack_pending = Some(rx);
+                    *unpack_out = None;
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Unpack with the emulator only")).on_hover_text("skip the static engines and go straight to the interpreted sandbox").clicked() {
+                    let file = a.file.clone();
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_emu_for_gui(&file)); });
+                    *unpack_pending = Some(rx);
+                    *unpack_out = None;
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label(RichText::new("working - the emulator can take a minute").color(muted()).size(11.5));
+                }
+            });
+            ui.add_space(8.0);
+            if let Some(res) = &*unpack_out {
+                match res {
+                    Ok(m) => {
+                        for (i, line) in m.lines().enumerate() {
+                            wrap_mono(ui, &line, 12.0, if i == 0 { GOOD } else { fg() });
+                        }
+                    }
+                    Err(e) => {
+                        for (i, line) in e.lines().enumerate() {
+                            wrap_mono(ui, &line, 12.0, if i == 0 { BAD } else { muted() });
+                        }
+                    }
+                }
+            }
+        });
         if a.packers.is_empty() {
             slot!(cols, |ui| {
                 ui.horizontal(|ui| {
@@ -2840,46 +2883,6 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                 }
                 if let Some(m) = export_msg {
                     ui.label(RichText::new(m.as_str()).color(ACCENT).size(12.0));
-                }
-            });
-        }
-        {
-            // always offered: the emulator path exists for exactly the files no
-            // signature matches, so hiding it behind "a packer was detected"
-            // would hide it from the samples that need it most
-            let known = a.packers.iter().any(|h| h.kind == "packer" || h.kind == "protector");
-            slot!(cols, |ui| {
-                heading(ui, "unpack");
-                ui.label(RichText::new(if known {
-                    "Static recovery: UPX is decoded natively (official upx -d as fallback); MPRESS, ASPack and packrec engines are built in. Output is written next to the file as .unpacked and is only ever re-parsed inside don - it is NEVER executed. Not every protector can be recovered; failures say so honestly."
-                } else {
-                    "No known packer or protector signature matched, which does not mean the file is unpacked: a custom stub has no name for Don to match. The emulator path follows such a stub anyway - it interprets the code, watches for the moment it executes bytes it wrote itself, dumps the image, rebuilds a PE with a real import directory and re-reads that file. Nothing is ever run on your computer."
-                }).color(muted()).size(12.0));
-                ui.add_space(4.0);
-                let busy = unpack_pending.is_some();
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("unpack (static)")).on_hover_text("don unpack - native engines first, official upx -d fallback for exotic UPX").clicked() {
-                        let file = a.file.clone();
-                        let (tx, rx) = mpsc::channel();
-                        std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack(&file, None).map_err(|e| e.to_string())); });
-                        *unpack_pending = Some(rx);
-                        *unpack_out = None;
-                    }
-                    if ui.add_enabled(!busy, egui::Button::new("try emulator-assisted")).on_hover_text("don unpack --emu: watches for write-then-execute in the interpreted sandbox (64-bit only); the sample never runs natively").clicked() {
-                        let file = a.file.clone();
-                        let (tx, rx) = mpsc::channel();
-                        std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_emu(&file, None, 1_000_000).map_err(|e| e.to_string())); });
-                        *unpack_pending = Some(rx);
-                        *unpack_out = None;
-                    }
-                    if busy { ui.spinner(); }
-                });
-                ui.add_space(10.0);
-                if let Some(res) = &*unpack_out {
-                    match res {
-                        Ok(m) => { wrap_mono(ui, &m, 11.5, GOOD); }
-                        Err(e) => { wrap_mono(ui, &e, 11.5, BAD); }
-                    }
                 }
             });
         }
@@ -3648,7 +3651,15 @@ impl App {
             return;
         };
         let file = a.file.clone();
-        let steps: u64 = self.emu_steps.trim().parse().unwrap_or(1_000_000);
+        const EMU_STEPS_CAP: u64 = 2_000_000_000;
+        let raw = self.emu_steps.trim().replace(['_', ',', ' '], "");
+        let (steps, note) = match raw.parse::<u64>() {
+            Ok(n) if n > EMU_STEPS_CAP => (EMU_STEPS_CAP, Some(format!("the steps field asked for {n}; capped at {EMU_STEPS_CAP} so a runaway run cannot hang the window"))),
+            Ok(0) => (1_000_000, Some("the steps field was 0, which would stop before the first instruction; using 1000000".to_string())),
+            Ok(n) => (n, None),
+            Err(_) => (1_000_000, Some(format!("the steps field {:?} is not a number; using 1000000", self.emu_steps))),
+        };
+        self.emu_note = note;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.emu_cancel = Some(cancel.clone());
         let (tx, rx) = mpsc::channel();
@@ -3683,6 +3694,19 @@ impl App {
                 self.emu_out = None;
                 self.start_emulation();
             }
+            let unpacking = self.unpack_pending.is_some();
+            if ui.add_enabled(!unpacking && !running, egui::Button::new(RichText::new("Unpack").strong())).on_hover_text("unpack this file and write <name>_unpacked next to it - same path as the Packers tab").clicked() {
+                if let Some(a) = &self.analysis {
+                    let file = a.file.clone();
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_for_gui(&file)); });
+                    self.unpack_pending = Some(rx);
+                    self.unpack_out = None;
+                }
+            }
+            if unpacking {
+                ui.spinner();
+            }
             if running {
                 if ui.button("\u{25a0} stop").clicked() {
                     if let Some(c) = &self.emu_cancel {
@@ -3691,6 +3715,19 @@ impl App {
                 }
             }
         });
+        if let Some(n) = &self.emu_note {
+            ui.label(RichText::new(n.as_str()).size(11.5).color(WARN));
+        }
+        if let Some(Ok(m)) = &self.unpack_out {
+            for (i, line) in m.lines().enumerate() {
+                wrap_mono(ui, &line, 12.0, if i == 0 { GOOD } else { fg() });
+            }
+        }
+        if let Some(Err(e)) = &self.unpack_out {
+            for (i, line) in e.lines().enumerate() {
+                wrap_mono(ui, &line, 12.0, if i == 0 { BAD } else { muted() });
+            }
+        }
         ui.label(RichText::new("interpreted instruction-by-instruction in software - the sample NEVER executes natively. Files, registry, network and processes are ALL fake, in-memory decoys (fake browser logins, wallet.dat, passwords.txt). Coverage is a subset: unsupported instructions stop the run and are reported. This is observation, not a safety guarantee for arbitrary malware - use a real VM for real samples.").size(11.0).italics().color(WARN));
         egui::ScrollArea::vertical().show(ui, |ui| {
             match &self.emu_out {
