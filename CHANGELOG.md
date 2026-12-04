@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-04 - the interpreter no longer stalls on a rotate by zero, and the VMProtect run gets 88 times further
+
+Running the VMProtect stub for 20 million steps reported 256 distinct instructions executed, which is a spin, not coverage. The trace showed the same address forever with the same registers. The cause: the rotate handler returned early when the count was zero, before the step advanced the instruction pointer, so `rcl reg, cl` with `cl == 0` re-executed itself until the budget ran out. The double-shift handler had the same shape and the same stall. Both now fall through to the advance.
+
+With the stall gone the run reaches the VM's own arithmetic and stopped at `mul edx`, which had no 32-bit form. Multiply and signed multiply now handle 8, 16 and 32-bit operands with the high half in DX/EDX and the carry and overflow flags set the way the manual says.
+
+Measured on the aegis VMProtect sample: 20 million steps, 256 distinct instructions and one address repeating, becomes 96,102 steps, 22,683 distinct instructions, and a clean stop at the next gap - `mov [r11],rbx` writing to unmapped 0x48, which is where the next round starts. The emulator still produces no image from this stub and says so.
+
+Two more lines in the unpack report: where the run spent its steps, section by section, with the step each section was first entered, and how many distinct instruction addresses it executed; plus the sections it never entered. That is what makes a spin visible instead of looking like a completed run. `--steps N` sets the budget.
+
+Checked by three new tests in the interpreter (rotate by zero and shift by zero must reach the return sentinel rather than spin, and a 32-bit multiply must keep its high half), and by running `don unpack --emu` on the sample before and after. Full suite: 391 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - VMProtect: say what survives, and list the API names the virtualised code reaches for
 
 The section recovery printed a verdict about imports that the file does not support: it said the loader writes the table back at runtime. That is an explanation, not a measurement. The output now states what can be proved, that no descriptor chain or IAT survives in the recovered sections, and leaves the explanation to this entry.
