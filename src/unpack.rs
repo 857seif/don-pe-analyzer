@@ -2182,6 +2182,26 @@ mod injector_tests {
     }
 
     #[test]
+    #[test]
+    fn gui_unpack_names_the_output_and_writes_nothing_when_it_fails() {
+        assert_eq!(unpacked_name("/tmp/a/petite.exe"), "/tmp/a/petite_unpacked.exe");
+        assert_eq!(unpacked_name("sample.bin"), "sample_unpacked.bin");
+        assert_eq!(unpacked_name("/tmp/noext"), "/tmp/noext_unpacked");
+
+        let dir = std::env::temp_dir().join("don-gui-unpack-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("notpe.exe");
+        std::fs::write(&src, b"this is not a PE file at all").unwrap();
+        let out = dir.join("notpe_unpacked.exe");
+        let _ = std::fs::remove_file(&out);
+        let r = unpack_for_gui(src.to_str().unwrap());
+        assert!(r.is_err(), "a non-PE must fail: {r:?}");
+        assert!(!out.exists(), "no file may be written when nothing was recovered");
+        assert!(std::fs::metadata(&src).is_ok(), "the original must be left alone");
+        let msg = r.unwrap_err();
+        assert!(msg.contains("no file was written"), "{msg}");
+    }
+
     fn a_run_that_stays_in_one_loop_is_reported_as_unfinished() {
         let mut report = crate::emu::EmuReport::default();
         report.steps = 30_000_000;
