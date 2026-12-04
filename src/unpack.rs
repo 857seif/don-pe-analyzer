@@ -365,20 +365,24 @@ fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
     let mut parts: Vec<(String, usize, usize)> = Vec::new();
     for s in &p.sections {
         let (off, len) = (s.raw_offset as usize, s.raw_size as usize);
-        if len == 0 || off + len > p.bytes.len() {
-            continue;
-        }
         let lo = s.virtual_address as usize;
-        if lo + len > dump.len() {
-            continue;
+        if len > 0 && off + len <= p.bytes.len() && lo + len <= dump.len() {
+            let changed = p.bytes[off..off + len]
+                .iter()
+                .zip(&dump[lo..lo + len])
+                .filter(|(a, b)| a != b)
+                .count();
+            if changed > 0 {
+                parts.push((s.name.clone(), changed, len));
+            }
         }
-        let changed = p.bytes[off..off + len]
-            .iter()
-            .zip(&dump[lo..lo + len])
-            .filter(|(a, b)| a != b)
-            .count();
-        if changed > 0 {
-            parts.push((s.name.clone(), changed, len));
+        let vs = s.virtual_size as usize;
+        let start = len.min(vs);
+        if vs > start && lo + vs <= dump.len() {
+            let written = dump[lo + start..lo + vs].iter().filter(|&&b| b != 0).count();
+            if written > 0 {
+                parts.push((format!("{} (no file data)", s.name), written, vs - start));
+            }
         }
     }
     if parts.is_empty() {
@@ -392,7 +396,7 @@ fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
         .map(|(n, c, l)| format!("{n} {c} of {l} byte(s)"))
         .collect();
     Some(format!(
-        "sections the stub rewrote in the image ({} changed byte(s) in {} section(s)): {}",
+        "sections the stub wrote into in the image ({} byte(s) in {} section(s)): {}",
         total,
         parts.len(),
         shown.join(", ")
