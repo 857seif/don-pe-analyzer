@@ -319,6 +319,8 @@ fn stdcall_table(name: &str) -> usize {
         ("LeaveCriticalSection", 1),
         ("TryEnterCriticalSection", 1),
         ("InitializeCriticalSection", 1),
+        ("InitializeCriticalSectionEx", 3),
+        ("InitializeCriticalSectionAndSpinCount", 2),
         ("DeleteCriticalSection", 1),
         ("FreeLibrary", 1),
         ("FindClose", 1),
