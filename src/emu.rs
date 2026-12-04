@@ -1146,7 +1146,32 @@ impl Emu {
                 }
                 self.set_op(ins, 0, r)?;
             }
-            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror => {
+            Mnemonic::Rcl | Mnemonic::Rcr => {
+                let size = self.op_size(ins, 0);
+                let bits = 8 * size as u32;
+                let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+                let a = self.op_value(ins, 0)? & mask;
+                let n = (self.op_value(ins, 1)? & 63) as u32 % (bits + 1);
+                if n == 0 {
+                    return Ok(());
+                }
+                let total = bits + 1;
+                let wide = a | ((if self.cpu.cf { 1u64 } else { 0 }) << bits);
+                let r = if m == Mnemonic::Rcl {
+                    ((wide << n) | (wide >> (total - n))) & ((1u64 << total) - 1)
+                } else {
+                    ((wide >> n) | (wide << (total - n))) & ((1u64 << total) - 1)
+                };
+                self.cpu.cf = if m == Mnemonic::Rcl {
+                    (wide >> (total - n)) & 1 == 1
+                } else {
+                    (wide >> (n - 1)) & 1 == 1
+                };
+                let out = r & mask;
+                self.set_szp(out, size);
+                self.set_op(ins, 0, out)?;
+            }
+            Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror => {
                 let size = self.op_size(ins, 0);
                 let bits = 8 * size as u32;
                 let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -1154,7 +1179,7 @@ impl Emu {
                 let n = (self.op_value(ins, 1)? & 63) as u32;
                 let n_eff = n % bits.max(1);
                 let r = match m {
-                    Mnemonic::Shl => (a << n_eff) & mask,
+                    Mnemonic::Shl | Mnemonic::Sal => (a << n_eff) & mask,
                     Mnemonic::Shr => a >> n_eff,
                     Mnemonic::Sar => {
                         let sign = a & (1u64 << (bits - 1)) != 0;
@@ -1171,7 +1196,7 @@ impl Emu {
                 if n > 0 {
                     self.set_szp(r, size);
                     self.cpu.cf = match m {
-                        Mnemonic::Shl => (a >> (bits - n_eff)) & 1 == 1,
+                        Mnemonic::Shl | Mnemonic::Sal => (a >> (bits - n_eff)) & 1 == 1,
                         Mnemonic::Shr | Mnemonic::Sar => (a >> (n_eff - 1)) & 1 == 1,
                         Mnemonic::Rol => r & 1 == 1,
                         Mnemonic::Ror => (r >> (bits - 1)) & 1 == 1,
@@ -1325,6 +1350,82 @@ impl Emu {
             Mnemonic::Cdq => {
                 let sign = (self.cpu.regs[RAX] as i32) < 0;
                 self.cpu.regs[RDX] = if sign { 0xFFFF_FFFF } else { 0 };
+            }
+            Mnemonic::Cmc => self.cpu.cf = !self.cpu.cf,
+            Mnemonic::Clc => self.cpu.cf = false,
+            Mnemonic::Stc => self.cpu.cf = true,
+            Mnemonic::Sahf => {
+                let v = (self.cpu.regs[RAX] >> 8) as u8;
+                self.cpu.cf = v & 1 != 0;
+                self.cpu.pf = v & 4 != 0;
+                self.cpu.zf = v & 0x40 != 0;
+                self.cpu.sf = v & 0x80 != 0;
+            }
+            Mnemonic::Lahf => {
+                let mut v = 0x02u64;
+                if self.cpu.cf {
+                    v |= 1;
+                }
+                if self.cpu.pf {
+                    v |= 4;
+                }
+                if self.cpu.zf {
+                    v |= 0x40;
+                }
+                if self.cpu.sf {
+                    v |= 0x80;
+                }
+                self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFF00) | (v << 8);
+            }
+            Mnemonic::Cbw => {
+                let v = self.cpu.regs[RAX] as u8 as i8 as i16 as u16 as u64;
+                self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | v;
+            }
+            Mnemonic::Cwde => {
+                let v = self.cpu.regs[RAX] as u16 as i16 as i32 as u32 as u64;
+                self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF_FFFF) | v;
+            }
+            Mnemonic::Cwd => {
+                let sign = (self.cpu.regs[RAX] as u16 as i16) < 0;
+                self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xFFFF) | if sign { 0xFFFF } else { 0 };
+            }
+            Mnemonic::Shld | Mnemonic::Shrd => {
+                let size = self.op_size(ins, 0);
+                let bits = 8 * size as u32;
+                let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+                let dst = self.op_value(ins, 0)? & mask;
+                let src = self.op_value(ins, 1)? & mask;
+                let n = (self.op_value(ins, 2)? & 63) as u32 % bits;
+                if n == 0 {
+                    return Ok(());
+                }
+                let r = if m == Mnemonic::Shld {
+                    ((dst << n) | (src >> (bits - n))) & mask
+                } else {
+                    ((dst >> n) | (src << (bits - n))) & mask
+                };
+                self.cpu.cf = if m == Mnemonic::Shld {
+                    (dst >> (bits - n)) & 1 == 1
+                } else {
+                    (dst >> (n - 1)) & 1 == 1
+                };
+                self.set_szp(r, size);
+                self.set_op(ins, 0, r)?;
+            }
+            Mnemonic::Bsf | Mnemonic::Bsr => {
+                let size = self.op_size(ins, 0);
+                let bits = 8 * size as u32;
+                let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+                let src = self.op_value(ins, 1)? & mask;
+                self.cpu.zf = src == 0;
+                if src != 0 {
+                    let r = if m == Mnemonic::Bsf {
+                        src.trailing_zeros() as u64
+                    } else {
+                        (bits - 1 - (src.leading_zeros() - (64 - bits))) as u64
+                    };
+                    self.set_op(ins, 0, r)?;
+                }
             }
             Mnemonic::Bswap => {
                 let v = self.op_value(ins, 0)?;
