@@ -157,6 +157,9 @@ fn recovered_without_oep(
         "\nwrote {out_path} ({} bytes) - what the stub produced, structurally read, never run",
         bytes.len()
     ));
+    if !report.stop_reason.is_empty() {
+        out.push_str(&format!("\nthe run stopped after {} steps: {}", report.steps, report.stop_reason));
+    }
     let calls = injection_calls(report);
     if !calls.is_empty() {
         out.push_str(&format!("\ninjection shape: the stub called {}", calls.join(", ")));

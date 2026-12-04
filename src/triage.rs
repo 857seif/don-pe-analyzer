@@ -1255,7 +1255,16 @@ pub(crate) fn list_files(dir: &std::path::Path) -> std::io::Result<Vec<std::path
             let p = e.path();
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_symlink() { continue; }
-            if ft.is_file() { out.push(p); if out.len() >= 5000 { return Ok(out); } }
+            if ft.is_file() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let generated = name.contains(".unpacked") || name.contains(".recovered") || name.contains(".rebuilt");
+                if !generated {
+                    out.push(p);
+                    if out.len() >= 5000 {
+                        return Ok(out);
+                    }
+                }
+            }
             else if ft.is_dir() && rec && depth < 8 { stack.push((p, depth + 1)); }
         }
     }
