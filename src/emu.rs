@@ -3369,7 +3369,21 @@ impl Emu {
                 let _ = self.mem.write_int(p + 8, 16u64 * 1024 * 1024 * 1024, 8);
                 self.ret(1);
             }
-            (_, "__security_check_cookie") | (_, "_guard_check_icall") | (_, "_initterm") | (_, "_initterm_e") => { self.ret(0); }
+            (_, "__security_check_cookie") | (_, "_guard_check_icall") => { self.ret(0); }
+            (_, "_initterm") | (_, "_initterm_e") => { self.ret(0); }
+            (_, "_controlfp") => {
+                let cw = if self.bits == 32 { 0x027Fu64 } else { 0x1F80u64 };
+                self.log_api(dll, n, format!("{:#x}", self.arg(0)), format!("{cw:#x}"));
+                self.ret(cw);
+            }
+            (_, "_controlfp_s") => {
+                let cw = if self.bits == 32 { 0x027Fu64 } else { 0x1F80u64 };
+                let out = self.arg(2);
+                if out != 0 { let _ = self.mem.write_int(out, cw, 4); }
+                self.log_api(dll, n, "".into(), "0".into());
+                self.ret(0);
+            }
+            (_, "_fpreset") | (_, "_clearfp") | (_, "_set_controlfp") | (_, "__control87_2") | (_, "_statusfp") => { self.ret(0); }
             (_, "malloc") | (_, "calloc") | (_, "realloc") => {
                 let (count, each) = if n == "calloc" { (self.arg(0), self.arg(1)) } else if n == "realloc" { (1, self.arg(1)) } else { (1, self.arg(0)) };
                 let size = count.saturating_mul(each).clamp(1, 1 << 28);
