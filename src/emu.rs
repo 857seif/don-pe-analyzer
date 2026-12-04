@@ -4262,6 +4262,18 @@ mod tests {
     }
 
     #[test]
+    fn adc_and_sbb_carry_across_the_operand_width() {
+        let e = run32(&[0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x83, 0xC0, 0x01, 0x83, 0xD0, 0x00, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 1, "adc eax,0 after a carry adds one");
+        assert!(!e.cpu.cf, "the carry must not survive a result that fits");
+        let e = run32(&[0x66, 0xB8, 0xFF, 0xFF, 0x66, 0x83, 0xC0, 0x01, 0x66, 0x83, 0xD0, 0x00, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 1, "adc ax,0 after a carry adds one");
+        let e = run32(&[0x31, 0xC0, 0x83, 0xE8, 0x01, 0x83, 0xD8, 0x00, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0xFFFF_FFFE, "sbb eax,0 after a borrow subtracts one");
+        assert!(!e.cpu.cf, "the borrow must not survive a result that fits");
+    }
+
+    #[test]
     fn a_shift_count_past_the_operand_width_empties_the_operand() {
         let e = run32(&[0x66, 0xB8, 0x7F, 0x8A, 0x66, 0xC1, 0xE0, 0x14, 0xC3], 2);
         assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0, "shl ax by 20 shifts every bit out");
