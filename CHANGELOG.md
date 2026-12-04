@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - A large high-entropy section is named, not left silent
+
+A file whose real code sits in one big high-entropy section used to get nothing but a score: triage said "likely packed" and stopped, and the report listed section entropies without saying which one held the payload. The Reddit case - a large random `.rdata` carrying an encrypted virus that the stub decrypts and injects - hit exactly this, so the answer was silence about the part that mattered.
+
+Triage and the report now name the region: `region    : '.MPRESS1' holds 90112 bytes at entropy 7.71 (87% of the file) - compressed or encrypted payload; the named packer unpacks it at runtime, so the static report cannot show what it becomes. (don FILE unpack --emu) follows the stub in the interpreter to try to get it out`. When no packer signature matches, the same line says nothing here has recovered the payload and that it is present and still encrypted, so a file that defeats detection is never reported as if there were nothing in it. Up to two further hot sections are listed under it. The HTML and Markdown reports gained a "High-entropy regions" card with the same facts. A section counts as hot at 4096 raw bytes and entropy 7.2, debug sections excluded.
+
+Checked: mpress-real.exe (.MPRESS1, 90112 bytes, 87% of the file) and t64-upx.exe (UPX1, 39424 bytes, 63%) both name their region; go-hello.exe and probe1.exe stay normal and get no region line. A test renames `.MPRESS1` to `.rdata` in the packed fixture and asserts the line still appears with the byte count, the share and the unpack pointer.
+
+Full suite: 374 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A partial unpack says it is partial
 
 When the interpreter stopped before the stub finished - a coverage limit, a step limit, an unsupported instruction or a direct syscall - the report still presented the rebuilt image as if the unpack had completed. For a virtualised protector that is exactly the wrong impression: the stub is a virtual machine the interpreter cannot follow, so the image it dumps is whatever the stub had produced up to that point.

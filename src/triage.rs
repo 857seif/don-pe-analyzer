@@ -1,7 +1,7 @@
 //! One-screen triage: what the file is, how worried to be, the top reasons and which commands to run next.
 //! Works on PE, Office, Java, Android, script and unknown files. Static only, nothing is executed.
 use crate::script_scan::{Finding, ScriptReport};
-use crate::{behavior, compiler, hashes, packers, pe_info, rules, strings, verdict};
+use crate::{behavior, compiler, entropy, hashes, packers, pe_info, rules, strings, verdict};
 
 fn sev_rank(s: &str) -> u8 { match s { "high" => 0, "warn" => 1, _ => 2 } }
 
@@ -220,6 +220,20 @@ fn triage_core(bytes: &[u8]) -> String {
     if v.opaque {
         o.push_str("payload   : ENCRYPTED or custom-crypted - NOT statically resolvable. The code behind the stub is ciphertext, so an empty strings/imports list here is expected and means nothing about safety. Direct syscalls and user-mode injection into a real system process are beyond this emulator, so the honest verdict is: encrypted, statically opaque, needs a sandbox or kernel-level tracing.\n");
     }
+    {
+        let hot = entropy::hot_regions(&p);
+        if let Some((name, size, ent, share)) = hot.first() {
+            let tail = if pk.is_empty() {
+                "no named packer matches it, so nothing here has recovered the payload: it is present and still encrypted"
+            } else {
+                "the named packer unpacks it at runtime, so the static report cannot show what it becomes"
+            };
+            o.push_str(&format!("region    : '{name}' holds {size} bytes at entropy {ent:.2} ({share:.0}% of the file) - compressed or encrypted payload; {tail}. (don FILE unpack --emu) follows the stub in the interpreter to try to get it out\n"));
+            for (n, sz, e, sh) in hot.iter().skip(1).take(2) {
+                o.push_str(&format!("            '{n}' holds {sz} bytes at entropy {e:.2} ({sh:.0}% of the file)\n"));
+            }
+        }
+    }
     o.push_str(&format!("rules     : {label} ({w}/100)\n"));
     o.push_str(&format!("signature : {}\n", if p.certs.is_empty() { "unsigned" } else { "has a certificate table (not verified)" }));
     {
@@ -286,6 +300,23 @@ fn triage_core(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hot_region_is_named_and_points_at_the_unpacker() {
+        let mut b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mpress-real.exe")).unwrap();
+        let mut i = 0;
+        while i + 8 <= b.len() {
+            if &b[i..i + 8] == b".MPRESS1" {
+                b[i..i + 8].copy_from_slice(b".rdata\0\0");
+            }
+            i += 1;
+        }
+        let t = triage_core(&b);
+        assert!(t.contains("region"), "{t}");
+        assert!(t.contains("'.rdata'"), "{t}");
+        assert!(t.contains("% of the file"), "{t}");
+        assert!(t.contains("unpack --emu"), "{t}");
+    }
+
     #[test]
     fn triage_kinds() {
         let apk = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/android-sample.apk")).unwrap();
