@@ -3308,6 +3308,75 @@ mod tests {
         assert_eq!(e.cpu.regs[RDI], 0x140002FFF, "rdi must move down");
     }
 
+    fn run32(code: &[u8], steps: usize) -> Emu {
+        let mut e = blob_emu32(code);
+        for _ in 0..steps {
+            if e.stop.is_some() || e.cpu.rip == EXIT_SENTINEL {
+                break;
+            }
+            e.step();
+        }
+        e
+    }
+
+    #[test]
+    fn arithmetic_flags_match_real_x86() {
+        let e = run32(&[0xB8, 0, 0, 0, 0x80, 0xD1, 0xE0, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0, "shl by 1 must shift the high bit out");
+        assert!(e.cpu.cf, "shl by 1 must set cf from the bit shifted out");
+
+        let e = run32(&[0xF9, 0xB8, 0, 0, 0, 0, 0x83, 0xD0, 0x00, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 1, "adc must add the carry in");
+        assert!(!e.cpu.cf, "adc 0+0+1 must clear cf");
+
+        let e = run32(&[0xF9, 0xB8, 0, 0, 0, 0, 0x83, 0xD8, 0x00, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0xFFFF_FFFF, "sbb must subtract the borrow");
+        assert!(e.cpu.cf, "sbb 0-0-1 must set cf");
+
+        let e = run32(&[0xB0, 0x7F, 0x04, 0x01, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x80, "add al,1 must wrap to 0x80");
+        assert!(e.cpu.of, "add 0x7f+1 must set of");
+        assert!(e.cpu.sf, "add 0x7f+1 must set sf");
+    }
+
+    #[test]
+    fn eight_bit_flags_ignore_the_upper_bytes() {
+        let e = run32(&[0xBA, 0x80, 0x00, 0x34, 0x12, 0x02, 0xD2, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RDX] & 0xFF, 0, "add dl,dl must drop the high bit of dl");
+        assert_eq!(e.cpu.regs[RDX] & 0xFFFF_FF00, 0x1234_0000, "add dl,dl must leave the upper bytes of edx alone");
+        assert!(e.cpu.cf, "add dl,dl must set cf from bit 7");
+        assert!(e.cpu.zf, "add dl,dl on 0x80 must set zf from the 8-bit result, not from edx");
+
+        let e = run32(&[0xBA, 0xFF, 0x00, 0x34, 0x12, 0xB2, 0x40, 0xF9, 0x12, 0xD2, 0xC3], 4);
+        assert_eq!(e.cpu.regs[RDX] & 0xFF, 0x81, "adc dl,dl must shift the carry in");
+        assert!(!e.cpu.cf, "adc dl,dl on 0x40 with cf must not carry out");
+        assert!(!e.cpu.zf, "adc dl,dl on 0x40 with cf must leave a non-zero dl");
+
+        let e = run32(&[0xF9, 0xB9, 0x05, 0, 0, 0, 0x41, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RCX] & 0xFFFF_FFFF, 6, "inc ecx must add one");
+        assert!(e.cpu.cf, "inc must not touch cf");
+    }
+
+    #[test]
+    fn string_and_stack_calls_match_real_x86() {
+        let mut code = vec![
+            0xB8, 0x20, 0x10, 0x40, 0x00, 0x50, 0xFF, 0x14, 0x24, 0xC3,
+        ];
+        code.resize(0x20, 0x90);
+        code.extend_from_slice(&[0xBB, 0x07, 0x00, 0x00, 0x00, 0xC3]);
+        let e = run32(&code, 6);
+        assert_eq!(e.cpu.regs[RBX] & 0xFFFF_FFFF, 7, "call [esp] must read the target before pushing the return address");
+
+        let mut code = vec![
+            0xBE, 0x30, 0x10, 0x40, 0x00, 0xB8, 0x78, 0x56, 0x34, 0x12, 0xAC, 0xC3,
+        ];
+        code.resize(0x30, 0x90);
+        code.extend_from_slice(&[0x9C]);
+        let e = run32(&code, 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0x1234_569C, "lodsb must replace al and keep the upper bytes of eax");
+        assert_eq!(e.cpu.regs[RSI] & 0xFFFF_FFFF, 0x0040_1031, "lodsb must advance esi by one");
+    }
+
     #[test]
     fn loop_and_salc_follow_the_real_rules() {
         // mov ecx,3; loop_target: inc eax; loop loop_target; salc; ret
