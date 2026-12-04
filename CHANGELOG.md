@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-04 - A named packer drives the verdict instead of sitting beside it
+
+`don FILE packed` printed "named detection: Themida / WinLicense (Oreans) [protector, high confidence]" and then called the same file "suspicious (score 3)", because the named detection never reached the score. A high-confidence named packer or protector now adds five points, so the verdict agrees with the name it just printed.
+
+Measured over all 74 fixtures with `don FILE packed`:
+- Themida 3 -> 8, VMProtect 6 -> 11, ASPack 6 -> 11, MPRESS 12 -> 17, Obsidium 0 -> 5, Enigma 0 -> 8. All six read "likely packed" now.
+- UPX and the real MPRESS sample stay "encrypted / not statically resolvable" (33 and 31).
+- Benign files keep their scores: t64.exe 0, go-hello.exe 0, t64-deobf.exe 0, t64-crypto.exe 1, tea.exe 1, rc4.exe 1, lookalike-locker.exe 1. t64-upx-official.exe stays 0, which is right: its sections are plain (.text 6.387, file entropy 6.075) and it carries no UPX marker.
+
+Full suite: 370 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - Release builds are stripped now
 
 Release builds are stripped now, and the Structure tab's entropy bars show entropy.

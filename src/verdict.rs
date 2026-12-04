@@ -147,6 +147,15 @@ pub fn analyze(p: &Parsed) -> Verdict {
                 .into(),
         );
     }
+    let named_high: Vec<String> = crate::packers::detect(p)
+        .into_iter()
+        .filter(|h| h.confidence == "high")
+        .map(|h| format!("{} ({})", h.name, h.kind))
+        .collect();
+    if !named_high.is_empty() {
+        score += 5;
+        reasons.push(format!("+5: named detection: {}", named_high.join(", ")));
+    }
     let level = if opaque {
         "encrypted / not statically resolvable"
     } else if score >= 5 {
