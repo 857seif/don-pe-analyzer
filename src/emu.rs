@@ -1297,6 +1297,10 @@ impl Emu {
                 self.cpu.regs[RSP] -= w as u64;
                 self.mem.write_int(self.cpu.regs[RSP], self.flags_word(), w)?;
             }
+            Mnemonic::Pushf => {
+                self.cpu.regs[RSP] -= 2;
+                self.mem.write_int(self.cpu.regs[RSP], self.flags_word(), 2)?;
+            }
             Mnemonic::Pop => {
                 let w = self.word();
                 let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
@@ -1325,6 +1329,15 @@ impl Emu {
                         };
                     }
                 }
+            }
+            Mnemonic::Popf => {
+                let x = self.mem.read_int(self.cpu.regs[RSP], 2)?;
+                self.cpu.regs[RSP] += 2;
+                self.cpu.cf = x & 1 != 0;
+                self.cpu.pf = x & 4 != 0;
+                self.cpu.zf = x & 0x40 != 0;
+                self.cpu.sf = x & 0x80 != 0;
+                self.cpu.of = x & 0x800 != 0;
             }
             Mnemonic::Popfq | Mnemonic::Popfd => {
                 let w = self.word();
