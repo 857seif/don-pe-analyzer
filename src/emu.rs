@@ -2178,13 +2178,15 @@ impl Emu {
                     _ => 8,
                 };
                 let scas = matches!(m, Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq);
-                let rep = ins.has_rep_prefix();
                 let repe = ins.has_repe_prefix();
+                let rep = repe || ins.has_repne_prefix();
                 let mut count = if rep { self.cpu.regs[RCX] } else { 1 };
-                if rep && count > 1_000_000 {
-                    return Err(format!("rep with rcx={count} exceeds emulator cap"));
-                }
+                let mut done = 0u64;
                 while count > 0 {
+                    done += 1;
+                    if done > 4_000_000 {
+                        return Err(format!("repeated compare ran {done} iterations without a match, past the emulator cap"));
+                    }
                     let a = if scas {
                         self.cpu.regs[RAX]
                     } else {
@@ -2204,9 +2206,6 @@ impl Emu {
                     if rep && ((repe && !self.cpu.zf) || (!repe && self.cpu.zf)) {
                         break;
                     }
-                }
-                if rep {
-                    self.cpu.regs[RCX] = 0;
                 }
             }
             Mnemonic::Xadd => {
@@ -4381,6 +4380,19 @@ mod tests {
             e.dispatch_api("user32.dll", n);
             assert_ne!(e.cpu.regs[RAX], 0, "{n}");
         }
+    }
+
+    #[test]
+    fn repnz_scasb_stops_at_the_matching_byte_with_a_pointer_sized_count() {
+        let mut e = blob_emu(&[0xF2, 0xAE]);
+        e.mem.write_at_load(0x140002000, b"ExitProcess\0Get").unwrap();
+        e.cpu.regs[RAX] = 0;
+        e.cpu.regs[7] = 0x140002000;
+        e.cpu.regs[RCX] = 0x140002000;
+        e.step();
+        assert_eq!(e.cpu.regs[7], 0x140002000 + 12);
+        assert_eq!(e.cpu.regs[RCX], 0x140002000 - 12);
+        assert!(e.cpu.zf);
     }
 
     #[test]
