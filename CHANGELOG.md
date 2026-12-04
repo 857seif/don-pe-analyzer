@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - Triage points at the unpacker that can actually help
+
+A packed or encrypted sample got one recommendation: "unpack first (don FILE unpack)". For a custom crypter that command answers "no known packer detected", so the trail ended there.
+
+The recommendation now names both: `unpack --emu`, which follows the stub in the interpreter and recovers what it decrypts, and plain `unpack` for the known packers. The trigger covers the encrypted verdicts too, not only files with a packer name in them, so "not statically resolvable" and custom-crypter wording now produce it.
+
+Checked on the fixtures: t64-upx.exe recommends both commands, t64.exe gets no packing recommendation, and crypt-callret.exe (2560 bytes, score 4, no high-entropy section) stays without one, which is right because there is no encrypted payload there to point at.
+
+Full suite: 371 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A stub that decrypts and hands off is no longer silence
 
 `unpack --emu` gave up whenever the stub never executed what it decrypted: "no write-then-execute behavior observed ... the stub did not unpack in the sandbox". That is the injector shape, and the run had already recovered the payload when it threw the result away.
