@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - No API call goes unlogged, and an ignored argument still comes off the 32-bit stack
+
+Two holes met in the same place. A handler that ignores its arguments (`SetUnhandledExceptionFilter`, `VirtualFree`, `SetErrorMode`, `HeapFree`, the critical-section calls and about ninety others) logged nothing, so a run that called them reported fewer API calls than it made. And in 32-bit mode those same handlers popped no arguments on return, because the argument count came from what the handler read, so the stack drifted by four bytes per call.
+
+The dispatcher now records a call it did not log itself, with the return value, so the trace matches what ran. The stdcall table grew to 118 entries, giving real signature counts for the handlers that read none of their arguments; the table wins over the observed count, so a handler that ignores an argument still pops it.
+
+`tests/fixtures/mk32crypt.py` builds a third fixture, `crypt32-ignored.exe`, which calls `SetUnhandledExceptionFilter(NULL)` and `VirtualFree(NULL, 0, MEM_RELEASE)` before its decrypt. It runs 14356 instructions to `ExitProcess`, reports all four calls in order, and VirtualAlloc still receives `addr 0x0, size 0x1000, prot 0x40` - which it would not if the stack had drifted eight bytes at the two ignored-argument calls.
+
+Full suite: 379 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A 32-bit stack stays in step for APIs outside the stdcall table
 
 The 32-bit run popped arguments on return from a fixed table of 40 APIs; anything else popped only the return address, so a stub calling an API outside the table drifted by one argument per call and then misread its own stack. The dispatcher implements 325 APIs, so the table was the wrong shape for the problem.
