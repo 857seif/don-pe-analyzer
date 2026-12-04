@@ -40,7 +40,7 @@ fn looks_upx(p: &Parsed) -> bool {
 ///
 /// The recovered image is rebuilt into a PE next to the original: headers and
 /// section table from the live image, entry point at the OEP candidate, and a
-/// fresh `.idata` built from the stubs the unpacked code actually called.
+/// fresh `.idata` built from the stubs the run resolved.
 /// Honest limits: the result is structurally valid and re-parsed, never run;
 /// 64-bit samples only
 /// (the interpreter models x86-64). Commercial VM-based protectors will not
@@ -230,6 +230,44 @@ fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
         line.push_str(&format!("\nnever executed: {}", idle.join(", ")));
     }
     Some(line)
+}
+
+fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
+    let mut parts: Vec<(String, usize, usize)> = Vec::new();
+    for s in &p.sections {
+        let (off, len) = (s.raw_offset as usize, s.raw_size as usize);
+        if len == 0 || off + len > p.bytes.len() {
+            continue;
+        }
+        let lo = s.virtual_address as usize;
+        if lo + len > dump.len() {
+            continue;
+        }
+        let changed = p.bytes[off..off + len]
+            .iter()
+            .zip(&dump[lo..lo + len])
+            .filter(|(a, b)| a != b)
+            .count();
+        if changed > 0 {
+            parts.push((s.name.clone(), changed, len));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by_key(|(_, c, _)| std::cmp::Reverse(*c));
+    let total: usize = parts.iter().map(|(_, c, _)| *c).sum();
+    let shown: Vec<String> = parts
+        .iter()
+        .take(6)
+        .map(|(n, c, l)| format!("{n} {c} of {l} byte(s)"))
+        .collect();
+    Some(format!(
+        "sections the stub rewrote in the image ({} changed byte(s) in {} section(s)): {}",
+        total,
+        parts.len(),
+        shown.join(", ")
+    ))
 }
 
 fn recovered_without_oep(
@@ -495,6 +533,9 @@ pub fn unpack_emu_facts(
                 Some(to) if returned => format!(
                     "decrypted in place, called the recovered code and returned to the stub's own code ({to})"
                 ),
+                Some(to) if crate::packrec::PACKED_SECTIONS.contains(&to.as_str()) => format!(
+                    "decrypted in place, but the first code it executed afterwards is inside the packer's own section ({to}), so the original entry point was not observed"
+                ),
                 Some(to) => format!("decrypted in place and jumped back into the same section ({to})"),
                 None => "OEP inside the image but outside every section".to_string(),
             }
@@ -503,6 +544,12 @@ pub fn unpack_emu_facts(
         facts.write_then_execute_events = report.unpack_events.len();
         out.push_str(&format!("\nOEP heuristic: {heuristic}"));
         out.push_str(&format!("\n  write-then-execute events: {}", report.unpack_events.len()));
+        if let Some(line) = sec_exec_line(&report) {
+            out.push_str(&line);
+        }
+        if let Some(line) = rewritten_line(&p, &dump) {
+            out.push_str(&format!("\n{line}"));
+        }
     }
     // The payoff: the stub wrote a decrypted image into memory. Look for a PE
     // inside the dump and analyse it, so an opaque sample becomes a readable one.
@@ -560,9 +607,20 @@ pub fn unpack_emu_facts(
                     let re_path = format!("{path}.rebuilt.exe");
                     let parsed_ok = crate::pe_info::parse(rebuilt.clone()).is_ok();
                     facts.rebuilt = Some((re_path.clone(), rebuilt.len(), va - base, parsed_ok));
+                    let entry_section = p.sections.iter().find(|s| {
+                        let lo = s.virtual_address as u64;
+                        (va - base) >= lo && (va - base) < lo + s.virtual_size.max(s.raw_size) as u64
+                    });
+                    let entry_note = match entry_section {
+                        Some(s) if crate::packrec::PACKED_SECTIONS.contains(&s.name.as_str()) => format!(
+                            ", and that entry sits in the packer's own section {}: it is the stub's code, not the original program entry",
+                            s.name
+                        ),
+                        _ => String::new(),
+                    };
                     match std::fs::write(&re_path, &rebuilt) {
                         Ok(_) => out.push_str(&format!(
-                            "\nrebuilt {re_path} from the memory image ({} bytes, entry set to RVA {:#x}): {}",
+                            "\nrebuilt {re_path} from the memory image ({} bytes, entry set to RVA {:#x}{entry_note}): {}",
                             rebuilt.len(),
                             va - base,
                             if parsed_ok { "the headers parse - structurally valid and re-parsed, never run" } else { "the headers do not parse; the rebuild is incomplete" }
@@ -574,7 +632,7 @@ pub fn unpack_emu_facts(
                             facts.imports = Some((dlls, funcs));
                             facts.imports_note = "rebuilt".into();
                             out.push_str(&format!(
-                            "\nimports rebuilt in the new image: {funcs} function(s) in {dlls} module(s) - every stub the unpacked code actually called now points at a real import entry"
+                            "\nimports rebuilt in the new image: {funcs} function(s) in {dlls} module(s) - every API the stub resolved now points at a real import entry"
                             ));
                         }
                         IatOutcome::NoStubs => {
