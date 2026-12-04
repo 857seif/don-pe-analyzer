@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - The desktop app collects a folder's indicators
+
+Folder triage in the app produced a table of files and could save it as CSV or Markdown, but the indicators inside those files stayed out of reach: seeing what a folder pointed at meant dropping to the CLI.
+
+The batch dialog now has a "Collect indicators" button. It reads every file in the folder, rolls up URLs, IPv4 addresses, domains and emails with the number of files each appears in, shows the totals and the top entries, and saves the set as `kind,value,files` CSV or as the full JSON record. It uses the same rollup the CLI command does, so the two cannot disagree.
+
+Checked by build and by the rollup's own tests (folder counts, CSV header, JSON keys). The button itself was not clicked in a screenshot this round, because the dialog opens from a native folder picker that cannot be driven headlessly - that visual pass is still owed.
+
+Full suite: 382 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - .NET files get their types, methods and assembly name, not just a stream list
 
 The .NET view listed the metadata streams and dumped every name from `#Strings` as one flat list, so a file's structure was invisible: no types, no owning methods, no assembly identity, no idea whether the names had been mangled.

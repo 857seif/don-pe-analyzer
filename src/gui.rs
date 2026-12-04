@@ -661,6 +661,7 @@ struct App {
     batch_dir: Option<PathBuf>,
     batch_rec: bool,
     batch_min: u32,
+    batch_iocs: Option<crate::export::FolderIocs>,
     triage_explain: bool,
     triage_title: String,
     recent: Vec<String>,
@@ -834,6 +835,7 @@ impl App {
             batch_dir: std::env::var("DON_BATCH_DIR").ok().map(PathBuf::from),
             batch_rec: false,
             batch_min: 0,
+            batch_iocs: None,
             triage_explain: false,
             triage_title: if std::env::var("DON_BATCH_DIR").is_ok() { "Batch triage".to_string() } else { "Triage".to_string() },
             recent: crate::recent::load(),
@@ -1750,6 +1752,41 @@ impl eframe::App for App {
                                     if let Some(out) = rfd::FileDialog::new().set_file_name("don-batch.md").add_filter("markdown", &["md"]).save_file() {
                                         let _ = std::fs::write(&out, crate::triage::batch_md(&dir, self.batch_min));
                                     }
+                                }
+                                if ui.button("Collect indicators").on_hover_text("read every file in the folder and roll up its URLs, IPs, domains and emails, deduplicated with the number of files each appears in").clicked() {
+                                    self.batch_iocs = Some(crate::export::folder_iocs(&dir).unwrap_or_default());
+                                }
+                                let ioc = self.batch_iocs.as_ref().map(|f| {
+                                    let mut lines: Vec<String> = Vec::new();
+                                    for (kind, list) in [("url", &f.urls), ("ipv4", &f.ips), ("domain", &f.domains), ("email", &f.emails)] {
+                                        for (v, n) in list.iter().take(3) {
+                                            lines.push(format!("{kind}  {v}  [{n}]"));
+                                        }
+                                    }
+                                    (
+                                        format!("folder indicators: {} url(s), {} ipv4, {} domain(s), {} email(s) across {} file(s)", f.urls.len(), f.ips.len(), f.domains.len(), f.emails.len(), f.files.len()),
+                                        lines,
+                                        crate::export::folder_iocs_csv(f),
+                                        crate::export::folder_iocs_json(f),
+                                    )
+                                });
+                                if let Some((summary, lines, csv, json)) = ioc {
+                                    ui.label(RichText::new(summary).color(muted()).size(12.0));
+                                    for l in lines {
+                                        ui.label(RichText::new(l).size(11.5));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Save IOC CSV...").on_hover_text("kind,value,files - one row per indicator").clicked() {
+                                            if let Some(out) = rfd::FileDialog::new().set_file_name("don-iocs.csv").add_filter("csv", &["csv"]).save_file() {
+                                                let _ = std::fs::write(&out, &csv);
+                                            }
+                                        }
+                                        if ui.button("Save IOC JSON...").on_hover_text("the full set, with every file's own record").clicked() {
+                                            if let Some(out) = rfd::FileDialog::new().set_file_name("don-iocs.json").add_filter("json", &["json"]).save_file() {
+                                                let _ = std::fs::write(&out, &json);
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         }
