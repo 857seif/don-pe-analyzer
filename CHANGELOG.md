@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 - The injector fixtures are inert by construction
+
+The generators for the injection fixtures wrote a `.exe`: a 4096-byte stub that calls `OpenProcess` and `WriteProcessMemory` and would perform real cross-process memory writes if anyone double-clicked it. Don is analysis-only and the repository is public, so shipping a generator for a working injector works against that even though the tool never runs it.
+
+`tests/fixtures/mk_inject.py` and `tests/fixtures/mk_openproc.py` now write `inject-alloc-wpm.bin` and `inject-openproc.bin`, and print that line when they run. The extension is not a formality: Windows will not load a `.bin` as an executable, while the parser and the interpreter read the file by content, so the coverage is unchanged. The tests assert the fixture path ends in `.bin`, so the artifact cannot quietly become loadable again.
+
+Checked: `don tests/fixtures/inject-openproc.bin unpack --emu` still reports the injection shape, the opened pid, the kernel-tracing limit and the recovered payload; the three injector tests pass. No binary of any kind is committed - only the generators.
+
 ## 2026-12-04 - No API call goes unlogged, and an ignored argument still comes off the 32-bit stack
 
 Two holes met in the same place. A handler that ignores its arguments (`SetUnhandledExceptionFilter`, `VirtualFree`, `SetErrorMode`, `HeapFree`, the critical-section calls and about ninety others) logged nothing, so a run that called them reported fewer API calls than it made. And in 32-bit mode those same handlers popped no arguments on return, because the argument count came from what the handler read, so the stack drifted by four bytes per call.
