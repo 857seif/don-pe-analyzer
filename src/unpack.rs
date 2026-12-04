@@ -241,6 +241,46 @@ fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(line)
 }
 
+fn sections_point_into_headers(p: &crate::pe_info::Parsed) -> Option<String> {
+    let b = &p.bytes;
+    if b.len() < 0x40 {
+        return None;
+    }
+    let pe = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+    if pe + 24 > b.len() {
+        return None;
+    }
+    let nsec = u16::from_le_bytes([b[pe + 6], b[pe + 7]]) as usize;
+    let opt = u16::from_le_bytes([b[pe + 20], b[pe + 21]]) as usize;
+    let table_end = pe + 24 + opt + nsec * 40;
+    let size_of_headers = if pe + 24 + 0x40 <= b.len() {
+        u32::from_le_bytes([b[pe + 24 + 0x3c], b[pe + 24 + 0x3d], b[pe + 24 + 0x3e], b[pe + 24 + 0x3f]]) as usize
+    } else {
+        0
+    };
+    let header_end = table_end.max(size_of_headers);
+    let mut bad: Vec<String> = Vec::new();
+    for s in &p.sections {
+        if s.raw_size == 0 || s.raw_offset == 0 {
+            continue;
+        }
+        if (s.raw_offset as usize) < header_end {
+            bad.push(format!(
+                "{} raw data starts at {:#x}, inside the headers (which end at {:#x})",
+                s.name, s.raw_offset, header_end
+            ));
+        }
+    }
+    if bad.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "the section table cannot be loaded as written, so the stub was not emulated: {}. The file's own header block and its section table disagree, and emulating it would run header bytes as code",
+            bad.join("; ")
+        ))
+    }
+}
+
 fn push_emulated(out: &mut String, report: &crate::emu::EmuReport) {
     if !report.seh.is_empty() {
         out.push_str("\n32-bit exception dispatch, emulated: the handler ran in the interpreter, not in a real Windows dispatcher");
@@ -470,6 +510,7 @@ pub fn unpack_emu_facts(
         out.push_str("\nthis is static carving, not decryption: a payload the stub decrypts at runtime is not in this list, and recovering that needs either a 32-bit interpreter or a run in an isolated VM");
         return Ok(out);
     }
+    let header_note = sections_point_into_headers(&p);
     let base = p.headers.image_base;
     let spans: Vec<(u64, u64)> = std::iter::once((base, 0x400u64))
         .chain(p.sections.iter().map(|s| (base + s.virtual_address as u64, s.virtual_size.max(s.raw_size) as u64)))
@@ -480,7 +521,8 @@ pub fn unpack_emu_facts(
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
     let Some(dump) = dump else {
         if extra.is_empty() {
-            bail!("no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}", report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
+            bail!("{}no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}",
+                header_note.as_ref().map(|n| format!("note: {n}\n")).unwrap_or_default(), report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
         }
         return recovered_without_oep(path, output, &report, &extra, facts);
     };
@@ -496,11 +538,15 @@ pub fn unpack_emu_facts(
     facts.stop_reason = report.stop_reason.clone();
     facts.oep_va = oep;
     facts.oep_rva = oep.and_then(|v| v.checked_sub(base));
-    let mut out = format!("{out_path} ({} bytes, OEP candidate {}{}, {} steps: {})",
+    let mut out = String::new();
+    if let Some(note) = &header_note {
+        out.push_str(&format!("note: {note}\n"));
+    }
+    out.push_str(&format!("{out_path} ({} bytes, OEP candidate {}{}, {} steps: {})",
         dump.len(),
         oep.map(|v| format!("{v:#x}")).unwrap_or_else(|| "unknown".into()),
         oep.map(|v| if (base..base + p.headers.size_of_image as u64).contains(&v) { format!(", RVA {:#x}", v - base) } else { String::new() }).unwrap_or_default(),
-        report.steps, report.stop_reason);
+        report.steps, report.stop_reason));
     let partial = report.stop_reason.contains("coverage limit")
         || report.stop_reason.contains("step limit")
         || report.stop_reason.contains("unsupported")
