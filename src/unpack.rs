@@ -1217,37 +1217,90 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     }
 }
 
+fn sec_label(name: &str, idx: usize) -> String {
+    if name.trim().is_empty() {
+        format!("[blank #{idx}]")
+    } else {
+        name.to_string()
+    }
+}
+
 fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
     let mut o = format!("{name}: this protector has no static unpack, and Don does not claim one.\nwhat the file still shows:");
-    let gone: Vec<String> = p.sections.iter().filter(|s| s.raw_size == 0).map(|s| s.name.clone()).collect();
+    let labels: Vec<String> = p.sections.iter().enumerate().map(|(i, s)| sec_label(&s.name, i + 1)).collect();
+    let entry_idx = p
+        .sections
+        .iter()
+        .position(|s| p.headers.entry_rva >= s.virtual_address && p.headers.entry_rva < s.virtual_address + s.virtual_size.max(s.raw_size));
+    if let Some(i) = entry_idx {
+        let s = &p.sections[i];
+        o.push_str(&format!(
+            "\n  stub: {} holds {} bytes on disk at entropy {:.2}, and the entry point RVA {:#x} is inside it",
+            labels[i], s.raw_size, s.entropy, p.headers.entry_rva
+        ));
+    }
+    let virt: Vec<String> = p
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.raw_size == 0 && s.virtual_size >= 0x1_0000)
+        .map(|(i, s)| format!("{} reserves {:#x} bytes with nothing on disk", labels[i], s.virtual_size))
+        .collect();
+    if !virt.is_empty() {
+        o.push_str(&format!("\n  space the protector fills at run time: {}", virt.join("; ")));
+    }
+    let blanked: Vec<usize> = p.sections.iter().enumerate().filter(|(_, s)| s.name.trim().is_empty() && s.raw_size > 0).map(|(i, _)| i).collect();
+    if !blanked.is_empty() {
+        let bytes: u64 = blanked.iter().map(|i| p.sections[*i].raw_size as u64).sum();
+        let lo = blanked.iter().map(|i| p.sections[*i].entropy).fold(9.0f64, f64::min);
+        let hi = blanked.iter().map(|i| p.sections[*i].entropy).fold(0.0f64, f64::max);
+        o.push_str(&format!(
+            "\n  encrypted originals: {} section(s) with the name blanked out hold {} bytes at entropy {:.2}-{:.2}, which is the program's own code and data before the protector wrapped it",
+            blanked.len(),
+            bytes,
+            lo,
+            hi
+        ));
+    }
+    let gone: Vec<String> = p
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.raw_size == 0)
+        .map(|(i, _)| labels[i].clone())
+        .collect();
     if !gone.is_empty() {
         o.push_str(&format!(
-            "\n  sections that hold no data on disk: {} (raw size 0 - their contents are restored at runtime)",
+            "\n  sections that hold no data on disk: {} (their contents are restored at runtime)",
             gone.join(", ")
         ));
     }
     let mut prot: Vec<String> = Vec::new();
-    for s in p.sections.iter().filter(|s| s.raw_size > 0) {
-        prot.push(format!("{} {} bytes {} entropy {:.2}", s.name, s.raw_size, s.flags, s.entropy));
+    for (i, s) in p.sections.iter().enumerate().filter(|(_, s)| s.raw_size > 0) {
+        prot.push(format!("{} {} bytes {} entropy {:.2}", labels[i], s.raw_size, s.flags, s.entropy));
     }
     if !prot.is_empty() {
         o.push_str(&format!("\n  sections that do hold data: {}", prot.join("; ")));
     }
-    let entry_sec = p.section_of_rva(p.headers.entry_rva).map(|s| s.name.clone()).unwrap_or_default();
     o.push_str(&format!(
-        "\n  entry point RVA {:#x} is inside {}",
-        p.headers.entry_rva,
-        if entry_sec.is_empty() { "no section".to_string() } else { format!("{entry_sec}") }
+        "\n  imports: {} function(s) in {} module(s) - what the stub needs, not the program's own import list",
+        p.imports.len(),
+        p.imports.iter().map(|i| &i.dll).collect::<std::collections::BTreeSet<_>>().len()
     ));
-    o.push_str(&format!("\n  imports: {} function(s) in {} module(s)", p.imports.len(), p.imports.iter().map(|i| &i.dll).collect::<std::collections::BTreeSet<_>>().len()));
-    let vm: Vec<&str> = p.sections.iter().filter(|s| s.raw_size > 0x1000 && s.entropy >= 7.0).map(|s| s.name.as_str()).collect();
+    let vm: Vec<String> = p
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.raw_size > 0x1000 && s.entropy >= 7.0)
+        .map(|(i, _)| labels[i].clone())
+        .collect();
     if !vm.is_empty() {
         o.push_str(&format!(
-            "\n  the protected code lives in {} at high entropy: the original machine code is not in this file in a form a static reader can follow",
+            "\n  the protected code sits in {} at high entropy: the original machine code is not in this file in a form a static reader can follow",
             vm.join(", ")
         ));
     }
-    o.push_str("\nstatic analysis stops here. There is no unpacked image to hand on: getting one needs the program running under a debugger or an isolated machine, and Don does neither.");
+    o.push_str("\n  state: no static recovery possible - the original sections are encrypted with a key the stub builds at run time, and nothing in the file decodes them. Getting an image needs the program running under a debugger or an isolated machine, and Don does neither.");
     o
 }
 
