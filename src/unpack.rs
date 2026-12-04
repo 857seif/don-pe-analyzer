@@ -174,14 +174,31 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(format!("\nwhere the operands before the stop came from: {}", parts.join("; ")))
 }
 
+fn watch_min() -> u64 {
+    std::env::var("DON_EMU_WATCH_MIN")
+        .ok()
+        .and_then(|v| {
+            let t = v.trim();
+            match t.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => t.parse::<u64>().ok(),
+            }
+        })
+        .unwrap_or(0)
+}
+
+fn watch_hits<'a>(log: &'a [(u64, u64, u64, u64)], want: u64, min: u64) -> Vec<&'a (u64, u64, u64, u64)> {
+    log.iter()
+        .filter(|(_, a, _, len)| *a <= want && want < a.saturating_add((*len).max(1)))
+        .filter(|(_, _, v, _)| min == 0 || *v >= min)
+        .collect()
+}
+
 fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     let spec = std::env::var("DON_EMU_WATCH").ok()?;
     let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
-    let hits: Vec<&(u64, u64, u64, u64)> = report
-        .write_log
-        .iter()
-        .filter(|(_, a, _, len)| *a <= want && want < a.saturating_add((*len).max(1)))
-        .collect();
+    let min = watch_min();
+    let hits: Vec<&(u64, u64, u64, u64)> = watch_hits(&report.write_log, want, min);
     if hits.is_empty() {
         let readers: Vec<String> = report
             .ea_log
@@ -205,7 +222,8 @@ fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     }
     let first = hits.first().map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))")).unwrap_or_default();
     let last = hits.last().map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))")).unwrap_or_default();
-    let mut line = format!("\nwatch {want:#x}: {} write(s) landed on it; first {first}; last {last}", hits.len());
+    let filtered = if min == 0 { String::new() } else { format!(" with a value of at least {min:#x}") };
+    let mut line = format!("\nwatch {want:#x}: {} write(s){filtered} landed on it; first {first}; last {last}", hits.len());
     if hits.len() > 2 {
         let all: Vec<String> = hits
             .iter()
@@ -2488,6 +2506,22 @@ mod recovery_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watch_hits_narrows_by_address_range_and_value_floor() {
+        let log = vec![
+            (0x401000u64, 0x500010u64, 0x4u64, 4u64),
+            (0x401010, 0x500012, 0x400001, 4),
+            (0x401020, 0x500010, 0x400100, 8),
+            (0x401030, 0x600000, 0x400200, 4),
+        ];
+        assert_eq!(watch_hits(&log, 0x500010, 0).len(), 2);
+        let wide = watch_hits(&log, 0x500010, 0x400000);
+        assert_eq!(wide.len(), 1, "the 4-byte write of 4 stays below the floor");
+        assert!(wide.iter().all(|(_, _, v, _)| *v >= 0x400000));
+        assert_eq!(watch_hits(&log, 0x500012, 0x400000).len(), 2, "the 8-byte write covers 0x500012 as well");
+        assert_eq!(watch_hits(&log, 0x700000, 0).len(), 0);
+    }
+
     use super::*;
 
     /// The custom-packer path has to end with an image whose imports are real:
