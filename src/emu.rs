@@ -254,6 +254,7 @@ pub struct Cpu {
     pub regs: [u64; 16],
     pub rip: u64,
     pub cf: bool,
+    pub df: bool,
     pub zf: bool,
     pub sf: bool,
     pub of: bool,
@@ -1341,6 +1342,7 @@ impl Emu {
                 let x = self.mem.read_int(self.cpu.regs[RSP], 2)?;
                 self.cpu.regs[RSP] += 2;
                 self.cpu.cf = x & 1 != 0;
+                self.cpu.df = x & 0x400 != 0;
                 self.cpu.pf = x & 4 != 0;
                 self.cpu.zf = x & 0x40 != 0;
                 self.cpu.sf = x & 0x80 != 0;
@@ -1351,6 +1353,7 @@ impl Emu {
                 let x = self.mem.read_int(self.cpu.regs[RSP], w)?;
                 self.cpu.regs[RSP] += w as u64;
                 self.cpu.cf = x & 1 != 0;
+                self.cpu.df = x & 0x400 != 0;
                 self.cpu.pf = x & 4 != 0;
                 self.cpu.zf = x & 0x40 != 0;
                 self.cpu.sf = x & 0x80 != 0;
@@ -1774,12 +1777,12 @@ impl Emu {
                     if matches!(m, Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq) {
                         let v = self.cpu.regs[RAX];
                         self.mem.write_int(self.cpu.regs[RDI], v, size)?;
-                        self.cpu.regs[RDI] += size as u64;
+                        self.advance(RDI, size);
                     } else {
                         let v = self.mem.read_int(self.cpu.regs[RSI], size)?;
                         self.mem.write_int(self.cpu.regs[RDI], v, size)?;
-                        self.cpu.regs[RSI] += size as u64;
-                        self.cpu.regs[RDI] += size as u64;
+                        self.advance(RSI, size);
+                        self.advance(RDI, size);
                     }
                     count -= 1;
                 }
@@ -1803,7 +1806,7 @@ impl Emu {
                 while count > 0 {
                     let v = self.mem.read_int(self.cpu.regs[RSI], size)?;
                     self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !mask) | (v & mask);
-                    self.cpu.regs[RSI] += size as u64;
+                    self.advance(RSI, size);
                     count -= 1;
                 }
                 if rep {
@@ -1834,9 +1837,9 @@ impl Emu {
                     let b = self.mem.read_int(self.cpu.regs[RDI], size)?;
                     self.cpu.cf = (a & if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 }) < b;
                     self.set_szp(a.wrapping_sub(b), size);
-                    self.cpu.regs[RDI] += size as u64;
+                    self.advance(RDI, size);
                     if !scas {
-                        self.cpu.regs[RSI] += size as u64;
+                        self.advance(RSI, size);
                     }
                     count -= 1;
                     if rep && self.cpu.regs[RCX] > 0 {
@@ -1921,7 +1924,9 @@ impl Emu {
                     }
                 }
             }
-            Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 | Mnemonic::Cld | Mnemonic::Std => {}
+            Mnemonic::Cld => self.cpu.df = false,
+            Mnemonic::Std => self.cpu.df = true,
+            Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 => {}
             Mnemonic::Syscall => {
                 let ssn = self.cpu.regs[RAX] & 0xFFFF;
                 self.report.syscalls.push(format!("{ssn:#06x} at {:#x}", self.cpu.rip));
@@ -1950,6 +1955,11 @@ impl Emu {
         Ok(())
     }
 
+    fn advance(&mut self, reg: usize, size: usize) {
+        let d = if self.cpu.df { -(size as i64) } else { size as i64 };
+        self.cpu.regs[reg] = (self.cpu.regs[reg] as i64).wrapping_add(d) as u64;
+    }
+
     fn flags_word(&self) -> u64 {
         let mut w = 2u64;
         if self.cpu.cf { w |= 1; }
@@ -1957,6 +1967,7 @@ impl Emu {
         if self.cpu.zf { w |= 0x40; }
         if self.cpu.sf { w |= 0x80; }
         if self.cpu.of { w |= 0x800; }
+        if self.cpu.df { w |= 0x400; }
         w
     }
 }
@@ -3242,6 +3253,30 @@ mod tests {
         assert!(r.stop_reason.contains("direct syscall"), "{}", r.stop_reason);
         assert!(r.stop_reason.contains("kernel-level tracing"), "{}", r.stop_reason);
         assert_eq!(r.syscalls.len(), 1, "{:?}", r.syscalls);
+    }
+
+    #[test]
+    fn string_moves_follow_the_direction_flag() {
+        // std; rep movsb with rcx=2 copies downward from rsi to rdi
+        let code: &[u8] = &[
+            0xFD, // std
+            0xF3, 0xA4, // rep movsb
+            0xFC, // cld
+            0xC3, // ret
+        ];
+        let mut e = blob_emu(code);
+        e.mem.map(0x140002000, 0x2000);
+        e.mem.write_at_load(0x140002000, &[0xAA, 0xBB]).unwrap();
+        e.mem.write_at_load(0x140003000, &[0, 0]).unwrap();
+        e.cpu.regs[RSI] = 0x140002001;
+        e.cpu.regs[RDI] = 0x140003001;
+        e.cpu.regs[RCX] = 2;
+        e.step();
+        e.step();
+        let d = e.mem.read(0x140003000, 2).unwrap();
+        assert_eq!(d, vec![0xAA, 0xBB], "downward copy must fill 0x140003000 with AA BB");
+        assert_eq!(e.cpu.regs[RSI], 0x140001FFF, "rsi must move down");
+        assert_eq!(e.cpu.regs[RDI], 0x140002FFF, "rdi must move down");
     }
 
     fn blob_emu32(code: &[u8]) -> Emu {

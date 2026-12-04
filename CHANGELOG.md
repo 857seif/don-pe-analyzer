@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - string moves follow the direction flag, and the suite count is one cargo run
+
+The string instructions ignored DF and always moved forward, so a `std; rep movsb` copied upward and walked off the end of the mapped image. DF is now tracked, set by `std`/`cld` and restored by `popf`, and the string instructions advance by -size when it is set. A test drives a downward `rep movsb` and fails without the fix. This was found while chasing an FSG sample, where it turned out not to be the cause: the FSG run is byte-for-byte identical before and after.
+
+`tools/test-suite.sh` was rebuilt around a single cargo invocation (`cargo test --release --features gui -- --test-threads=1`) and reads the numbers out of cargo's own output. The previous version collected binaries from a build's JSON, so it reported whatever that particular build happened to recompile - 394 one run, 218 the next, with no code change behind the difference. It now prints:
+
+  test binaries: 64
+  passed: 395
+  failed: 0
+
 ## 2026-12-04 - a run that walks past the file's raw data says so
 
 The MEW sample stops after 58,770 steps executing `or [eax-76BDF515h],cl` at RVA 0x66238. That address is past the end of the file's raw data for its section, which ends at RVA 0x65d13: the bytes there are the zero fill a loader supplies, not the file's own bytes, so the stub ran into memory the file never wrote. The report now names that instead of leaving a decoded instruction that means nothing:
