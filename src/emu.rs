@@ -639,6 +639,7 @@ pub struct Emu {
     pub mem: Memory,
     pub cpu: Cpu,
     pub bits: u8,
+    img_base: u64,
     arg_seen: std::cell::Cell<usize>,
     extra_exports: std::collections::BTreeSet<String>,
     /// stub VA -> (dll, name)
@@ -796,6 +797,7 @@ impl Emu {
             mem,
             cpu: Cpu { rip: base + p.headers.entry_rva as u64, fs_base: TEB_VA, ..Default::default() },
             bits: p.headers.bits as u8,
+            img_base: base,
             arg_seen: std::cell::Cell::new(0),
             extra_exports: Default::default(),
             apis: HashMap::new(),
@@ -2759,12 +2761,21 @@ impl Emu {
             }
             (_, "Sleep") => { self.log_api(dll, n, format!("{}ms", self.arg(0)), "".into()); }
             (_, "GetModuleHandleA") | (_, "GetModuleHandleW") | (_, "GetModuleHandleExA") | (_, "GetModuleHandleExW") => {
-                let m = self.arg_str(if n.ends_with("ExA") || n.ends_with("ExW") { 1 } else { 0 }, wide);
-                if !m.is_empty() {
-                    self.handles.entry(0x140000000).or_insert(m.clone());
-                }
-                self.log_api(dll, n, m, "0x140000000 (self)".into());
-                self.ret(0x140000000);
+                let idx = if n.ends_with("ExA") || n.ends_with("ExW") { 1 } else { 0 };
+                let va = self.arg(idx);
+                let m = self.arg_str(idx, wide);
+                let known = self.handles.iter().find(|(_, v)| v.eq_ignore_ascii_case(&m)).map(|(&h, _)| h);
+                let h = match (va == 0, known) {
+                    (true, _) => self.img_base,
+                    (false, Some(h)) => h,
+                    (false, None) => {
+                        let h = self.handle();
+                        self.handles.insert(h, m.clone());
+                        h
+                    }
+                };
+                self.log_api(dll, n, m, format!("{h:#x}"));
+                self.ret(h);
             }
             (_, "GetModuleFileNameA") | (_, "GetModuleFileNameW") => {
                 let buf = self.arg(1);
@@ -3732,6 +3743,7 @@ mod tests {
         let mut e = Emu {
             mem,
             cpu: Cpu { rip: 0x140001000, fs_base: TEB_VA, ..Default::default() },
+            img_base: 0x140000000,
             apis: HashMap::new(),
             bits: 64,
             arg_seen: std::cell::Cell::new(0),
