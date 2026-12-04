@@ -134,3 +134,15 @@ fn mpress_rejects_non_mpress() {
     assert!(don::mpress::mpress_version(&data).is_none());
     assert!(don::mpress::unpack_pe(&data).is_err());
 }
+
+#[test]
+fn real_mpress_sample_unpacks_under_the_emulator() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_don"))
+        .args(["tests/fixtures/mpress-real.exe", "unpack", "--emu"])
+        .output()
+        .expect("run don");
+    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(!text.contains("did not finish"), "the emulator must finish on a real MPRESS sample:\n{text}");
+    assert!(text.contains("recovered layer 1"), "the embedded stub images must be recovered:\n{text}");
+    assert!(!text.contains("unsupported instruction"), "the stub prologue must run:\n{text}");
+}
