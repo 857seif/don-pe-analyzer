@@ -15,6 +15,25 @@ pub struct EntropyRegion {
     pub section: Option<String>,
 }
 
+pub fn hot_regions(p: &Parsed) -> Vec<(String, u64, f64, f64)> {
+    let file = p.bytes.len() as u64;
+    let mut out: Vec<(String, u64, f64, f64)> = p
+        .sections
+        .iter()
+        .filter(|s| s.raw_size as u64 >= 4096 && s.entropy >= 7.2)
+        .filter(|s| {
+            let n = s.name.to_ascii_lowercase();
+            !n.starts_with(".debug") && !n.starts_with(".zdebug")
+        })
+        .map(|s| {
+            let share = if file > 0 { s.raw_size as f64 / file as f64 * 100.0 } else { 0.0 };
+            (s.name.clone(), s.raw_size as u64, s.entropy, share)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
 pub const WINDOW: usize = 256;
 pub const STEP: usize = 128;
 /// 256 bytes of perfect randomness = 8.0; encrypted/compressed data lands >7.0
