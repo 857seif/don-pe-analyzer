@@ -102,6 +102,13 @@ pub fn find_pack_header(bytes: &[u8]) -> Option<PackHeader> {
     None
 }
 
+/// True when a UPX PackHeader sits in the file, intact or recoverable from its
+/// fields alone. Field screens only: nothing is decompressed, so this is cheap
+/// enough to gate routing on.
+pub fn has_pack_header(bytes: &[u8]) -> bool {
+    find_pack_header(bytes).is_some() || !scrambled_pack_header_candidates(bytes).is_empty()
+}
+
 fn decode_pack_header(bytes: &[u8], off: usize) -> Option<PackHeader> {
     let p = &bytes[off..];
     if p.len() < 32 {
@@ -726,8 +733,55 @@ struct PackedInfo {
     filealign: u32,
 }
 
+/// Zero one entry of the optional header's data directory in place. A packed
+/// image keeps the original directory RVAs while the data they point at is
+/// compressed away, so a strict PE parse can fail on an RVA no section maps.
+fn clear_data_directory(bytes: &mut [u8], index: usize) -> bool {
+    let Some(lfanew) = bytes.get(0x3c..0x40) else { return false };
+    let pe = u32::from_le_bytes(lfanew.try_into().unwrap()) as usize;
+    let Some(opt) = pe.checked_add(24) else { return false };
+    let Some(magic) = bytes.get(opt..opt + 2) else { return false };
+    let dd = match u16::from_le_bytes(magic.try_into().unwrap()) {
+        0x10b => opt + 96,
+        0x20b => opt + 112,
+        _ => return false,
+    };
+    let at = dd + index * 8;
+    match bytes.get_mut(at..at + 8) {
+        Some(s) => {
+            s.fill(0);
+            true
+        }
+        None => false,
+    }
+}
+
 fn packed_info(bytes: &[u8]) -> Result<PackedInfo, String> {
-    let pe = goblin::pe::PE::parse(bytes).map_err(|e| format!("packed PE parse failed: {e}"))?;
+    let mut patched: Option<Vec<u8>> = None;
+    let mut first = String::new();
+    loop {
+        let src: &[u8] = match &patched {
+            Some(v) => v,
+            None => bytes,
+        };
+        match goblin::pe::PE::parse(src) {
+            Ok(pe) => return packed_info_of(&pe),
+            Err(e) => {
+                if patched.is_some() {
+                    return Err(format!("packed PE parse failed: {first}; with the exception directory cleared: {e}"));
+                }
+                first = e.to_string();
+                let mut copy = bytes.to_vec();
+                if !clear_data_directory(&mut copy, 3) {
+                    return Err(format!("packed PE parse failed: {first}"));
+                }
+                patched = Some(copy);
+            }
+        }
+    }
+}
+
+fn packed_info_of(pe: &goblin::pe::PE<'_>) -> Result<PackedInfo, String> {
     let ohdr = pe.header.optional_header.as_ref().ok_or("packed PE has no optional header")?;
     let dd = &ohdr.data_directories;
     let addr_size = |d: Option<&goblin::pe::data_directories::DataDirectory>| d.map(|d| (d.virtual_address, d.size)).unwrap_or((0, 0));
