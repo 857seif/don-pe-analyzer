@@ -916,6 +916,12 @@ fn main() -> Result<()> {
     if let Some(Cmd::Batch { html_file, baseline }) = &cli.cmd {
         return run_batch(&cli.file, html_file.as_deref(), baseline.as_deref());
     }
+    if matches!(cli.cmd, Some(Cmd::Ioc { .. })) && std::path::Path::new(&cli.file).is_dir() {
+        don::triage::RECURSIVE.store(cli.recursive, std::sync::atomic::Ordering::Relaxed);
+        let f = don::export::folder_iocs(std::path::Path::new(&cli.file))?;
+        if cli.csv { print!("{}", don::export::folder_iocs_csv(&f)); } else if cli.json { println!("{}", don::export::folder_iocs_json(&f)); } else { print!("{}", don::export::folder_iocs_text(&f)); }
+        return Ok(());
+    }
     if matches!(cli.cmd, Some(Cmd::Triage)) && std::path::Path::new(&cli.file).is_dir() {
         don::triage::RECURSIVE.store(cli.recursive, std::sync::atomic::Ordering::Relaxed);
         let min = cli.min_score.unwrap_or(0);
