@@ -156,6 +156,18 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(format!("\nwhere the operands before the stop came from: {}", parts.join("; ")))
 }
 
+fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
+    let spec = std::env::var("DON_EMU_WATCH").ok()?;
+    let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
+    let hits: Vec<&(u64, u64, u64)> = report.write_log.iter().filter(|(_, a, _)| *a <= want && want < a.saturating_add(8)).collect();
+    if hits.is_empty() {
+        return Some(format!("\nwatch {want:#x}: nothing the run wrote landed on that address"));
+    }
+    let first = hits.first().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
+    let last = hits.last().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
+    Some(format!("\nwatch {want:#x}: {} write(s) landed on it; first {first}; last {last}", hits.len()))
+}
+
 fn reg_last_line(report: &crate::emu::EmuReport) -> Option<String> {
     const NAMES: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
     let mut parts: Vec<String> = Vec::new();
@@ -491,6 +503,9 @@ fn recovered_without_oep(
     if let Some(line) = write_origin_line(report) {
         out.push_str(&line);
     }
+    if let Some(line) = watch_line(report) {
+        out.push_str(&line);
+    }
     if let Some(line) = reg_last_line(report) {
         out.push_str(&line);
     }
@@ -689,6 +704,9 @@ pub fn unpack_emu_facts(
         if let Some(line) = write_origin_line(&report) {
             out.push_str(&line);
         }
+        if let Some(line) = watch_line(&report) {
+            out.push_str(&line);
+        }
     }
     // Say which OEP pattern the run actually matched, so a reader can judge the
     // result instead of trusting one generic sentence.
@@ -765,6 +783,9 @@ pub fn unpack_emu_facts(
     }
     if let Some(note) = zero_fill_note(&p, &report) {
         out.push_str(&format!("\n{note}"));
+    }
+    if let Some(line) = watch_line(&report) {
+        out.push_str(&line);
     }
     if let Some(line) = api_tail_line(&report) {
         out.push_str(&format!("\n{line}"));
