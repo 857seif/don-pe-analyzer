@@ -573,6 +573,15 @@ pub fn unpack_emu_facts(
             "\nthe run stopped before the stub finished unpacking ({}), so what is written below is partial: it is what the stub had produced up to that point, not a complete image",
             report.stop_reason
         ));
+        if let Some(line) = recent_line(&report) {
+            out.push_str(&line);
+        }
+        if let Some(line) = reg_last_line(&report) {
+            out.push_str(&line);
+        }
+        if let Some(line) = write_origin_line(&report) {
+            out.push_str(&line);
+        }
     }
     // Say which OEP pattern the run actually matched, so a reader can judge the
     // result instead of trusting one generic sentence.
