@@ -191,11 +191,19 @@ fn recent_line(report: &crate::emu::EmuReport) -> Option<String> {
 }
 
 fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
-    let mut rows: Vec<(&str, u64, Option<u64>)> = report
+    let label = |i: usize, name: &str| -> String {
+        if name.trim().is_empty() {
+            format!("[blank #{i}]")
+        } else {
+            name.to_string()
+        }
+    };
+    let mut rows: Vec<(String, u64, Option<u64>)> = report
         .sec_exec
         .iter()
-        .filter(|(_, n, _)| *n > 0)
-        .map(|(name, n, first)| (name.as_str(), *n, *first))
+        .enumerate()
+        .filter(|(_, (_, n, _))| *n > 0)
+        .map(|(i, (name, n, first))| (label(i, name), *n, *first))
         .collect();
     if rows.is_empty() {
         return None;
@@ -220,11 +228,12 @@ fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
         parts.join(", "),
         report.distinct_exec
     );
-    let idle: Vec<&str> = report
+    let idle: Vec<String> = report
         .sec_exec
         .iter()
-        .filter(|(_, n, _)| *n == 0)
-        .map(|(name, _, _)| name.as_str())
+        .enumerate()
+        .filter(|(_, (_, n, _))| *n == 0)
+        .map(|(i, (name, _, _))| label(i, name))
         .collect();
     if !idle.is_empty() {
         line.push_str(&format!("\nnever executed: {}", idle.join(", ")));
