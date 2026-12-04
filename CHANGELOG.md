@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - 32-bit stubs run in the interpreter instead of being refused
+
+Every unpack feature was 64-bit only because the emulator refused a 32-bit file at load. That is the most common malware shape, so the refusal was the largest hole in the tool.
+
+The interpreter now decodes and runs 32-bit code: the decoder takes its bitness from the file, the stack word is 4 bytes for push/pop/call/ret/leave, the API stub addresses and the import table slots are written as 32-bit values, and arguments are read from `[esp+4+4n]` instead of the four registers. A stdcall API also pops its own arguments on return, using a table of argument counts for the common ones (VirtualAlloc, VirtualProtect, WriteProcessMemory, OpenProcess, LoadLibrary, GetProcAddress, CreateFile, HeapAlloc and the rest). An API that is not in the table pops only the return address, so a 32-bit stub that calls it and relies on callee cleanup can drift on the stack; the run then stops with a reason rather than guessing.
+
+`don crypt32-xor.exe unpack --emu` (a 32-bit stub built by `tests/fixtures/mk32crypt.py`: VirtualAlloc, a 2048-byte XOR loop into the fresh buffer, ExitProcess) runs 14348 instructions in the interpreter, reports the VirtualAlloc call and the decrypt, and recovers the payload as a 2048-byte PE that re-parses (2 sections, 1 import). A 64-bit fixture still reports its own payload, so the width change did not disturb the 64-bit path.
+
+Full suite: 377 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A fixture that opens a target process, so the injection path is proven on a sample
 
 The line that names an opened process was only covered by a hand-built report. `tests/fixtures/mk_openproc.py` now builds the sample it was written for: a 4096-byte stub that calls OpenProcess(0x1F0FFF, 0, pid 0x844), allocates its own buffer, XOR-decrypts an embedded PE into it and calls WriteProcessMemory against the opened handle, never jumping to the payload.

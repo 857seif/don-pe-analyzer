@@ -226,18 +226,18 @@ pub fn unpack_emu_facts(
 ) -> Result<String> {
     let bytes = std::fs::read(path)?;
     let p = crate::pe_info::parse(bytes)?;
-    if p.headers.bits != 64 {
+    if p.headers.bits != 64 && p.headers.bits != 32 {
         let found = crate::carve::carve(&p.bytes);
         facts.file = path.to_string();
-        facts.stop_reason = "not emulated: the interpreter is 64-bit only".into();
+        facts.stop_reason = format!("not emulated: the interpreter handles 32-bit and 64-bit PEs, this is {}-bit", p.headers.bits);
         facts.steps = 0;
         if found.is_empty() {
             bail!(
-                "the interpreter is 64-bit only, so this 32-bit file was not emulated, and static carving found no embedded payload inside it. Nothing was recovered; the packed verdict above is all the evidence there is"
+                "the interpreter handles 32-bit and 64-bit PEs but not this one, and static carving found no embedded payload inside it. Nothing was recovered; the packed verdict above is all the evidence there is"
             );
         }
         let mut out = format!(
-            "the interpreter is 64-bit only, so this 32-bit file was not emulated. Static carving found {} embedded payload(s) in the file itself:",
+            "the interpreter handles 32-bit and 64-bit PEs but not this one, so it was not emulated. Static carving found {} embedded payload(s) in the file itself:",
             found.len()
         );
         for (i, pl) in found.iter().take(6).enumerate() {
@@ -1489,5 +1489,23 @@ mod facts_tests {
         assert_eq!(entry, 0x2000);
         assert!(text.contains("imports rebuilt in the new image: 4 function(s) in 2 module(s)"));
         let _ = std::fs::remove_file("/tmp/don-facts-test.bin");
+    }
+}
+
+#[cfg(test)]
+mod emu32_tests {
+    use super::*;
+
+    #[test]
+    fn a_32bit_crypter_runs_in_the_interpreter_and_gives_its_payload() {
+        let path = "tests/fixtures/crypt32-xor.exe";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let mut facts = UnpackFacts::default();
+        let out = unpack_emu_facts(path, Some("/tmp/don-crypt32-test.bin"), 400_000, &mut facts).expect("report");
+        assert!(!out.contains("not emulated"), "{out}");
+        assert!(out.contains("re-parses as a PE: true"), "{out}");
+        assert!(facts.recovered.iter().any(|(p, _, _)| p.ends_with(".recovered1.exe")), "{:?}", facts.recovered);
     }
 }

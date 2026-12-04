@@ -27,6 +27,7 @@ const STACK_BASE: u64 = 0x10_0000;
 const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
 const STUB_BASE: u64 = 0x7FF0_0000_0000;
+const STUB_BASE_32: u64 = 0x7FF0_0000;
 const HEAP_BASE: u64 = 0x500_0000;
 const TEB_VA: u64 = 0x7F00_0000;
 const PEB_VA: u64 = 0x7F01_0000;
@@ -209,6 +210,52 @@ pub struct Cpu {
 }
 
 /// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
+fn stdcall_args(name: &str) -> usize {
+    const TABLE: [(&str, usize); 40] = [
+        ("VirtualAlloc", 4),
+        ("VirtualProtect", 4),
+        ("VirtualFree", 3),
+        ("VirtualAllocEx", 5),
+        ("VirtualProtectEx", 5),
+        ("VirtualFreeEx", 4),
+        ("WriteProcessMemory", 5),
+        ("ReadProcessMemory", 5),
+        ("CreateRemoteThread", 7),
+        ("OpenProcess", 3),
+        ("LoadLibraryA", 1),
+        ("LoadLibraryW", 1),
+        ("LoadLibraryExA", 3),
+        ("LoadLibraryExW", 3),
+        ("GetProcAddress", 2),
+        ("GetModuleHandleA", 1),
+        ("GetModuleHandleW", 1),
+        ("CreateFileA", 7),
+        ("CreateFileW", 7),
+        ("ReadFile", 5),
+        ("WriteFile", 5),
+        ("CloseHandle", 1),
+        ("Sleep", 1),
+        ("ExitProcess", 1),
+        ("GetModuleFileNameA", 3),
+        ("GetModuleFileNameW", 3),
+        ("CreateToolhelp32Snapshot", 2),
+        ("Process32First", 2),
+        ("Process32Next", 2),
+        ("GetSystemInfo", 1),
+        ("IsDebuggerPresent", 0),
+        ("GetTickCount", 0),
+        ("GetLastError", 0),
+        ("SetLastError", 1),
+        ("GlobalAlloc", 2),
+        ("GlobalFree", 1),
+        ("HeapAlloc", 3),
+        ("HeapCreate", 3),
+        ("RtlMoveMemory", 3),
+        ("RtlZeroMemory", 2),
+    ];
+    TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c).unwrap_or(0)
+}
+
 fn reg_part(r: Register) -> Option<(usize, u8, u8)> {
     use Register::*;
     let full = [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15];
@@ -331,6 +378,7 @@ pub struct EmuReport {
 pub struct Emu {
     pub mem: Memory,
     pub cpu: Cpu,
+    pub bits: u8,
     /// stub VA -> (dll, name)
     apis: HashMap<u64, (String, String)>,
     /// fake module handle -> module name, so GetProcAddress can name its dll
@@ -413,8 +461,8 @@ impl Emu {
     }
 
     pub fn load(p: &crate::pe_info::Parsed, max_steps: u64) -> Result<Self, String> {
-        if p.headers.bits != 64 {
-            return Err(format!("emulator supports 64-bit PEs only (this is {}-bit)", p.headers.bits));
+        if p.headers.bits != 64 && p.headers.bits != 32 {
+            return Err(format!("emulator supports 32-bit and 64-bit PEs (this is {}-bit)", p.headers.bits));
         }
         let mut mem = Memory::default();
         let base = p.headers.image_base;
@@ -452,8 +500,9 @@ impl Emu {
         let mut emu = Emu {
             mem,
             cpu: Cpu { rip: base + p.headers.entry_rva as u64, fs_base: TEB_VA, ..Default::default() },
+            bits: p.headers.bits as u8,
             apis: HashMap::new(),
-            next_stub: STUB_BASE,
+            next_stub: if p.headers.bits == 32 { STUB_BASE_32 } else { STUB_BASE },
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
             files: HashMap::new(),
@@ -503,11 +552,13 @@ impl Emu {
         // IAT: one stub VA per imported function
         for imp in p.imports.iter().chain(p.delay_imports.iter()) {
             let va = emu.stub_for(&imp.dll, &imp.name);
-            emu.mem.write_at_load(base + imp.iat_rva, &va.to_le_bytes())?;
+            let slot = if p.headers.bits == 32 { (va as u32).to_le_bytes().to_vec() } else { va.to_le_bytes().to_vec() };
+            emu.mem.write_at_load(base + imp.iat_rva, &slot)?;
         }
         // entry: push sentinel so a top-level ret exits cleanly
         emu.cpu.regs[RSP] = STACK_TOP - 0x100;
-        emu.mem.write_at_load(emu.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes())?;
+        let sentinel = if p.headers.bits == 32 { (EXIT_SENTINEL as u32).to_le_bytes().to_vec() } else { EXIT_SENTINEL.to_le_bytes().to_vec() };
+        emu.mem.write_at_load(emu.cpu.regs[RSP], &sentinel)?;
         Ok(emu)
     }
 
@@ -531,7 +582,14 @@ impl Emu {
         }
     }
 
+    fn word(&self) -> usize {
+        if self.bits == 32 { 4 } else { 8 }
+    }
+
     fn arg(&self, n: usize) -> u64 {
+        if self.bits == 32 {
+            return self.mem.read_int(self.cpu.regs[RSP] + 4 + 4 * n as u64, 4).unwrap_or(0);
+        }
         match n {
             0 => self.cpu.regs[RCX],
             1 => self.cpu.regs[RDX],
@@ -668,9 +726,11 @@ impl Emu {
         if let Some((dll, name)) = self.apis.get(&rip).cloned() {
             self.dispatch_api(&dll, &name);
             // emulate `ret`: pop return address
-            match self.mem.read_int(self.cpu.regs[RSP], 8) {
+            let width = self.word();
+            let cleanup = if self.bits == 32 { width as u64 * stdcall_args(&name) as u64 } else { 0 };
+            match self.mem.read_int(self.cpu.regs[RSP], width) {
                 Ok(ret) => {
-                    self.cpu.regs[RSP] += 8;
+                    self.cpu.regs[RSP] += width as u64 + cleanup;
                     self.cpu.rip = ret;
                 }
                 Err(e) => self.stop = Some(format!("stack error returning from {name}: {e}")),
@@ -736,7 +796,7 @@ impl Emu {
             }
         }
         let bytes = self.mem.read(rip, 16).unwrap_or_else(|_| vec![0; 16]);
-        let mut dec = Decoder::with_ip(64, &bytes, rip, DecoderOptions::NONE);
+        let mut dec = Decoder::with_ip(self.bits as u32, &bytes, rip, DecoderOptions::NONE);
         let ins = dec.decode();
         if ins.is_invalid() {
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
@@ -844,8 +904,8 @@ impl Emu {
             OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => Ok(ins.near_branch_target()),
             OpKind::Register => self.cpu.read_reg(ins.op_register(0)),
             OpKind::Memory => {
-                let (addr, _) = self.mem_op(ins)?;
-                self.mem.read_int(addr, 8)
+                let (addr, size) = self.mem_op(ins)?;
+                self.mem.read_int(addr, size)
             }
             k => Err(format!("unsupported branch target {k:?}")),
         }
@@ -881,26 +941,30 @@ impl Emu {
             }
             Mnemonic::Push => {
                 let v = self.op_value(ins, 0)?;
-                self.cpu.regs[RSP] -= 8;
-                self.mem.write_int(self.cpu.regs[RSP], v, 8)?;
+                let w = self.word();
+                self.cpu.regs[RSP] -= w as u64;
+                self.mem.write_int(self.cpu.regs[RSP], v, w)?;
             }
-            Mnemonic::Pushfq => {
-                self.cpu.regs[RSP] -= 8;
-                self.mem.write_int(self.cpu.regs[RSP], self.flags_word(), 8)?;
+            Mnemonic::Pushfq | Mnemonic::Pushfd => {
+                let w = self.word();
+                self.cpu.regs[RSP] -= w as u64;
+                self.mem.write_int(self.cpu.regs[RSP], self.flags_word(), w)?;
             }
             Mnemonic::Pop => {
-                let v = self.mem.read_int(self.cpu.regs[RSP], 8)?;
-                self.cpu.regs[RSP] += 8;
+                let w = self.word();
+                let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
+                self.cpu.regs[RSP] += w as u64;
                 self.set_op(ins, 0, v)?;
             }
-            Mnemonic::Popfq => {
-                let w = self.mem.read_int(self.cpu.regs[RSP], 8)?;
-                self.cpu.regs[RSP] += 8;
-                self.cpu.cf = w & 1 != 0;
-                self.cpu.pf = w & 4 != 0;
-                self.cpu.zf = w & 0x40 != 0;
-                self.cpu.sf = w & 0x80 != 0;
-                self.cpu.of = w & 0x800 != 0;
+            Mnemonic::Popfq | Mnemonic::Popfd => {
+                let w = self.word();
+                let x = self.mem.read_int(self.cpu.regs[RSP], w)?;
+                self.cpu.regs[RSP] += w as u64;
+                self.cpu.cf = x & 1 != 0;
+                self.cpu.pf = x & 4 != 0;
+                self.cpu.zf = x & 0x40 != 0;
+                self.cpu.sf = x & 0x80 != 0;
+                self.cpu.of = x & 0x800 != 0;
             }
             Mnemonic::Xchg => {
                 let a = self.op_value(ins, 0)?;
@@ -1040,14 +1104,16 @@ impl Emu {
             }
             Mnemonic::Call => {
                 let t = self.target(ins)?;
-                self.cpu.regs[RSP] -= 8;
-                self.mem.write_int(self.cpu.regs[RSP], next, 8)?;
+                let w = self.word();
+                self.cpu.regs[RSP] -= w as u64;
+                self.mem.write_int(self.cpu.regs[RSP], next, w)?;
                 self.cpu.rip = t;
                 return Ok(());
             }
             Mnemonic::Ret => {
-                let v = self.mem.read_int(self.cpu.regs[RSP], 8)?;
-                self.cpu.regs[RSP] += 8;
+                let w = self.word();
+                let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
+                self.cpu.regs[RSP] += w as u64;
                 // ret imm16
                 if ins.op_count() > 0 {
                     self.cpu.regs[RSP] += self.op_value(ins, 0)?;
@@ -1147,8 +1213,9 @@ impl Emu {
             }
             Mnemonic::Leave => {
                 self.cpu.regs[RSP] = self.cpu.regs[RBP];
-                let v = self.mem.read_int(self.cpu.regs[RSP], 8)?;
-                self.cpu.regs[RSP] += 8;
+                let w = self.word();
+                let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
+                self.cpu.regs[RSP] += w as u64;
                 self.cpu.regs[RBP] = v;
             }
             Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
@@ -1340,7 +1407,7 @@ fn summarize(r: &EmuReport) -> Vec<String> {
 
 impl Emu {
     fn ret(&mut self, v: u64) {
-        self.cpu.regs[RAX] = v;
+        self.cpu.regs[RAX] = if self.bits == 32 { v & 0xFFFF_FFFF } else { v };
     }
     fn handle(&mut self) -> u64 {
         self.next_handle += 0x10;
@@ -2271,6 +2338,7 @@ mod tests {
             mem,
             cpu: Cpu { rip: 0x140001000, fs_base: TEB_VA, ..Default::default() },
             apis: HashMap::new(),
+            bits: 64,
             next_stub: STUB_BASE,
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
