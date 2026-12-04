@@ -801,9 +801,10 @@ impl Emu {
             let dst = base + s.virtual_address as u64;
             let size = (s.virtual_size.max(s.raw_size) as u64).max(1);
             mem.map(dst, size);
-            let raw_end = (s.raw_offset as usize + s.raw_size as usize).min(p.bytes.len());
-            if s.raw_offset as usize <= raw_end {
-                mem.write_at_load(dst, &p.bytes[s.raw_offset as usize..raw_end])?;
+            let src = (s.raw_offset as u64 / 0x200) * 0x200;
+            let raw_end = (src as usize + s.raw_size as usize).min(p.bytes.len());
+            if (src as usize) <= raw_end {
+                mem.write_at_load(dst, &p.bytes[src as usize..raw_end])?;
             }
         }
         // stack + TEB/PEB
