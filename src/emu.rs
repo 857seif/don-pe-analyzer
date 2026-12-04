@@ -1420,7 +1420,8 @@ impl Emu {
             }
             if self.unpack_armed && self.steps >= os + 2000 {
                 let quiet = self.steps.saturating_sub(self.last_write_step.max(os));
-                let ceiling = os + 5_000_000;
+                let steady = self.steps.saturating_sub(self.last_write_step) < 200_000;
+                let ceiling = os + if steady { 20_000_000 } else { 5_000_000 };
                 if quiet >= 2000 {
                     self.stop = Some(format!(
                         "unpacking heuristic: stopped 2000 steps after the last memory write (OEP candidate {}, {} steps total, decryption window extended while writes continued)",
