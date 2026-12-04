@@ -1,5 +1,15 @@
 # Changelog
 
+## v1 (build 193, 2026-12-04; includes everything from 192)
+
+Release builds are stripped now, and the Structure tab's entropy bars show entropy.
+- Cargo.toml had no [profile.release] at all, so every release build kept its full symbol table. It now sets strip = true. Measured here on the same code: don 79,585,912 -> 59,664,096 bytes (-19,921,816, -25.0%), don-gui 77,686,256 -> 58,167,336 bytes (-19,518,920, -25.1%).
+- What the size actually is: dependency weight, not a debug profile. yara-x brings wasmtime and cranelift with it and boa_engine is a direct dependency; the release binary carries about 11,000 cranelift strings and 6,400 wasmtime strings. Stripping removes the symbol table, not those engines.
+- Structure tab: the section entropy bars were invisible. The fill colour was almost the same as the bar track, so a section at 3.528 and one at 2.097 drew bars of the same colour and the same length. The bars are capped at 220 px and the fill is a visible blue now; checked at 1180x700 on lookalike-locker.exe, where .text (3.528) draws a longer bar than .idata (2.097).
+- README: new section "3.3 Building it yourself" - `cargo build --release`, where the binaries land, and why a debug build is not what you hand to anyone.
+
+Full suite: 369 passed, 0 failed across 65 test binaries.
+
 ## v1 (build 192, 2026-12-04; includes everything from 191)
 
 Overview tab: the two preview cards in the right column no longer cut or wrap their right-hand column.
