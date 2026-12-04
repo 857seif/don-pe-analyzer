@@ -825,6 +825,10 @@ pub fn unpack_emu_facts(
         None => format!("{path}.unpacked.bin"),
     };
     std::fs::write(&out_path, &dump)?;
+    if let Some((va, live)) = &report.dump {
+        std::fs::write(format!("{out_path}.mem"), live)?;
+        let _ = va;
+    }
     facts.file = path.to_string();
     facts.output_path = out_path.clone();
     facts.output_bytes = dump.len();
@@ -841,6 +845,12 @@ pub fn unpack_emu_facts(
         oep.map(|v| format!("{v:#x}")).unwrap_or_else(|| "unknown".into()),
         oep.map(|v| if (base..base + p.headers.size_of_image as u64).contains(&v) { format!(", RVA {:#x}", v - base) } else { String::new() }).unwrap_or_default(),
         report.steps, report.stop_reason));
+    if let Some((va, live)) = &report.dump {
+        out.push_str(&format!(
+            "\nwrote {out_path}.mem ({} bytes) - live memory at {va:#x} when the run stopped, for diffing, never executed",
+            live.len()
+        ));
+    }
     let partial = report.stop_reason.contains("coverage limit")
         || report.stop_reason.contains("step limit")
         || report.stop_reason.contains("unsupported")
