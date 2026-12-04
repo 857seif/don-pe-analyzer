@@ -115,6 +115,36 @@ fn injection_calls(report: &crate::emu::EmuReport) -> Vec<String> {
     v
 }
 
+fn map_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if report.map_events.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = report
+        .map_events
+        .iter()
+        .take(8)
+        .map(|(page, rip)| format!("{page:#x} from {rip:#x}"))
+        .collect();
+    if report.map_events.len() > 8 {
+        parts.push(format!("and {} more", report.map_events.len() - 8));
+    }
+    Some(format!("\npages mapped after load: {}", parts.join(", ")))
+}
+
+fn recent_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if report.recent.is_empty() {
+        return None;
+    }
+    let skip = report.recent.len().saturating_sub(14);
+    let parts: Vec<String> = report
+        .recent
+        .iter()
+        .skip(skip)
+        .map(|(rip, rax, rdx, r11)| format!("{rip:#x} (rax {rax:#x}, rdx {rdx:#x}, r11 {r11:#x})"))
+        .collect();
+    Some(format!("\nthe last instructions before the stop: {}", parts.join(", ")))
+}
+
 fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
     let mut rows: Vec<(&str, u64, Option<u64>)> = report
         .sec_exec
@@ -190,8 +220,13 @@ fn recovered_without_oep(
     facts.oep_va = None;
     facts.oep_rva = None;
     facts.oep_shape = "the decrypted data was never executed inside the sample".into();
+    let where_written = if crate::emu::is_stack_region(va) {
+        format!("on the emulated stack at {va:#x}")
+    } else {
+        format!("into memory it allocated itself at {va:#x}")
+    };
     let mut out = format!(
-        "no OEP in the sample's own image, but the stub did the decrypt: {} byte(s) written into memory it allocated itself at {va:#x} (entropy {:.2})",
+        "no OEP in the sample's own image, but the stub did the decrypt: {} byte(s) written {where_written} (entropy {:.2})",
         bytes.len(),
         shannon(bytes)
     );
@@ -204,6 +239,22 @@ fn recovered_without_oep(
     }
     if let Some(line) = sec_exec_line(report) {
         out.push_str(&line);
+    }
+    if let Some(line) = recent_line(report) {
+        out.push_str(&line);
+    }
+    if let Some(line) = map_line(report) {
+        out.push_str(&line);
+    }
+    if !report.ea_log.is_empty() {
+        let skip = report.ea_log.len().saturating_sub(8);
+        let parts: Vec<String> = report
+            .ea_log
+            .iter()
+            .skip(skip)
+            .map(|(rip, ea)| format!("{rip:#x} -> {ea:#x}"))
+            .collect();
+        out.push_str(&format!("\nlast memory operand addresses: {}", parts.join(", ")));
     }
     let calls = injection_calls(report);
     if !calls.is_empty() {

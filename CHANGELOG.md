@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - a stopped run explains itself: last instructions, effective addresses, mapped pages
+
+When the VMProtect run stops, the report used to name the faulting instruction and nothing else, so the question "where did that value come from" needed a hand-driven trace. The report now carries the last instructions with their registers, the effective address of the last memory operands, and any page mapped after load with the instruction that mapped it. All three are printed when a run stops without an image.
+
+The same round corrected a wrong word: a write outside the image was described as memory the stub "allocated itself", but 0x1ff000 on the aegis sample is inside the emulator's own stack region, and the report now says so.
+
+What the instruments showed on the sample: the faulting `mov [r11],rbx` loads r11 from the stack slot at 0x1ff560, which holds 0x48 - a small offset, not a pointer - and no page was mapped after load. So the VM builds a destination address out of a base that is zero somewhere earlier in the run, rather than the image being mapped wrongly.
+
+Full suite: 392 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - a stuck run now says so in one line instead of burning the budget
 
 This morning's stall - a rotate handler that returned before advancing the instruction pointer, so one address re-executed for 20 million steps - was only visible because the trace was read by hand. The emulator now watches for the shape itself: the same address with the same eight registers, 500 times in a row, stops the run with the address, the count and the reason. A `jmp $` fixture stops in under 1000 steps and says which address repeated.
