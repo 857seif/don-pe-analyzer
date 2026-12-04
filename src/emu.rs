@@ -897,26 +897,63 @@ impl Emu {
         Ok(emu)
     }
 
+    fn mapped_import_names(&self, base: u64) -> Vec<String> {
+        let wide = self.bits != 32;
+        let pw: usize = if wide { 8 } else { 4 };
+        let rd = |va: u64, n: usize| self.mem.read_int(va, n).unwrap_or(0);
+        if rd(base, 2) != 0x5A4D {
+            return Vec::new();
+        }
+        let nt = base + rd(base + 0x3C, 4);
+        if rd(nt, 4) != 0x4550 {
+            return Vec::new();
+        }
+        let dir_off = if wide { 0x90 } else { 0x80 };
+        let imp = rd(nt + dir_off, 4);
+        if imp == 0 {
+            return Vec::new();
+        }
+        let ord_flag = 1u64 << (pw * 8 - 1);
+        let mut out = Vec::new();
+        let mut desc = base + imp;
+        for _ in 0..512 {
+            let (oft, name, ft) = (rd(desc, 4), rd(desc + 12, 4), rd(desc + 16, 4));
+            if name == 0 {
+                break;
+            }
+            let thunks = base + if oft != 0 { oft } else { ft };
+            for i in 0..8192u64 {
+                let v = rd(thunks + i * pw as u64, pw);
+                if v == 0 {
+                    break;
+                }
+                if v & ord_flag == 0 {
+                    let nm = self.mem.read_cstr(base + (v & 0x7FFF_FFFF) + 2, false, 200);
+                    let ident = !nm.is_empty()
+                        && nm.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        && nm.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '?' | '$'));
+                    if ident {
+                        out.push(nm);
+                    }
+                }
+            }
+            desc += 20;
+        }
+        out
+    }
+
     fn publish_payload_imports(&mut self) {
-        let regions: Vec<(u64, u64)> = self
+        let regions: Vec<u64> = self
             .report
             .mem_events
             .iter()
             .filter(|ev| ev.op == "ZwAllocateVirtualMemory" || ev.op == "NtAllocateVirtualMemory")
-            .map(|ev| (ev.addr, ev.size))
+            .map(|ev| ev.addr)
             .collect();
         let before = self.extra_exports.len();
-        for (addr, size) in regions {
-            let Ok(bytes) = self.mem.read(addr, size.min(0x800_0000) as usize) else { continue };
-            if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
-                continue;
-            }
-            if let Ok(parsed) = crate::pe_info::parse(bytes) {
-                for imp in parsed.imports.iter().chain(parsed.delay_imports.iter()) {
-                    if !imp.name.is_empty() {
-                        self.extra_exports.insert(imp.name.clone());
-                    }
-                }
+        for addr in regions {
+            for name in self.mapped_import_names(addr) {
+                self.extra_exports.insert(name);
             }
         }
         if self.extra_exports.len() != before {
@@ -943,7 +980,9 @@ impl Emu {
             let name_ptrs = ords + n * 2;
             let mut text = name_ptrs + n * 4;
             let dll_name_rva = text;
-            self.mem.write_at_load(base + text, dll.as_bytes())?;
+            let mut z = dll.as_bytes().to_vec();
+            z.push(0);
+            self.mem.write_at_load(base + text, &z)?;
             text += dll.len() as u64 + 1;
             for (i, name) in list.iter().enumerate() {
                 let i = i as u64;
@@ -951,7 +990,9 @@ impl Emu {
                 self.mem.write_at_load(base + funcs + i * 4, &((stub - base) as u32).to_le_bytes())?;
                 self.mem.write_at_load(base + ords + i * 2, &(i as u16).to_le_bytes())?;
                 self.mem.write_at_load(base + name_ptrs + i * 4, &(text as u32).to_le_bytes())?;
-                self.mem.write_at_load(base + text, name.as_bytes())?;
+                let mut z = name.as_bytes().to_vec();
+                z.push(0);
+                self.mem.write_at_load(base + text, &z)?;
                 text += name.len() as u64 + 1;
             }
             if text >= FAKE_MODULE_SIZE {
@@ -4278,6 +4319,16 @@ mod tests {
         assert!(listed.iter().any(|n| n == "IsBadStringPtrA"));
         assert!(listed.iter().any(|n| n == "AaaNotInAnyTable"));
         assert!(listed.windows(2).all(|w| w[0] < w[1]));
+        e.extra_exports.insert("NtAaaLateName".into());
+        e.publish_exports().unwrap();
+        let (nt_base, _) = fake_module_bases(true);
+        let nth = nt_base + e.mem.read_int(nt_base + 0x3C, 4).unwrap();
+        let ndir = nt_base + e.mem.read_int(nth + 0x88, 4).unwrap();
+        let ncount = e.mem.read_int(ndir + 24, 4).unwrap();
+        let nnames = nt_base + e.mem.read_int(ndir + 32, 4).unwrap();
+        let nlisted: Vec<String> = (0..ncount).map(|i| e.mem.read_cstr(nt_base + e.mem.read_int(nnames + i * 4, 4).unwrap(), false, 128)).collect();
+        assert!(nlisted.iter().any(|n| n == "LdrLoadDll"));
+        assert!(nlisted.iter().any(|n| n == "RtlInitUnicodeString"));
     }
 
     #[test]
