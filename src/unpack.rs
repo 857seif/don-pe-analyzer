@@ -927,7 +927,27 @@ pub fn unpack_emu_facts(
         if rebuilt_ok {
             // the rebuilt image above is the answer; do not contradict it
         } else if packed.is_empty() {
-            out.push_str("\nno complete PE image was recovered from the dump: the stub decrypted data the emulator cannot rebuild (partial decryption, or the payload is not a PE). The encrypted verdict stands.");
+            let found = crate::carve::carve(&dump);
+            if found.is_empty() {
+                out.push_str("\nno complete PE image was recovered from the dump: the stub decrypted data the emulator cannot rebuild (partial decryption, or the payload is not a PE). The encrypted verdict stands.");
+            } else {
+                out.push_str(&format!(
+                    "\nthe stub's output is not one PE image, but the dump holds {} embedded PE image(s), carved from memory with nothing executed:",
+                    found.len()
+                ));
+                for (i, pl) in found.iter().take(6).enumerate() {
+                    out.push_str(&format!(
+                        "\n  {}. {} at {:#x} (dump offset {:#x}), {} bytes, {} encoding, md5 {}",
+                        i + 1,
+                        pl.kind,
+                        base + pl.offset as u64,
+                        pl.offset,
+                        pl.size,
+                        pl.encoding,
+                        pl.md5
+                    ));
+                }
+            }
         } else {
             out.push_str("\nwhat the decrypted bytes contain (decompressed in memory, nothing executed):");
             for l in packed {
