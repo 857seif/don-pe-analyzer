@@ -217,6 +217,7 @@ const RSP: usize = 4;
 const RBP: usize = 5;
 const RSI: usize = 6;
 const RDI: usize = 7;
+const R8: usize = 8;
 
 const REG_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
@@ -920,6 +921,18 @@ impl Emu {
         emu.cpu.regs[RSP] = STACK_TOP - 0x100;
         let sentinel = if p.headers.bits == 32 { (EXIT_SENTINEL as u32).to_le_bytes().to_vec() } else { EXIT_SENTINEL.to_le_bytes().to_vec() };
         emu.mem.write_at_load(emu.cpu.regs[RSP], &sentinel)?;
+        if p.headers.is_dll {
+            if p.headers.bits == 32 {
+                let rsp = emu.cpu.regs[RSP];
+                emu.mem.write_at_load(rsp + 4, &(base as u32).to_le_bytes())?;
+                emu.mem.write_at_load(rsp + 8, &1u32.to_le_bytes())?;
+                emu.mem.write_at_load(rsp + 12, &0u32.to_le_bytes())?;
+            } else {
+                emu.cpu.regs[RCX] = base;
+                emu.cpu.regs[RDX] = 1;
+                emu.cpu.regs[R8] = 0;
+            }
+        }
         emu.publish_exports()?;
         if emu.bits != 32 {
             let (ntdll_base, _) = fake_module_bases(true);
