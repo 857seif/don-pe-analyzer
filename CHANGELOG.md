@@ -1,14 +1,14 @@
 # Changelog
 
-## 2026-12-04 - An opened target process is named, and the write is not claimed to have landed
+## 2026-12-04 - A fixture that opens a target process, so the injection path is proven on a sample
 
-An injector stub that opens a process and writes into it reported the injection calls by name but never said which process it had opened, and the write primitive returned a fake success with nothing behind it. Read quickly that looks like an injection that worked.
+The line that names an opened process was only covered by a hand-built report. `tests/fixtures/mk_openproc.py` now builds the sample it was written for: a 4096-byte stub that calls OpenProcess(0x1F0FFF, 0, pid 0x844), allocates its own buffer, XOR-decrypts an embedded PE into it and calls WriteProcessMemory against the opened handle, never jumping to the payload.
 
-The unpack report now adds a line under the injection shape: `injection target: OpenProcess pid 2104 access 0x1f0fff (possible injection target) - the handle is fake, so the write landed in this interpreter's own memory, not in that process. Following the injection into the real process needs kernel-level tracing or an isolated VM; nothing here does it`.
+`don inject-openproc.exe unpack --emu` reports the decrypt, `injection shape: the stub called OpenProcess, WriteProcessMemory`, then `injection target: OpenProcess pid 2116 access 0x1f0fff (possible injection target) - the handle is fake, so the write landed in this interpreter's own memory, not in that process`, and recovers the payload as a 2048-byte PE that re-parses (2 sections, 1 import).
 
-Checked by test: a report carrying OpenProcess, VirtualAllocEx and WriteProcessMemory against pid 2104 produces the target line, the pid and the kernel-tracing sentence.
+The generated binary is not committed; `python3 tests/fixtures/mk_openproc.py` recreates it and the test skips when it is absent.
 
-Full suite: 375 passed, 0 failed across 65 test binaries.
+Full suite: 376 passed, 0 failed across 65 test binaries.
 
 ## 2026-12-04 - A large high-entropy section is named, not left silent
 
