@@ -1142,7 +1142,30 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
                 } else {
                     text.push_str(&format!("\n  not restored: {} - no stream in the file produced their size", rec.missing.join(", ")));
                 }
-                text.push_str("\n  imports: not repaired - the import table is written back at runtime by the loader, and this recovery does not run it");
+                if rec.import_names {
+                    text.push_str("\n  imports: not repairable as a table - module and API names survive in the recovered sections, but no descriptor chain or IAT survives with them, so there is nothing to rebuild from");
+                    let mut line = String::from("\n  module and API names seen in the recovered sections (references, not a rebuilt import table): ");
+                    if rec.modules.is_empty() {
+                        line.push_str("none");
+                    } else {
+                        let parts: Vec<String> = rec
+                            .modules
+                            .iter()
+                            .map(|m| {
+                                let a: Vec<&str> = rec.apis.iter().map(|s| s.as_str()).collect();
+                                if a.is_empty() {
+                                    m.clone()
+                                } else {
+                                    format!("{m} - {}", a.join(", "))
+                                }
+                            })
+                            .collect();
+                        line.push_str(&parts.join("; "));
+                    }
+                    text.push_str(&line);
+                } else {
+                    text.push_str("\n  imports: not repairable from this file - no module name survives in any recovered section, so there is nothing to rebuild a table from");
+                }
                 text.push_str("\n  original entry point: not restored - the file carries no record of it that this recovery can prove");
                 text.push_str("\n  state: partially recovered - sections only, not a working image");
             }
