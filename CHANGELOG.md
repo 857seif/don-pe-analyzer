@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - PEtite is measured instead of dying in its own allocator
+
+The PEtite sample stopped after 20 steps with every handler in its exception chain tried and declined. The reason was not the dispatcher: the stub asked GlobalAlloc for its working buffer, the interpreter had no case for it and returned 0, the stub stored that zero in esp, and the next push faulted on a stack pointer of zero. The handler then ran against a wrecked stack and declined, which reads like a mysterious handler and was really a missing API.
+
+GlobalAlloc and LocalAlloc now allocate from the same fake heap as HeapAlloc, and GlobalLock/LocalLock/GlobalFree/LocalFree answer like their real counterparts. The sample goes from 20 steps to 152,942 with 1,130 distinct instructions, rewrites 4,110 of 6,656 bytes of its `.petite` section, and reports no OEP candidate because the only code it wrote and ran is inside its own section. The verdict stays "no verifiable original entry point".
+
+Two reporting gaps closed on the way: a handler that declines now prints how many steps it ran, how many times it faulted inside itself and which APIs it called, so the handler's fate is visible without a rerun; and a run with no OEP candidate now prints where its steps went and which sections it rewrote, instead of only the candidate line.
+
+Suite, from tools/test-suite.sh: 63 test binaries, 394 passed, 0 failed.
+
 ## 2026-12-04 - a 32-bit fault is dispatched to the stub's own handler, and the stub's own code is no longer called an entry point
 
 PECompact's stub does not unpack first. Its entry is `mov eax,0x44a8dc; push eax; push dword [fs:0]; mov [fs:0],esp; xor eax,eax; mov [eax],ecx`: it installs an exception handler and then writes to address 0 on purpose, expecting the fault to be handed to that handler. The emulator stopped at step 6 with nothing measured.

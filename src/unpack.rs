@@ -574,6 +574,13 @@ pub fn unpack_emu_facts(
                 "\nno OEP candidate: the only code the stub wrote and then ran is at {va:#x}, inside the section that holds its own entry point, so it is the stub's patched code and not the original entry point"
             ));
         }
+        if let Some(line) = sec_exec_line(&report) {
+            out.push_str(&line);
+        }
+        if let Some(line) = rewritten_line(&p, &dump) {
+            out.push_str(&format!("\n{line}"));
+        }
+        push_emulated(&mut out, &report);
     }
     // The payoff: the stub wrote a decrypted image into memory. Look for a PE
     // inside the dump and analyse it, so an opaque sample becomes a readable one.
