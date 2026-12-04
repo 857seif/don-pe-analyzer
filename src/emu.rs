@@ -1434,11 +1434,14 @@ impl Emu {
             }
             Mnemonic::Neg | Mnemonic::Not => {
                 let size = self.op_size(ins, 0);
-                let a = self.op_value(ins, 0)?;
+                let bits = 8 * size as u32;
+                let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+                let a = self.op_value(ins, 0)? & mask;
                 let r = if m == Mnemonic::Neg { a.wrapping_neg() } else { !a };
                 if m == Mnemonic::Neg {
                     self.set_szp(r, size);
                     self.cpu.cf = a != 0;
+                    self.cpu.of = a == (1u64 << (bits - 1));
                 }
                 self.set_op(ins, 0, r)?;
             }
@@ -3370,6 +3373,56 @@ mod tests {
         assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x80, "add al,1 must wrap to 0x80");
         assert!(e.cpu.of, "add 0x7f+1 must set of");
         assert!(e.cpu.sf, "add 0x7f+1 must set sf");
+    }
+
+    #[test]
+    fn carry_users_agree_with_real_x86_at_the_boundaries() {
+        let e = run32(&[0xB8, 0x00, 0x01, 0x00, 0x00, 0xF6, 0xD8, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x00, "neg al must work on the 8-bit operand");
+        assert!(!e.cpu.cf, "neg on a zero byte must clear cf even when the upper bytes of eax are set");
+
+        let e = run32(&[0xB0, 0x01, 0xF6, 0xD8, 0xC3], 2);
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0xFF, "neg al of 1 must give 0xff");
+        assert!(e.cpu.cf, "neg of a non-zero operand must set cf");
+
+        let e = run32(&[0xB0, 0x80, 0xF6, 0xD8, 0xC3], 2);
+        assert!(e.cpu.of, "neg of 0x80 must set of");
+
+        let e = run32(&[0xF9, 0xB0, 0x80, 0xD0, 0xD0, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x01, "rcl al,1 through the carry must bring the old carry in");
+        assert!(e.cpu.cf, "rcl al,1 must move bit 7 into cf");
+
+        let e = run32(&[0xF9, 0xB8, 0x00, 0x00, 0x00, 0x80, 0xD1, 0xD0, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 1, "rcl eax,1 must rotate through the carry");
+        assert!(e.cpu.cf, "rcl eax,1 must move bit 31 into cf");
+
+        let e = run32(&[0xB8, 0x00, 0x00, 0x00, 0x80, 0xBA, 0x00, 0x00, 0x00, 0x80, 0x0F, 0xA4, 0xD0, 0x01, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 1, "shld eax,edx,1 must shift the top bit of edx in");
+        assert!(e.cpu.cf, "shld must set cf from the last bit shifted out");
+
+        let e = run32(&[0xB0, 0x7F, 0x3C, 0x80, 0xC3], 2);
+        assert!(e.cpu.cf, "cmp 0x7f,0x80 must borrow");
+        assert!(e.cpu.sf, "cmp 0x7f,0x80 must be negative");
+        let e = run32(&[0xB0, 0xFF, 0x3C, 0x01, 0xC3], 2);
+        assert!(!e.cpu.cf, "cmp 0xff,1 must not borrow");
+        assert!(e.cpu.sf, "cmp 0xff,1 must be negative");
+        let e = run32(&[0xB8, 0x00, 0x00, 0x00, 0x80, 0x3D, 0x01, 0x00, 0x00, 0x00, 0xC3], 2);
+        assert!(!e.cpu.cf, "cmp 0x80000000,1 must not borrow");
+        assert!(!e.cpu.sf, "cmp 0x80000000,1 leaves 0x7fffffff, sf clear");
+        assert!(e.cpu.of, "cmp 0x80000000,1 must set of");
+
+        let e = run32(&[0x66, 0xB8, 0xFF, 0x7F, 0x66, 0x3D, 0x00, 0x80, 0xC3], 2);
+        assert!(e.cpu.cf, "cmp 0x7fff,0x8000 must borrow");
+        assert!(e.cpu.of, "cmp 0x7fff,0x8000 must set of");
+        assert!(e.cpu.sf, "cmp 0x7fff,0x8000 leaves 0xffff, sf set");
+
+        let e = run32(&[0xF9, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xD1, 0xD8, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0x8000_0000, "rcr eax,1 must bring the carry into bit 31");
+        assert!(e.cpu.cf, "rcr eax,1 must move bit 0 into cf");
+
+        let e = run32(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xAC, 0xD0, 0x01, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0x8000_0000, "shrd eax,edx,1 must shift the low bit of edx in at the top");
+        assert!(e.cpu.cf, "shrd must set cf from the last bit shifted out");
     }
 
     #[test]
