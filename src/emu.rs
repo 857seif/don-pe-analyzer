@@ -356,8 +356,13 @@ const CDECL_APIS: &[&str] = &[
     "strlen", "wcslen", "strcmp", "wcscmp", "strncmp", "wcsncmp", "_stricmp", "_strnicmp", "_wcsicmp", "_wcsnicmp", "strcpy", "wcscpy", "strcat", "wcscat", "strncpy", "strchr", "strrchr", "wcschr", "wcsrchr", "_errno", "_lock", "_unlock", "_onexit", "atexit",
 ];
 
-fn stdcall_args(name: &str, seen: usize) -> usize {
-    if CDECL_APIS.contains(&name) {
+fn is_crt_dll(dll: &str) -> bool {
+    let d = dll.to_ascii_lowercase();
+    d.contains("msvcrt") || d.contains("msvcr") || d.contains("ucrt") || d.contains("vcruntime") || d.contains("crtdll")
+}
+
+fn stdcall_args(dll: &str, name: &str, seen: usize) -> usize {
+    if CDECL_APIS.contains(&name) || is_crt_dll(dll) {
         return 0;
     }
     let known = stdcall_table(name);
@@ -1339,7 +1344,7 @@ impl Emu {
             }
             // emulate `ret`: pop return address
             let width = self.word();
-            let cleanup = if self.bits == 32 { width as u64 * stdcall_args(&name, self.arg_seen.get()) as u64 } else { 0 };
+            let cleanup = if self.bits == 32 { width as u64 * stdcall_args(&dll, &name, self.arg_seen.get()) as u64 } else { 0 };
             match self.mem.read_int(self.cpu.regs[RSP], width) {
                 Ok(ret) => {
                     self.cpu.regs[RSP] += width as u64 + cleanup;
