@@ -2880,6 +2880,14 @@ impl Emu {
             (_, "VirtualFree") => { self.ret(1); }
             (_, "GetProcessHeap") => { self.ret(0x50000); }
             (_, "HeapCreate") => { let h = self.handle(); self.log_api(dll, n, "".into(), format!("{h:#x} (fake heap)")); self.ret(h); }
+            (_, "__p__fmode") | (_, "__p__commode") | (_, "__p___argc") | (_, "__p___argv") | (_, "__p__acmdln") | (_, "__p__wcmdln") | (_, "__p__environ") | (_, "__p__wenviron") | (_, "__p__pgmptr") | (_, "__p__wpgmptr") | (_, "_errno") | (_, "__doserrno") => {
+                let a = self.heap_next;
+                self.heap_next += 16;
+                self.mem.map(a, 16);
+                self.log_api(dll, n, "".into(), format!("{a:#x} (fake CRT variable)"));
+                self.ret(a);
+            }
+            (_, "__set_app_type") | (_, "__setusermatherr") | (_, "_set_fmode") => { self.log_api(dll, n, "".into(), "0".into()); self.ret(0); }
             (_, "HeapValidate") | (_, "HeapQueryInformation") | (_, "HeapSetInformation") => { self.ret(1); }
             (_, "HeapAlloc") => {
                 let size = self.arg(2).max(1);
