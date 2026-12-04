@@ -522,6 +522,8 @@ pub struct EmuReport {
     pub write_log: Vec<(u64, u64, u64)>,
     /// the last few instructions that changed each register: (index, rip, value)
     pub reg_last: Vec<(usize, u64, u64)>,
+    /// live memory at the end of the run, when DON_EMU_DUMP asked for it
+    pub dump: Option<(u64, Vec<u8>)>,
 }
 
 // ---------------------------------------------------------------- emulator
@@ -561,6 +563,8 @@ pub struct Emu {
     trace: bool,
     /// when set, capture starts at this address instead of keeping a trailing ring
     trace_from: Option<u64>,
+    trace_step: u64,
+    dump_spec: Option<(u64, usize)>,
     ring: Vec<(u64, [u64; 8])>,
     /// the entry point's own section, as (lo, hi) virtual addresses
     entry_span: Option<(u64, u64)>,
@@ -632,6 +636,13 @@ impl Emu {
     pub fn with_trace(mut self, trace: bool, trace_from: Option<u64>) -> Self {
         self.trace = trace;
         self.trace_from = trace_from;
+        self
+    }
+
+    /// start the trace at a step number, and dump live memory when asked
+    pub fn with_debug(mut self, trace_step: u64, dump: Option<(u64, usize)>) -> Self {
+        self.trace_step = trace_step;
+        self.dump_spec = dump;
         self
     }
 
@@ -713,6 +724,7 @@ impl Emu {
                 ea_log: Vec::new(),
                 write_log: Vec::new(),
                 reg_last: Vec::new(),
+                dump: None,
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -729,6 +741,8 @@ impl Emu {
             // layer itself must never read the host environment
             trace: false,
             trace_from: None,
+            trace_step: 0,
+            dump_spec: None,
             ring: Vec::new(),
             entry_span,
             oep_outside_entry: false,
@@ -838,7 +852,7 @@ impl Emu {
         }
         if self.trace && !self.ring.is_empty() {
             eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip);
-            let show = if self.trace_from.is_some() { self.ring.len() } else { 40 };
+            let show = if self.trace_from.is_some() || self.trace_step > 0 { self.ring.len() } else { 40 };
             for (a, r) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
                 eprintln!(
                     "  {a:#x}  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
@@ -863,6 +877,7 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         r.reg_last = self
             .reg_last
             .iter()
@@ -932,6 +947,7 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         r.reg_last = self
             .reg_last
             .iter()
@@ -963,7 +979,7 @@ impl Emu {
             let r = &self.cpu.regs;
             let capture = match self.trace_from {
                 Some(from) => rip >= from && self.ring.len() < 256,
-                None => true,
+                None => self.steps >= self.trace_step,
             };
             if capture {
                 self.ring.push((rip, [r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]]));
@@ -3190,6 +3206,7 @@ mod tests {
                 ea_log: Vec::new(),
                 write_log: Vec::new(),
                 reg_last: Vec::new(),
+                dump: None,
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -3204,6 +3221,8 @@ mod tests {
             oep_precise: false,
             trace: false,
             trace_from: None,
+            trace_step: 0,
+            dump_spec: None,
             ring: Vec::new(),
             entry_span: None,
             oep_outside_entry: false,

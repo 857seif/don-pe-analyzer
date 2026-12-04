@@ -20,6 +20,17 @@ fn emu_trace_on() -> bool {
     std::env::var_os("DON_EMU_TRACE").is_some()
 }
 
+fn emu_trace_step() -> u64 {
+    std::env::var("DON_EMU_TRACE_STEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+fn emu_dump_spec() -> Option<(u64, usize)> {
+    let spec = std::env::var("DON_EMU_DUMP").ok()?;
+    let (a, b) = spec.split_once(':')?;
+    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    Some((hex(a)?, hex(b)? as usize))
+}
+
 fn emu_trace_from() -> Option<u64> {
     std::env::var("DON_EMU_TRACE_FROM")
         .ok()
@@ -424,6 +435,14 @@ fn recovered_without_oep(
         "\nwrote {out_path} ({} bytes) - what the stub produced, structurally read, never run",
         bytes.len()
     ));
+    if let Some((va, live)) = &report.dump {
+        let mem_path = format!("{out_path}.mem");
+        std::fs::write(&mem_path, live)?;
+        out.push_str(&format!(
+            "\nwrote {mem_path} ({} bytes) - live memory at {va:#x} when the run stopped, for diffing, never executed",
+            live.len()
+        ));
+    }
     if !report.stop_reason.is_empty() {
         out.push_str(&format!("\nthe run stopped after {} steps: {}", report.steps, report.stop_reason));
     }
@@ -563,7 +582,8 @@ pub fn unpack_emu_facts(
         .collect();
     let e = crate::emu::Emu::load(&p, max_steps)
         .map_err(|e| anyhow::anyhow!(e))?
-        .with_trace(emu_trace_on(), emu_trace_from());
+        .with_trace(emu_trace_on(), emu_trace_from())
+        .with_debug(emu_trace_step(), emu_dump_spec());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
     let Some(dump) = dump else {
         if extra.is_empty() {
