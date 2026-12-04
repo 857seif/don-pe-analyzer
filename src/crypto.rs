@@ -146,6 +146,32 @@ pub fn scan_bytes(bytes: &[u8]) -> Vec<CryptoHit> {
     hits
 }
 
+
+/// RC4 identity-table hits need a second RC4 signal before they are shown.
+/// A 0..255 byte ramp is ordinary data (lookup tables, byte-order arrays), so on
+/// its own it is not evidence of RC4: t64.exe, a plain hello-world, carried the
+/// hint for exactly this reason. A hit survives when the file also names RC4
+/// ("rc4", "arc4") or imports the undocumented RC4 helpers SystemFunction032/033.
+fn gate_rc4(bytes: &[u8], mut hits: Vec<CryptoHit>) -> Vec<CryptoHit> {
+    let has = |n: &[u8]| {
+        bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    };
+    let named = has(b"rc4") || has(b"arc4");
+    let api = hits.iter().any(|h| h.detail.contains("SystemFunction032") || h.detail.contains("SystemFunction033"));
+    if named || api {
+        for h in hits.iter_mut() {
+            if h.algo == "RC4 (identity table)" {
+                let by = if api { "an RC4 helper import (SystemFunction032/033)" } else { "the string rc4/arc4 in the file" };
+                h.detail = format!("{}; corroborated by {}", h.detail, by);
+            }
+        }
+        hits
+    } else {
+        hits.retain(|h| h.algo != "RC4 (identity table)");
+        hits
+    }
+}
+
 /// Full scan: constants with section mapping + crypto API imports.
 pub fn scan(p: &Parsed) -> Vec<CryptoHit> {
     let mut hits: Vec<CryptoHit> = scan_bytes(&p.bytes)
@@ -171,5 +197,47 @@ pub fn scan(p: &Parsed) -> Vec<CryptoHit> {
             }
         }
     }
-    hits
+    gate_rc4(&p.bytes, hits)
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn hit(algo: &'static str, detail: &str) -> CryptoHit {
+        CryptoHit { algo, kind: "constant", offset: Some(0), section: None, detail: detail.into() }
+    }
+
+    #[test]
+    fn identity_table_alone_is_dropped() {
+        let bytes = vec![0u8, 1, 2, 3, 4, 5];
+        let hits = vec![hit("RC4 (identity table)", "0..255 identity table: RC4 state initialisation (also used by other code, treat as a hint)")];
+        assert!(gate_rc4(&bytes, hits).is_empty(), "a bare ramp is not RC4");
+    }
+
+    #[test]
+    fn identity_table_survives_when_the_file_names_rc4() {
+        let bytes = b"this build uses RC4 for the config blob".to_vec();
+        let hits = vec![hit("RC4 (identity table)", "0..255 identity table: RC4 state initialisation (also used by other code, treat as a hint)")];
+        let out = gate_rc4(&bytes, hits);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].detail.contains("corroborated by the string rc4/arc4"));
+    }
+
+    #[test]
+    fn identity_table_survives_with_the_rc4_helper_import() {
+        let hits = vec![
+            hit("RC4 (identity table)", "0..255 identity table: RC4 state initialisation (also used by other code, treat as a hint)"),
+            hit("Windows crypto API", "advapi32!SystemFunction032 - undocumented RC4 helper (advapi32)"),
+        ];
+        let out = gate_rc4(b"", hits);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].detail.contains("SystemFunction032/033"));
+    }
+
+    #[test]
+    fn other_crypto_hits_are_untouched() {
+        let hits = vec![hit("AES (Rijndael)", "AESENC instruction (AES-NI hardware AES)")];
+        assert_eq!(gate_rc4(b"", hits).len(), 1);
+    }
 }

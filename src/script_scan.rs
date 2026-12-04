@@ -134,7 +134,13 @@ fn scan_layer(text: &str, layer: usize, out: &mut Vec<Finding>) {
             let end = rest.find(|c: char| c.is_whitespace() || "\"'<>)(;,\\".contains(c)).unwrap_or(rest.len());
             let u = &rest[..end];
             let benign = ["w3.org", "schemas.", "microsoft.com", "xmlsoap", "purl.org"];
-            if u.len() > 10 && !benign.iter().any(|b| u.contains(b)) && !out.iter().any(|f| f.value == u) {
+            // same hostname rule as the PE IOC list: a bare "http://schema" cut out
+            // of a namespace or a decoded blob is not a URL indicator
+            if u.len() > 10
+                && crate::strings::url_ok(u)
+                && !benign.iter().any(|b| u.contains(b))
+                && !out.iter().any(|f| f.value == u)
+            {
                 out.push(Finding { kind: "url".into(), severity: "warn".into(), layer, value: u.chars().take(200).collect(), note: "hard-coded URL".into() });
             }
         }

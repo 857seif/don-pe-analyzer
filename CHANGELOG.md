@@ -1,0 +1,1232 @@
+# Changelog
+
+## v1 (build 192, 2026-12-04; includes everything from 191)
+
+Overview tab: the two preview cards in the right column no longer cut or wrap their right-hand column.
+- "Interesting Strings": the location wrapped onto a second line (".text:" then "0x293") and made every row two lines tall, because a long string ran into the space left in the row. String and location now sit in fixed cells: the string is cut to fit its own cell, and the location is complete and right-aligned in every row (".text:0x293", ".text:0x2c1").
+- "Interesting APIs": the category pill was cut mid-word ("process inje...", "memory alloc...") and the pills did not line up with each other. The labels are now full ("process injection", "memory allocation") and every pill ends at the same right edge.
+- Both card headers use the same fixed columns ("String" / "Location", "API" / "Category") so they line up with the rows under them.
+- Checked at 1180x700 on lookalike-locker.exe (2 strings, 4 APIs) plus the empty states on t64.exe, t64-deobf.exe, t64-stack.exe, t64-proxy.exe, themida-like.exe and crypt-selfmod.exe.
+
+Full suite: 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 191, 2026-12-04; includes everything from 190)
+
+Finding text is no longer cut off mid-sentence.
+- On the Summary tab for a non-PE file, a finding's value was truncated at 110 characters even though the row wraps and the card was mostly empty: t-elf showed "$ORIGIN in RPATH/RUNPATH ($ORIGIN/lib) - libraries load relative to the executable; hijackable if its director...".
+- Values now show up to 400 characters and wrap inside the card. Checked at 1180x700 on t-elf: the line ends "...hijackable if its directory is writable" with no ellipsis.
+
+Also checked at 1180x700 tonight: Settings tab (theme, external tools, AI summary) and the Android APK view both lay out cleanly. The top-bar "Export..." menu did not open under a synthetic click, so it is not visually verified in this pass; that is a capture limitation, not a finding.
+
+Full suite: 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 190, 2026-12-04; includes everything from 189)
+
+Data tab: the search box is a search box again.
+- At 1180x700 the "Search everything" field was about 90 px wide and its hint text ("string, API, function, URL, section, finding...") drew outside the widget, over the page. `desired_width` alone did not hold, so the field is now a fixed 380x24.
+- Checked visually at 1180x700 on lookalike-locker.exe: heading, field and hint sit on one row and the hint stays inside the field.
+
+Not changed: the Code tab's "Export all functions..." action still draws as a full-width bar at the top of the card. I tried two ways of making it a normal-width button (a sized button, then its own left-to-right row) and both looked worse — the second pushed it to the bottom of an empty card — so I reverted to the current look and left it alone rather than ship a worse layout.
+
+Full suite: 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 189, 2026-12-04; includes everything from 188)
+
+Rule evidence no longer cuts the matched text at 40 characters.
+- 181 made rule evidence show the pattern instead of the string id; the value was still truncated at 40 characters, so a Run-key hit read `run = "Software\Microsoft\Windows\CurrentVersio"` — cut mid-word, and the useful part (the Run key) missing.
+- Values now show up to 60 characters with an ellipsis when longer: `run = "Software\Microsoft\Windows\CurrentVersion\Run"`. Hex patterns are unchanged.
+
+Sweep result: all 84 fixtures run through triage and why. No unsupported claim left after tonight's fixes — the only high rule verdicts are lookalike-locker.exe and t64-crypto.exe, and both really do import the injection trio (VirtualAllocEx, WriteProcessMemory, CreateRemoteThread). The crypto family (rc4.exe, crypt-rc4.exe, aescbc.exe, tea/xtea/xxtea) reports no constants because those samples build their tables at runtime — a limitation, not a wrong claim. Note aescbc.exe does contain a full 0..255 byte ramp and is correctly no longer called RC4.
+
+Full suite: 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 188, 2026-12-04; includes everything from 187)
+
+triage's top reasons no longer read as a check on the analyst when the code is the runtime's.
+- On go-hello.exe the two reason lines were "[behavior/low] CPUID feature detection (no hypervisor leaf)" and "[behavior/low] timing checks". The detail text behind them was reworded in 178, but the reason line itself still read as if the file were checking its environment.
+- For Go and Rust builds those two lines now end with " - language runtime, not intent". Other binaries are untouched: t64.exe still shows "[behavior/medium] debugger detection", "[behavior/low] timing checks" and its rule hit with no annotation.
+- Full suite: 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 187, 2026-12-04; includes everything from 186)
+
+The Triage report window is readable at the minimum window size.
+- The Triage button in the top bar opens a report window. At 1180x700 it sized itself to about 390 px and wrapped every line mid-word ("compiler : Go (golang) [high confidenc e]"), so a 25-line report needed constant scrolling. The cause was the line renderer taking its wrap width from the card-layout width, which is about 300 px inside a dialog.
+- The window now takes 78% of the screen width (720-1180 px) and 72% of the height, is resizable, and the report text wraps to the dialog's own width. go-hello.exe's report now shows 17 lines with no mid-word breaks and nothing clipped.
+- Checked visually at 1180x700 (screenshot taken after clicking the button, not from a tab).
+- Full suite: 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 186, 2026-12-04; includes everything from 185)
+
+Two things the Summary tab claimed that the file did not support.
+
+"T1055 Process Injection" is no longer suggested for memory allocation alone. The category map sent "memory allocation" to T1055, so any binary importing VirtualAlloc — which includes most runtimes and allocators — showed Process Injection in the Summary's MITRE card. go-hello.exe, a hello-world, showed T1055 at 50% with the single evidence line kernel32!VirtualAlloc. Allocation on its own is not injection; the real injection shapes are already mapped from their own categories (process injection, process hollowing, process access, memory protection change). go-hello now shows one technique, T1027, from its dynamic-resolution imports.
+
+The Network IOCs card counts domains but never listed them. It printed the total (6 on go-hello) and then "none found in strings" whenever there was no URL or IP. It now lists domains after URLs and IPs with a "host" chip, and for Go/Rust builds it applies the same package-path filter as triage, so go-hello reads 1 host (eq.io) instead of 6 — matching triage's "1 domain".
+
+Checked visually at the 1180x700 minimum window: Summary tab, go-hello.exe — MITRE card shows 1 technique, Network IOCs shows 1 host, nothing clipped or overlapping.
+
+Full suite: 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 185, 2026-12-04; includes everything from 184)
+
+Go package paths no longer count as network indicators.
+- go-hello.exe still reported 6 domains after 183, and triage counted all 6. Five of them (errors.is, map.group, reflect.flag.ro, runtime.link, runtime.work) are Go package paths: the first label is a standard-library package name, and `.is` / `.group` / `.ro` / `.link` / `.work` are real TLDs, which is why the domain check let them through.
+- For Go and Rust builds only, a candidate whose first label is a standard-library package name is set aside from the indicator count, and the line says how many: "indicators: 1 domain (see: ioc; 5 more host-like string(s) match Go/Rust package names and are not counted)". The `ioc` output still lists every candidate, so nothing is hidden, and a non-Go file is counted exactly as before.
+- Checked: go-hello.exe now reads "1 domain"; t64.exe unchanged (no domains).
+- Tests: new case for the package-path rule (5 paths rejected, 4 real hosts kept); full suite 369 passed, 0 failed across 65 test binaries.
+
+## v1 (build 184, 2026-12-04; includes everything from 183)
+
+triage stops calling a Go binary's runtime imports "risky".
+- The line read "api groups: dynamic resolution, memory allocation, threading (4 risky imports)" for go-hello.exe, a hello-world. Those four imports belong to the Go runtime; nothing in the file asks for them.
+- The line now reads "(4 import(s) in those groups)", and when the compiler line says Go or Rust it adds " - these are the language runtime's imports, not code written for this task".
+- Checked: go-hello.exe shows the runtime note; t64.exe (MSVC, not Go/Rust) keeps the plain line with no note; the domain count on go-hello is still the 6 from 183.
+- Full suite: 368 passed, 0 failed across 65 test binaries.
+
+## v1 (build 183, 2026-12-04; includes everything from 182)
+
+Go symbol names and file names are no longer listed as domains.
+- go-hello.exe reported 11 "domains", among them `reflect.value.int`, `syscall.errno.is` and `runtime-gdb.py`. The first two are Go symbol names (they pass the domain check because `.int`, `.is` are real TLDs), and the last is a file name (`.py` is Paraguay). triage counted all 11 as indicators.
+- Two safe rejections now run before a candidate is stored as a domain: a token with both upper and lower case is identifier-shaped, not a host (host names are lower or all upper); and a token whose last label is a common file extension (py, exe, dll, js, txt, json, xml, html, so, md, rs, go, jar, log, ini, cfg, dat, bin, bat, sh, ps1, and similar) is a file name.
+- go-hello.exe: 11 domains down to 6 (`eq.io`, `errors.is`, `map.group`, `reflect.flag.ro`, `runtime.link`, `runtime.work`). The remaining six are lowercase strings that are genuinely host-shaped, so they stay; separating them from Go package paths needs a different signal and is not in this build.
+- Checked: t64.exe still reports no domains; a real host (`evil.example.com`) is still kept by the new test.
+- Tests: assertions added for the mixed-case and file-extension cases; full suite 368 passed, 0 failed across 65 test binaries.
+
+## v1 (build 182, 2026-12-04; includes everything from 181)
+
+Two claims that a harmless file did not support are gone.
+
+RC4 identity table needs a second signal. A 0..255 byte ramp is ordinary data (lookup tables, byte-order arrays), so the constant alone is not evidence of RC4 — t64.exe, a plain hello-world, carried the hint for exactly that reason. The hit is now shown only when the file also names RC4 ("rc4", "arc4") or imports the undocumented RC4 helpers SystemFunction032/033, and then the detail line says what corroborated it. t64.exe: crypto scan now reports nothing at all. go-hello.exe keeps the hit because a Go binary does contain the string "crypto/rc4", and the detail says so.
+
+Go anomalies no longer read as tampering. "zero compile timestamp" said the timestamp "was wiped - some packers and privacy-conscious builders do this", and "COFF symbol table present" said the symbols "were not stripped - rare in release builds". Both are what the Go linker does on purpose (reproducible builds, its own symbol table). On a Go binary the details now say that; other PEs keep the original wording, and rustc gets its own line for the timestamp.
+
+Checked: go-hello.exe shows the two Go-specific anomaly lines; t64.exe still reports no anomalies; mpress-real.exe and lookalike-locker.exe crypto output unchanged (lookalike-locker keeps AES/SHA-256/ChaCha20/base64).
+
+Tests: 4 new assertions on the RC4 gate (bare ramp dropped, kept with an rc4 string, kept with the helper import, other algorithms untouched). Full suite 368 passed, 0 failed across 65 test binaries.
+
+## v1 (build 181, 2026-12-04; includes everything from 180)
+
+Rule evidence now shows the text that matched, not the rule's internal string id.
+- `why` printed "matched: s1" / "matched: s2" for a rule hit, which tells a reader nothing and cannot be checked against the file. It now prints `s1 = "schtasks"` / `s2 = "/create"`, with a hit count when a string matched more than once (`x3`); hex patterns print their first bytes and regex patterns say "regex".
+- Checked on reddit-plain.exe: the scheduled_task_cli hit reads `s1 = "schtasks"`, `s2 = "/create"`, and the file really does contain `cmd.exe /c schtasks /create /tn updater /tr %s` at offset 0xcaa, so the rule is right and the sample carries a planted persistence string. That was not visible before.
+- Condition evaluation is untouched: it still uses the raw string ids, so rule logic and weights are the same.
+- Full suite: 364 passed, 0 failed across 65 test binaries.
+
+## v1 (build 180, 2026-12-04; includes everything from 179)
+
+Behavior tab: the packer / obfuscator marker check matched inside ordinary words.
+- The marker list is matched as substrings, so "mpress" (the MPRESS packer name) hit inside the Go runtime symbol `traceCompressStackSize`. go-hello.exe, a plain Go hello-world, got a T1027.002 obfuscation finding with the evidence line "apress", which was not even the needle that matched.
+- Needles are now matched as tokens: the character before a match and the character after it (when the needle ends in a letter or digit) must not be a letter. Digits are still allowed next to a needle because real markers carry versions (".MPRESS1", "VMProtect3").
+- Checked: go-hello.exe no longer reports the marker finding. The two real MPRESS samples still do, with evidence "mpress" (t-mpress1.exe, mpress-real.exe). t64.exe, reddit-plain.exe, lookalike-locker.exe and t64-upx-official.exe are unchanged, and lookalike-locker.exe still reports the shadow-copy deletion strings.
+- Tests: 5 new assertions on the boundary rule; full suite 364 passed, 0 failed across 65 test binaries.
+
+## v1 (build 179, 2026-12-04; includes everything from 178)
+
+Build fix: build 178 shipped a test target that did not compile.
+- 178 added a field to the opcode counter behind the Behavior tab and left `tests/crypto_behavior.rs` building that struct without it. The library tests passed in 178 because they do not build the integration test targets, so the error only appeared when the whole suite was compiled.
+- Fixed by filling the new field, and by adding a second case that asserts cpuid without a hypervisor leaf is reported as feature detection, not as a VM probe.
+- Full suite on this build: 363 passed, 0 failed across 62 test binaries.
+
+## v1 (build 178, 2026-12-04; includes everything from 177)
+
+Behavior tab: two findings about the Go runtime stopped claiming intent they cannot see.
+- "CPUID hypervisor fingerprinting" fired on any cpuid in code. go-hello.exe got it for 2 cpuid sites, which in a Go binary are the runtime's CPU feature detection. The scan now records whether a hypervisor leaf (0x40000000 and up) is loaded into eax before the cpuid. With none, the finding is "CPUID feature detection (no hypervisor leaf)" and the explanation says plainly that it is not a VM check; with a hypervisor leaf the old wording and the leaf count stay.
+- "timing checks" claimed it "measures elapsed time to spot emulators". rdtsc is also ordinary timing in the Go runtime, in profilers and in retry loops, so the explanation says both now; the evidence still lists the instruction count.
+- Checked: go-hello.exe shows the reworded pair, t64.exe and vmprotect-like.exe are unchanged (no cpuid finding there, same anti-debug and timing entries).
+- Tests: 149 library tests passed, 0 failed.
+
+## v1 (build 177, 2026-12-04; includes everything from 176)
+
+`packed` no longer disagrees with `packers` in silence.
+- `don FILE packed` scores section heuristics only, so tests/fixtures/obsidium-like.exe printed "normal (0), no packing signals" while `don FILE packers` reported "Obsidium [protector, high confidence]" for the same file. Two commands, opposite impressions, nothing on screen to reconcile them.
+- The packed verdict now ends with a `named detection:` line whenever a high-confidence named hit exists: "named detection: Obsidium [protector, high confidence]", "named detection: Themida / WinLicense (Oreans) [protector, high confidence]", "named detection: ASPack [packer, high confidence]".
+- Checked: themida-like.exe, obsidium-like.exe and aspack-like.exe now show the line; t64-upx.exe and go-hello.exe show nothing extra, so it does not fire on files with no named hit. The JSON output of `packed` is unchanged (it stays the heuristic verdict); named hits are in `packers --json`.
+- Tests: 149 library tests passed, 0 failed.
+
+## v1 (build 176, 2026-12-04; includes everything from 175)
+
+Docs only.
+- README's batch section showed sample JSON lines but never said what the fields are, and it predated build 175's `packer_hits`. It now explains that `packers` is the plain name list and `packer_hits` carries the same hits with `kind` and `confidence`, so a low-confidence guess is not read as confirmed.
+
+## v1 (build 175, 2026-12-04; includes everything from 174)
+
+Two false alarms removed, and batch output now says how sure each packer hit is.
+- `batch` JSON listed packer hits by name only, so a low or medium hit read like a confirmed one: go-hello.exe printed `packers: ["UPX (scrambled PackHeader)"]` next to `verdict: normal`. Each row now also carries `packer_hits: [{"name","kind","confidence"}]`; the plain `packers` list stays for compatibility.
+- That hit was itself wrong. The scrambled-PackHeader heuristic accepted a destroyed-magic header it found by chance inside 2.4 MB of Go code ("method 7, 1311504 -> 50660613 bytes", a 38x expansion), and Don's own decoder then refused the file as "not UPX". The heuristic now also requires the file to look like a UPX target (a UPX section name, an empty-on-disk section, or a writable+executable one) and the claimed expansion to be plausible (at least 64 compressed bytes, at most 32x, at most 512 MB).
+- go-hello.exe: hit gone, `packers: []`, verdict normal. t64-upx.exe: unchanged, `UPX`, high confidence. Every PE fixture was checked and go-hello.exe was the only file the scrambled path matched, so the gate removes exactly that one false positive.
+- Also dropped a dead closure left over from the export-table walk.
+- Tests: 149 library tests passed, 0 failed.
+
+## v1 (build 174, 2026-12-04; includes everything from 173)
+
+Packing verdict: compressed debug sections no longer count as packing evidence.
+- `tests/fixtures/go-hello.exe` scored "likely packed (12)" entirely from the entropy of its `.zdebug_*` sections. Those are compressed DWARF and are expected to look random; the window already knew that (it never colours `.zdebug_*` sections) but the packing score did not.
+- The score now skips `.zdebug_*` and `.debug_*` for both entropy rules. go-hello.exe goes from "likely packed (12)" to "normal (0), no packing signals"; t64-upx.exe keeps 28 for the same reasons as before, so real packing evidence is untouched.
+- Batch output follows the same verdict (`verdict: normal`, score 0).
+- Tests: 149 library tests passed, 0 failed.
+- Still open: batch prints `packers: ["UPX (scrambled PackHeader)"]` for go-hello, because that JSON keeps only the packer name and drops the detector's "low" confidence. Verdict normal with a non-empty packers list and no confidence to explain it reads oddly; adding a confidence field is the next small job.
+
+## v1 (build 173, 2026-12-04; includes everything from 172)
+
+Exports: forwarded exports are kept, and a broken address table can no longer invent entries.
+- The PE dependency drops export names it cannot resolve to a function address. A forwarded export ("KERNEL32.Sleep") is exactly that case, so it vanished from the list. The parser now also walks AddressOfNames / AddressOfNameOrdinals / AddressOfFunctions itself and uses that list when it recovers more names than the dependency does.
+- Guarded so a malformed table cannot produce junk: all three tables must resolve inside a real section (a tiny RVA like 0x2 only resolves through the header fallback) and names must be printable and under 256 bytes. Without that guard `tests/fixtures/t-dll-exports.dll` produced a fake entry read out of the DOS header, which is worse than saying nothing.
+- Checked: the three export fixtures behave exactly as in build 172 (valid DLL lists MyExport, malformed DLL keeps the "directory present but unparsable" note, plain exe prints `(0 exports)`). Two new unit tests cover a synthetic directory holding one real function and one forwarder, and the refusal of tables outside a section.
+- Tests: 149 library tests passed, 0 failed.
+
+## v1 (build 172, 2026-12-04; includes everything from 171)
+
+Exports: a malformed export directory no longer reads as "this file exports nothing".
+- `tests/fixtures/t-dll-exports.dll` has an export directory whose address table is invalid (GNU objdump: "Invalid Export Address Table rva (0x2) or entry count (0x1)"), while its name table still lists MyExport and MyFwd. Don printed `(0 exports)` and the window printed "no export directory (normal for executables)", which was wrong on both counts.
+- The parser now keeps the export directory RVA (0 when the file has none). When the directory is present but no entry parsed, the CLI prints `export directory present at RVA 0x... but no valid entries were recovered; the address table may be malformed`, and the Exports card in the Advanced tab shows the same line in warning colour.
+- Checked: the malformed DLL shows the note (RVA 0x20400, in the CLI and on screen); a plain exe still prints only `(0 exports)`; a valid DLL still lists `MyExport` unchanged.
+
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 171, 2026-12-04; includes everything from 170)
+
+Docs only, no code change.
+- The landing-page copy described custom-packer recovery as "follows the stub until it writes code and executes it", which reads as if Don executes the sample. Both places (the on-screen bullet and the FAQ answer) now say the stub's instructions are interpreted in Don's own emulator, and the code the stub generates runs there and nowhere else. Same facts, no wording that claims execution.
+- Spot-checked the rest of the page against the product: "two binaries in one folder" matches the README, `don --help` lists 72 subcommands ("more than seventy" holds), the Views tab has 13 entries, and the `asar`, `py` and `elf` commands back the format table's archive, Python-bytecode and Linux rows.
+
+## v1 (build 170, 2026-12-04; includes everything from 169)
+
+Docs only, no code change.
+- The walkthrough script had the recorder look for a Carve panel in the Data tab. There is no carve tab: the carve result is the **Embedded payloads** card in the **Advanced** tab. Video 5 now shows Rules and Capa instead, and video 2 gained the carve beat in the tab where it actually lives.
+- README's video table listed carve under the Data tab; it lists Rules and Capa now.
+- Checked every sample the walkthrough names against `tests/fixtures/`: all ten exist (`t64-upx.exe`, `crypt-iatcall.exe`, `go-hello.exe`, `archive-mixed.zip`, `java-suspicious.jar`, `android-sample.apk`, `office-macro.docm`, `lookalike-locker.exe`, `lookalike-a.js`, `lookalike-dl.ps1`).
+
+## v1 (build 169, 2026-12-04; includes everything from 168)
+
+Docs only, no code change.
+- README described the four separate top-bar export buttons (IOC, STIX, YARA, Case) that build 168 moved into the **Export…** menu. Both places (the five-step tour and the top-bar reference) now describe the menu, including that **Recovered source** only appears when the file has recoverable source.
+- Checked the landing-page claims against the binary: `don --help` lists 72 subcommands ("more than seventy" holds) and the Views tab has 13 entries ("13 Views" holds).
+- Also captured all 32 tabs on this build and looked at each one: no text crossing a border, no stray controls.
+
+## v1 (build 168, 2026-12-04; includes everything from 167)
+
+GUI: the header now fits a narrow window instead of refusing to shrink.
+- Case, YARA, STIX and IOC were four separate buttons in the top bar. They are one "Export…" menu now, together with "Recovered source" (that entry only appears when the file has recoverable source). Nothing was removed, every entry does what its button did.
+- With those four gone the right-hand cluster needs about 940 px instead of 1130, so the minimum window size drops from 1360x700 to 1180x700. The tab-bar shortcut hints stay visible down to 1100 px.
+- Checked on screen at 1280x720 and 1180x700 with the rules pill showing: no overlap, the file name truncates instead of colliding. Menu opens with all four entries.
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 167, 2026-12-04; includes everything from 166)
+
+GUI: the header broke when the window was dragged narrow.
+- The file name overlapped the score pills once the window went below about 1300 px, because the right-hand button cluster (Open File, Recent, Folder, Triage, Case, YARA, STIX, IOC, Export report, score pills) is a fixed width and the file field was squeezed into it. The window now declares a minimum size of 1360x700, so it cannot be resized into the overlapping state, and the two shortcut hints in the tab bar hide below 1240 px as a fallback.
+- Checked on screen at 1360x840, 1366x768 and 1280x720: clean at 1360 and above, collides at 1280 when the rules pill is present, which is why the floor is 1360 and not smaller.
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 166, 2026-12-04; includes everything from 165)
+
+GUI: the last two tabs had controls sitting straight on the page background.
+- VirusTotal: the `sha256 ...` line and the relations checkbox with the "look up by hash" button were loose on the background. They are one card ("Look up") now.
+- Dynamic: the `mode: static  no server set` row was loose. It is a card ("Server") now, and the consent checkbox with "Upload and analyze on CAPE" and the task-id row moved into a second card ("Upload and collect").
+- Checked on screen: both tabs, plus the Packers unpack button clicked end to end on a UPX sample (`38640 -> 133271 bytes`, both checksums OK, rebuilt PE parses cleanly).
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 165, 2026-12-04; includes everything from 164)
+
+GUI: last two tabs on screen, one empty state fixed.
+- Capa tab: the "run the rule set..." empty state sat bare on the page background while every other tab shows its empty states in a card; it is a card now.
+- Tabs now verified on screen with no text crossing a border and no stray elements: Overview, Packers, Functions, Pseudo, Strings, Sandbox, Settings, Imports, Resources, Compiler, Network, APIs, MITRE, Crypto, Behavior, Anomalies, Hex, Advanced, Rules, Capa, Diff, Live, Memory, Dynamic, VM hand-off, VirusTotal, CLI.
+- `docs/WALKTHROUGH.md`: added a note not to record the Live tab, because it lists the real connections of the recording machine.
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 164, 2026-12-04; includes everything from 163)
+
+GUI consistency: one card header style everywhere.
+- Cards mixed two header styles: the accent-bar `heading` in some tabs and the icon plus title `card_title` in others, so the same kind of card looked different depending on the tab. `heading` now draws a plain bold title when it is used inside a card and keeps the accent bar only for page-level section headers. One change covers all 49 call sites.
+- Checked on screen: Packers (sub section analysis, Detect It Easy database, decode-key candidates, unpack), Interesting APIs (Common capability), and the page-level headers in Settings and Sandbox still show their accent bar.
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 163, 2026-12-04; includes everything from 162)
+
+Fixed: the emulator trace switches were dead in builds 157 to 162.
+- Moving the environment reads out of `src/emu.rs` (to satisfy `tests/emu_isolation.rs`) left `DON_EMU_TRACE` and `DON_EMU_TRACE_FROM` doing nothing: the caller never passed them in. Both switches work again, wired through `Emu::with_trace` from `src/unpack.rs`.
+- Verified on the real UPX sample: `DON_EMU_TRACE_FROM=0x140022760` again captures from that address, with the same entry state recorded at build 156 (rsi = 0x140019000, rdi = 0x140001000), and `DON_EMU_TRACE=1` prints the register line at the stop (rax = 0x13ff33660, rdi = 0x1400107a7).
+- Fixture battery unchanged after the isolation work: crypt-iatcall 0x140002000 with 4 imports in 2 modules, crypt-callret 0x140002000 with 3 in 1, crypt-selfmod 0x140001022 with 1 in 1, crypt-aesctr recovers 2048 bytes.
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 162, 2026-12-04; includes everything from 159)
+
+GUI sweep after the wrapping fix: three small layout inconsistencies.
+- Overview, Top MITRE Techniques: the technique name now uses whatever room is left after the id and the score, so "T1027 Obfuscated Files or Information" reads in full instead of "T1027: Obfuscated Files or In...".
+- Functions tab: the "Export all functions..." button and its progress message moved into a card, so they sit on the same surface as every other control instead of floating on the page background above the two cards.
+- Buttons that start with a play glyph ("run", "emulate", "compare") had the triangle touching the word; they now have a space between glyph and label.
+- Checked on screen this pass: Overview, Packers, Functions, Strings, Sandbox, Settings, Imports, Resources, Compiler, Network. No text left running past a card border in any of them.
+- Tests: 147 library tests passed, 0 failed.
+
+## v1 (build 159, 2026-12-04; includes everything from 156)
+
+GUI: long data lines stay inside their card, and the verdict headline fits.
+- Root cause of the overflow: a plain egui label in a vertical layout allocates the whole available strip and paints at that width, so setting the wrap width on the layout job changed the line breaks but not where the text could paint. The wrapping helper now lays the galley out at the card's content width, paints it, and allocates only the width the text needs.
+- Effect on the real UPX sample: the Detect It Easy signature and hex evidence lines wrap and stop inside the card border, and a short line in a horizontal row ("0x1400227a7 xor eax, 0xffffffff in-loop") no longer pushes the next widget off the edge.
+- The verdict headline shrinks to fit its card, so "ENCRYPTED / NOT STATICALLY RESOLVABLE" no longer runs under the next column and the 28/100 score is visible again.
+- Scroll bars are solid, so they take their own width instead of painting over the right column; the tab area has a right gutter for them.
+
+Emulator isolation restored.
+- `tests/emu_isolation.rs` failed after builds 153 and 156: the two trace switches read `std::env::var` from inside `src/emu.rs`, which that test forbids. The caller (`src/unpack.rs`) now reads `DON_EMU_TRACE` and `DON_EMU_TRACE_FROM` and passes a bool plus an optional address into `Emu::with_trace`, so the emulation layer touches no host service. Behaviour from the command line is unchanged.
+- Tests: 147 library tests passed, 0 failed. Full cross-suite run reached 253 passed, 0 failed before a local command timeout cut it short; the full suite was 268 passed, 0 failed at build 157.
+
+Docs for v1.
+- `docs/WALKTHROUGH.md`: shooting script for all 13 videos - capture setup, per-video files, click order, narration beats, and the claims to avoid.
+- `docs/LANDING.md`: project page copy - headline, three product lines, format table, safety table, FAQ.
+- `DON_GUI_DEBUG_WRAP=1` prints any wrapped line whose laid-out width exceeds its box, for future layout work.
+
+## v1 (build 156, 2026-12-04; includes everything from 155)
+
+`DON_EMU_TRACE_FROM=0xADDR`: capture the first 256 steps from an address.
+- The trailing ring is right when the stop is the interesting moment, and wrong when the divergence happens early in a long run. With the new variable the trace starts recording at that address and keeps the first 256 steps from there.
+- Used on the UPX sample: the decompressor's inner routine at 0x140022760 starts correctly (rsi = 0x140019000 source, rdi = 0x140001000 destination, rbx as the bit buffer shifting 1 bits in, rdx picking up the source bytes 0xff, 0x85, 0xc9, 0x75, 0x6d), so the divergence happens later than the routine entry - the next step is to compare a few hundred decoded offsets against a reference decode of the same UPX file.
+- Tests: 147 passed, 0 failed.
+
+## v1 (build 155, 2026-12-04; includes everything from 154)
+
+Interpreter check: `adc` verified, so the UPX lead is elsewhere.
+- New test `emu::tests::adc_adds_the_carry_flag`: `adc ecx,ecx` with and without the carry flag, plus the 0x80000000 + 0x80000000 + 1 wrap case. All three pass, so the emulator's `adc` (which UPX's decompressor uses as a shift) is correct and is not the reason `t64-upx.exe` stops early.
+- That leaves the bit-offset reader around 0x140022760-0x1400227a7 as the place to look next; `DON_EMU_TRACE=1` now prints registers per step, which is what the next session needs.
+- Tests: 147 passed, 0 failed.
+
+## v1 (build 154, 2026-12-04; includes everything from 153)
+
+`DON_EMU_TRACE=1` now shows registers per step, not just addresses.
+- Each of the last 40 executed addresses prints rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, so a wrong pointer can be traced to the instruction that produced it.
+- It already earned its keep on the real UPX sample: `t64-upx.exe --emu` stops at 0x140022729 `mov dl,[rax]` with rax = rdi + rbp = 0x13ff33660. The per-step trace shows rbp comes from 0x1400227ac `movsxd rbp,eax` right after 0x1400227a7 `xor eax,0xffffffff`, and the value being negated there is 0xdd146. With the destination at 0x1400107a7 and the packed data (UPX1) at 0x1400226f0, that offset should be about 0x11f49, so the bit-offset accumulator upstream is wrong - the next step is a longer trace around 0x140022760-0x1400227a7.
+- Tests: 146 passed, 0 failed.
+
+## v1 (build 153, 2026-12-04; includes everything from 152)
+
+Debugging aid for the interpreter: `DON_EMU_TRACE=1`.
+- Setting the environment variable makes `unpack --emu` print the last 40 executed addresses and the register state (rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp) when the run stops. It is off by default and changes nothing else.
+- Used it on a real UPX sample and got a concrete lead: `t64-upx.exe --emu` stops after 898,476 steps at `mov dl,[rax]` (0x140022729) reading 0x13ff33660, which is image base - 0xcc9a0. At that point rdi=0x1400107a7 (inside the image), rbp=0xfffffffffff22eb9, so rax = rdi + rbp lands below the image. The stub's compressed-data pointer arithmetic is where to look next; the named UPX path is unaffected and still unpacks that sample natively.
+- Tests: 146 passed, 0 failed.
+
+## v1 (build 152, 2026-12-04; includes everything from 151)
+
+`unpack --emu --json`: the emulator-assisted run as data.
+- `unpack_emu` kept its signature for the GUI and the plain CLI; the work moved into `unpack_emu_facts`, which fills an `UnpackFacts` struct (file, output path and bytes, steps, stop reason, OEP va/rva/shape, write-then-execute events, rebuilt image path/size/entry/parses, imports modules+functions with a note, recovered files with their origin, inner layer lines).
+- `don FILE unpack --emu --json` prints: `file`, `output`, `steps`, `stop_reason`, `oep` (hex strings), `write_then_execute_events`, `rebuilt`, `imports`, `imports_note`, `recovered`, `inner_layers`, and `report` (the full human text as the last field, so nothing is lost). Without `--json` the printed text is unchanged - checked against the README Appendix B transcript.
+- Measured: `crypt-iatcall.exe --json` -> oep 0x140002000 / rva 0x2000, 985 steps, rebuilt 6144 bytes entry 0x2000 headers_parse true, imports 2 modules / 4 functions. `crypt-xor2alloc.exe --json` -> oep 0x5000400, recovered [3584 from the stub, 2048 from layer 1], 3 inner layer lines.
+- Tests: 146 passed, 0 failed, including `unpack::facts_tests::facts_match_the_text_report_for_a_custom_packer`.
+
+## v1 (build 151, 2026-12-04; includes everything from 150)
+
+Custom packers: a second layer is written as its own file too.
+- A stub that decrypts twice keeps layer 2 inside layer 1, so only layer 1 used to be written out. Each written image is now searched again and its inner image written as the next file, up to six files. The line names where each came from: "wrote <path>.recovered2.exe (2048 bytes, from layer 1)".
+- Measured: `crypt-xor2alloc.exe` writes recovered1.exe (3584 bytes, from the stub) and recovered2.exe (2048 bytes, from layer 1), matching the existing report lines "recovered layer 1: PE image at dump offset 0x0 (3584 bytes...)" and "recovered layer 2: PE image at dump offset 0x600 (2048 bytes...)". `crypt-aesctr.exe` still writes one file (2048 bytes).
+- Tests: 145 passed, 0 failed.
+
+## v1 (build 150, 2026-12-04; includes everything from 149)
+
+Custom packers: the rebuilt image never duplicates a section name.
+- A stub may already carry an `.idata` of its own (the `crypt-iatcall.exe` fixture does). The rebuilt file used to get a second section with that same name, which confuses every tool that reads the file. The new section is now `.idata` when that name is free, otherwise `.idat2`, then `.idat3`.
+- Verified with GNU objdump on the rebuilt `crypt-iatcall.exe`: sections are `.text`, `.data`, `.idata` (the stub's own), `.idat2` (ours), and both parsers still read the import directory: kernel32.dll (GetProcAddress, LoadLibraryA, VirtualAlloc) and wininet.dll (InternetOpenA).
+- Tests: 145 passed, 0 failed.
+
+## v1 (build 149, 2026-12-04; includes everything from 148)
+
+Custom packers: the recovered payload is written out as a file.
+- After the dump, every complete PE image the stub produced - inside the loaded image or inside a buffer it allocated - is written next to the original as `<name>.recovered1.exe`, `2`, `3` (up to four), with the line "wrote <path> (N bytes) - the payload the stub produced, structurally valid and re-parsed, never run". Describing a dropped payload is less useful than handing it over as a file; writing it is still not running it.
+- Measured: `crypt-aesctr.exe` writes `crypt-aesctr.exe.recovered1.exe` (2048 bytes, allocated region 0x5000000) and `crypt-xor1.exe` writes its own 2048-byte payload from the dump; both open with `don info` as x86-64 EXE, Windows Console.
+- `.gitignore` now covers the outputs the tool writes next to a sample: `*.unpacked`, `*.unpacked.bin`, `*.rebuilt.exe`, `*.recovered*.exe`.
+- Tests: 145 passed, 0 failed.
+
+## v1 (build 148, 2026-12-04; includes everything from 147)
+
+Custom packers: allocated-memory payloads are reported as called or jumped to, and a fourth fixture covers the call case.
+- New fixture `crypt-alloccall.exe` (generator `mkalloccall.py`): the stub calls `VirtualAlloc`, decrypts six bytes into the returned buffer, calls that buffer, and returns. OEP is 0x5000000 in the allocated page, 59 steps, clean exit.
+- The allocated-region line used to say "jump into memory the stub allocated itself" even when the stub called the buffer and came back. It now reads "the stub called code it wrote into memory it allocated itself (0x5000000, 4096 bytes written) and got control back" when `returned_after_oep` is set; `aesctr.exe` and `rc4.exe`, which jump and never return, keep the old wording.
+- On this fixture there is no PE to rebuild, and the report says so in plain words: "no complete PE image was recovered from the dump: the stub decrypted data the emulator cannot rebuild (partial decryption, or the payload is not a PE). The encrypted verdict stands." - correct, the payload is six bytes of code.
+- Tests: 145 passed, 0 failed, including `unpack::alloccall_tests::allocated_region_called_and_returned_is_reported_as_a_call` (asserts OEP 0x5000000, `returned_after_oep`, and the buffer present in the dump).
+- README 6.5a documents both wordings.
+
+## v1 (build 146, 2026-12-04; includes everything from 145)
+
+Custom packers: the rebuilt image also fills in the IAT data directory.
+- Data directory entry 12 (Import Address Table) was zero in the rebuilt file. It now points at the first module's thunk array, and NumberOfRvaAndSizes is raised to 16 when it was smaller. The loader does not need it, but a zero IAT directory makes the file look odd to other tools.
+- Verified with GNU objdump on the rebuilt `crypt-iatcall.exe`: "Entry c 000000000000405c 00000020 Import Address Table Directory" alongside the import directory at 0x4000.
+- Tests: 144 passed, 0 failed.
+
+## v1 (build 145, 2026-12-04; includes everything from 144)
+
+Custom packers: the import rebuild says why it could not run, instead of blaming the payload.
+- `rebuild_iat` returned `Option`, so "no stubs were referenced" and "there was no room for one more section header" produced the same line in the report. It now returns `IatOutcome::{Built(modules, functions), NoStubs, NoRoom}`, and the report distinguishes them: a full header block prints "imports could not be rebuilt: the header block has no room for one more section header, so the rebuilt file still parses but its IAT slots still hold the interpreter's fake addresses".
+- Test `unpack::iat_room_tests::no_room_in_the_header_block_is_reported_as_such` drives the room check directly (header_len equal to the section table offset) and asserts `NoRoom`, then that the same call with a normal header block builds.
+- Tests: 144 passed, 0 failed. Fixture output unchanged: selfmod 1/1, iatcall 4/2, callret 3/1 (functions/modules).
+
+## v1 (build 144, 2026-12-04; includes everything from 143)
+
+Custom packers: the report tells a call apart from a jump, and a third OEP shape is covered.
+- New fixture `crypt-callret.exe` (generator `mkcallret.py`): the stub decrypts a payload into `.data` and `call`s it instead of jumping; the payload calls `VirtualAlloc` and returns; the stub then returns and the run ends cleanly.
+- `EmuReport` now carries `returned_after_oep`, set when execution re-enters the entry point's own section after an OEP that landed outside it. The OEP line uses it: "the stub called the recovered code in .data instead of jumping to it: control came back and the stub finished cleanly (entry was in .text)".
+- First attempt at this used the stop reason ("returned from entry point"), which is true for every stub that ends with `ret`, including ones that jump; it mislabelled `crypt-iatcall.exe` and `crypt-selfmod.exe`. Caught by running all three fixtures before shipping, replaced with the section-re-entry signal.
+- Measured: `crypt-callret` OEP 0x140002000, 239 steps, clean exit, rebuilt 6144 bytes, 3 imports in 1 module. `crypt-iatcall` and `crypt-selfmod` keep their earlier wording and numbers.
+- Tests: 143 passed, 0 failed, including `unpack::callret_tests::rebuild_handles_a_called_payload_that_returns`.
+
+## v1 (build 142, 2026-12-04; includes everything from 141)
+
+GUI: the emulator-assisted unpack is reachable on files with no packer signature.
+- The Unpack block in the Packers tab was only drawn when a packer or protector signature matched, so a custom stub - the case the emulator path exists for - had no button at all. The block is always drawn now, and when nothing matched the text says the absence of a signature does not mean the file is unpacked.
+- The two buttons carried emoji the bundled font does not have and rendered as empty boxes; they are plain text now. The result label is monospace 11.5 pt instead of a 12 pt proportional blob.
+- Measured: driven under Xvfb on `crypt-iatcall.exe`, the panel shows the same lines as `don unpack --emu` in the terminal (OEP 0x140002000, section hop, 2 write-then-execute events, rebuilt 6144 bytes with 4 imports in 2 modules).
+- Tests: 142 passed, 0 failed.
+- Cosmetic, open: the space between the buttons and the first output line is tight.
+
+## v1 (build 141, 2026-12-04; includes everything from 139 and 140)
+
+Custom packers: the OEP is now the byte the stub produced, and the rebuilt file carries real imports.
+- OEP precision: memory records the exact byte ranges the program writes (merged, capped at 256 ranges) instead of only marking 4 KB pages dirty. The original entry point is the first executed byte inside a written range, and that hit overrides the earlier dirty-page guess. The page guess stays only as a fallback for a stub that never executes a byte it wrote.
+- New fixture `crypt-iatcall.exe` (`tests/fixtures/`, generator `mkcall.py`): a stub that XOR-decrypts a payload into `.data`, jumps there (the return-outside-the-packed-sections shape), and the payload calls `VirtualAlloc`, `LoadLibraryA("wininet.dll")` and `GetProcAddress("InternetOpenA")`, keeping the returned pointer in a data slot.
+- Import rebuild: the rebuilt image gets an `.idata` section - descriptors, import name table, IAT, hint/name strings - built from the stub addresses the unpacked code actually references, and every used slot is repointed at its thunk. `GetProcAddress` stubs now carry the module name of the handle they came from (`LoadLibraryA` / `GetModuleHandle` handles are tracked), so a dynamically resolved function lands under the right DLL instead of "dynamic".
+- Measured, same command on all seven fixtures: `crypt-selfmod.exe` OEP 0x140001022 (was 0x100f), 19 steps, clean exit, rebuilt 6144 bytes with 1 import in 1 module; `crypt-iatcall.exe` OEP 0x140002000, 985 steps, clean exit, rebuilt 6144 bytes with 4 imports in 2 modules (`kernel32.dll`: GetProcAddress, LoadLibraryA, VirtualAlloc; `wininet.dll`: InternetOpenA), verified with `don info` and with GNU `objdump -p` on the rebuilt file; `aesctr`, `aesctr-inplace`, `xor1`, `rc4`, `xor2alloc` unchanged.
+- Two fixture bugs found on the way, both fixed: `crypt-selfmod.exe` set `rax` to the address of its own `jmp rax`, so it looped there and never reached the decrypted bytes; and the slot scan first stepped 8 bytes at a time, which missed the unaligned slot `crypt-iatcall.exe` writes. The scan is byte by byte now.
+- Tests: 142 passed, 0 failed, including a new `unpack::tests::rebuild_adds_an_import_directory_for_the_stubs_the_payload_called`.
+- README: section 6.5a describes the byte-accurate OEP, the rebuild step and the import rebuild, and the `--emu` help text says the same thing as the code does.
+
+## v1 (build 138, 2026-12-03; includes everything from 137)
+
+Custom packers: a memory image with no PE header of its own is rebuilt into a readable file.
+- New `rebuild_from_dump`: takes the memory image the emulator produced, keeps the headers from the start of it, maps every section's bytes to a fresh raw pointer, rewrites the section table, sets the entry point to the OEP, and writes `<file>.rebuilt.exe`. The import directory is left where it is in memory because the stub already resolved it, so the descriptors still point at valid RVAs. Then the rebuilt file is parsed and run through the decoder, the rules and capa.
+- New fixture `crypt-selfmod.exe` (`tests/fixtures/`): a stub that XOR-decrypts a three-byte code blob in place inside `.text` and jumps to it - the self-modifying pattern, with no PE image anywhere in the file.
+- Measured: `unpack --emu` on it reports "OEP heuristic: decrypted in place and jumped back into the same section (.text)", rebuilds a 5632-byte file whose headers parse, and the rebuilt file opens with `don info` (x86-64, EXE, Windows Console). Re-analysis of it: decode nothing further, rules no match, capa 3 of 620. 2 s.
+- Fixed a contradiction the rebuild exposed: after a successful rebuild the tool still printed "no complete PE image was recovered from the dump ... the encrypted verdict stands".
+- Known limit, and it matters: the OEP is taken at the first execution of a page the program wrote. For in-place decryption that page is the decryptor's own code, so on `crypt-selfmod.exe` the recorded OEP is RVA 0x100f (inside the stub) rather than 0x1022 where the decrypted blob actually sits. The rebuilt file is readable and valid, but its entry point is the decryptor, not the payload. Next: record every write-then-execute transition and prefer the last one, or the first one that lands outside the region that was written.
+
+## v1 (build 137, 2026-12-03; includes everything from 136)
+
+Emulator-assisted unpack now says which OEP pattern it matched, and where.
+- Three named patterns: a jump into memory the stub allocated itself (with the address and how many bytes it wrote there), a section hop (entry point was in X, execution continued in Y), and decrypt-in-place that jumps back into the same section. Plus the number of write-then-execute events the run saw.
+- Measured: `aesctr.exe` and `rc4.exe` -> "jump into memory the stub allocated itself (0x5000000, 4096 bytes written)", 1 event. `xor1.exe` -> "section hop: entry point was in .text, execution continued in .data". `aesctr-inplace.exe` -> same section hop into `.data`, recovered image at dump offset 0x6510.
+- Fixed while doing it: the "is the OEP inside the image" test used the declared SizeOfImage, so a stub that decrypts into a section past it was reported as outside the image. It uses the real section extents now.
+- Not yet covered: a fixture where the payload decrypts into the *same* section as the entry point and jumps back inside it (the third pattern is implemented but unproven), a header/import rebuild for a dump that has no PE header of its own, and detection of section hopping by the stub rather than by the OEP address alone.
+
+## v1 (build 136, 2026-12-03; includes everything from 135)
+
+Emulator-assisted unpack now re-analyses what the stub produced, with the whole engine.
+- After the dump and the recovered image, `unpack --emu` runs the automatic decoder, the built-in rules and the capa rule set over the recovered bytes, and prints one line per stage. Before this the recovered image was only checked for strings and indicators.
+- Measured on the fixtures: `aesctr.exe` (decrypt into an allocated region, jump there) -> recovered PE image 2048 bytes at dump offset 0x0, decode: nothing further, rules: no match, capa: 3 of 620 rules (trap flag check, DES, RC6), 0.5 s. `xor1.exe` (decrypt in place) -> recovered at dump offset 0x2000, same three capa rules. `rc4.exe` -> recovered at 0x0. `xor2alloc.exe` -> two layers (3584 bytes then 2048 bytes at 0x600).
+- Capa needs its rules folder: from a build outside the repo (`CARGO_TARGET_DIR` elsewhere) the exe-relative search misses `rules/capa`, and the line says so instead of pretending. In a normal checkout it resolves.
+- Note on the existing OEP detection: it is still "wrote memory, then executed it". The fixture set covers a jump into a freshly allocated region and a decrypt-in-place jump back into `.text`, but the report does not yet say which heuristic fired, and section hopping is not detected. Next.
+
+## v1 (build 135, 2026-12-03; includes everything from 134)
+
+The theme now saves, and the GUI can decode payloads.
+- Fixed the bug reported on Tuts 4 You ("the theme type doesn't save in the config file"). The theme lived in a process-wide flag and was never written anywhere. It is now a `theme = "dark"` / `theme = "light"` line in the config file: the Settings toggle writes it, the app reads it at start, and `DON_THEME` still overrides it for a single run. Saving the external-tool paths keeps whatever theme is on screen instead of resetting it.
+- Verified the way it was reported: started with no config file, switched to Light, closed, checked the file (`theme = "light"`), reopened - the window came back light. Checked that the recent-files list was already persisted; it was.
+- New GUI tab under Structure, "Decode": runs the same engine as `don FILE decode` on demand in a background thread and shows the region, every layer with method and key and sizes and confidence, the recovered artifact (kind, size, indicators) and the "nothing was executed" line, with a button to save the recovered bytes. On `aesctr.exe` it reports "aes-128-ctr counter=0 key 000102...0f, 2288 -> 2288 bytes", PE image 2288 bytes, with `http://c2.evil.tech/gate.php`.
+- Known rough edge: the same decode takes about 4 s from the command line and up to the full 20 s budget from the GUI on the same file. Worth a look next; the result is the same.
+
+## v1 (build 134, 2026-12-03; includes everything from 133)
+
+Documentation and help text.
+- `don --help` had the wrong description on `decode`: the line still began with the YARA rules text, because the rules doc comment had been left on top of it. It now describes what the command actually does: compression, base64/hex, single-byte and repeating-key XOR (including a repeating key under a single-byte one), RC4, AES-128/192/256 in ECB/CBC/CTR, ChaCha20 and TEA/XTEA/XXTEA, bounded in time and depth, nothing executed.
+- README: new section 6.5b for `decode` - the schemes it tries, where the keys come from, a real output block from the AES-128-CTR fixture, what `--json` and `--out` give, and the two honest limits (a recovered image is structurally valid and re-parsed, never run; a key that is not in the file cannot be recovered).
+- README: the Data tab now lists the Capa tab and explains what it shows.
+
+## v1 (build 133, 2026-12-03; includes everything from 132)
+
+GUI: Capa tab.
+- New tab under Data, next to Rules, that runs the vendored capa rule set (620 rules) over the open file in a background thread and lists what matched: rule name, namespace / scope, description, and the MBC behaviours. A filter box narrows the list, a folder picker runs a different rule set, and the summary line says how many matched, how many were loaded and how many were skipped.
+- Checked on screen: `reddit-plain.exe` gives "4 rule(s) matched out of 620 loaded, 89 skipped" with the debug-detection, HTTP user-agent and DES/RC6 rules; the empty state says to open a Windows program first and the run button stays disabled until one is.
+- `DON_TAB=capa` opens the app on the tab, and the command palette accepts "capa".
+
+## v1 (build 132, 2026-12-03; includes everything from 131)
+
+Decoder, seventh pass: the layered case - a repeating-key XOR under a single-byte XOR, over a compressed stream.
+- New attempt: for every key the file carries, XOR the payload with it, then look for the zlib header the way a crypter gives it away. The single-byte XOR stacked on top is derived instead of guessed: the first byte has to become 0x78 and the second one of the three zlib flags, so the byte falls out of two bytes of known plaintext. Then inflate and score.
+- `reddit-enc-two.exe` now decodes: "xor (repeating key 8 bytes) + xor 0x5a + compressed stream, key 1337ab0f77e14299", 512 -> 2048 bytes, recovered PE image, 0.5 s. That is the two-pass scheme the Reddit reviewer described, and it was the case this decoder could not do.
+- Key windows for repeating XOR now cover the whole file at byte granularity (stepped up on big files, capped at 4000 per length) instead of the first 8 KiB at 4-byte steps, because a stub can keep its key in any section. All-zero keys are skipped.
+- Fixture `reddit-enc-two.exe` was also wrong: the key it used was not in the file at all, so no decoder could have recovered it. The generator now stores it in `.rdata`, the way a stub would.
+- Fixtures after the change: reddit-enc-two 0.5 s, reddit-enc 0.6 s, reddit-enc-key/len 0.6 s, reddit-plain 1.0 s (correctly nothing), aescbc 4.1 s, aesctr 4.3 s, tea 3.9 s, xtea 4.0 s, xxtea 4.1 s, rc4 3.4 s.
+
+## v1 (build 131, 2026-12-03; includes everything from 130)
+
+Decoder, sixth pass: the region tie-break now works, so every fixture reports the right region and method.
+- The clean-start test was wrong twice. It used `stream_offset()`, which looks for a compression magic anywhere in the buffer, so a block of ciphertext counted as a clean start; and it used `looks_like_pe()`, which finds a PE that starts up to 64 bytes in, so a decode that began one block early also counted. It now requires the PE at offset 0, or one of the exact compression/archive signatures at offset 0.
+- Result: `aescbc.exe` now reports "section .data +0x510, aes-128-cbc iv=16 bytes before the payload, key 000102...0f" instead of the wrong "+0x500, iv=0". `tea.exe`, `xtea.exe`, `aesctr.exe` and `xxtea.exe` all report `+0x510` now too, instead of a region 16 bytes early that still recovered the PE at offset 16.
+- Fixture timings: aescbc 4.1 s, aesctr 4.3 s, tea 3.9 s, xtea 4.0 s, xxtea 4.1 s, rc4 3.4 s, reddit-enc 0.3 s (2 layers, xor 0x5a then zlib), reddit-plain 0.4 s and correctly reports nothing to decode.
+- `DON_DECODE_DEBUG=1` now also prints, per candidate region, the score, whether the output starts clean and its first four bytes. It is how the above was found.
+- Still missing: two-layer chains over compressed data with a long second key (`reddit-enc-two.exe`).
+
+## v1 (build 130, 2026-12-03; includes everything from 129)
+
+Decoder, fifth pass: the IV in front of the payload, and a tie-break for overlapping regions.
+- AES-CBC now tries the 16 bytes that sit immediately before a region as the IV, not just a zero IV. A crypter normally stores the IV there, and without it a CBC payload never decodes.
+- When two regions decode to the same payload, the one whose output starts exactly at a PE or compression header wins over one that started 16 bytes early and has a block of garbage in front.
+- New fixture `aescbc.exe` (AES-128-CBC, random IV stored at `.data +0x500`, ciphertext at `+0x510`, key bytes `00..0f`, generator `mkcbc.py`). It decodes to a PE image in 4.1 s.
+- Fixture timings after the change: aesctr.exe 4.3 s, tea.exe 4.0 s, xtea.exe 4.0 s, xxtea.exe 4.1 s, aescbc.exe 4.1 s, rc4.exe 3.4 s, reddit-enc.exe 0.3 s (2 layers).
+- Known cosmetic issue: on `aescbc.exe` the report names `section .data +0x500` with `iv=0` instead of `+0x510` with the stored IV. The payload is correct either way (decrypting from the IV byte still puts the PE 16 bytes in), but the label is wrong and the tie-break above should have preferred the clean region. Debug output shows both regions producing a 120-score attempt, so the comparison is not firing; next.
+- Still missing: two-layer chains over compressed data with a long second key (`reddit-enc-two.exe`).
+
+## v1 (build 129, 2026-12-03; includes everything from 128)
+
+Decoder, fourth pass: XXTEA, and the cipher tests now actually pass.
+- XXTEA works. It keeps the plaintext length in the last 32-bit word, so trailing zero padding from the section has to come off before decrypting or every block is misaligned; that trim is in now. On `xxtea.exe` (2048-byte payload, key bytes `00..0f`, ciphertext at `.data +0x510`): "xxtea key 000102...0f", 2288 -> 2048 bytes, recovered PE image, 3.8 s.
+- Four cipher unit tests pass (`cargo test --release autodecode`): NIST SP 800-38A CTR-AES128, RC4 "Key"/"Plaintext", TEA's published zero-key vector, XTEA against the reference `encipher()` (32 rounds, key 00..0f), and a 24-byte XXTEA vector. The earlier TEA/XTEA test was wrong in two places, not the code: the block was written big-endian where the algorithm works on little-endian words, and the key words were parsed in the wrong byte order.
+- Timings on this machine: aesctr.exe 4.0 s, tea.exe 3.7 s, xtea.exe 3.7 s, xxtea.exe 3.8 s, rc4.exe 3.5 s, reddit-enc.exe 0.3 s, reddit-plain.exe 0.4 s (correctly reports nothing to decode).
+- Fixtures ship in `tests/fixtures/`: `tea.exe`, `xtea.exe`, `xxtea.exe` and the generator `mktea.py`. The generator's XXTEA had the same byte-order and word-role bugs as the test; fixed and checked by decrypting the fixture in plain Python back to `MZ`.
+- Still missing: two-layer chains over compressed data with a long second key (`reddit-enc-two.exe`), and the IV taken from the 16 bytes in front of a region (we try zero IV and counter 0/1 only).
+
+## v1 (build 128, 2026-12-03; includes everything from 127)
+
+Decoder, third pass: real block and stream ciphers.
+- AES-128/192/256 in ECB, CBC (zero IV) and CTR (counter 0 and 1), plus ChaCha20 with a zero nonce and with the nonce taken from the key. RustCrypto crates (`aes`, `cbc`, `ctr`, `chacha20`).
+- TEA, XTEA and XXTEA with 16-byte keys, capped at 400 keys per region so they cannot eat the whole budget.
+- The CTR routine returned an empty buffer for anything shorter than 32 bytes, so a short payload could never decode; it now works from 16 bytes. The key window list now covers 16/24/32-byte keys first, so long keys actually get tried. Region starts inside a section are tried at 0x500, 0x510, 0x520, 0x600, 0x700, 0x800 and 0x1000, and the "is this section encoded" test looks for any dense 1 KiB window instead of judging the whole section (a stub's data plus a payload can average out).
+- One 20 s budget for the whole file. Each region used to get its own, which multiplied into a two-minute hang on files with several sections.
+- Unit tests: NIST SP 800-38A CTR-AES128 vector, RC4 "Key"/"Plaintext", and the published all-zero TEA and XTEA vectors.
+- Known-plaintext XOR results used to be scored a flat 120 and an all-zero derived key was accepted, so an identity "xor 0x00" could beat a real cipher on a tie. Both fixed: a zero key is rejected, and the result is scored like any other attempt.
+- Verified by running it: `aesctr.exe` (AES-128-CTR, counter 0, key `000102...0f`, payload at `.data +0x510`) gives "recovered: PE image (2288 bytes)" with `http://c2.evil.tech/gate.php` in 4.0 s. `tea.exe` and `xtea.exe` give "tea/xtea ecb key 000102...0f" and a PE image in 4.1 s / 3.7 s. `rc4.exe` 3.5 s, `reddit-enc.exe` 0.3 s, `reddit-plain.exe` correctly reports nothing to decode.
+- `xxtea.exe` (same payload, XXTEA) is still not decoded: the region is found but no attempt scores. Next.
+- Still missing: two-layer chains over compressed data with a long second key (`reddit-enc-two.exe`), IV taken from the bytes in front of a region.
+
+## v1 (build 127, 2026-12-03; includes everything from 126)
+
+Decoder, second pass:
+- RC4 is now actually reachable. The key list was capped so the longer key windows never got tried; each length now gets its own budget. On the RC4 crypter fixture (`rc4.exe`), the payload starts 0x200 into `.data` behind the stub's 16-byte key, so the decoder also tries a few likely starts inside a high-entropy section, not just the section head. Result: "rc4" with the recovered key, then the inner PE with `http://c2.evil.tech/gate.php`, in 1.8 s.
+- Known-plaintext key search for repeating-key XOR: assume the payload starts with MZ or a zlib header, derive the key from it, verify. A single-byte key is now reported as "single byte 0x5a" rather than "repeating key 2 bytes".
+- `profile --emulate` (and `profile --json`) now says what the file decodes to: "decodes its payload: xor ... -> zlib -> PE image (2048 bytes)" plus the recovered indicators, next to the write-then-execute line.
+- Timings on the fixtures: reddit-enc.exe 0.32 s, reddit-enc-key.exe and reddit-enc-len.exe 0.32 s, rc4.exe 1.8 s, aesctr.exe 2.5 s (still not decoded), reddit-plain.exe 0.5 s (correctly reports nothing to decode).
+- Still missing: AES (ECB/CBC/CTR), ChaCha20, TEA/XTEA/XXTEA, and two-layer chains over compressed data with a long key (reddit-enc-two.exe).
+
+## v1 (build 126, 2026-12-03; includes everything from 125)
+
+Automatic decoding of an unknown payload (`don FILE decode`, `--json`, `--out FILE`):
+- Works out the scheme itself, layer by layer, and says which one worked: compression first (zlib, gzip, raw deflate, LZMA, and a stream that sits behind a length prefix), then base64/hex wrappers, then single-byte XOR over all 255 keys, repeating-key XOR with a key-length search (2 to 32 bytes, two plaintext assumptions), RC4 with keys taken from the file's own strings and byte windows, and a blind two-cipher chain (single-byte XOR followed by a repeating key) for stubs that do both.
+- Every region is tried (each section, the overlay, the whole file) and the best result wins. Bounded: 64 MB per region, 4 layers, 20 second budget per file; a decode that returns the input unchanged is never counted, and weak text is not reported as a recovery.
+- The report names method, key and layer count, then what came out: PE image (parsed), compressed stream, text or binary, with indicators and strings. `--out` writes the decoded bytes to disk for re-reading; nothing is executed.
+- Verified on the fixtures: reddit-enc.exe decodes as "xor single byte key 0x5a" then "zlib" to a PE image carrying http://update-checker.example-cdn.net/gate.php; reddit-enc-key.exe (key 0xc3) and reddit-enc-len.exe (4-byte length prefix before the zlib stream) decode the same way. Timing: 0.12 s per file.
+- Known gaps, measured not guessed: reddit-enc-two.exe (two chained XORs over compressed data) does not decode yet, because the key guess for a repeating key needs plaintext with dominant bytes and compressed data has none; the RC4 and AES-CTR crypter fixtures do not decode yet either, because their keys are not stored as a plain byte window in the file. Those need a known-plaintext key search (guess the zlib/PE prefix, derive the key from it) and key candidates from instruction immediates.
+
+## v1 (build 125, 2026-12-03; includes everything from 124)
+
+The "clean file with an encrypted payload" case, built and measured:
+- Two look-alike fixtures ship in `tests/fixtures/`, with the generator (`gen.py`): `reddit-enc.exe` (payload zlib-compressed then XOR 0x5A, decrypted in place at runtime, jumped into) and `reddit-plain.exe` (same wrapper, payload stored in the clear). The payload is a small PE carrying a URL, a Run-key path, a mutex, a user-agent and a schtasks command line. Nothing here is malware and nothing is ever executed.
+- What Don sees on the encrypted one: entropy flags .data (256-byte window, peak 7.26); strings find none of the five indicators; the bundled YARA ruleset (2,770 rules) matches nothing; carve finds nothing; xstrings finds nothing; packed says "suspicious +2: no imports at all"; emulation reaches the decode loop and reports write-then-execute at 0x140002000 after 2,128 interpreted instructions. That is the honest picture: a static tool sees an encrypted blob and cannot read through it without the decoder.
+- What Don sees on the plain one: 4 of 5 indicator strings, the `scheduled_task_cli` rule, one embedded PE recovered by carve (2,048 bytes, md5 e18a73f5...), capa HTTP user-agent rule.
+- Fixed while measuring: `profile --emulate` used to call the encrypted fixture "ordinary program: no malicious pattern matched". When emulation observes code being written into memory and then jumped into, the profile now says "unpacks or decrypts code in memory [medium confidence]" and lists the write-then-execute event under "what it does", instead of falling back to ordinary.
+- CLI help fixed: `capa` and `rules` had each other's descriptions after the last change; each now describes itself.
+
+## v1 (build 124, 2026-12-03; includes everything from 123)
+
+capa rule matching, static:
+- `don FILE capa` runs Mandiant's capa rules against the file. 620 rules from capa-rules v9.2.1 (Apache-2.0) ship under `rules/capa/`, unmodified, with the licence and a note on what was left out (`nursery/` - the experimental set capa itself does not ship - and the two-rule `malware-family/` set. `--rules DIR` points at another folder, `--list` prints the rule counts per namespace.
+- The YAML capa reads is read here too, as a tree: features `api`, `property/read`, `property/write`, `string`, `substring`, `regex`, `number`, `bytes`, `mnemonic`, `import`, `export`, `section`, `format`, `arch`, `os`, `characteristic`, `match: <rule>`, and the logic `and`, `or`, `not`, `N or more`, `count(...)`, `optional`, `description`. `match:` is evaluated recursively against the same folder, with a depth limit.
+- Facts come from what Don already extracts: imports (dll.function), strings, immediates and mnemonics from the code it decodes, section names, exports, and a few characteristics it can compute (contains PDB path, embedded PE, nzxor, call $+5).
+- Honest limits, printed with the results: 89 of the 620 rules need a feature this build cannot compute (operand `offset:`, `call:` targets, .NET properties) and are listed as skipped, never as clean misses. And the evaluation is file-level: a rule that asks "this function calls X after Y" is answered as "both are present in this file", which can match more than capa would. Rules that only ask about file-level facts are exact.
+- Measured: 620 rules load in 28 ms per file; on the corpus files 16 to 22 rules matched each, 4 on the AES-CTR fixture. Non-PE files get a plain sentence instead of an error trace.
+- Dependencies added: `serde_yaml_ng` (MIT/Apache-2.0) for the rule YAML. `rules/capa/README.md` says where the rules came from and what the evaluation covers.
+
+## v1 (build 123, 2026-12-03; includes everything from 122)
+
+Rules tab, now usable with a real rule folder:
+- "choose rules folder..." picks a folder of .yar/.yara files (subfolders included) and switches the tab to the full YARA engine. "full YARA engine" toggles it by hand, and with no folder chosen it runs the bundled ruleset through yara-x instead of the subset matcher.
+- Results read top-down: how many rules matched out of how many were loaded from how many files, then one block per rule - severity, rule name, namespace (which file it came from), description, tags, and the matched strings with their offsets and a readable preview.
+- Rule files that fail to compile are listed under the results with the reason; the rest still run.
+- Compiling and scanning happen on a worker thread, so the window stays responsive while a folder of rules is compiled.
+- Severity order fixed: a rule that says "warn" now ranks above "info" instead of last.
+- Verified in the window on a real file: bundled ruleset through yara-x, 4 of 2,770 rules matched, no compile errors, namespaces and string offsets shown.
+
+## v1 (build 122, 2026-12-03; includes everything from 121)
+
+Real YARA engine, rules from a folder:
+- `don FILE rules --dir FOLDER` compiles every `.yar`/`.yara` file under the folder (subfolders included) with yara-x 1.25.0 (VirusTotal, BSD-3-Clause, pinned, offline, no telemetry) and runs them. Each rule file is its own namespace, so a match says which file it came from.
+- Matches are first class: rule name, namespace, tags, `meta:` severity and description, and the matched strings with their offsets (up to 64 per rule, printed as a short readable preview). `--json` gives the same as structured output with `engine`, `origin`, `rule_files`, `rules`, `compile_errors` and `matches`.
+- `--list` prints every rule that would run, one per line, with its file.
+- One broken rule file no longer stops the run: it is reported under "rule files that did not compile" and the other files still run.
+- `--yara` runs the bundled ruleset through yara-x instead of the subset matcher: 2,770 rules compiled, 4 matched on the test fixture, 0 compile errors. Rule files that use `pe.` / `hash.` / `math.` without the import line get it added, because the subset engine never needed it.
+- `rules/example.yar` ships as a starting point, with a short `rules/README.md`.
+- Measured: compile 3.7 ms for a small rule file, scan 25 microseconds; a 291-crate dependency tree, about 9 minutes cold build on this machine, 1m45s for the final crate. Binary sizes grew from 42.4 MB to 78.7 MB (CLI) and 40.6 MB to 58.4 MB (GUI); the package still ships source, so the download does not grow.
+- The built-in subset engine stays: it needs no third-party code and still runs when no rule folder is given.
+
+## v1 (build 121, 2026-12-03; includes everything from 119)
+
+Interface pass (the window should look finished, not just work):
+- The PE header panel no longer cuts off its values. Labels are shorter ("Entry Point", "Symbol Table Pointer", "Optional Header Size", "Initialized Data", "Uninitialized Data"), values have room for a full 64-bit address, and hovering a row shows the whole text. Checked on a real file in a 1360x840 window: no ellipsis left in that panel.
+- The window now opens on a proper empty state instead of one line of grey text: a card that says what Don opens (Windows program, archive, script), a button that opens the file picker, a reminder that a file can be dragged onto the window or opened with Ctrl+O, and the files opened before, one click each.
+- Ctrl+O opens a file from anywhere in the window, and the top bar shows the shortcut next to Ctrl+K so it can be found.
+- Guard test repaired: the "project text is English" test was failing on a Cyrillic letter used as an example in a comment and on an emoji in the README heading. Both are plain English now, and the test passes again.
+- Tests: 137 unit tests, 0 failed, plus the text guard.
+
+## v1 (build 119, 2026-12-03; includes everything from 118)
+
+Plain-sentence output pass (first chunk):
+- A file that starts with MZ but whose headers are damaged no longer produces "this command needs a Windows PE file; X is unknown". It now says: "X starts like a Windows program (MZ) but its headers are damaged, so this command cannot run on it. `don X triage` still reads it as far as it can, and `don X sections` may show what survived".
+- Dynamic results no longer print Rust debug formatting: "CAPE task Some(42), score Some(7.5)" became "CAPE task 42, score 7.5", with plain wording when the server reports no id or no score. The HTML and Markdown exports got the same treatment.
+- Measured timings on this machine (static info on the release build): 314 MB file 5.3 s, 33 MB file with 60,000 section headers 1.1 s, 1.5 MB file with 4 MB of strings 0.8 s, ordinary 1.5-2.5 MB binaries 0.06-0.08 s.
+
+## v1 (build 118, 2026-12-03; includes everything from 117)
+
+- AES-CTR crypter fixtures, with the code shipped: `tests/fixtures/crypt-aes.s` is a real AES-128 implementation (SubBytes, ShiftRows, MixColumns, AddRoundKey, 10 rounds, CTR keystream) written in assembly for the interpreter, plus `crypt-aesctr.exe` (decrypt into an allocated buffer) and `crypt-aesctr-inplace.exe` (decrypt in place). Both recover their payload and its hidden indicators; the stub runs ~781,000 interpreted instructions before the hand-off. RC4's assembly ships too (`crypt-rc4.s`). The Python that builds the fixtures ships as `mk_aesctr.py`, so the encryption side is checkable against the assembly.
+- The recovery no longer lists the same recovered payload twice when the stub writes inside the loaded image (the image dump already covers those pages).
+- CAPE connection test: `don FILE dynamic --test` (and the same call from the GUI later) asks the server for its status page and answers in plain words - "connected to CAPEv2 2.2, 3 task(s) known, 2/3 machine(s) ready - the token works and the API answers" - or says exactly what failed and where to look (address, port 8000, server running). Nothing is uploaded and no --yes is needed.
+- CAPE discovery: `don FILE dynamic --discover [--port N]` probes this machine and the local /24 on the usual port and lists any CAPEv2 that answers, then tests the first one. It only asks each address for its status page; nothing is uploaded.
+- Tests: 137 unit tests, 0 failed, including the two AES recovery tests and two mock-server tests for the connection check (a server that answers, and one that is not there).
+
+## v1 (build 117, 2026-12-03; includes everything from 116)
+
+Payload recovery (the headline of this build): an encrypted sample can now be opened instead of only flagged.
+- `don FILE unpack --emu` runs the stub inside the interpreter (nothing executes on the host), lets it decrypt itself, detects the hand-off (write-then-execute) as the OEP candidate, dumps the memory, and then looks for a complete PE image in what the stub produced - both in the loaded image (decrypt-in-place) and in regions the stub allocated for itself (VirtualAlloc path, reported as "recovered from allocated region 0x... (N bytes written by the stub)").
+- A recovered image is re-analysed as a new PE and its indicators are printed, so an opaque file becomes readable: on a self-built XOR crypter the outer file shows nothing and the recovered layer yields the hidden URL and domain.
+- Layers: a recovered image is searched for another layer, up to 3 deep, and a nested layer gets its own line ("recovered layer 2: PE image at dump offset 0x600"), so a stub -> layer 1 -> layer 2 chain reads as a chain with what was found at each step.
+- The unpacking window is adaptive: the old fixed 2,000 steps after the hand-off cut long decryption loops in half. It now keeps running while memory is still being written and stops 2,000 quiet steps after the last write, with a hard ceiling that reports "decryption did not finish" instead of hanging.
+- When nothing is recovered the output says so and the encrypted verdict stands; silence is never the answer.
+- Tested with five new unit tests that run the interpreter end to end on four benign self-built crypter fixtures (XOR in place, XOR into a VirtualAlloc buffer, real RC4 in assembly, and a two-layer chain), all shipped in tests/fixtures with the scripts and assembly that build them. 135 unit tests total.
+- Limits, unchanged and stated in the output and docs: 64-bit only, no direct syscalls, no kernel-level tricks, and nothing that only decrypts inside a real system process.
+Indicator sweep, both directions (false positives and missed indicators), from a widened adversarial corpus:
+- MISSED: IPv6 addresses were not extracted at all. They now are, in the same IP list (JSON key `ips`, unchanged), and the CLI/GUI label reads "IP addresses". The parser accepts 1-4 hex groups, at most one "::", an embedded IPv4 tail only as the last group, and requires 8 groups without "::". Clock times (12:34:56), MAC addresses (00:1A:2B:3C:4D:5E) and C++ scope fragments (std::dec, ::a) are rejected. STIX export writes ipv6-addr for them instead of ipv4-addr.
+- MISSED: the TLD list had 46 entries, so real indicators such as evil.tech, bad.store or x.icu were not reported as domains. The list now covers the classic gTLDs, the abused new ones (icu, buzz, sbs, cyou, cfd, top, xyz, ...) and the common country codes. TLDs that are also ordinary file extensions (name, zip, data, file, ...) are deliberately left out so "abi.name" and "nested.zip" stay plain strings.
+- FALSE POSITIVE: an e-mail address was reported from a URL's userinfo - "http://user:pass@example.com/x" produced "pass@example.com". Userinfo is no longer an e-mail; a mailto: address still is.
+- FALSE POSITIVE: a domain glued to a non-ASCII letter was reported as a fragment (a domain preceded by a Cyrillic letter produced "xample.com"). A candidate that is a slice of a longer word is dropped.
+- Tests: 130 unit tests (was 127), including the new IPv6 and TLD cases and the junk cases above.
+- Adversarial corpus added: 22 hand-built files - 3000 and 60000 section headers, a 300 MB file with a huge overlay, 5000 import DLLs, 20000 export names, 40-level nested and self-referential resource directories, absurd section sizes, UTF-16 and homoglyph string soup, and truncations at eight offsets. All 155 files (133 + 22) pass: 0 panics, 0 timeouts, 0 invalid JSON, 0 text/JSON disagreements, 42 graceful non-PE refusals.
+
+## v1 (build 116, 2026-12-03; includes everything from 115)
+
+From a real user's report of a hidden/encrypted sample and a broad corpus pass:
+- ENCRYPTED SAMPLES ARE NEVER QUIET. New finding and verdict level "encrypted / not statically resolvable" (src/verdict.rs, is_opaque_full): fires when most of the file's bytes sit in one high-entropy section (>= 7.2), or the entry point itself is in ciphertext, or a single non-executable data section of at least 32 KB holds >= 30% of the file at entropy >= 7.5 - with <= 8 sections. The reasons carry the evidence (section name, entropy, share of the file, import count) and one line states the limits plainly: Don does not unpack unknown crypters, and direct syscalls and user-mode injection into a real system process are beyond the built-in emulator, so the honest verdict is "encrypted, statically opaque, needs a sandbox or kernel-level tracing". triage prints a "payload :" line with the same wording, and the GUI packing card shows the level in red. Dynamic evidence can no longer downgrade the level.
+- URLs went through the same tightening the domain list got: a URL now needs a real host - valid IPv4, or a hostname with valid labels and a plausible TLD (the public TLD list plus special-use suffixes such as .local and .invalid, and any 2-24 letter TLD). A single-label host is kept only when a port or a path follows it, so "http://localhost:8080/x" and "http://your-server/api" stay while "https://H", "http://empty", "http://.serialNumber..." and "ftp://ws://wss://..." are dropped. Glued text after a port is cut. The script/JS URL extractor applies the same rule.
+- Section entropy can no longer print "-0.000" (clamped at zero).
+- CAPE dynamic mode parses what the sample touched: registry keys read/written/deleted, file paths read/written/deleted, and DNS lookups, each shown as its own group in the Dynamic tab and in the exported HTML/Markdown/JSON. Processes now carry the parent pid and the tab shows them as a parent/child tree so an injection chain reads as a chain.
+- Security: don.conf (which can hold the CAPE API token) is written 0600 on unix, the same way the AI key file is.
+- Screenshots: the Dynamic tab fetches the sandbox's screenshots for the finished task (up to four PNGs) and shows them as images; a non-PNG answer is skipped instead of breaking the view. The decoder is tested against real RGBA, RGB and grayscale PNG bytes and refuses junk without panicking.
+- Resume: `don FILE dynamic --task <id>` collects an already-submitted CAPE task instead of uploading again (no --yes needed, nothing leaves the machine), and a wait that times out now says so with the task id to re-run with. The GUI Dynamic tab has a "collect a task already submitted" field and button for the same thing.
+
+## v1 (build 115, 2026-12-03; includes everything from 114)
+
+Two fixes from a real user's CLI output:
+- IOC domains: a token used to count as a domain as soon as its last label was in the TLD list, so junk strings like `_.in`, `t.us` and `v.gq` (one-character label, or an underscore) were reported as domains. A hostname now needs two or more labels, each 2-63 characters, ASCII letters/digits/hyphen only, no leading/trailing hyphen, no all-digit label, a letter left of the TLD, and a known TLD. Anything that fails stays in the plain strings list. The same rule now gates the classified-strings email list, so `a@b.zz` is no longer an email. Trade-off: a one-character label is rejected, so a real short host such as `t.co` is treated as a plain string; a full URL containing it is still reported.
+- Interesting APIs: imports that ship in nearly every modern executable (IsDebuggerPresent, CheckRemoteDebuggerPresent, OutputDebugString, GetProcAddress, LoadLibrary*, FindFirstFile/FindNextFile, VirtualProtect, VirtualAlloc, CreateThread, CreateProcess*, WinExec, ShellExecute, OpenSCManager/CreateService/StartService, RegOpenKey/RegSetValue/RegCreateKey, process enumeration, GetLogicalDrives, GetKeyState, SetFileTime, MoveFileEx) are marked `common` and reported in a separate "common capability" block instead of per-API findings, in the CLI, the GUI card and the GUI APIs tab. The Ex-variants that act on another process (VirtualProtectEx, VirtualAllocEx, WriteProcessMemory, ReadProcessMemory) stay notable. In the capability score a category backed only by common imports counts at half weight and says so in its contribution line. JSON output gains a `common` boolean per hit (additive).
+
+## v1 (build 114, 2026-12-01; includes everything from 113)
+
+GUI parity with the CLI (native egui):
+- NEW Views tab: graph, callgraph, switches, deadcode, timeline, xrefs, xstrings, similar, profile, ransom, known-good, batch, vm-correlate, each with labeled controls (format selector, target address, second-file field + Browse, artifacts folder, batch folder / HTML / baseline), run, copy and save-to-path.
+- Packers tab: "unpack (static)" and "try emulator-assisted" buttons call the same functions as the CLI.
+- Settings: UPX wording corrected (native decode first; `upx -d` is an optional fallback).
+- Title bar: long file names truncate with a tooltip; the known-good pill no longer overlaps.
+FIXES:
+- `triage --csv` on a folder: PE rows had an empty verdict and score 0 (the PE triage has no verdict line), so a high-rules file sorted last and --min-score skipped it. Now uses the rules line (level and score).
+- vm-correlate no longer reports an imported API family as "confirmed by the run" unless the run holds matching activity; capability-only families are listed as not observed.
+- Unpack summary says "structurally valid, re-parsed" and no longer claims the output is runnable.
+
+## v1 (build 110, 2026-12-01)
+
+AI summary (opt-in, your provider, your key):
+- NEW `don FILE ai-summary --provider openrouter|openai|anthropic|gemini --model EXACT-ID [--base URL]` (src/ai.rs): sends the finished STATIC analysis report text to your chosen LLM provider and prints its plain-language summary. The file itself is never uploaded; only the report text leaves the machine, and every run says so.
+- Multi-provider wire formats: OpenAI-compatible chat completions (OpenRouter included, with x-title and optional DON_AI_SITE_URL referer headers), Anthropic /v1/messages (x-api-key + anthropic-version), Gemini generateContent (x-goog-api-key).
+- Keys: `--set-key` reads from stdin into a local-only file (ai_key_<provider>.txt next to don.conf, 0600 on unix) or env vars (DON_AI_KEY_*, OPENROUTER_API_KEY, ...); `--forget-key` deletes. Keys are never printed (masked display only), never in the repo, archives, binary, or logs.
+- The configured model id is used VERBATIM - there is no fallback, so a ":free" OpenRouter model can never silently become its paid twin. HTTP 402 answers say so explicitly.
+- Mock-server tests pin every provider's request shape (path, auth headers, exact model string), error messages (401/402/404/429, empty reply), key masking and local storage.
+- GUI Settings wiring lands in the next build.
+
+## v1 (build 109, 2026-12-01, replacement: codec withheld)
+
+PECompact v2 identification (vendor-documented):
+- NEW PECompact v2 identification (src/packers.rs) by the vendor's own AV-interop document (https://bitsum.com/pec2av.htm): the SEH-entry loader pattern at the entry point (fs:[0] frame, intentional exception, 'PECompact2'/0 or 'PEC2'/0 signature) and the '2CEP' marker in the first section's normally-zero PointerToRelocations field. Reports "PECompact v2" with the matched evidence. This identification is original work from a public vendor document and carries no third-party code.
+- WITHHELD: a JCALG1 decompressor port (PECompact v2's default codec, from jeremycollake/jcalg1) was developed and round-trip tested against test-built streams covering every decoder path, but is EXCLUDED from this package: the repo license.txt conditions use on (a) notifying the author and (b) attribution, condition (a) is unresolved, and bitsum.com's separate MIT description conflicts. It returns only after the redistribution terms are satisfied or resolved. No PECompact decompression or reconstruction is claimed in this build.
+- Also: build 108 wording corrected below - the adler32 check is an integrity/corruption check combined with structural validation and a full decode round-trip, not cryptographic proof, and false-positive statements describe only the tested corpus.
+
+## v1 (build 108, 2026-12-01)
+
+Scrambled/modified UPX recovery (UPX$HIT / UPX PRIME family):
+- NEW scrambled-PackHeader recovery (src/gpl/upx.rs): scramblers of the UPX$HIT / UPX PRIME family destroy the "UPX!" PackHeader magic and often rename the UPX0/UPX1 sections so signature scanners see nothing. Don now screens every file offset with the standard PackHeader field rules + header checksum (which does not cover the magic), then validates each candidate by fully decompressing the block and requiring the adler32 integrity checksum of the unpacked data to match the header's u_adler (a corruption check, not cryptographic proof) plus the presence of the original-PE trailer and a clean re-parse of the rebuilt file. On success the usual rebuild runs (calltrick unfilter, imports, relocs, resources) and the report states the recovery and the header offset.
+- Detection (src/packers.rs): a structurally valid magic-less PackHeader reports "UPX (scrambled PackHeader)" with method, sizes and offset instead of only the vague "modified UPX?" heuristic.
+- Routing (src/unpack.rs): `don FILE unpack` routes scrambled files into the native UPX engine even with renamed sections and no UPX signatures.
+- Tests: magic-zeroed and magic+sections-renamed variants of a real UPX-packed fixture recover with .text byte-identical to the pre-pack original and pass Don's own PE parse; detection names the scrambler; the CLI end-to-end path works; the adler32 integrity gate plus structural validation rejected every ordinary PE and random buffer in the tested corpus.
+- Honest scope: covers scramblers that leave the PackHeader fields after the magic intact (the common UPX$HIT / UPX PRIME style). UPX$HIT's optional double-stub XOR layer (retdec documents it behind a signature database Don does not ship) is not covered yet. Recovery is verified on synthetic scrambles of a benign UPX-packed fixture, not on real in-the-wild scrambled samples.
+
+## v1 (build 107, 2026-12-01)
+
+- NEW ASPack LZX stream decoder (src/aspack_lzx.rs, ported from pedump's misc/aspack/lzxdec.c, MIT, based on ASPack Unpacker v1.00 by Dr.Golova, see NOTICE): the LZX-alike codec ASPack 2.x uses for its compressed data - bit reader, sliding-window dictionary, four canonical Huffman decoders with table rebuilds mid-stream, phrase/offset history handling. Bounds-checked throughout; malformed streams fail cleanly.
+- Verified against a hand-built reference stream (literals + LZ phrases) decoded byte-exact by pedump's reference C decoder before committing; garbage and truncated streams are rejected without panics.
+- Honest scope: this is the raw stream codec. Where that stream sits inside an ASPack-packed PE is version-specific and not documented in the ported sources, so `unpack` keeps the existing ASPack recovery behavior until the stream layout is pinned from a real sample or a documented source.
+
+## v1 (build 106, 2026-12-01)
+
+MPRESS is now fully unpacked, not just recovered:
+- NEW full static MPRESS unpacker (src/mpress.rs, ported from RetDec's MPRESS plugin, MIT, see NOTICE): unpacking-stub version detection (seven known stubs, MPRESS 1.01 through 2.12-2.19), packed-content header parse, LZMAT and LZMA decompression, E8/E9 jump/call displacement fixup, fix-stub detection (10x / 127-20x / 21x families), import-hints walk with full bounds checking, .imports section + ILT/IAT rebuild, original entry point restore, relocation directory restore, and PE reassembly with shifted sections. PE32 only, same as the RetDec plugin.
+- NEW LZMAT decoder: bit-exact port of the reference decoder, validated against reference-encoder fixtures (roundtrip byte-exact) and hardened against garbage input. The encoder never ships; fixtures are generated offline.
+- `don FILE unpack` upgrades MPRESS from STRUCTURAL RECOVERY ONLY to a real unpacked PE (falls back to structural recovery on unknown stub versions). Deliberate simplification vs RetDec: the unpacked section keeps the .MPRESS1 layout instead of being re-split into .text/.data pieces; every original RVA stays valid; output is verified structurally (re-parsed cleanly), not by execution.
+- Verified against synthetic MPRESS-layout fixtures built with the reference encoder (no real MPRESS-packed sample on this machine; MPRESS is Windows-only). Real-sample verification is pending and the coverage notes say so.
+
+## v1 (build 105, 2026-11-30)
+
+The packers phase starts (every public-method packer/protector gets ported, static decode only):
+- NEW static packer recovery engine (src/packrec.rs, adapted from orcastor/unpack, MIT, see NOTICE): original-entry-point restoration (push/ret and tail-jump OEP finders), import-directory repair by descriptor-table scan, section-flag and checksum fixup.
+- NEW ASPack recovery: stub layout identification (2.1 / 2.12 / 2.42 / OTHER) and the legacy literal/back-reference block codec - blocks are decoded in place, so 2.12/2.42-layout files come out with their compressed data actually restored, not just relinked.
+- NEW aPLib decoder: raw aPLib streams and AP32 containers (size + CRC-32 validated). aPLib is the codec behind several packers and is now available to the unpack pipeline.
+- `don FILE unpack` now handles non-UPX packers: ASPack gets full recovery; FSG, Petite, PECompact, NsPack, MPRESS, WinUpack, MEW and kkrunchy get entry-point + import restoration and are honestly labeled STRUCTURAL RECOVERY ONLY (code still packed) until each codec is ported. Files with no known packer and VM-based protectors still point to `unpack --emu`.
+- Detection widened: PESpin, PEBundle, yoda's Protector/Crypter signatures added.
+
+## v1 (build 104, 2026-11-30)
+
+UPX is now unpacked completely, no exceptions:
+- NEW compressed-export rebuild (port of UPX's PeFile::Export convert/build + rebuildExports, GPL-2.0+ in src/gpl): when UPX relocates a DLL's export table, Don now rebuilds the full export directory at the original RVA - names, ordinals, address table, and forwarder strings - instead of leaving it empty. Verified byte-identical to official `upx -d` in every section on a DLL fixture carrying 2 exported names and a forwarder (KERNEL32.Sleep).
+- This closes the last UPX gap: NRV2B/2D/2E + LZMA decompression, calltrick filters, imports, base relocations, resources, overlay, and now exports are all restored.
+
+## v1 (build 103, 2026-11-30)
+
+Deep re-audit of all three Malware-Analyzer repos, feature by feature; everything not already covered is ported:
+- NEW `don FILE elf` / `elf_scan`: ELF32/64 header, DT_NEEDED dependencies, RPATH/RUNPATH with $ORIGIN and writable-path hijack findings, imported/exported dynamic symbols, stripped detection, entry-point section, per-section entropy, full text report. Wired into `don FILE` triage (dependencies line + findings) and `don FILE export` (elf.txt).
+- NEW image EXIF scan (JPEG APP1 + PNG eXIf): Make/Model/DateTime/Software/GPS coordinates, shown in `don FILE` image triage.
+- NEW ROT13 indicator reveal: ROT13-decodable URLs/paths/commands in strings are revealed and flagged in CLI and GUI Strings tab.
+- NEW recommended actions in `don FILE` triage: concrete advice lines (perimeter blocking, unpack-first, macro handling) matched to the verdict.
+- Skipped with reason: filesystem-mtime listing (marginal), >200-imports heuristic (already covered by import-table analysis), Flask web UI (native egui GUI instead), repo AI/VT features (separate planned builds).
+
+## v1 (build 102, 2026-11-30)
+- UPX native unpacking now produces a structurally valid PE (re-parsed): imports (descriptors, names, IAT thunks, ordinals), base relocations (delta stream decode, 16/32/64-bit, block rebuild) and resources (full directory tree + blob copy-back) are restored the way UPX's own `upx -d` does, plus overlay preservation. Verified byte-identical to official `upx -d` on every section for NRV2B/NRV2E/LZMA, 32-bit and 64-bit samples. Don still never executes anything. UPX-compressed exports (rare, mostly DLLs) are noted but not yet rebuilt.
+
+## v1 (build 101, 2026-11-30)
+- Feature audit of the three Malware-Analyzer repos (souravkr529/Malware-Analyzer, Kartavyajoshi/MALWARE-ANALYZER, Muhammad-Hayyan/Malware-Analyser) against Don. Already covered (same or deeper): PE/headers/imports/exports, hashes, strings, entropy, network IOCs (URL/IP/domain/email), yara scanning (Don ships 2769 community rules incl. equivalents of all six Kartavyajoshi rules), capability and MITRE mapping, packer detection (DIE signatures + Don's own), disassembly, Office/VBA macro recovery (MS-OVBA) and suspicious-keyword analysis, threat scoring/verdicts, JSON reports. Newly added deltas: Ethereum (0x+40hex) next to Bitcoin crypto-address detection; crypto addresses now appear in `don FILE ioc` output and the triage indicators line (they were only in `strings` classification before); crypto/base64 shapes are now also found embedded inside longer strings, not only as whole strings; base64-looking blobs that decode to readable text now show a decoded preview in string classification (inert text decode, nothing executed). ma1's AI-summary feature (genai.py) intentionally skipped: it sends file data to an external AI API, which violates static-only/local-only analysis. 4 new tests.
+
+## v1 (build 100, 2026-11-30)
+- Native UPX unpacking in pure Rust (new module src/gpl/upx.rs, GPL-2.0-or-later, ported from UPX/UCL with notices; the only GPL-derived code in the tree lives under src/gpl/). `don FILE unpack` now decodes UPX itself: PackHeader scan + checksum, NRV2B/NRV2D/NRV2E decompression (LE32/LE16/8-bit variants), LZMA blocks (2-byte UPX properties + raw LZMA1 via the lzma-rs crate, MIT), calltrick unfilter for filters 0x26/0x46/0x49, PE header + section rebuild. Adler-32 of compressed and decompressed data verified. Verified byte-identical .text against the official `upx -d` (NRV2B, NRV2E and LZMA files, 32- and 64-bit). The official `upx -d` binary remains the fallback for exotic variants. Honest scope: imports, relocations and resources are NOT rebuilt (UPX stores them in its own info stream); the output is a static-analysis dump that Don itself parses and analyzes, not a runnable program. 3 new tests on the t64-upx fixture.
+
+## v1 (build 99, 2026-11-30)
+- Browser extension analysis (new src/ext_scan.rs): Chrome/Edge .crx (Cr24 header) and Firefox/WebExtension .xpi are detected by content, unpacked in memory, and the manifest is risk-scored: high-risk permissions (cookies, webRequest(Blocking), nativeMessaging, history, tabs, downloads, management, proxy, clipboard, debugger, <all_urls>, ...), host permissions and content-script matches, update_url outside the browser store, background workers, missing CSP on manifest v2. Every JS file inside is run through the existing script scanner. Reported as capability, nothing executed.
+- Electron asar support (new src/asar.rs): asar archives detected by content and in triage; `don app.asar asar` lists all files (path, size, executable/unpacked flags), `--extract DIR` unpacks statically. True-type detection learned Cr24 and asar.
+
+## v1 (build 98, 2026-11-30)
+- Generic sandbox unpacking: `don FILE unpack --emu [--out dump.bin]` runs the packing stub inside Don's CPU interpreter (never on the host), stops ~2000 instructions after the first write-then-execute jump (original-entry-point heuristic) and dumps the live image regions to a file for further static analysis (strings/DIE/rules all work on the dump). 64-bit samples only; the dump is a mapped-layout memory snapshot, imports are not fixed - said so in the output. Found and fixed a real emulator bug while testing against a UPX64 stub: `movsxd` was zero-extending instead of sign-extending, corrupting every negative match offset in decompressor code. Honest status: the mechanism is verified on a synthetic write-then-execute stub (unit test dumps the written bytes at the detected OEP); the real UPX64 NRV stub currently outruns the interpreter subset after ~900k instructions (reported as a coverage limit, not hidden). UPX itself still unpacks via the official `upx -d` tool; commercial protectors are not unpacked.
+
+## v1 (build 97, 2026-11-30)
+- APK deep scan, round 2 (clean-room, inspired by the APKiD approach; rednaga/APKiD ships no licence file so no code or data was copied - the marker-name table was written from publicly documented facts). APKs now report packer/protector markers from zip entry names (360 Jiagu, Bangcle, ijiami, Tencent Legu/T-Sec, Alibaba Jiagu/SecurityGuard, Baidu, SecNeo DexHelper, NetEase, NAGA, APKProtect, pairip) with an explicit "the real DEX is decrypted at runtime, static results cover the stub only" note, plus app-framework markers (Flutter, React Native, Cordova, Capacitor, Xamarin, Unity/IL2CPP, Unreal, Godot, Kivy/Python, Qt, Adobe AIR). APK v1 signing certificates (META-INF/*.RSA/.DSA/.EC) are parsed with the build-96 X.509 parser: subject, issuer, serial, validity window, EXPIRED and self-signed state.
+
+## v1 (build 96, 2026-11-30)
+- Full Authenticode certificate details, fully static and offline (new src/certparse.rs DER/X.509 parser). The `cert` command, the GUI certificate card and reports now show, per certificate in the embedded chain: subject (CN/O/OU/C...), issuer, serial, SHA-1 + SHA-256 thumbprints, valid-from/valid-to with expired / not-yet-valid state, and self-signed detection. Timestamp countersignature presence (RFC3161 + legacy OIDs) is reported. Clear flags: DIGEST MISMATCH, SELF-SIGNED, EXPIRED, NAME MIMICRY? (subject claims a watched vendor like Microsoft but is self-signed or issued by an unrelated party), unknown-issuer heuristic, missing timestamp, and an explicit offline-limits line (RSA/ECDSA signature, Windows root-store chain trust and CRL/OCSP revocation are NOT verified offline). Verified against openssl ground truth (serial + SHA-1 thumbprint match exactly) on a real two-cert chain fixture and a self-signed fake-Microsoft fixture.
+
+## v1 (build 95, 2026-11-30)
+- Community rule harvest, round 2: five more public collections reviewed, licence-checked and bundled through the engine-subset filter with per-rule `// source:` attribution: InQuest/yara-rules (MIT, 6 rules), tenable/yara-rules (BSD-3-Clause, 5), volexity/threat-intel (BSD-2-Clause, 94), MalGamy/YARA_Rules (DRL 1.1, 1), reversinglabs/reversinglabs-yara-rules (MIT, 0 embedded: all 1547 rules use uint*/at/hex-jump features outside the engine subset; kept on the reviewed list). CybercentreCanada/CCCS-Yara (MIT) reviewed: it is a validator/spec repo, not a ruleset. Bundled community rules now total 2769 (was 2663). Licence texts under samples/community-rules/<source>/; SOURCES.md updated with per-repo counts.
+
+## v1 (build 94, 2026-11-30)
+- Protector detection tested and strengthened. Fixed a bug where section-name signatures never fired on dotted section names (e.g. ".MPRESS2"): real MPRESS 2.19 binary is now named MPRESS with section evidence, matching the DIE database result ("MPRESS 2.01-2.19"). Added entry-point stub signatures for Obsidium (DIE compareEP rules 1.0.0.59 / 1.0.0.61 / E84719), reported as "entry-point bytes ... at file offset ... (protector stub)". New look-alike fixtures (Obsidium, Themida, VMProtect, Enigma, ASPack: benign PEs with protector-typical sections/entry stubs, nothing executed) verify both the built-in packers scan and the DIE database name each protector. Real MPRESS tool bundled as a test fixture (its licence permits unmodified redistribution; licence text alongside). Commercial protectors (licensed Obsidium/Themida/VMProtect) could not be tested against real protected output; coverage is via their documented public signatures.
+
+## v1 (build 93, 2026-11-30)
+- GUI archive view: opening a ZIP-family archive in the app now shows the Archive scan window: overall verdict, findings list, and a clickable table of every file inside (name, size, true type, verdict, flags, nested archives indented). Clicking an entry re-extracts it in memory and shows its full triage analysis below, with a Copy button. Nothing executed, nothing written to disk.
+
+## v1 (build 92, 2026-11-30)
+- Archive scanning: `don FILE.zip archive` opens a whole ZIP-family archive, extracts every entry IN MEMORY (nothing executed, nothing written to disk) and statically scans each file inside: true type from content, per-file verdict, extension-mismatch and zip-slip flags, nested archives opened recursively (depth 3), and an archive-wide overall verdict with a findings list. Safety limits: 2000 entries, 256 MB uncompressed total, per-entry inflate caps, 100 fully-triaged files; limits are stated in the output. CLI + JSON now; clickable GUI archive view follows in 93.
+
+## v1 (build 91, 2026-11-30)
+- True file type from content, never the name: every triage (CLI + GUI) now prints "true type : ... (from content, not the name)" and a "name check" warning when the extension lies - an EXE renamed .jar/.bin/.dat, a PowerShell script renamed .txt, and so on across PE, ZIP/JAR/APK/Office, PDF, RTF, OLE2, ELF, Mach-O, RAR/7z/gzip/bzip2/xz/CAB, images, Python bytecode and scripts (PowerShell/VBScript/JScript/batch/HTA/WSF/SCT/reg/url sniffed from host syntax, so a JScript running "powershell -enc" still reads as JScript).
+- Detect-It-Easy YARA rules now bundled per the owner's explicit decision: packer.yar, crypto_signature.yar and packer_compiler_signatures.yar (GPL-2.0, 86 of 1820 rules fit don's engine subset) run in the default ruleset as clearly separated GPL rule files (src/data/die-yara-gpl.rules) with full GPL-2.0 text in samples/community-rules/LICENSE-GPL-2.0.txt and attribution preserved (author meta + per-rule source comments). don's own code stays MIT. Verified: crypto fixture matches BASE64/ChaCha rules with author shown; zero false positives on clean corpus files.
+
+## v1 (build 90, 2026-11-30) - milestone
+- Full regression + corpus end-to-end: 18 varied benign look-alike samples (Go 32/64-bit EXEs, real UPX 5.0.2 NRV/LZMA packed 32+64-bit, DLL, driver-subsystem PE, GUI-subsystem PE, Delphi-layout-like, NSIS-like and Inno-like installers with overlays, locker look-alike, PowerShell/VBS/JS/batch scripts) run through triage, packers, compiler, emulate, and report. All 18 reports generated; UPX detected in all packed variants; NSIS/Inno/Go/MSVC toolchains identified with evidence.
+- Emulator coverage up: SSE/AVX instructions are skipped with a reported count instead of stopping the run (vector values not modeled); new Xadd, Cmpxchg, Bt/Bts/Btr/Btc instructions; HeapSize and HeapReAlloc API stubs. MSVC-runtime samples now reach 30k+ instructions and 120+ observed API calls (was ~a few hundred instructions).
+
+## v1 (build 89, 2026-11-30)
+- DIE results now show the evidence behind every detection, like Detect It Easy itself: the matched database rule (script name), the concrete conditions that matched (signature/string/import/section hits with exact file offsets), and the entry-point location (file offset, RVA, VA, section) plus overlay location, in the CLI, the GUI Packers tab and the HTML/MD/JSON reports.
+- `diedb` now also runs the DIE "Binary" generic file-type scripts (434 bundled) on non-PE files (archives, documents, images, ...); new `analyze_binary` engine mode.
+
+## v1 (build 88, DIE in GUI and reports)
+- Packers tab shows the Detect It Easy database results with script coverage; HTML/Markdown/JSON reports (CLI and GUI export) carry a Detect It Easy section.
+
+## v1 (build 87, Detect It Easy database engine)
+- New `diedb` command: runs the real Detect It Easy PE scripts (1132 scripts: packers, protectors, compilers, linkers, installers, signers) in an embedded JavaScript engine (boa) with a native host for the DIE PE API. Nothing from the file is executed. `--stats` shows how many scripts ran or failed and which host functions are still missing.
+- Licence: DIE is MIT, boa is Unlicense/MIT; notices in assets/DIE-LICENSE.txt. Bundle built by tools/die_bundle.py.
+
+## v1 (build 86, large files)
+- XOR-PE carving is one pass instead of 255 (about 20x faster), entropy windows use a rolling histogram, hidden-string XOR search covers the first 16 MB of very large files. Triage of a 60 MB random-overlay file: 30 s down to 14 s.
+
+## v1 (build 85, unified report)
+- `report --md/--html` now works for scripts, Office files and APK/DEX too (same output files as PE reports).
+
+## v1 (build 84, portable known-good list)
+- `known-good --export-list FILE` and `--import-list FILE` (merge, invalid lines skipped, existing entries win).
+
+## v1 (build 83, script coverage)
+- JScript is told apart from VBScript; new PowerShell/batch rules (Invoke-WebRequest, BITS, bcdedit, wmic shadowcopy, bulk rename).
+
+## v1 (build 82, runtime false-positive fix)
+- Go/Rust programs: embedded runtime crypto tables and SetThreadContext no longer trigger injector or encryption-scheme claims.
+- Emulator: GS-based TEB access (x64) and a larger TEB; Go binaries now stop later at an unsupported SSE instruction, reported as a coverage limit.
+
+## v1 (build 81, emulation coverage)
+- Emulator: file-walk APIs (FindFirstFile/FindNextFile/FindClose, logged as "enumerate" in the fake FS, empty directories), attribute/rmdir/temp-name/drive/volume calls, lstrlen/lstrcpy/lstrcat/lstrcmp, Rtl*Memory helpers, process token and privilege calls, Toolhelp snapshots, window/clipboard/cursor queries, CryptGenRandom (deterministic fake bytes), SHGetFolderPath. Everything stays fake: no real file, registry, process or network access.
+
+## v1 (build 80, final name)
+- The version is now plain "v1": GUI pill, `don --version`, package name (don-v1.zip). Later builds keep the name "v1"; this changelog numbers them.
+- Everything from the beta series is included: static analysis, three dynamic layers, classification, false-positive handling, ransomware variant report, VirusTotal tab.
+
+## v1 beta 79 (polish sweep)
+- GUI pill and `--version` read "v1 beta 79".
+- Build warnings cleaned up (unused results, needless parentheses and `mut`, never-used helpers marked). No behavior change.
+
+## v1 beta 78 (GUI export + VT pill)
+- GUI pill and `--version` read "v1 beta 78".
+- GUI "Export report" (html/md/json) now includes the behavior/family guess, the ransomware variant report and, if you ran a VirusTotal lookup in this session, its result (never the key).
+- Header shows a "VT malicious/total" pill after a VirusTotal lookup.
+
+## v1 beta 77 (reports carry the new analysis)
+- GUI pill and `--version` read "v1 beta 77".
+- `report` (html / md / json) now always includes the heuristic behavior and family guess and, when present, the ransomware variant report.
+- `report --vt` adds a VirusTotal hash-lookup section (opt-in, sends only the sha256, the API key is never written into the report).
+
+## v1 beta 76 (VirusTotal tab + CLI)
+- GUI pill and `--version` read "v1 beta 76".
+- New last tab "VirusTotal": masked API key field (saved locally in vt_key.txt next to don.conf, never in reports/exports/logs), "look up by hash" (sends ONLY the sha256), big detection ratio (e.g. 12 / 70), threat label, type, names, tags, first/last seen, reputation, community votes, flagging vendors (all vendors on request), community comments, relations (contacted domains/IPs, dropped files).
+- Separate upload button with an explicit confirmation checkbox: the file becomes available to VirusTotal and its partners and cannot be unshared. The checkbox resets after every use. Files over 32 MB are refused with a pointer to the website.
+- CLI: `don FILE vt [--relations]`, `vt --upload --yes`, `echo KEY | don FILE vt --set-key`, `vt --forget-key`. Clear messages for bad key, plan limits, rate limit/quota (429), server errors.
+- Transport is the system curl (Windows 10/11 ships it) with the key passed over stdin, not on the command line, so no TLS code is bundled. Env DON_VT_KEY / VT_API_KEY also work.
+- Tested against a local mock VirusTotal server only (7 tests). Live VirusTotal was NOT tested (no key available).
+
+## v1 beta 75 (ransomware variant report)
+- GUI pill and `--version` read "v1 beta 75".
+- New `don FILE ransom`: variant report with evidence for every claim - appended extension(s), ransom note filename/text, crypto scheme (AES-only / AES+RSA hybrid / ChaCha / RC4 / Windows crypto APIs), recovery sabotage (vssadmin/WMI/bcdedit/backup catalog), targeted file types and folders, payment channels (bitcoin/onion/monero), network exfiltration. The type guess in `profile` and the Behavior tab now names the variant.
+
+## v1 beta 74 (false positives: see why, mark known-good)
+- GUI pill and `--version` read "v1 beta 74".
+- `don FILE why`: every number behind the verdicts in one report (each matched rule with weight, severity and matched strings; API capability contributions; packing reasons; type guess evidence).
+- `don FILE known-good --add|--remove|--list [--note TEXT]` marks this exact file (by sha256) as known-good; `--ignore-rule NAME` / `--unignore-rule NAME` stops a noisy rule from counting in verdict totals. Stored in known_good.txt next to don.conf. Nothing is hidden: findings stay visible and are flagged.
+- GUI: header shows a green "known-good (you, DATE)" pill for marked files and "(N ignored)" on the rules pill.
+
+## v1 beta 73 (classification: what is it?)
+- GUI pill and `--version` read "v1 beta 73".
+- New `don FILE profile [--emulate]` and a "What is it?" card in the Behavior tab: heuristic type guess (ransomware-like, stealer-like, injector/loader-like, keylogger-like, downloader/dropper-like, remote shell-like, miner-like, credential dumper-like, or "ordinary program") with the evidence for every call, family/tool marker strings (word-boundary matched, confidence raised only when the behavior class agrees), and plain answers for what it does, how it encrypts, where it writes, network and persistence. Everything is labeled heuristic. `--emulate` adds the fake-environment trace (skipped with a note on 32-bit files).
+- Checked against real benign files first: PuTTY (32-bit) now classifies as an ordinary program; the first draft's false hits (substring "send"/"connect"/"decrypt"/"shadow", "emotet" inside CreateRemoteThread) were fixed and are covered by tests.
+- New fixture tests/fixtures/lookalike-locker.exe (benign teaching lookalike: ransom-note strings, crypto constants, injection imports; does nothing).
+
+## v1 beta 72 (emulation coverage + English audit)
+- GUI pill and `--version` read "v1 beta 72".
+- Emulator: CRT startup and locale stubs found by running real compiler output (GetFileType, SetHandleCount, IsValidCodePage, GetEnvironmentStrings A/W, FreeEnvironmentStrings, InitializeSListHead, GetStringType*, GetLocaleInfo*, LCMapString*, MultiByteToWideChar and WideCharToMultiByte with real conversion, default LCID calls, CorExitProcess stops the run). Fewer "coverage limit" stops on ordinary binaries.
+- Language audit (requested): every GUI string, CLI output, report, README, CHANGELOG and error message was scanned; all project text is English. New guard test tests/english_only.rs fails the build if Arabic, Hebrew, Cyrillic, CJK or similar text appears (script_deobf.rs is exempt: it holds kaomoji/percent-encoding detection patterns and test data, not UI text).
+
+## v1 beta 71 (Sandbox API timeline)
+- GUI pill and `--version` read "v1 beta 71".
+- Sandbox tab API trace: every call is tagged with a colored category (file, registry, network, process, memory, crypto, service, evasion, other), with category filter buttons, a text filter, and a "showing N of M" counter.
+
+## v1 beta 70 (dynamic complete)
+- GUI pill and `--version` read "v1 beta 70". This build finishes the dynamic work: all three layers (A CAPE, B emulation, C isolated-VM hand-off) are shipped, documented and covered end-to-end by tests.
+- Sandbox tab: new coverage line in the Outcome card (API calls across N DLLs, file/registry/network/mutex/process counts, unsupported coverage limits, behavior chains) so emulation depth is visible at a glance.
+- Dynamic tab: result card now shows malware config families and TTPs when the CAPE report has them, plus a "copy summary" button (one-paragraph clipboard summary of task, score, signatures, counts).
+- New end-to-end test (tests/dynamic_e2e.rs): emulate -> vm-handoff refusal without confirmation -> confirmed hand-off package with manifest -> vm-correlate -> report --vm-artifacts folding into the verdict.
+- README rewritten: "Dynamic analysis: three safe layers (phases A, B, C)" documents every command, GUI location, and the verdict folding rules.
+
+## v1 beta 69
+- GUI pill and `--version` read "v1 beta 69".
+- App icon (requested): a stylized EXE file sheet under a cyan crosshair with a red kill-dot and blade slash, on Don's dark premium rounded square. Shipped as assets/icon.png (256x256) and assets/icon.ico (16-256 multi-size) in the package.
+  - Embedded in the Windows .exe resources via build.rs + don.rc (embed-resource crate; uses mingw windres on Windows-gnu builds - always present in a mingw-w64 toolchain). NOTE: sandbox has no windres/linker, so exe-embedding is build-verified only up to the build script; it activates on a real Windows build.
+  - Window icon set via eframe viewport icon; GUI header wordmark now shows the icon (texture loaded from embedded raw RGBA, no runtime decoder needed).
+
+## v1 beta 68
+- GUI pill and `--version` read "v1 beta 68".
+- Reports now FOLD dynamic evidence into the verdict: `verdict::add_dynamic_reasons` adds weighted, source-labeled reasons from a CAPE run ("dynamic (your CAPE server): ...") and from an isolated-VM correlation ("dynamic (your isolated VM): ..."). Dynamic evidence alone can lift the verdict at most to "suspicious" (+6 points cap) - the top band still requires static signals to agree. New `report --vm-artifacts DIR` flag: correlates the VM run and adds an "Isolated-VM run correlation" section to --html/--md output and a `vm_correlation` block to --json-file output.
+
+## v1 beta 67
+- GUI pill and `--version` read "v1 beta 67".
+- Emulation: behavior-chain detection. After the run, Don scans the fake-API trace for multi-step patterns and reports them as named chains: INJECTION CHAIN (open/allocate -> write -> execute in another process, with the ordered step list), PROCESS HOLLOWING (create + NtUnmapViewOfSection + write), SERVICE PERSISTENCE (SCM opened + service created/started), and DOWNLOAD-AND-RUN (download API followed by a process launch). Shown in `don emulate` text output, in the JSON report (new `chains` field), and in the GUI Sandbox tab as its own card. All steps stay fake and logged; the chains only group what the program tried to do.
+- Also fixed six literal NUL bytes in a beta 63 test (now \0 escapes) so the source reads as plain text to standard tools.
+
+## v1 beta 66
+- GUI pill and `--version` read "v1 beta 66".
+- GUI panel for phase C: new "VM hand-off" tab in the Runtime group. Shows the safety checklist, requires ticking "Every point above is true for my VM right now" before the Build button enables, and clears the tick after each build so every hand-off is explicitly confirmed again. Builds the same package as `don vm-handoff` (sample.bin + MANIFEST.sha256 + README.txt next to the open file). Below, a folder picker runs `vm-correlate` on exported VM artifacts and shows the correlation (confirmed / dynamic-only / not observed / dropped files) right in the tab.
+
+## v1 beta 65
+- GUI pill and `--version` read "v1 beta 65".
+- Dynamic phase C part 2: `don vm-correlate <FILE> --artifacts DIR` lines up an isolated-VM run's exports with the static analysis. Reads Process Monitor CSV exports (file/registry/process operations), Regshot comparison files, and hashes dropped files (read-only, nothing executed). Reports: static findings confirmed by the run (imported DLLs seen loaded, import families matching dynamic behavior, string paths/keys actually touched), dynamic-only observations (touched paths/keys absent from the sample's strings), and static strings the run never touched. Completes the phase C loop: hand-off package out (beta 64), observations back in (65).
+- New module src/vmcorr.rs with unit tests (ProcMon CSV parsing incl. quoted fields, Regshot keys) and CLI integration tests in tests/vmcorr.rs.
+
+## v1 beta 64
+- GUI pill and `--version` read "v1 beta 64".
+- Dynamic phase C: `don vm-handoff <FILE> --i-have-an-isolated-offline-vm` builds a hand-off package for the analyst's OWN isolated VM: the sample renamed to sample.bin (not double-click executable), MANIFEST.sha256 for in-VM verification, and a README checklist (isolated VM you control, network OFF, snapshot before/after, you run it yourself inside the VM only). The explicit confirmation flag is required every single run; without it the command prints the checklist and refuses. Don never starts, drives, or connects to any VM and never runs the sample anywhere.
+- New module src/vmhandoff.rs with unit tests (refusal writes nothing; confirmed package copies bytes exactly with matching hash) and CLI integration tests in tests/vmhandoff.rs.
+
+## v1 beta 63
+- GUI pill and `--version` read "v1 beta 63".
+- Dynamic phase B (emulation depth): new fake API stubs in the safe emulator: WinExec, URLDownloadToFile(A/W), InternetOpenUrl(A/W), OpenSCManager(A/W), CreateService(A/W), StartService(A/W), OpenService(A/W), ControlService, DeleteService(A/W), GetUserName/ComputerName already existed, language-ID family (GetSystemDefaultLangID and friends answer en-US), FindWindow(A/W), classic CryptoAPI + BCrypt families (fake handles, logged), NtQueryInformationProcess (anti-debug probe answered not-debugged), CreateDirectory(A/W), MoveFileEx(A/W). Everything stays interpreted and fake: nothing real executes, downloads, or changes any file or service; every call is logged with intent.
+- New unit test beta63_stubs_log_intent_and_stay_fake proves the new stubs log intent, answer convincingly, and never fall through to unsupported.
+
+## v1 beta 62
+- GUI pill and `--version` read "v1 beta 62".
+- Dynamic phase A: the CAPE client (submit -> poll -> fetch report -> summarize) is now covered by tests/cape_mock.rs, an integration test that runs a tiny local mock CAPE server (std::net only, no real server, no real sample) and checks the full flow, multipart upload shape, auth-refused error message, and report handling.
+
+## v1 beta 61
+- GUI pill and `--version` read "v1 beta 61".
+- New GUI group "CLI" with a "CLI commands" tab: every don command listed by category with a one-click copy button. The full command is copied with the currently open file filled in (or FILE when nothing is open). Works with no file open and with any file type.
+- Command reference lives in src/cli_ref.rs (single table, unit-tested: unique names, valid categories, core commands present).
+
+## v1 beta 60 (V1 milestone)
+- GUI pill and `--version` read "v1 beta 60".
+- README command table updated: `similar`, `xstrings`, `yara-export` and `rules` are documented as working on any file type.
+- Milestone build: the any-file routing series (betas 51-59) is complete - every command that only needs raw bytes (carve, strings, hashes, entropy, net, ioc, case, yara, yara-export, rules, xstrings, similar, decompile, py, deobf, triage) works on any file type; structurally PE-only commands say so clearly and point at triage.
+
+## v1 beta 59
+- GUI pill and `--version` read "v1 beta 59".
+- Triage "next steps" for non-PE files now also suggest `rules` and `yara-export`, which both work on any file since betas 55/57.
+- New test: triage_suggests_universal_commands in tests/nonpe_cmds.rs.
+
+## v1 beta 58
+- GUI pill and `--version` read "v1 beta 58".
+- `xstrings` and `similar` now work on any file, not just PE (both only ever needed raw bytes; they were stuck behind the PE gate).
+- New test: xstrings_and_similar_work_on_non_pe in tests/nonpe_cmds.rs.
+
+## v1 beta 57
+- GUI pill and `--version` read "v1 beta 57".
+- `rules` now works on any file, not just PE: on non-PE files the rule engine runs with PE-aware conditions (pe.imports, pe.number_of_sections) simply not applying, instead of erroring. `--list` also works on non-PE files now.
+- New test: rules_work_on_non_pe in tests/nonpe_cmds.rs.
+
+## v1 beta 56
+- GUI pill and CLI agree on the version: `don --version` now prints "don v1 beta 56" (was the stale crate version "0.2.0").
+- New test: version_flag_matches_beta in tests/nonpe_cmds.rs.
+
+## v1 beta 55
+- GUI pill reads "v1 beta 55".
+- `yara-export` now works on any file, not just PE: on non-PE files it falls back to the generic strings/hashes rule generator (the same engine `yara` uses) instead of erroring.
+- New test: yara_export_works_on_non_pe in tests/nonpe_cmds.rs.
+
+## v1 beta 54
+- GUI pill reads "v1 beta 54".
+- CLI: a PE-only command (sections, imports, disasm, ...) on a non-PE file no longer prints a bare parser error. It says what the file actually is and points at `don FILE triage`, which works on any file type.
+- New test: pe_only_command_on_non_pe_suggests_triage in tests/nonpe_cmds.rs.
+
+## v1 beta 53
+- GUI pill reads "v1 beta 53".
+- GUI: opening a non-PE file the scanner set does not cover (image, archive, disc image, unknown blob) no longer shows a raw "not a valid PE file" error. The main window now shows that file's triage as a report card: type, score, reasons with meanings, matching the CLI's `don FILE triage`.
+- The report header reads "Non-PE file (triage)" for those files, and the script-only decode-layer line and pseudo-Java card are hidden there.
+- New test: tests/gui_triage_report.rs (triage-to-report parsing).
+
+## v1 beta 52
+- GUI pill reads "v1 beta 52".
+- Routing fix: an explicit `carve`, `strings`, `hashes`, `entropy` or `net` now runs on ANY non-PE file, including binaries that look script-like (zero-padded blobs, disc images); before, the script scan swallowed those commands.
+- Running `don FILE` with no command on an unknown non-PE file now shows triage instead of the "not a valid PE file" error.
+- The script heuristic no longer mistakes zero-filled heads (disc images, padded blobs) for UTF-16 text.
+- New tests: tests/routing52.rs (2).
+
+## v1 beta 51
+- GUI pill reads "v1 beta 51".
+- Non-PE files (archives, images, disc images, unknown blobs) no longer error with "not a valid PE file" on the byte-based commands: `carve`, `strings`, `hashes`, `entropy` and `net` now run on the raw bytes, matching what `triage` suggests in its next steps.
+- `entropy` on PE files is unchanged (section names still attached); on other files the regions print without a section column.
+- New tests: tests/nonpe_cmds.rs (2).
+
+## v1 beta 50
+- The GUI Batch triage window has a "min score" box: only files at or above that score stay in the table, and Save CSV / Save Markdown write the filtered rows. Same numbers as `triage --min-score` on the command line.
+- GUI pill reads "v1 beta 50".
+
+## v1 beta 49
+- The GUI Triage window has a "Save Markdown..." button next to Save JSON: it saves the summary as a .md report (field table, reasons, next steps, meanings when explain is on). The Batch triage window has the same button, saving the table as a Markdown report.
+- GUI pill reads "v1 beta 49".
+
+## v1 beta 48
+- `triage --markdown` prints the result as a Markdown report: a field table, the top reasons (with meanings when `--explain` is on) and the next commands in a code block. On a folder it prints a Markdown table with the same rows as the CSV, and it works with `--min-score` and `-r`. Ready to paste into notes, a ticket or a chat.
+- GUI pill reads "v1 beta 48".
+
+## v1 beta 47
+- Folder `triage` takes `--min-score N`: only files whose score is at least N are shown. Works with the plain table (the header says how many were hidden), with `--csv` and with `--json` (which also gains `total`, `shown` and `min_score` fields). Works with `-r`.
+- GUI pill reads "v1 beta 47".
+
+## v1 beta 46
+- `--explain` (CLI and GUI) now also covers Windows program reasons: tiny import table, UPX sections, run-key autostart, process injection, hidden PowerShell, debugger/VM/sandbox checks, timing checks, dynamic API resolution, API hash loops, loader-list walk, Metasploit pattern. Packer lines are covered too.
+- GUI pill reads "v1 beta 46".
+
+## v1 beta 45
+- The GUI Triage window has a "Save JSON..." button (next to explain): it saves the summary as JSON, same content as `triage --json`, with meanings when explain is on.
+- Seven more reasons get a "meaning" line (downloader shape, launcher names, obfuscated code, manifest attribute, exfiltration, class file with wrong extension, remote icon path).
+- GUI pill reads "v1 beta 45".
+
+## v1 beta 44
+- `don FOLDER triage --json` prints one JSON object per file (highest score first): file, type, verdict_level, score, sha256 and reasons. Works with `-r` and `--explain`.
+- GUI pill reads "v1 beta 44".
+
+## v1 beta 43
+- `don FILE triage --json` prints the triage summary as JSON (fields, verdict level, score, reasons with severity, next steps). With `--explain` each known reason also carries a "meaning". It is built from the same text as the normal output. Programs use rules verdict and score from the rules line.
+- GUI pill reads "v1 beta 43".
+
+## v1 beta 42
+- The GUI Triage window has an "explain" checkbox: it adds the same plain-language "meaning" lines as `triage --explain`. Copy and Save follow what is shown. Two more meanings (XMLHTTP, EncodedCommand).
+- GUI pill reads "v1 beta 42".
+
+## v1 beta 41
+- `don FILE triage --explain` adds a plain-language "meaning" line under each reason it knows (double extension, hidden data after an image, UPX, writable+executable memory, PDF launch/JS, shortcut targets, remote templates, and more). Unknown reasons get no line. The default output is unchanged.
+- Coverage on the prepared sample set: 34 of the 51 high/warn reasons get a meaning line.
+- GUI pill reads "v1 beta 41".
+
+## v1 beta 40
+- Triage understands macOS/iOS Mach-O files (single and universal): CPU, file kind, segments, code signature, UPX marker, writable+executable segments, LaunchAgent/LaunchDaemon and quarantine strings, shell/script helper names. Nothing is run. Universal binaries are told apart from Java classes (same first bytes).
+- Swept 11 real Mach-O files (Go test data and a CMake launcher): all CLEAN-LOOKING after two rules were tuned (object files are not judged on signature, the legacy __IMPORT segment is not flagged, missing signature is info only). The same file with persistence and helper strings appended: SUSPICIOUS.
+- GUI pill reads "v1 beta 40".
+
+## v1 beta 39
+- Image triage also covers ICO icons (the offsets and sizes in the icon directory mark the real end), so data glued after an icon is flagged. README format list updated.
+- Swept every real .ico file under /usr and /opt: all CLEAN-LOOKING. The same icons with a ZIP appended: HIGH.
+- Fixed a crash: a percent sign right before a non-ASCII character in text-like data could stop the percent-escape decoder (found on a real favicon.ico).
+- GUI pill reads "v1 beta 39".
+
+## v1 beta 38
+- Image triage also covers BMP and WebP (the size stored in the header marks the real end), so data glued after them is flagged like for PNG/JPEG/GIF. README format list updated.
+- Checked with real files written by an image library (BMP, WebP, GIF, JPEG): all CLEAN-LOOKING; the same files with a ZIP appended: all HIGH 60. There are no BMP/WebP files on the build machine, so no sweep over real-world ones.
+- GUI pill reads "v1 beta 38".
+
+## v1 beta 37
+- Triage image check now covers GIF files too: it walks the GIF blocks to the real trailer and looks at anything stored after it (hidden PE, ZIP/RAR/7z, script text). Same rules as PNG/JPEG.
+- Checked on 91 real GIF files on the build machine: 90 CLEAN-LOOKING and 1 LOW. The LOW one (easygui python_and_check_logo.gif) really has 21312 bytes after its first trailer (verified by walking the blocks by hand), so it is a genuine oddity, not a parser error.
+- GUI pill reads "v1 beta 37".
+
+## v1 beta 36
+- README: new "Triage" section and a `triage` row in the command table. It lists every format triage understands, the folder options (`-r`, `--csv`, GUI checkbox and Save CSV) and the honest limits. No code change besides the version pill.
+- GUI pill reads "v1 beta 36".
+
+## v1 beta 35
+- GUI: the Batch triage window has an "include sub-folders" checkbox. Ticking it re-runs the table over sub-folders (depth 8, at most 5000 files); Save CSV follows the same setting. Same limits as `triage -r` on the command line.
+- GUI pill reads "v1 beta 35".
+
+## v1 beta 34
+- `don FOLDER triage -r` (or `--recursive`) walks sub-folders too: depth 8, at most 5000 files, symlinks skipped. Rows show the relative path (sub/deeper/file.pdf). Works with `--csv`. Without the flag nothing changes; the GUI Folder button stays non-recursive.
+- GUI pill reads "v1 beta 34".
+
+## v1 beta 33
+- GUI: the Batch triage window (Folder button) has a "Save CSV..." button that writes the table as a .csv (file, type, verdict, score, sha256) for Excel. The window is wider for batch results so rows no longer wrap.
+- Test hook: env DON_BATCH_DIR opens the batch window for a folder at start (used for screenshots).
+- GUI pill reads "v1 beta 33".
+
+## v1 beta 32
+- `don FOLDER triage --csv` prints the batch triage as CSV (file, type, verdict, score, sha256), highest score first, ready for Excel. Names with commas are quoted. Static only.
+- Note: embedded single-byte-XOR PE detection in unknown files works when the PE has the normal DOS stub text (checked with a real PE XOR-encoded at an offset). Tiny hand-made PEs without the stub text are not found.
+- GUI pill reads "v1 beta 32".
+
+## v1 beta 31
+- Triage of unknown file types is no longer a dead end. It now shows entropy and looks for embedded Windows programs and other embedded file headers. An unknown blob with a hidden PE inside scores SUSPICIOUS; everything else stays "cannot judge from structure".
+- Checked on 148 real unknown-type files (fonts, audio, databases, icons, data files) on the build machine: none flagged.
+- GUI pill reads "v1 beta 31".
+
+## v1 beta 30
+- Triage understands PNG and JPEG images and looks for data stored after the image really ends (PNG: after the IEND chunk, JPEG: after the last end marker). Flags hidden PE programs, ZIP/RAR/7z archives and script text after the image. A plain image stays clean-looking. The image is never opened or decoded.
+- Checked on 1500 real PNG and 38 real JPEG files on the build machine: all CLEAN-LOOKING. A PNG with a ZIP appended (made by hand) scores HIGH 60.
+- GUI pill reads "v1 beta 30".
+
+## v1 beta 29
+- Triage understands Linux ELF files (before: "unknown"). Shows type, CPU, segments, sections, interpreter. Flags UPX marker, missing section headers, writable+executable segments, ptrace, and persistence-style strings (ld.so.preload, authorized_keys, cron). Network plus exec imports are shown as info only. Nothing is executed.
+- Checked on 275 real ELF files on the build machine: 274 CLEAN-LOOKING, 1 LOW (the bat program contains words like crontab in its text). Tool help text in git/bat can mention such words, so a persistence-string hit is a lead, not proof.
+- GUI pill reads "v1 beta 29".
+
+## v1 beta 28
+- PDF triage now inflates FlateDecode streams in memory (object streams included, capped at 300 streams, 4 MB each) and scans the result too, so keywords hidden in compressed objects are found. The triage shows how many streams were scanned. Re-checked on 60 real PDFs on the build machine: all still CLEAN-LOOKING.
+- GUI pill reads "v1 beta 28".
+
+## v1 beta 27
+- Triage understands PDF files (before, they fell through to "script / text"). pdfid-style keyword counts: /JS, /OpenAction, /AA, /Launch, /EmbeddedFile, /URI, /RichMedia, /XFA. Flags Launch actions, JavaScript that runs on open, embedded files, and risky keywords hidden with #hex escapes. Nothing is rendered or run. Objects inside compressed /ObjStm streams are not scanned (the report says so).
+- Checked against 60 real PDFs on the build machine: all CLEAN-LOOKING. The first version flagged ordinary #20 font names on 31 of them; that was fixed before this build.
+- GUI pill reads "v1 beta 27".
+
+## v1 beta 26
+- Triage recognises RAR, 7-Zip, CAB, gzip, bzip2 and xz containers by their header (before, they fell through to "script / text" and showed CLEAN-LOOKING). The archive is not unpacked. Names stored in clear (RAR) are scanned for runnable files and double extensions like invoice.pdf.exe. Verdict is UNKNOWN when nothing can be seen. Checked on 80 real gzip files on the build machine: all UNKNOWN, no false hits.
+- GUI pill reads "v1 beta 26".
+
+## v1 beta 25
+- Added a regression test that checks every triage label (wsf, sct, iqy, batch, HTML, url, RTF). No behaviour change.
+- GUI pill reads "v1 beta 25".
+
+## v1 beta 24
+- Triage names more Windows script types: Windows Script File (.wsf), scriptlet (.sct), batch file, and Excel web query (.iqy). A web query that points at a remote URL is flagged (it makes Excel fetch data on open). A .wsf or .sct no longer shows up as "HTML page".
+- GUI pill reads "v1 beta 24".
+
+## v1 beta 23
+- Triage checks .reg files: Defender switched off, Image File Execution Options debugger hijack, and Run/RunOnce entries that start a program from a user-writable folder (Users\Public, AppData, Temp). An ordinary settings .reg stays clean-looking.
+- GUI pill reads "v1 beta 23".
+
+## v1 beta 22
+- Triage understands Internet shortcuts (.url): flags targets on network shares (file:// or UNC), runnable targets (exe, script) and remote icon paths. A plain https shortcut stays LOW. Registry (.reg) files get their own label.
+- GUI pill reads "v1 beta 22".
+
+## v1 beta 21
+- Triage labels RTF files as "RTF document" instead of "Office document" (same checks: Equation Editor, embedded objects).
+- GUI pill reads "v1 beta 21".
+
+## v1 beta 20
+- HTML smuggling check is stricter: besides building a file from encoded data and forcing a download, the saved file name must be a risky type (exe, iso, zip, js, lnk and similar). A big benign viewer page that used to hit now stays clean. Checked on 120+ HTML files on the build machine with 0 hits.
+- GUI pill reads "v1 beta 20".
+
+## v1 beta 19
+- Triage names HTA applications and HTML pages, and flags HTML smuggling (a page that builds a file from encoded data in the browser and forces a download). Plain pages stay clean-looking. Nothing is opened or run.
+- GUI pill reads "v1 beta 19".
+
+## v1 beta 18
+- Triage understands ISO disc images (ISO 9660): volume label, file count, runnable/script files, double extensions like invoice.pdf.exe and hidden runnable files. The image is only parsed as bytes, never mounted, extracted or run. Joliet (long Unicode names) is not read, so names come from the primary 8.3-style tree.
+- GUI pill reads "v1 beta 18".
+
+## v1 beta 17
+- Triage understands OneNote (.one) notebooks, a common malware delivery format: finds the embedded files stored in the notebook (using the documented FileDataStoreObject marker), names their type from the first bytes (executable, shortcut, HTA/script, archive, image) and flags risky ones. Embedded files are only looked at, never extracted or run.
+- GUI pill reads "v1 beta 17".
+
+## v1 beta 16
+- GUI: Recent menu in the header lists the last 10 opened files (newest first); click one to reopen it. Stored in a small text file: %APPDATA%\don\recent.txt on Windows, ~/.config/don/recent.txt elsewhere (DON_RECENT_FILE overrides). Only paths are stored.
+- GUI pill reads "v1 beta 16".
+
+## v1 beta 15
+- Triage understands Windows shortcut (.lnk) files: flags launcher tools (powershell, cmd, mshta, wscript, rundll32, regsvr32, certutil, bitsadmin ...), hidden-window / no-profile / encoded flags, URLs, very long strings and oversized shortcuts. The shortcut is read as bytes and never opened.
+- GUI pill reads "v1 beta 15".
+
+## v1 beta 14
+- Triage understands plain ZIP archives (not Office, Java or APK): entry count and unpacked size, runnable/script entries, double extensions like invoice.pdf.exe, password-protected entries and nested archives. Entries are only counted, never run.
+- GUI pill reads "v1 beta 14".
+
+## v1 beta 13
+- Triage (all file types) adds an "indicators" line before the reasons: counts of URLs, IPs, domains, emails and config values found, with a pointer to `ioc`. Email counts here skip SSH algorithm names such as chacha20-poly1305@openssh.com (the full `ioc` output still lists them).
+- GUI pill reads "v1 beta 13".
+
+## v1 beta 12
+- GUI Triage window colours its lines: red for high-severity items and high verdicts, amber for warnings, low scores and unsigned files, green for clean verdicts. Long texts (over 200 lines, such as recovered source) stay plain for speed.
+- GUI pill reads "v1 beta 12".
+
+## v1 beta 11
+- Triage for scripts, Office, Java and APK files adds a "findings" line: counts of high / warn / info findings and how many encoded layers were decoded.
+- GUI pill reads "v1 beta 11".
+
+## v1 beta 10
+- PE triage adds a "version" line: company, product and original filename from the version resource, "no version resource" when absent, and a note only when the FileVersion text names a different number than the binary version (trailing .0 ignored).
+- GUI pill reads "v1 beta 10".
+
+## v1 beta 9
+- PE triage adds a "built" line (compile timestamp: zero, future, pre-2000 or plausible; .NET deterministic-build timestamps are explained, not called forged), an "entry" line (which section holds the entry point, flagged when it is not a usual code section, is writable or lies outside every section) and a "sections" line for empty or unprintable section names.
+- GUI pill reads "v1 beta 9".
+
+## v1 beta 8
+- Triage / Source / Batch window: filter box that shows only the lines containing your text (case-insensitive) with a match count. Copy and Save still use the full text.
+- GUI pill reads "v1 beta 8".
+
+## v1 beta 7
+- GUI: Source button (Java decompile, Python bytecode report or .NET IL) opens the recovered code in a window with Copy/Save. Shown only for files that have one.
+- Header: filename no longer overlaps the verdict pills now that the header has more buttons.
+- GUI pill reads "v1 beta 7".
+
+## v1 beta 6
+- GUI: Case button (saves the case folder: IOC, STIX, YARA, summary, report.html, recovered source; the sample is not copied).
+- GUI: Folder button (batch triage of a folder, shown in the Triage window with Copy/Save).
+- GUI pill reads "v1 beta 6".
+
+## v1 beta 5
+- New batch triage: `don FOLDER triage` prints one row per file (type, verdict), highest score first. Not recursive, files over 64 MB skipped, nothing is run.
+- Fix: the "int 2Dh debugger trick" check no longer fires on .NET assemblies and now needs the real anti-debug shape (int 2Dh followed by nop/int3), which removed a false positive on benign .NET DLLs.
+- GUI pill reads "v1 beta 5".
+
+## v1 beta 4
+- Triage window: Copy and Save... buttons.
+- PE triage adds signature state, import/export counts, TLS, overlay details, risky API groups and embedded-file count.
+- GUI pill reads "v1 beta 4".
+
+## v1 beta 3
+- GUI: new Triage button in the header (any loaded file) that opens the one-screen triage summary in a window.
+- GUI pill reads "v1 beta 3".
+
+## v1 beta 2
+- New `don FILE triage`: one-screen summary (type, hashes, verdict, top reasons, next commands) for PE, .NET, APK, Office, Java, Python, scripts and unknown files.
+- `case` also writes report.html.
+- GUI pill reads "v1 beta 2".
+
+## v1 beta
+- GUI version pill reads "v1 beta".
+- Rules tab and `don FILE rules` show matched string ids as $id.
+- Includes everything from v52.
+
+## v52
+- Light and dark theme toggle (Settings tab, or DON_THEME=light).
+- More script obfuscation checks: PowerShell -EncodedCommand and base64+IEX, binary/octal char codes, JS atob+eval, Function constructor, char-code loops, unescape, Python decode-then-exec, PyArmor, VBS Replace, batch for/call.
+- New decoders: base64 text (UTF-16LE aware) and %xx percent escapes.
+- Script score counts each finding kind once, URLs are capped together, decoded-layer notes no longer add points, PowerShell/batch-only checks are skipped for JavaScript-looking text.
+- .NET IL: unit tests, parser cleanup.
+
+## v51
+- Java decompile: try/catch regions from the exception table and switch cases.
+- New APK/DEX scanner (manifest permissions, API and combo findings, URLs, embedded payloads).
+- New .NET IL listing and approximate pseudo-C# (`don FILE il [--raw]`, Structure > Compiler card in the GUI).
+- New `don FILE case --out DIR` writes IOC json, STIX, YARA, summary and recovered source/layers (the sample is not copied).
+- GUI header no longer overlaps the file name with the status pills.
+
+## v50
+- Evasion / persistence / injection detection (new `evasion.rs`, shown in `don FILE behavior` and the Behavior tab, each finding carries an ATT&CK id): direct x64 syscall stubs, WoW64 / Heaven's Gate, ROR13 API-hash loops, PEB loader walk, BeingDebugged / NtGlobalFlag / int 2D / trap flag, hypervisor CPUID, VMware backdoor, get-PC thunks, VM and analysis-tool strings, run keys / Winlogon / IFEO / AppInit / WMI / COM hijack / schtasks / services / boot, AMSI and ETW tampering, Defender and firewall disable, UAC bypass, log clearing, unhooking, credential dumping, inhibit-recovery, ransom notes and extension lists, wipers, early-bird APC, thread hijack, ghosting, doppelganging, callback shellcode, token theft, custom base64/32/58 alphabets, a combined ransomware-shape verdict.
+- Crypto: AES Te/Td tables and AES-NI, SHA-1/512, Keccak, Blowfish, DES, RC5/6, Twofish, SM4, Camellia, RIPEMD, Poly1305, RC4 identity table, URL-safe base64, base32, PEM keys, RSA blobs, DPAPI and SystemFunction032/033 imports.
+- Java source recovery: `don FILE decompile [--raw]` reads class constant pools and Code attributes, lists instructions and renders approximate Java. The Java GUI view has a Recovered source card.
+- Python: `don FILE py [--raw]` lists PyInstaller archives (cookie, TOC, zlib entries), reads .pyc / marshal (3.6 to 3.13 layouts; opcode listing for 3.6 to 3.10) and renders pseudo-source plus suspicious-name findings with ATT&CK ids.
+- Scripts: obfuscator detection (obfuscator.io `_0x`, packer, aaencode, jjencode, JSFuck, PowerShell tick / [char] / format / reversal / XOR / compressed / AES / Invoke-Obfuscation IEX hiding, VBS Chr / StrReverse / Execute, batch `%v:~n,m%` and carets) and layer-by-layer decoding (`don FILE deobf` prints the text of each layer, including base64 + deflate).
+- Tests: 166 pass (new: java_dis, python_scan, script_deobf, evasion/crypto signatures).
+
+## v49
+- Java: JAR/WAR/ZIP and .class scanner (own ZIP reader + constant-pool parser, nothing loaded or run). Look-alike name mangling (iiiii/IIIII/lllll), short-name renaming, encrypted-looking string constants, string-decryptor shape, obfuscator markers, suspicious APIs (Runtime.exec, ProcessBuilder, defineClass, URLClassLoader, Cipher/SecretKeySpec, Robot, sockets, JNI), webhook strings, embedded PE/ELF/nested jars, hidden class files, high-entropy resources, zip-slip names, agent manifests, MITRE IDs, URL/IP IOCs. Checked on 26 real benign jars (all under 25/100).
+- Office: OOXML / OLE / RTF scanner. VBA source recovered with MS-OVBA and scanned, auto-run macros, remote template injection, remote OLE links, DDE, embedded executables, Equation Editor RTF shape.
+- GUI opens jar/class/doc/xls/rtf with the same two-pill header; new IOC, STIX and YARA export buttons.
+- CLI: `don FILE ioc [--stix]`, `don FILE yara`. Script findings now map to MITRE ATT&CK. `batch` now includes Java, Office and script files.
+- Tests: 154 pass.
+
+## v48
+- Anomalies tab: new checks for a resource that is 40%+ of the file (WannaCry: 94%) and for Microsoft version info on an unsigned file.
+- Rules: Elastic Windows_* community rules are now warn (weight 35), not info. The Metasploit block_api signature hits putty, Calc, stage0 (not verified by disassembly).
+- Strings tab no longer renders blank on Go files; stricter email detection (no "y@Wb.").
+- Sections tab: wider name column, .zdebug*/.debug* not coloured as packed.
+- Tests: 149 pass (Linux).
+
+## v47
+- GUI opens script/text files (HTA, VBS, JS, PowerShell, bat): a script view with two pills (rules + script scan) and every finding; file dialog has a Scripts filter.
+- Glued URLs cut at the file extension ("favicon.icoinvalid" -> "favicon.ico"), in config-extract and the network scan.
+- New "host suffix" indicator (".local" etc.: host name probably built at runtime) and rule reverse_shell_shape (cmd.exe /c + Winsock strings).
+- Header pills no longer overlap; `don ... | head` no longer prints a panic message.
+- Tests: rules downloader_then_execute (both imports needed), reverse_shell_shape, glued URL, host suffix.
+
+## v46
+- Header now shows two separate pills ("API capability" and "rules") so they cannot silently disagree; rules run automatically on load.
+- Script/HTA/VBS/PowerShell/JS text files: `don FILE` now does a static text scan (URL-escape and base64 layers decoded up to 3 deep, download/exec/obfuscation indicators). CLI only; the GUI still expects a PE.
+- Go: version string + pclntab header detection; giant string blobs are no longer printed as evidence; `.zdebug_*`/`.symtab` are not "packed payload".
+- Generic MSVC prologue no longer names installers/SFX/packers (WannaCry showed 6 fake ones). Nim with 5+ `.nim` references is high confidence.
+- URLs are found inside long strings (Go C2 URL); version-shaped IP noise is summarized.
+- Tests: tests/v45_indicators.rs, tests/script_scan.rs, Go test (143 total).
+
+## v45
+- Fewer false positives (found by running on 13 public PMAT-labs training samples): weak EP-byte signatures and `.CRT`/`.bss`-style section names no longer report fake installers/packers; normal `.bss` is not a "packed payload"; Delphi markers are case-sensitive (putty no longer "Delphi"); Nim is high confidence with 2+ markers; decode preview skips debug/import/resource sections.
+- New indicators: hard-coded URL, self-delete (ping + del), drop path in Public/ProgramData.
+- New rules: downloader_then_execute, self_delete_via_ping, hidden_powershell_bypass.
+- Samples are not shipped. Dynamic analysis still untested against a real CAPE server.
+
+## v44
+- Compiler/language detection rewritten around evidence tiers (src/compiler.rs). Tier 1 structure: CLR header (.NET), Rich header (MSVC link.exe), Delphi CODE+BSS sections. Tier 2 runtime markers: Go build ID, /rustc/ paths, rust_begin_unwind, PyInstaller/AutoIt/NSIS magic. Tier 3 weak clues (a linker version, one string, an import) can only give a "possibly ..." verdict with low confidence.
+- A language verdict (Rust, Go, Delphi, .NET) no longer produces a second competing MSVC/MinGW verdict. The linker/CRT shows as a note: "toolchain: linked with the Microsoft toolchain (normal for Rust)".
+- Rust: needs 2 distinct markers for high confidence; one marker = "possibly Rust" (low). Go: build ID or 2 markers. Delphi: CODE+BSS plus a marker, or 2 markers (a lone "Delphi"/"Borland" word no longer counts). AutoIt needs the AU3!EA06 magic (a lone "AutoIt" word no longer counts). NSIS needs "Nullsoft Install System"/"NSIS Error". PyInstaller no longer matches a bare "_MEI". Plain MSVC needs the Rich header or an MSVC runtime import; a linker version alone is only "possibly MSVC". MinGW needs 2 clues.
+- If nothing reliable is found the answer is "unknown" (stripped, packed or unsupported toolchain), instead of a guess.
+- Each detection has a `kind` (language / toolchain / unknown) in the JSON. Tests: `tests/compiler_audit.rs` (synthetic Rust, Go, Delphi, Python, AutoIt, NSIS, Nim, Zig, MinGW, MSVC, unknown, plus all fixtures).
+
+## v43
+- Export all functions: Code > Functions has an "Export all functions..." button (folder picker). Writes one `.c` per function, `all_functions.c` and `index.txt`. CLI: `don FILE pseudo --out DIR`. Up to 5000 functions; output is simplified pseudo-C, not original source.
+- Fix: Rust programs were reported as .NET when the file merely contained the text "mscorlib" or imported/mentioned mscoree. .NET now needs a real CLR header (data directory 14 present with size >= 72). Tests: `tests/rust_not_dotnet.rs` (Rust-like file with those strings is Rust; a file with a CLR header is .NET). No real Rust-built Windows exe was available (no linker here), so the Rust case uses a fixture with Rust runtime strings.
+
+## v42
+- Static CAPE-style config extraction: `config-extract` and the Advanced tab card list mutexes, persistence keys, user agents, C2-like endpoints (Discord/Telegram/Pastebin/GitHub raw/ngrok), ip:port, PowerShell and command lines, recovery-inhibit commands, drop paths, wallet-like strings and base64 payloads. Pattern based, no per-family decoders. JSON field `static_config`.
+- Dynamic analysis through a CAPEv2 server YOU host (`src/cape_client.rs`): mode Static (default) / Dynamic / Both (`--mode`, or Settings tab). `don FILE --yes dynamic` uploads, polls and prints signatures, behavior, network, dropped files. `--mode both --yes report --json-file x.json` merges a `dynamic` section into the JSON/HTML/Markdown report. New Dynamic tab (Runtime group) with an upload warning and a consent checkbox. Don never runs the file locally; the server runs it in its guest VM.
+  - Honest limits: http:// only (no TLS code), written from CAPE's documented REST API (`/apiv2/tasks/create/file/`, `tasks/view`, `tasks/get/report/<id>/json/`, `Authorization: Token`), tested ONLY against a mock server (`tests/cape_mock.rs`), never against a real CAPE install. The token is stored in plain text in don.conf (or use DON_CAPE_TOKEN).
+
+## v41
+- Authenticode digest check: `cert` and the Advanced tab compare the PE hash (SHA-1/SHA-256/MD5) with the digest inside the PKCS#7 blob. Detects files modified after signing. Chain, RSA signature, timestamp and revocation are not verified.
+- Embedded payload carving: `carve` finds PE, ZIP, RAR, 7z, CAB, gzip, ELF, OLE, PDF and LNK inside a file, plus single-byte-XOR encoded PEs. Reports offset, size, MD5, SHA-256; `--out DIR` writes decoded copies as `.bin` (never run). Shown in the Advanced tab and the JSON report.
+- Batch: `don DIR batch --html-file out.html --baseline old.jsonl` writes an HTML table and marks each file new / changed / unchanged by SHA-256 (removed files are listed).
+- Pseudo-C: an indirect `jmp [table+idx*8]` whose table is found in the same block now prints a `switch_jump(idx) { case N: goto loc_X; }` listing (pseudo-syntax, not real C cases). Verified only on a synthetic hand-built PE (none of the fixtures contains a jump table).
+- `dotnet` command: CLR metadata streams, identifier names and hard-coded string literals. No IL decompile. Verified only on a synthetic metadata blob; no real .NET sample was available.
+- JSON report now includes `dotnet`, `signature` and `embedded_payloads`.
+- README shortened, history moved here. New tests: `tests/authenticode.rs`, `tests/carve.rs`, `tests/batch_report.rs`, `tests/switch_pseudo.rs`, dotnet unit tests.
+
+## v40
+Functions browser with pseudo-C, `.pdata` function seeding, API parameter annotations, rules engine precount (9.9 s to 0.04 s), false-positive fixes, JSON report.
+
+## v36
+- **Search all** tab (Data group): one box searches strings, imports, exports, functions, sections, network IOCs and findings of the loaded file; category filter; click a result to jump to its tab.
+- Anomalies, Compiler, Resources, MITRE and Advanced tabs now use the same no-scroll 2-column layout as the other tabs.
+- **JSON report**: `don FILE report --json-file out.json` (also a "JSON report" filter in the GUI's Export report dialog). Static facts only: hashes, verdict, capability score, sections, compiler, packers.
+
+## v38
+- Function recovery: x64 `.pdata` entries seed discovery (indirect-only functions such as vtable targets and callbacks are found); import stubs are named `thunk_<Api>` and tiny single-import functions `<Api>_wrapper`. Everything else stays `sub_<va>`.
+- Pseudo-C: `&local` is kept in call arguments (was printed as the bare variable); an unused return value is no longer shown as `rax = f(..)`.
+- Rules (YARA-style) engine: one pass over the file for all text/hex patterns instead of a scan per pattern. About 9.9 s -> 0.04 s on a 565 KB file with the bundled rules; output verified identical on all fixtures.
+- Fewer false positives: plain `msvcrt.dll` is no longer MSVC evidence (MinGW links it too; a Rich header is required); GNU ld 2.10-2.99 is recognized as MinGW/GCC; decode-key hints skip `add/sub reg, small` pointer arithmetic and stack adjusts.
+- `xstrings` (single-byte XOR scan) splits the 255 keys over CPU cores.
+- **Functions tab** is now a browser: filter box and list on the left, pseudo-C of the selected function on the right (any function, not only the entry point), Copy button. The Pseudo-C tab shows the same view. Import thunks render as `return Api(/* tail call */)`.
+- Pseudo-C annotates absolute addresses that point at strings: `rdx = 0x140011dc8; /* "Unable to find ..." */` (ASCII or UTF-16, 4+ chars, non-code sections only).
+- Functions browser shows clickable "calls" / "called by" lists (direct calls only) for the selected function.
+- Behavior: CPUID/RDTSC byte matches are ignored inside high-entropy (compressed) sections, and CPUID needs a preceding eax load (a packed 565 KB file used to report 6 "cpuid" hits).
+- **Reversing quality (pseudo-C)**: argument-setup assignments that only feed a call are folded into the call (`rcx = &var_20; ... f(&var_20)` -> `f(&var_20)`); gotos to the very next label and unreferenced labels are dropped; register tracking now understands aliases (`cl`/`ecx`/`rcx`) and invalidates remembered values that mention an overwritten register (so `setne cl` before a call makes the first argument show `rcx` instead of a stale value).
+- **Win32 API annotation**: calls to ~35 common APIs (VirtualAlloc/Protect, OpenProcess, CreateFile, WriteProcessMemory, CreateRemoteThread, LoadLibrary, GetProcAddress, CreateProcess, Internet*, socket calls, ...) get a trailing comment with parameter names and decoded flags, e.g. `/* flAllocationType=0x3000 = MEM_COMMIT|MEM_RESERVE, flProtect=0x40 = PAGE_EXECUTE_READWRITE */`. Values are only what the pseudo-C already shows; bare registers mean the value was not tracked.
+- Absolute data-section accesses become named globals: `*(u32*)(0x1400153e0)` -> `g_u32_1400153e0` (code and unmapped addresses are left as they were).
+
+## v1 (build 111, 2026-12-01) - release candidate
+- Key storage hardened: Windows uses DPAPI (CryptProtectData per-user); other platforms keep a plaintext file and the UI now says so plainly. Applies to AI and VirusTotal keys; legacy plaintext key files migrate transparently.
+- GUI: Settings gains an AI summary card - provider (OpenRouter/OpenAI-compatible/Anthropic/Gemini), exact model id (used verbatim, no fallback), optional endpoint, key save/forget, honest storage description, and a "summarize the open file" button that sends only the report text.
+- docs/GUI-PARITY.md: full CLI-to-GUI parity audit (66 commands mapped, gaps listed).
+- docs/COVERAGE.md: tested-coverage matrix for release qualification.

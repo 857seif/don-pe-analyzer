@@ -39,6 +39,12 @@ pub struct Memory {
     pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
     /// pages written after load (for write-then-execute detection)
     dirty: HashSet<u64>,
+    /// byte ranges the program wrote after load, merged; used to tell "this is
+    /// code the program produced" from "this is a page that happens to be dirty"
+    written: Vec<(u64, u64)>,
+    /// how many write calls happened since load: the unpacking window uses this
+    /// to tell "still decrypting" from "finished writing"
+    writes: u64,
 }
 
 impl Memory {
@@ -62,8 +68,40 @@ impl Memory {
             pg[(a % PAGE) as usize] = *b;
             self.dirty.insert(a / PAGE);
         }
+        self.writes += 1;
+        self.record_written(va, data.len() as u64);
         Ok(())
     }
+
+    /// Remember that [va, va+len) was written by the program itself. Ranges are
+    /// merged when they touch, and the list is capped: a decryption loop writing
+    /// a megabyte byte by byte must not grow this without bound.
+    fn record_written(&mut self, va: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let (mut lo, mut hi) = (va, va + len);
+        let mut i = 0;
+        while i < self.written.len() {
+            let (a, b) = self.written[i];
+            if lo <= b + 16 && hi + 16 >= a {
+                lo = lo.min(a);
+                hi = hi.max(b);
+                self.written.remove(i);
+                continue;
+            }
+            i += 1;
+        }
+        if self.written.len() < 256 {
+            self.written.push((lo, hi));
+        }
+    }
+
+    /// Did the program write the byte at `va` itself?
+    pub fn was_written(&self, va: u64) -> bool {
+        self.written.iter().any(|(a, b)| va >= *a && va < *b)
+    }
+
     pub fn write_at_load(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
         for (i, b) in data.iter().enumerate() {
             let a = va + i as u64;
@@ -71,6 +109,36 @@ impl Memory {
             pg[(a % PAGE) as usize] = *b;
         }
         Ok(())
+    }
+    /// Contiguous runs of pages written after load, as (va, size), merged and
+    /// capped so a big decryption buffer stays one region instead of many pages.
+    pub fn dirty_regions(&self) -> Vec<(u64, u64)> {
+        self.dirty_regions_filtered(&[])
+    }
+
+    /// Dirty runs, ignoring pages that fall inside any of the given spans (those
+    /// pages are already in the image dump, so reporting them again would list
+    /// the same recovered payload twice).
+    pub fn dirty_regions_filtered(&self, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut pgs: Vec<u64> = self
+            .dirty
+            .iter()
+            .copied()
+            .filter(|pg| {
+                let va = pg * PAGE;
+                !spans.iter().any(|(sva, ssz)| va >= *sva && va < sva + ssz)
+            })
+            .collect();
+        pgs.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for pg in pgs {
+            let va = pg * PAGE;
+            match out.last_mut() {
+                Some((start, size)) if *start + *size == va => *size += PAGE,
+                _ => out.push((va, PAGE)),
+            }
+        }
+        out
     }
     pub fn read(&self, va: u64, n: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(n);
@@ -248,6 +316,13 @@ pub struct EmuReport {
     /// SSE/AVX instructions skipped (no vector register file; values are not modeled)
     pub vector_skipped: u64,
     pub trace_capped: bool,
+    /// every fake API stub: (stub VA, dll, function). The unpack rebuild uses
+    /// this to turn the stubs the payload actually calls into real imports.
+    pub api_stubs: Vec<(u64, String, String)>,
+    /// true when the run entered the entry point's own section again after the
+    /// OEP was hit in a different section: the stub called the recovered code
+    /// and got control back, rather than jumping to it for good
+    pub returned_after_oep: bool,
 }
 
 // ---------------------------------------------------------------- emulator
@@ -257,6 +332,8 @@ pub struct Emu {
     pub cpu: Cpu,
     /// stub VA -> (dll, name)
     apis: HashMap<u64, (String, String)>,
+    /// fake module handle -> module name, so GetProcAddress can name its dll
+    handles: HashMap<u64, String>,
     next_stub: u64,
     heap_next: u64,
     next_handle: u64,
@@ -274,6 +351,22 @@ pub struct Emu {
     pub unpack_armed: bool,
     oep_step: Option<u64>,
     oep_va: Option<u64>,
+    last_write_step: u64,
+    /// true once the OEP came from an executed byte the program wrote itself,
+    /// which is more trustworthy than the dirty-page guess
+    oep_precise: bool,
+    /// last executed addresses, kept only when DON_EMU_TRACE is set: diagnosing
+    /// a stub that stops on an unexpected read needs to see where it came from
+    trace: bool,
+    /// when set, capture starts at this address instead of keeping a trailing ring
+    trace_from: Option<u64>,
+    ring: Vec<(u64, [u64; 8])>,
+    /// the entry point's own section, as (lo, hi) virtual addresses
+    entry_span: Option<(u64, u64)>,
+    /// the OEP landed outside the entry section, so a later return into that
+    /// section means the stub called the payload instead of jumping to it
+    oep_outside_entry: bool,
+    returned_after_oep: bool,
 }
 
 fn fake_bait() -> Vec<(String, Vec<u8>)> {
@@ -311,6 +404,13 @@ impl Emu {
     }
 
     /// Load a parsed PE and prepare the emulated process.
+    /// switch on the step trace (the caller reads the env, never the emulator)
+    pub fn with_trace(mut self, trace: bool, trace_from: Option<u64>) -> Self {
+        self.trace = trace;
+        self.trace_from = trace_from;
+        self
+    }
+
     pub fn load(p: &crate::pe_info::Parsed, max_steps: u64) -> Result<Self, String> {
         if p.headers.bits != 64 {
             return Err(format!("emulator supports 64-bit PEs only (this is {}-bit)", p.headers.bits));
@@ -339,6 +439,15 @@ impl Emu {
         mem.write_at_load(TEB_VA + 0x30, &PEB_VA.to_le_bytes())?; // PEB*
         mem.map(EXIT_SENTINEL, PAGE);
 
+        // the entry point's own section, used to tell "called and returned" from
+        // "jumped and never came back"
+        let entry_rva = p.headers.entry_rva as u64;
+        let entry_span = p
+            .sections
+            .iter()
+            .find(|s| entry_rva >= s.virtual_address as u64 && entry_rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+            .map(|s| (base + s.virtual_address as u64, base + s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64));
+
         let mut emu = Emu {
             mem,
             cpu: Cpu { rip: base + p.headers.entry_rva as u64, fs_base: TEB_VA, ..Default::default() },
@@ -365,8 +474,11 @@ impl Emu {
                 chains: Vec::new(),
                 summary: Vec::new(),
                 trace_capped: false,
+                api_stubs: Vec::new(),
+                returned_after_oep: false,
             },
             executed_dirty: HashSet::new(),
+            handles: HashMap::new(),
             fake_fs: fake_bait(),
             fake_env: fake_env(),
             stop: None,
@@ -374,6 +486,16 @@ impl Emu {
             unpack_armed: false,
             oep_step: None,
             oep_va: None,
+            last_write_step: 0,
+            oep_precise: false,
+            // tracing is switched on by the caller (see with_trace): the emulation
+            // layer itself must never read the host environment
+            trace: false,
+            trace_from: None,
+            ring: Vec::new(),
+            entry_span,
+            oep_outside_entry: false,
+            returned_after_oep: false,
         };
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
@@ -422,7 +544,7 @@ impl Emu {
     /// (mapped layout: virtual addresses, not file offsets). Returns
     /// (report, dump, oep_va). The dump is a memory snapshot for further
     /// static analysis, not a rebuilt PE: imports are not fixed.
-    pub fn run_and_dump(mut self, spans: &[(u64, u64)]) -> (EmuReport, Option<Vec<u8>>, Option<u64>) {
+    pub fn run_and_dump(mut self, spans: &[(u64, u64)]) -> (EmuReport, Option<Vec<u8>>, Option<u64>, Vec<(u64, Vec<u8>)>) {
         self.unpack_armed = true;
         while self.stop.is_none() {
             if let Some(c) = &self.cancel {
@@ -438,19 +560,51 @@ impl Emu {
             self.step();
             self.steps += 1;
         }
+        if self.trace && !self.ring.is_empty() {
+            eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip);
+            let show = if self.trace_from.is_some() { self.ring.len() } else { 40 };
+            for (a, r) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
+                eprintln!(
+                    "  {a:#x}  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+                    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+                );
+            }
+            let r = &self.cpu.regs;
+            eprintln!(
+                "[emu trace] registers: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+                r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]
+            );
+        }
         let oep_va = self.oep_va;
         let mut r = std::mem::take(&mut self.report);
+        r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
+        r.api_stubs.sort_by_key(|(va, _, _)| *va);
+        r.returned_after_oep = self.returned_after_oep;
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
         r.summary = summarize(&r);
+        // Regions the program wrote that are not part of the loaded image: this is
+        // where a crypter that allocates memory puts its decrypted payload.
+        let mut extra: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut budget = 64usize * 1024 * 1024;
+        for (va, size) in self.mem.dirty_regions_filtered(spans) {
+            let take = size.min(16 * 1024 * 1024).min(budget as u64) as usize;
+            if take == 0 {
+                break;
+            }
+            if let Ok(d) = self.mem.read(va, take) {
+                budget = budget.saturating_sub(take);
+                extra.push((va, d));
+            }
+        }
         if r.unpack_events.is_empty() {
-            return (r, None, None);
+            return (r, None, None, extra);
         }
         let lo = spans.iter().map(|s| s.0).min().unwrap_or(0);
         let hi = spans.iter().map(|s| s.0 + s.1).max().unwrap_or(0);
         if hi <= lo || hi - lo > 512 * 1024 * 1024 {
-            return (r, None, None);
+            return (r, None, None, extra);
         }
         let mut buf = vec![0u8; (hi - lo) as usize];
         let mut any = false;
@@ -463,7 +617,7 @@ impl Emu {
                 }
             }
         }
-        (r, if any { Some(buf) } else { None }, oep_va)
+        (r, if any { Some(buf) } else { None }, oep_va, extra)
     }
 
     pub fn run(mut self) -> EmuReport {
@@ -491,6 +645,19 @@ impl Emu {
 
     fn step(&mut self) {
         let rip = self.cpu.rip;
+        if self.trace {
+            let r = &self.cpu.regs;
+            let capture = match self.trace_from {
+                Some(from) => rip >= from && self.ring.len() < 256,
+                None => true,
+            };
+            if capture {
+                self.ring.push((rip, [r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]]));
+                if self.trace_from.is_none() && self.ring.len() > 256 {
+                    self.ring.remove(0);
+                }
+            }
+        }
         if rip == EXIT_SENTINEL {
             self.stop = Some("returned from entry point (clean exit)".into());
             return;
@@ -512,20 +679,58 @@ impl Emu {
             self.stop = Some(format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)"));
             return;
         }
-        // write-then-execute detection
+        // write-then-execute detection. The byte-accurate check comes first: a
+        // page can be dirty because the decryptor wrote a buffer inside it, while
+        // the address being executed is still the decryptor's own code.
+        if let (Some(os), Some((lo, hi))) = (self.oep_step, self.entry_span) {
+            if self.steps > os && self.oep_outside_entry && rip >= lo && rip < hi {
+                self.returned_after_oep = true;
+            }
+        }
+        if !self.oep_precise && self.mem.was_written(rip) {
+            let refined = self.oep_va.is_some_and(|old| old != rip);
+            if self.oep_step.is_none() {
+                self.oep_step = Some(self.steps);
+            }
+            self.oep_va = Some(rip);
+            self.oep_precise = true;
+            self.oep_outside_entry = match self.entry_span {
+                Some((lo, hi)) => !(rip >= lo && rip < hi),
+                None => true,
+            };
+            self.report.unpack_events.push(if refined {
+                format!("write-then-execute: first executed byte the program wrote itself is {rip:#x} - OEP refined from the earlier dirty-page guess (step {})", self.steps)
+            } else {
+                format!("write-then-execute: executing code at {rip:#x} that the program wrote itself (step {})", self.steps)
+            });
+        }
         let pg = rip / PAGE;
         if self.mem.dirty.contains(&pg) && self.executed_dirty.insert(pg) {
             self.report.unpack_events.push(format!(
                 "write-then-execute: code at {rip:#x} was written by the program earlier - classic unpack/decrypt-in-memory behavior (step {})", self.steps));
-            if self.oep_step.is_none() {
+            if self.oep_step.is_none() && !self.oep_precise {
                 self.oep_step = Some(self.steps);
                 self.oep_va = Some(rip);
             }
         }
         if let Some(os) = self.oep_step {
+            // Adaptive window: the fixed 2000 steps cut long decryption loops in
+            // half. Keep going while the program is still writing memory (that is
+            // what decryption looks like), and stop 2000 quiet steps after the last
+            // write - with a hard ceiling so a write loop cannot run forever.
             if self.unpack_armed && self.steps >= os + 2000 {
-                self.stop = Some(format!("unpacking heuristic: stopped 2000 steps after the first write-then-execute jump (OEP candidate {:#x})", self.oep_va.unwrap_or(0)));
-                return;
+                let quiet = self.steps.saturating_sub(self.last_write_step.max(os));
+                let ceiling = os + 600_000;
+                if quiet >= 2000 {
+                    self.stop = Some(format!(
+                        "unpacking heuristic: stopped 2000 steps after the last memory write (OEP candidate {:#x}, {} steps total, decryption window extended while writes continued)",
+                        self.oep_va.unwrap_or(0), self.steps));
+                    return;
+                }
+                if self.steps >= ceiling {
+                    self.stop = Some(format!("unpacking heuristic: hard step ceiling ({ceiling}) reached while memory was still being written - decryption did not finish"));
+                    return;
+                }
             }
         }
         let bytes = self.mem.read(rip, 16).unwrap_or_else(|_| vec![0; 16]);
@@ -535,6 +740,7 @@ impl Emu {
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
             return;
         }
+        let writes_before = self.mem.writes;
         if let Err(e) = self.exec(&ins) {
             let text = fmt_insn(&ins);
             let msg = format!("{e} at {rip:#x} (`{text}`)");
@@ -542,6 +748,9 @@ impl Emu {
                 self.report.unsupported.push(msg.clone());
             }
             self.stop = Some(format!("unsupported instruction - coverage limit: {msg}"));
+        }
+        if self.mem.writes != writes_before {
+            self.last_write_step = self.steps;
         }
     }
 
@@ -1191,6 +1400,9 @@ impl Emu {
             (_, "Sleep") => { self.log_api(dll, n, format!("{}ms", self.arg(0)), "".into()); }
             (_, "GetModuleHandleA") | (_, "GetModuleHandleW") | (_, "GetModuleHandleExA") | (_, "GetModuleHandleExW") => {
                 let m = self.arg_str(if n.ends_with("ExA") || n.ends_with("ExW") { 1 } else { 0 }, wide);
+                if !m.is_empty() {
+                    self.handles.entry(0x140000000).or_insert(m.clone());
+                }
                 self.log_api(dll, n, m, "0x140000000 (self)".into());
                 self.ret(0x140000000);
             }
@@ -1209,13 +1421,21 @@ impl Emu {
             }
             (_, "GetProcAddress") => {
                 let fname = self.arg_str(1, false);
-                let va = self.stub_for("dynamic", &fname);
+                let lib = self
+                    .handles
+                    .get(&self.arg(0))
+                    .cloned()
+                    .unwrap_or_else(|| "dynamic".into());
+                let va = self.stub_for(&lib, &fname);
                 self.log_api(dll, n, format!("module {:#x}, \"{fname}\"", self.arg(0)), format!("{va:#x} (fake stub)"));
                 self.ret(va);
             }
             (_, "LoadLibraryA") | (_, "LoadLibraryW") | (_, "LoadLibraryExA") | (_, "LoadLibraryExW") => {
                 let lib = self.arg_str(0, wide);
                 let h = self.handle();
+                if !lib.is_empty() {
+                    self.handles.insert(h, lib.clone());
+                }
                 self.log_api(dll, n, format!("\"{lib}\""), format!("handle {h:#x} (fake)"));
                 self.ret(h);
             }
@@ -1998,6 +2218,29 @@ pub fn print_human(r: &EmuReport) {
 mod tests {
     use super::*;
 
+    /// `adc` must add the carry flag, including the wrap case that a bit-stream
+    /// decoder depends on (UPX's decompressor uses `adc ecx,ecx` as a shift).
+    #[test]
+    fn adc_adds_the_carry_flag() {
+        // mov ecx,1 ; adc ecx,ecx ; adc ecx,ecx
+        let code = [0xB9, 1, 0, 0, 0, 0x11, 0xC9, 0x11, 0xC9];
+        let mut e = blob_emu(&code);
+        e.step(); // mov ecx,1
+        e.cpu.cf = false;
+        e.step(); // adc ecx,ecx -> 2
+        assert_eq!(e.cpu.regs[RCX], 2, "adc without carry");
+        e.cpu.cf = true;
+        e.step(); // adc ecx,ecx -> 5
+        assert_eq!(e.cpu.regs[RCX], 5, "adc with carry");
+        // the wrap case: 0x80000000 + 0x80000000 + 1 sets carry out of bit 31
+        e.cpu.regs[RCX] = 0x8000_0000;
+        e.cpu.cf = true;
+        e.cpu.rip = 0x140001007;
+        e.step();
+        assert_eq!(e.cpu.regs[RCX], 1, "0x80000000+0x80000000+1 = 1 in 32 bits");
+        assert!(e.cpu.cf, "carry out of the top bit");
+    }
+
     /// hand-built code blob runner: bytes at 0x140001000, one stub at STUB_BASE
     fn blob_emu(code: &[u8]) -> Emu {
         let mut mem = Memory::default();
@@ -2019,8 +2262,11 @@ mod tests {
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0,
+                api_stubs: Vec::new(),
+                returned_after_oep: false,
             },
             executed_dirty: HashSet::new(),
+            handles: HashMap::new(),
             fake_fs: fake_bait(),
             fake_env: fake_env(),
             stop: None,
@@ -2028,6 +2274,14 @@ mod tests {
             unpack_armed: false,
             oep_step: None,
             oep_va: None,
+            last_write_step: 0,
+            oep_precise: false,
+            trace: false,
+            trace_from: None,
+            ring: Vec::new(),
+            entry_span: None,
+            oep_outside_entry: false,
+            returned_after_oep: false,
         };
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
@@ -2044,7 +2298,7 @@ mod tests {
             0xFF, 0xE0, // jmp rax
         ];
         let e = blob_emu(&code);
-        let (r, dump, oep) = e.run_and_dump(&[(0x140000000, 0x10000)]);
+        let (r, dump, oep, _extra) = e.run_and_dump(&[(0x140000000, 0x10000)]);
         assert!(!r.unpack_events.is_empty(), "{:?}", r.stop_reason);
         assert_eq!(oep, Some(0x140003000));
         let d = dump.expect("dump");

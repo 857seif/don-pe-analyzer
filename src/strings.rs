@@ -8,6 +8,18 @@ use std::collections::BTreeSet;
 pub fn trim_glued_url(u: &str) -> String {
     const EXTS: &[&str] = &[".ico", ".php", ".exe", ".dll", ".png", ".jpg", ".jpeg", ".gif", ".txt", ".html", ".htm", ".json", ".xml", ".aspx", ".asp", ".bin", ".dat", ".zip", ".ps1", ".vbs", ".css", ".js"];
     let host_end = u.find("://").map(|i| i + 3).unwrap_or(0);
+    // "host:8000Re-detectupx" - a port followed by glued text ends the URL
+    {
+        let auth_end = u[host_end..].find('/').map(|i| i + host_end).unwrap_or(u.len());
+        let auth = &u[host_end..auth_end];
+        if let Some(c) = auth.find(':') {
+            let digits: String = auth[c + 1..].chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            let cut = host_end + c + 1 + digits.len();
+            if !digits.is_empty() && cut < u.len() && u.as_bytes()[cut].is_ascii_alphabetic() {
+                return u[..cut].to_string();
+            }
+        }
+    }
     let path_start = u[host_end..].find('/').map(|i| i + host_end);
     let Some(ps) = path_start else { return u.to_string() };
     let low = u.to_ascii_lowercase();
@@ -23,6 +35,74 @@ pub fn trim_glued_url(u: &str) -> String {
         }
     }
     match best { Some(e) => u[..e].to_string(), None => u.to_string() }
+}
+
+/// Special-use names that never appear in the public DNS but are real in
+/// malware configuration: mDNS names, reserved documentation names, internal
+/// suffixes. A URL on one of these is worth reporting.
+const SPECIAL_TLDS: &[&str] = &["invalid", "local", "localhost", "internal", "lan", "test", "home", "corp", "onion"];
+
+/// Is this a host worth reporting in a URL?
+///
+/// Same failure mode the domain list had: taking any text after "http://" made
+/// junk URLs out of adjacent strings ("https://H", "http://empty",
+/// "ftp://ws://wss://...", "http://.serialNumber..."). A host must be a real
+/// IPv4 address or a hostname; a single-label host is kept only when the URL
+/// still looks complete (a port or a path follows it), because "localhost:8080"
+/// and "your-server/api" are real indicators while "http://empty" is not.
+fn url_host_ok(host: &str, rest_after_host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if parse_ipv4(host).is_some() {
+        return true;
+    }
+    if host.contains("://") || host.contains('@') {
+        return false;
+    }
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+        return false;
+    }
+    let host = host.trim_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|l| l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-')) {
+        return false;
+    }
+    if labels.len() == 1 {
+        // one label: keep only a complete-looking URL (port or path follows)
+        let complete = rest_after_host.starts_with(':') || rest_after_host.starts_with('/');
+        return complete && host.len() >= 3 && host.chars().any(|c| c.is_ascii_alphabetic());
+    }
+    let raw_tld = labels[labels.len() - 1];
+    let tld = raw_tld.to_ascii_lowercase();
+    if TLDS.contains(&tld.as_str()) || SPECIAL_TLDS.contains(&tld.as_str()) {
+        return true;
+    }
+    // any other alphabetic TLD of 2..=24 chars (new gTLDs are constantly added).
+    // Mixed case means glued text ("orgOptical"), not a real TLD.
+    let mixed_case = raw_tld.chars().any(|c| c.is_ascii_lowercase()) && raw_tld.chars().any(|c| c.is_ascii_uppercase());
+    tld.len() >= 2 && tld.len() <= 24 && tld.chars().all(|c| c.is_ascii_alphabetic()) && !mixed_case
+}
+
+/// Split "host[:port][/path...]" into (host, rest). Returns None when the URL
+/// has no host at all.
+fn split_url_host(u: &str) -> Option<(&str, &str)> {
+    let p = u.find("://")? + 3;
+    let rest = &u[p..];
+    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host_end = authority.find(':').unwrap_or(authority.len());
+    Some((&authority[..host_end], &rest[host_end..]))
+}
+
+pub fn url_ok(u: &str) -> bool {
+    match split_url_host(u) {
+        Some((h, rest)) => url_host_ok(h, rest),
+        None => false,
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -83,9 +163,31 @@ pub struct Iocs {
 }
 
 const TLDS: &[&str] = &[
-    "com", "net", "org", "io", "ru", "cn", "info", "biz", "xyz", "top", "tk", "cc", "me", "co", "in", "de",
-    "uk", "us", "onion", "ly", "to", "su", "pw", "club", "site", "online", "eu", "fr", "nl", "br", "ir",
-    "kr", "jp", "ml", "ga", "cf", "gq", "app", "dev", "cloud", "live", "shop", "work", "ws", "gov", "edu",
+    // classic gTLDs and the ones malware actually uses
+    "com", "net", "org", "info", "biz", "pro", "mobi", "asia", "tel", "travel", "jobs", "cat",
+    "aero", "coop", "museum", "int", "edu", "gov", "mil", "arpa",
+    // new gTLDs, heavy on the abused ones
+    "xyz", "top", "club", "site", "online", "shop", "store", "tech", "space", "website", "live", "life",
+    "world", "today", "digital", "agency", "solutions", "services", "systems", "network", "software",
+    "app", "dev", "cloud", "page", "blog", "wiki", "link", "click", "download", "stream", "video",
+    "host", "press", "news", "media", "email", "chat", "social", "group", "team", "company", "business",
+    "center", "support", "help", "win", "bid", "loan", "men", "date", "faith", "review", "party",
+    "science", "racing", "trade", "webcam", "accountant", "cricket", "work", "works", "zone", "city",
+    "plus", "one", "monster", "quest", "rest", "bar", "pub", "fun", "icu", "buzz", "sbs", "cyou",
+    "cfd", "gdn", "vip", "wang", "xin", "ltd", "inc", "llc", "art", "design", "studio", "photo",
+    "shop", "exchange",
+    "law", "legal", "tax", "doctor", "clinic", "care", "health",
+    "backup",
+    "tv", "fm", "photo",
+    // country codes, common and abused
+    "ru", "cn", "tk", "ml", "ga", "cf", "gq", "cc", "su", "pw", "io", "co", "me", "ly", "to", "ws",
+    "in", "de", "uk", "us", "eu", "fr", "nl", "br", "ir", "kr", "jp", "pl", "it", "es", "se", "no",
+    "dk", "fi", "cz", "at", "ch", "be", "pt", "gr", "ro", "hu", "sk", "si", "hr", "rs", "bg", "lt",
+    "lv", "ee", "ua", "by", "kz", "az", "ge", "am", "il", "tr", "ae", "sa", "qa", "kw", "eg", "ma",
+    "dz", "tn", "ng", "za", "ke", "gh", "pk", "bd", "lk", "np", "th", "vn", "my", "sg", "id", "ph",
+    "hk", "tw", "au", "nz", "ca", "mx", "ar", "cl", "pe", "ve", "uy", "py", "bo", "ec", "cr", "pa",
+    "do", "gt", "hn", "sv", "ni", "cu", "ht", "jm", "tt", "bb", "is", "ie", "lu", "mt", "cy", "al",
+    "mk", "ba", "md", "mc", "sm", "va", "ad", "li", "gl", "fo", "im", "je", "gg", "ax", "onion",
 ];
 const SCHEMES: &[&str] = &["http://", "https://", "ftp://", "ws://", "wss://", "tcp://", "udp://", "smtp://"];
 
@@ -109,6 +211,73 @@ pub fn parse_ipv4(tok: &str) -> Option<String> {
     Some(tok.to_string())
 }
 
+/// A plausible IPv6 address: groups of 1-4 hex digits, at most one "::"
+/// compression, and either exactly 8 groups or a compression that leaves room
+/// for at least one zero group. An embedded IPv4 tail is allowed
+/// ("::ffff:1.2.3.4") but only as the last group. Clock times ("12:34:56"),
+/// MAC addresses (6 groups of two digits, no "::") and C++ scope operators
+/// never match.
+pub fn parse_ipv6(tok: &str) -> Option<String> {
+    let t = tok;
+    if t.is_empty() || t.len() > 45 || !t.contains(':') {
+        return None;
+    }
+    // a single leading or trailing colon is not an address ("::1" is)
+    if (t.starts_with(':') && !t.starts_with("::")) || (t.ends_with(':') && !t.ends_with("::")) {
+        return None;
+    }
+    if t.matches("::").count() > 1 {
+        return None;
+    }
+    let compressed = t.contains("::");
+    let (head, tail) = if compressed { t.split_once("::")? } else { (t, "") };
+    let mut groups = 0usize;
+    let push = |g: &str, groups: &mut usize| -> Option<()> {
+        if g.is_empty() {
+            return None;
+        }
+        if g.contains('.') {
+            parse_ipv4(g)?;
+            *groups += 2;
+            Some(())
+        } else if g.len() <= 4 && g.chars().all(|c| c.is_ascii_hexdigit()) {
+            // "dec", "a", "ba" are hex digits too, but a letters-only group that
+            // short is a C++ scope fragment ("std::dec"), not an address part
+            if g.len() < 4 && g.chars().all(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            *groups += 1;
+            Some(())
+        } else {
+            None
+        }
+    };
+    for (part, is_tail) in [(head, false), (tail, true)] {
+        if part.is_empty() {
+            continue;
+        }
+        for (i, g) in part.split(':').enumerate() {
+            push(g, &mut groups)?;
+            // a dotted quad may only appear as the very last group
+            if g.contains('.') {
+                let more_in_this = part.split(':').count() > i + 1;
+                if !(is_tail && !more_in_this) {
+                    return None;
+                }
+            }
+        }
+    }
+    if compressed {
+        // at least one zero group must be implied, and no more than 7 real ones
+        if groups > 7 || groups < 1 {
+            return None;
+        }
+    } else if groups != 8 {
+        return None;
+    }
+    Some(t.to_ascii_lowercase())
+}
+
 pub fn find_iocs(strings: &[Found]) -> Iocs {
     let (mut urls, mut ips, mut doms, mut mails) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -121,7 +290,10 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
                 let s = from + p;
                 let rest: String = t[s..].chars().take_while(|&c| url_char(c)).collect();
                 if rest.len() > sch.len() {
-                    urls.insert(trim_glued_url(&rest));
+                    let u = trim_glued_url(&rest);
+                    if url_ok(&u) {
+                        urls.insert(u);
+                    }
                 }
                 from = s + sch.len();
             }
@@ -159,19 +331,59 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
         if !run.is_empty() {
             flush(&mut run, run_start, t.len(), &mut ips);
         }
+        // IPv6: hex groups joined by colons. A MAC address (6 groups of two hex
+        // digits, no "::") and a clock time (3 or 4 groups, no "::") never pass:
+        // without "::" the token must have all 8 groups.
+        for tok in t.split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.')) {
+            if tok.matches(':').count() < 2 { continue; }
+            if let Some(ip) = parse_ipv6(tok) { ips.insert(ip); }
+        }
         // domains / emails
-        for tok in t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '@' || c == '_')) {
-            let tok = tok.trim_matches(|c| c == '.' || c == '-');
+        let keep = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '@' || c == '_';
+        let mut start = 0usize;
+        let mut ends: Vec<(usize, usize)> = Vec::new();
+        for (i, c) in t.char_indices() {
+            if !keep(c) {
+                if i > start {
+                    ends.push((start, i));
+                }
+                start = i + c.len_utf8();
+            }
+        }
+        if start < t.len() {
+            ends.push((start, t.len()));
+        }
+        for (a, b) in ends {
+            let raw = &t[a..b];
+            let lead = raw.len() - raw.trim_start_matches(['.', '-']).len();
+            let trail = raw.len() - raw.trim_end_matches(['.', '-']).len();
+            let tok = raw.trim_matches(|c| c == '.' || c == '-');
             if tok.len() < 4 || !tok.contains('.') {
+                continue;
+            }
+            // A candidate that is a slice of a longer word is a fragment, not an
+            // indicator: a domain preceded by a Cyrillic letter used to be
+            // reported as "xample.com". A non-ASCII letter next to the token means
+            // the token was cut out of a bigger word.
+            let before = t[..a + lead].chars().next_back();
+            let after = t[a + lead + tok.len()..].chars().next();
+            let glued = |c: Option<char>| c.map(|c| c.is_alphanumeric() && !c.is_ascii()).unwrap_or(false);
+            if glued(before) || glued(after) {
                 continue;
             }
             if let Some((user, host)) = tok.split_once('@') {
                 if !user.is_empty() && is_domain(host) {
-                    mails.insert(tok.to_string());
+                    // "http://user:pass@example.com/x" - the userinfo of a URL is
+                    // not an e-mail address. "mailto:user@example.com" still is.
+                    let pre = t[..a + lead].trim_end();
+                    let userinfo = pre.ends_with(':') && !pre.to_ascii_lowercase().ends_with("mailto:");
+                    if !userinfo {
+                        mails.insert(tok.to_string());
+                    }
                 }
                 continue;
             }
-            if is_domain(tok) && parse_ipv4(tok).is_none() {
+            if is_domain(tok) && parse_ipv4(tok).is_none() && !looks_like_symbol_or_file(tok) {
                 doms.insert(tok.to_ascii_lowercase());
             }
         }
@@ -220,20 +432,59 @@ fn version_shaped(ip: &str) -> bool {
     parts[0] <= 12 && parts[1] <= 12 && parts[2] <= 12
 }
 
-fn is_domain(s: &str) -> bool {
+/// Is this token a hostname worth reporting as a domain indicator?
+///
+/// The old check only asked "does the last label sit in the TLD list?", which
+/// let junk through: "_.in", "t.us", "v.gq" are all a one-character label plus
+/// a real TLD. A hostname now needs a real label structure:
+///   * at least two labels, each 2..=63 chars (so "t.us" and "v.gq" are out);
+///   * ASCII letters, digits and '-' only - underscores are not hostname
+///     characters ("_.in" is out);
+///   * no label starts or ends with '-', no label is all digits;
+///   * the label left of the TLD contains a letter.
+/// Anything that fails stays in the plain strings list, where it belongs.
+/// "errors.Is" is a symbol and "runtime-gdb.py" is a file name: neither is a
+/// host. A mixed-case token is identifier-shaped (host names are lower or all
+/// upper), and a common file extension on the end is a file, not a domain.
+fn looks_like_symbol_or_file(tok: &str) -> bool {
+    let has_lower = tok.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = tok.chars().any(|c| c.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return true;
+    }
+    let tld = tok.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    const EXT: &[&str] = &["py", "exe", "dll", "js", "txt", "json", "xml", "html", "htm", "so", "md", "rs", "go", "jar", "log", "ini", "cfg", "dat", "bin", "bat", "sh", "ps1", "cpp", "hpp", "class", "docx", "xlsx", "pptx", "zip", "png", "jpg", "gif", "pdf", "db", "sqlite", "tmp", "bak", "yml", "yaml", "toml", "lock"];
+    EXT.contains(&tld.as_str())
+}
+
+pub fn is_domain(s: &str) -> bool {
+    if s.len() < 5 || s.len() > 253 {
+        return false;
+    }
     let labels: Vec<&str> = s.split('.').collect();
     if labels.len() < 2 {
         return false;
     }
-    let tld = labels.last().unwrap().to_ascii_lowercase();
-    if !TLDS.contains(&tld.as_str()) {
+    let tld = labels[labels.len() - 1].to_ascii_lowercase();
+    if tld.len() < 2 || !TLDS.contains(&tld.as_str()) {
         return false;
     }
-    labels.iter().all(|l| {
-        !l.is_empty()
-            && l.len() <= 63
-            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    })
+    for l in &labels {
+        if l.len() < 2 || l.len() > 63 {
+            return false;
+        }
+        if !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return false;
+        }
+        if l.starts_with('-') || l.ends_with('-') {
+            return false;
+        }
+        if l.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let reg = labels[labels.len() - 2];
+    reg.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 #[cfg(test)]
@@ -254,6 +505,103 @@ mod tests {
         assert_eq!(i.urls, vec!["http://evil.example.com/a.php"]);
         assert!(i.domains.contains(&"evil.example.com".to_string()));
     }
+    #[test]
+    fn short_junk_is_not_a_domain() {
+        // reported by a user on a real build: a TLD-suffix match with no label
+        // structure let these through
+        let junk = [
+            "_.in", "t.us", "v.gq", "a.b", "x.co", "t.co", "-a.com", "a-.com", "1.2.com", "foo..com",
+            "_dmarc.example.com",
+        ];
+        for j in junk {
+            assert!(!is_domain(j), "{j} must not be a domain");
+        }
+        let real = ["evil.example.com", "cdn-node1.bad-host.net", "update.microsoft.com", "a1.ru", "img.cloud"];
+        for r in real {
+            assert!(is_domain(r), "{r} must stay a domain");
+        }
+    }
+    #[test]
+    fn junk_tokens_stay_plain_strings() {
+        let s = vec![Found { offset: 0, encoding: "ascii", text: "_.in t.us v.gq evil.example.com".into() }];
+        let i = find_iocs(&s);
+        assert_eq!(i.domains, vec!["evil.example.com"]);
+    }
+    #[test]
+    fn junk_urls_are_dropped() {
+        let junk = [
+            "https://H",
+            "https://L)",
+            "http://empty",
+            "http://contacts",
+            "http://.serialNumberEstreetSTLCOUOCN",
+            "http://]hostname[:port]/path",
+            "ftp://ws://wss://tcp://udp://smtp://comnetorgiorucn",
+            "https://openfontlicense.orgOptical",
+            "https://E1",
+        ];
+        for j in junk {
+            assert!(!url_ok(j), "{j} must not be a URL indicator");
+        }
+        let real = [
+            "http://evil.example.com/a.php",
+            "http://localhost:8080/gate.php",
+            "http://your-server/v1key",
+            "https://goo.gl/NpJpVZ",
+            "http://c2.example.invalid/gate.php",
+            "http://serv1.ec2-102-95-13-2-ubuntu.local/favicon.ico",
+            "http://192.168.1.10:4444/beacon",
+            "https://131002.net/siphash/siphash.pdf#page=6",
+        ];
+        for r in real {
+            assert!(url_ok(r), "{r} must stay a URL indicator");
+        }
+    }
+    #[test]
+    fn ipv6_is_found_and_times_are_not() {
+        let real = ["::1", "2001:db8::1", "fe80::1", "2001:0db8:0000:0000:0000:ff00:0042:8329", "::ffff:192.168.1.10"];
+        for r in real {
+            assert_eq!(parse_ipv6(r).as_deref(), Some(&*r.to_ascii_lowercase()), "{r} must parse as IPv6");
+        }
+        let junk = ["12:34:56", "00:1A:2B:3C:4D:5E", "1:2:3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "::::", ":::", "abcd", "1::2::3", "::1.2.3", "C:\\x", "std::dec", "::dec", "::a", "c::", "::ba", "::f"];
+        for j in junk {
+            assert!(parse_ipv6(j).is_none(), "{j} must not parse as IPv6");
+        }
+        let s = vec![Found { offset: 0, encoding: "ascii", text: "c2 at 2001:db8::42 and at 10:20:30".into() }];
+        let i = find_iocs(&s);
+        assert!(i.ips.contains(&"2001:db8::42".to_string()));
+        assert!(!i.ips.iter().any(|x| x.starts_with("10:20")), "a clock time is not an IP");
+    }
+
+    #[test]
+    fn common_tlds_are_not_missed() {
+        let real = ["c2.evil.tech", "bad.store", "evil.icu", "panel.cyou", "cdn.sbs", "node.top", "host.space"];
+        for r in real {
+            assert!(is_domain(r), "{r} must be a domain");
+        }
+        let junk = ["kernel32.dll", "image.png", "notes.txt", "config.ini", "data.bin", "x.rs", "main.obj", "abi.name", "nested.zip"];
+        for j in junk {
+            assert!(!is_domain(j), "{j} is a file name, not a domain");
+        }
+    }
+
+    #[test]
+    fn fragments_and_url_userinfo_are_not_indicators() {
+        let s = vec![
+            Found { offset: 0, encoding: "utf16le", text: "\u{435}xample.com".into() },
+            Found { offset: 1, encoding: "ascii", text: "http://user:pass@example.com/x".into() },
+            Found { offset: 2, encoding: "ascii", text: "mailto:analyst@example.org".into() },
+        ];
+        let i = find_iocs(&s);
+        assert!(!i.domains.iter().any(|d| d == "xample.com"), "a fragment of a longer word is not a domain: {:?}", i.domains);
+        // Go symbols and file names are not hosts
+        let j = find_iocs(&extract(b"errors.Is\x00reflect.Value.Int\x00runtime-gdb.py\x00map.group\x00evil.example.com\x00", 4));
+        assert!(!j.domains.iter().any(|d| d == "errors.is" || d == "reflect.value.int"), "mixed-case symbols are not domains: {:?}", j.domains);
+        assert!(!j.domains.iter().any(|d| d == "runtime-gdb.py"), "a file name is not a domain: {:?}", j.domains);
+        assert!(j.domains.iter().any(|d| d == "evil.example.com"), "a real host still counts: {:?}", j.domains);
+        assert_eq!(i.emails, vec!["analyst@example.org"], "URL userinfo is not an e-mail, a mailto: address is");
+    }
+
     #[test]
     fn ips() {
         let s = vec![Found { offset: 0, encoding: "ascii", text: "connect 192.168.1.10:4444 and 999.1.1.1 v1.2.3".into() }];

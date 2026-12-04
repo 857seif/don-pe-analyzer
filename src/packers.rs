@@ -160,6 +160,17 @@ for (needle, name, kind, conf) in BODY_SIGS {
     let mut named_upx = hits.iter().any(|h| h.name == "UPX" && h.confidence == "high");
     if crate::gpl::upx::find_pack_header(&p.bytes).is_none() {
         if let Some(ph) = crate::gpl::upx::scrambled_pack_header_candidates(&p.bytes).first() {
+            // Plausibility gate. A destroyed-magic header found by scanning 2 MB of Go code can be
+            // chance: tests/fixtures/go-hello.exe produced "1.3 MB -> 50 MB (38x)" and the tool's
+            // own decoder then rejected it. Only report when the file also looks like a UPX target
+            // (a UPX section name, an empty-on-disk section, or a writable+executable one) and the
+            // claimed expansion is within what UPX really does.
+            let upx_shaped = p.sections.iter().any(|s| {
+                let l = s.name.to_ascii_lowercase();
+                l.starts_with("upx") || (s.raw_size == 0 && s.virtual_size > 0x1000) || (s.writable && s.executable)
+            });
+            let ratio_ok = ph.u_len >= ph.c_len && ph.c_len >= 64 && ph.u_len / ph.c_len.max(1) <= 32 && ph.u_len <= 512 * 1024 * 1024;
+            if upx_shaped && ratio_ok {
             hits.push(PackerHit {
                 name: "UPX (scrambled PackHeader)".into(),
                 kind: "packer".into(),
@@ -170,6 +181,7 @@ for (needle, name, kind, conf) in BODY_SIGS {
                 ],
             });
             named_upx = true;
+            }
         }
     }
     // 3b. modified UPX (#16): entry stub starts with pushad (0x60) + high entropy, no UPX names

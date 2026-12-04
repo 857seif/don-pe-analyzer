@@ -839,6 +839,26 @@ fn eval_cond(
     }
 }
 
+/// "s1 = \"schtasks\" x2": a hit a reader can check against the file, not just
+/// the rule's internal string id.
+fn describe_hit(id: &str, pat: &Pattern, n: usize) -> String {
+    let shown = match pat {
+        Pattern::Text(t) => {
+            let full = String::from_utf8_lossy(&t.bytes);
+            let mut text: String = full.chars().take(60).collect();
+            if full.chars().count() > 60 { text.push('…'); }
+            format!("{id} = \"{text}\"")
+        }
+        Pattern::Hex(h) => {
+            let bytes: Vec<String> = h.iter().take(8).map(|b| b.map(|x| format!("{x:02X}")).unwrap_or_else(|| "??".into())).collect();
+            let more = if h.len() > 8 { " ..." } else { "" };
+            format!("{id} = hex {}{more}", bytes.join(" "))
+        }
+        Pattern::Regex(_) => format!("{id} = regex"),
+    };
+    if n > 1 { format!("{shown} x{n}") } else { shown }
+}
+
 pub fn match_rules(file_bytes: &[u8], rules_text: &str, pe: Option<&Parsed>) -> Result<Vec<RuleMatch>, String> {
     let rules = parse_rules(rules_text)?;
     let lower_hay = lower(file_bytes);
@@ -848,6 +868,7 @@ pub fn match_rules(file_bytes: &[u8], rules_text: &str, pe: Option<&Parsed>) -> 
     let mut out = Vec::new();
     for (ri, r) in rules.iter().enumerate() {
         let mut matched: Vec<String> = Vec::new();
+        let mut matched_ids: Vec<String> = Vec::new();
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for (si, (id, pat)) in r.strings.iter().enumerate() {
             let n = if let Some(&n) = fast.get(&(ri, si)) {
@@ -866,11 +887,12 @@ pub fn match_rules(file_bytes: &[u8], rules_text: &str, pe: Option<&Parsed>) -> 
                 }
             };
             if n > 0 {
-                matched.push(id.clone());
+                matched_ids.push(id.clone());
+                matched.push(describe_hit(id, pat, n));
             }
             counts.insert(id.clone(), n);
         }
-        let set: std::collections::HashSet<String> = matched.iter().cloned().collect();
+        let set: std::collections::HashSet<String> = matched_ids.iter().cloned().collect();
         let all_ids: Vec<String> = r.strings.iter().map(|(id, _)| id.clone()).collect();
         if eval_cond(&r.cond, &set, &counts, &all_ids, file_bytes.len() as u64, pe) {
             out.push(RuleMatch {
@@ -923,7 +945,7 @@ pub fn print_human(matches: &[RuleMatch], rule_count_note: &str) {
             println!("       {}", m.description);
         }
         if !m.matched_strings.is_empty() {
-            println!("       matched string ids: {}", m.matched_strings.iter().map(|s| format!("${s}")).collect::<Vec<_>>().join(", "));
+            println!("       matched: {}", m.matched_strings.iter().map(|s| format!("${s}")).collect::<Vec<_>>().join(", "));
         }
     }
 }
@@ -1060,4 +1082,16 @@ rule pfx {
         assert_eq!(match_rules(b"one two", rules, None).unwrap().len(), 1);
         assert_eq!(match_rules(b"one only", rules, None).unwrap().len(), 0);
     }
+}
+
+/// Public wrappers so the capa matcher can reuse this module's byte search and
+/// regex-lite engine instead of carrying a second implementation.
+pub fn find_bytes_public(hay: &[u8], needle: &[u8]) -> bool {
+    find_bytes(hay, needle)
+}
+
+/// True when any of `hay` matches the regex-lite pattern.
+pub fn regex_match_public(pattern: &str, hay: &[String]) -> bool {
+    let Ok(toks) = parse_regex(pattern) else { return false };
+    hay.iter().any(|s| count_regex(s.as_bytes(), &toks) > 0)
 }

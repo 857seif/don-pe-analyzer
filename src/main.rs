@@ -83,6 +83,21 @@ enum Cmd {
         /// give up after this many seconds
         #[arg(long, default_value_t = 1800)]
         max_wait: u64,
+        /// collect an ALREADY-SUBMITTED task id instead of uploading again (no upload, no --yes needed)
+        #[arg(long)]
+        task: Option<u64>,
+        /// save the guest VM's screenshots (PNG) into this folder
+        #[arg(long)]
+        shots: Option<String>,
+        /// only test the connection and the token (nothing is uploaded, no --yes needed)
+        #[arg(long)]
+        test: bool,
+        /// look for a CAPEv2 on this machine and on the local network, on --port (nothing is uploaded)
+        #[arg(long)]
+        discover: bool,
+        /// port used by --discover
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
         /// write the summarized dynamic result as JSON to this file
         #[arg(long)]
         json_file: Option<String>,
@@ -184,8 +199,10 @@ enum Cmd {
         /// Output path (default: <file>.unpacked)
         #[arg(long)]
         output: Option<String>,
-        /// Generic sandbox unpacking: run the stub in the CPU interpreter and dump
-        /// the live image after the first write-then-execute jump (64-bit only)
+        /// Generic sandbox unpacking: run the stub in the CPU interpreter, take the
+        /// original entry point from the first executed byte the stub wrote, dump the
+        /// live image, rebuild a PE from it (with a real import directory) and re-read
+        /// that file statically. 64-bit only; nothing is ever run on your computer
         #[arg(long)]
         emu: bool,
     },
@@ -324,16 +341,41 @@ enum Cmd {
         #[arg(long, default_value_t = 1_000_000)]
         steps: u64,
     },
-    /// Match YARA-style rules (own engine, subset: text/nocase/wide/hex/regex-lite strings,
-    /// any/all/N of, and/or/not, filesize, pe.imports, pe.number_of_sections).
-    /// With no file, runs the default ruleset: bundled generic heuristics plus
-    /// the embedded community bundle (signature-base, Elastic protections-artifacts).
+    /// Try to decode an unknown payload automatically: compression (zlib, gzip,
+    /// raw deflate, LZMA), base64/hex, single-byte and repeating-key XOR (including
+    /// a repeating key under a single-byte one), RC4, AES-128/192/256 in ECB, CBC
+    /// and CTR, ChaCha20 and TEA/XTEA/XXTEA - layer after layer - and report the
+    /// method, the key and what came out. Bounded in time and depth. Nothing is
+    /// executed
+    Decode {
+        /// write the recovered blob here (default: not written)
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Match Mandiant capa rules (YAML) against the file. Static only: no code runs
+    Capa {
+        /// folder of capa rule files (.yml, searched recursively); defaults to rules/capa
+        #[arg(long)]
+        rules: Option<String>,
+        /// list the rules that would run, then exit
+        #[arg(long)]
+        list: bool,
+    },
+    /// Match YARA rules: a rule file, a folder of rule files, or the bundled set.
+    /// Add --yara to compile them with yara-x (the real YARA language) instead of
+    /// the built-in subset matcher
     Rules {
         /// path to a rules file (.yar/.rules); omit to use the bundled set
         rules_file: Option<String>,
         /// just list the rules in the set that would run
         #[arg(long)]
         list: bool,
+        /// folder of rule files (.yar/.yara, searched recursively) to compile and run
+        #[arg(long)]
+        dir: Option<String>,
+        /// use the full YARA engine (yara-x) instead of the built-in subset engine
+        #[arg(long)]
+        yara: bool,
     },
     /// Diff against another PE file (imports/exports/sections/IOCs/toolchain/verdict)
     Diff {
@@ -541,6 +583,65 @@ fn print_certs(p: &pe_info::Parsed) {
 
 /// Starter YARA rule from the file's own indicators. Auto-generated triage
 /// material - a human analyst still has to decide what is actually unique.
+fn run_capa(bytes: &[u8], dir: &std::path::Path, list: bool, json: bool) -> anyhow::Result<()> {
+    if list {
+        let (rules, errors) = don::capa::load_dir(dir);
+        if rules.is_empty() {
+            anyhow::bail!("no capa rules found under {} ({})", dir.display(), errors.join("; "));
+        }
+        let mut ns: std::collections::BTreeMap<String, usize> = Default::default();
+        for r in &rules {
+            *ns.entry(r.namespace.split('/').next().unwrap_or("(none)").to_string()).or_insert(0) += 1;
+        }
+        for (k, v) in ns {
+            println!("{v:>4}  {k}");
+        }
+        println!("{} rule(s) under {}", rules.len(), dir.display());
+        return Ok(());
+    }
+    // The shared entry point does the work, so the GUI and the CLI cannot drift.
+    let v = don::capa::run_bytes(bytes, Some(dir)).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "engine": "capa-rules (static, file-level evaluation)",
+            "rules_dir": v.dir,
+            "rules_loaded": v.loaded,
+            "rules_skipped": v.skipped.len(),
+            "parse_errors": v.errors,
+            "matches": v.hits.iter().map(|h| json!({
+                "name": h.name, "namespace": h.namespace, "scope": h.scope,
+                "description": h.description, "mbc": h.mbc, "rule_file": h.path,
+            })).collect::<Vec<_>>(),
+            "skipped": v.skipped,
+        }))?);
+        return Ok(());
+    }
+    println!(
+        "{} capa rule(s) matched ({} loaded from {}, {} skipped: needs a feature this build cannot compute)",
+        v.hits.len(), v.loaded, v.dir, v.skipped.len()
+    );
+    for h in &v.hits {
+        let d = if h.description.is_empty() { String::new() } else { format!(" - {}", h.description) };
+        println!("  [{}] {}{}", h.namespace, h.name, d);
+        for m in &h.mbc {
+            println!("        mbc: {m}");
+        }
+    }
+    if !v.skipped.is_empty() {
+        println!("skipped rules (first 10 of {}):", v.skipped.len());
+        for s in v.skipped.iter().take(10) {
+            println!("  {s}");
+        }
+    }
+    if !v.errors.is_empty() {
+        println!("{} rule file(s) could not be parsed (first 10):", v.errors.len());
+        for e in v.errors.iter().take(10) {
+            println!("  {e}");
+        }
+    }
+    Ok(())
+}
+
 pub fn yara_export(p: &pe_info::Parsed, path: &str) -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let s = strings::extract(&p.bytes, 6);
@@ -687,13 +788,25 @@ fn print_apis(hits: &[apis::ApiHit]) {
         println!("No interesting API imports found.");
         return;
     }
+    // Imports that sit in most modern executables are listed apart: on their own
+    // they say a program CAN do something, not that this file does it.
+    let (common, notable): (Vec<&apis::ApiHit>, Vec<&apis::ApiHit>) = hits.iter().partition(|h| h.common);
     let mut cur = "";
-    for h in hits {
+    for h in &notable {
         if h.category != cur {
             println!("\n[{}]", h.category);
             cur = h.category;
         }
         println!("  {:<32} {}", format!("{}!{}", h.dll, h.function), h.why);
+    }
+    if !common.is_empty() {
+        println!(
+            "\n[common capability] {} import(s) found in most modern executables - low signal on their own:",
+            common.len()
+        );
+        for h in &common {
+            println!("  {:<32} {}", format!("{}!{}", h.dll, h.function), h.why);
+        }
     }
 }
 
@@ -702,7 +815,7 @@ fn print_net(p: &pe_info::Parsed, ni: &[netscan::NetImport], io: &strings::Iocs)
     for n in ni {
         println!("  {:<14} {:<28} [{}]", n.dll, n.function, n.category);
     }
-    for (title, v) in [("URLs", &io.urls), ("IPv4 addresses", &io.ips), ("Domains", &io.domains), ("Emails", &io.emails)] {
+    for (title, v) in [("URLs", &io.urls), ("IP addresses", &io.ips), ("Domains", &io.domains), ("Emails", &io.emails)] {
         println!("\n{title} found in strings ({}):", v.len());
         for x in v {
             println!("  {x}");
@@ -721,18 +834,59 @@ fn all_imports(p: &pe_info::Parsed) -> Vec<pe_info::Import> {
 }
 
 /// Upload to the user's own CAPE server and wait for the report. Never runs the file locally.
-fn run_dynamic(file: &str, bytes: &[u8], server: Option<&str>, token: Option<&str>, machine: Option<&str>, yes: bool, max_wait: u64) -> Result<don::cape_client::DynamicSummary> {
+fn run_dynamic(
+    file: &str,
+    bytes: &[u8],
+    server: Option<&str>,
+    token: Option<&str>,
+    machine: Option<&str>,
+    yes: bool,
+    max_wait: u64,
+    task: Option<u64>,
+    shots_dir: Option<&str>,
+) -> Result<don::cape_client::DynamicSummary> {
     let mut c = don::config::load().cape();
     if let Some(s) = server { c.url = s.to_string(); }
     if let Some(t) = token { c.token = Some(t.to_string()); }
     if let Some(m) = machine { c.machine = Some(m.to_string()); }
     if c.url.is_empty() { bail!("no CAPE server configured: use --server URL or set cape_url in {}", don::config::config_path().display()); }
-    eprintln!("{}\nserver: {}", don::cape_client::UPLOAD_WARNING, c.url);
-    if !yes { bail!("not uploaded: re-run with --yes to confirm you control that server and the network is isolated"); }
-    let name = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "sample.bin".into());
-    let id = don::cape_client::submit(&c, &name, bytes).map_err(|e| anyhow::anyhow!(e))?;
-    eprintln!("submitted, CAPE task {id}; polling...");
-    let rep = don::cape_client::wait_for_report(&c, id, max_wait, 10, |s| eprintln!("  status: {s}")).map_err(|e| anyhow::anyhow!(e))?;
+    let id = match task {
+        // collecting an existing task: nothing is uploaded, so no --yes needed
+        Some(id) => {
+            eprintln!("collecting CAPE task {id} (nothing is uploaded)");
+            id
+        }
+        None => {
+            eprintln!("{}\nserver: {}", don::cape_client::UPLOAD_WARNING, c.url);
+            if !yes { bail!("not uploaded: re-run with --yes to confirm you control that server and the network is isolated"); }
+            let name = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "sample.bin".into());
+            let id = don::cape_client::submit(&c, &name, bytes).map_err(|e| anyhow::anyhow!(e))?;
+            eprintln!("submitted, CAPE task {id}; polling... (if this times out, re-run with --task {id} to collect it without uploading again)");
+            id
+        }
+    };
+    let rep = don::cape_client::wait_for_report(&c, id, max_wait, 10, |s| eprintln!("  status: {s}")).map_err(|e| {
+        // only a wait that ran out leaves a task behind worth collecting
+        if e.contains("timed out") {
+            anyhow::anyhow!("{e} (CAPE task {id} is still running on the server: re-run with --task {id} to collect it without uploading the file again)")
+        } else {
+            anyhow::anyhow!(e)
+        }
+    })?;
+    if let Some(dir) = shots_dir {
+        match don::cape_client::screenshots(&c, id, 8) {
+            Ok(v) if !v.is_empty() => {
+                std::fs::create_dir_all(dir)?;
+                for (i, png) in v.iter().enumerate() {
+                    let p = std::path::Path::new(dir).join(format!("shot-{:02}.png", i + 1));
+                    std::fs::write(&p, png)?;
+                }
+                eprintln!("saved {} screenshot(s) to {dir}", v.len());
+            }
+            Ok(_) => eprintln!("the server returned no screenshots for task {id}"),
+            Err(e) => eprintln!("screenshots: {e}"),
+        }
+    }
     Ok(don::cape_client::summarize(&rep, Some(id)))
 }
 
@@ -910,7 +1064,95 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some(Cmd::Yara) => { print!("{}", don::export::yara(&bytes)); return Ok(()); }
-        Some(Cmd::Rules { rules_file, list }) => {
+        Some(Cmd::Decode { out }) => {
+            let pe = pe_info::parse(bytes.clone()).ok();
+            let rep = don::autodecode::decode_file(&bytes, pe.as_ref());
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "region": rep.region,
+                    "layers": rep.layers.iter().map(|l| json!({
+                        "method": l.method, "key": l.key, "in": l.in_len, "out": l.out_len, "confidence": l.score,
+                    })).collect::<Vec<_>>(),
+                    "artifact": rep.artifact.as_ref().map(|a| json!({
+                        "kind": a.kind, "size": a.size, "indicators": a.indicators, "strings": a.strings,
+                    })),
+                    "gave_up": rep.gave_up,
+                }))?);
+            } else {
+                don::autodecode::print_human(&rep);
+            }
+            if let (Some(path), Some(a)) = (out, rep.artifact.as_ref()) {
+                // Only the artifact, re-read statically afterwards; never run.
+                if let Some(bytes_out) = don::autodecode::last_bytes(&rep) {
+                    std::fs::write(path, &bytes_out)?;
+                    println!("recovered {} bytes written to {path} (static only, never executed)", bytes_out.len());
+                } else {
+                    println!("nothing to write: no decoded artifact ({})", a.kind);
+                }
+            }
+            return Ok(());
+        }
+        Some(Cmd::Capa { rules, list }) => {
+            let dir = match rules {
+                Some(d) => std::path::PathBuf::from(d),
+                None => don::capa::default_rules_dir(),
+            };
+            return run_capa(&bytes, &dir, *list, cli.json);
+        }
+        Some(Cmd::Rules { rules_file, list, dir, yara }) => {
+            // Full YARA engine: a folder of rules, a single file, or the bundled set
+            // compiled by yara-x instead of the built-in subset matcher.
+            if dir.is_some() || *yara {
+                let sources: Vec<(String, String)> = match (dir, rules_file) {
+                    (Some(d), _) => {
+                        let paths = don::yara_engine::rule_files(std::path::Path::new(d));
+                        if paths.is_empty() {
+                            anyhow::bail!("no .yar or .yara files under {d}");
+                        }
+                        let mut v = Vec::new();
+                        for p in paths {
+                            let text = std::fs::read_to_string(&p).with_context(|| format!("cannot read {}", p.display()))?;
+                            v.push((p.file_name().unwrap_or_default().to_string_lossy().to_string(), text));
+                        }
+                        v
+                    }
+                    (None, Some(f)) => vec![(f.clone(), std::fs::read_to_string(f).with_context(|| format!("cannot read rules file {f}"))?)],
+                    (None, None) => vec![("bundled".to_string(), rules::default_ruleset())],
+                };
+                if *list {
+                    let mut total = 0usize;
+                    for (name, text) in &sources {
+                        for r in don::yara_engine::rule_names(text) {
+                            println!("{name}: {r}");
+                            total += 1;
+                        }
+                    }
+                    println!("{total} rule(s) in {} file(s)", sources.len());
+                    return Ok(());
+                }
+                let origin = match dir {
+                    Some(d) => format!("{d} ({} rule file(s))", sources.len()),
+                    None => match rules_file {
+                        Some(f) => f.clone(),
+                        None => "bundled ruleset".to_string(),
+                    },
+                };
+                let engine = don::yara_engine::load_pairs(sources, origin).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let matches = engine.scan(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({
+                        "engine": "yara-x",
+                        "origin": engine.origin,
+                        "rule_files": engine.files,
+                        "rules": engine.rule_count,
+                        "compile_errors": engine.errors,
+                        "matches": matches,
+                    }))?);
+                } else {
+                    don::yara_engine::print_human(&matches, &engine);
+                }
+                return Ok(());
+            }
             // Works on any file: PE-aware conditions apply only when the file parses as PE
             let (text, origin) = match rules_file {
                 Some(f) => (std::fs::read_to_string(f).with_context(|| format!("cannot read rules file {f}"))?, f.clone()),
@@ -1017,7 +1259,7 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&json!({"iocs": io}))?);
                 } else {
                     println!("Network-related imports (0): not a PE file, strings only:");
-                    for (title, v) in [("URLs", &io.urls), ("IPv4 addresses", &io.ips), ("Domains", &io.domains), ("Emails", &io.emails)] {
+                    for (title, v) in [("URLs", &io.urls), ("IP addresses", &io.ips), ("Domains", &io.domains), ("Emails", &io.emails)] {
                         println!("\n{title} found in strings ({}):", v.len());
                         for x in v { println!("  {x}"); }
                     }
@@ -1078,6 +1320,13 @@ fn main() -> Result<()> {
         Err(e) => {
             // PE-only command on a non-PE file: say what the file IS and what works on it
             let kind = don::triage::triage(&bytes).lines().find(|l| l.starts_with("file type")).map(|l| l["file type :".len()..].trim().to_string()).unwrap_or_else(|| "unknown".into());
+            if bytes.starts_with(b"MZ") {
+                // It claims to be a Windows program but the headers do not parse:
+                // say that plainly instead of "this is not a PE file".
+                return Err(e).context(format!(
+                    "{} starts like a Windows program (MZ) but its headers are damaged, so this command cannot run on it. `don {} triage` still reads it as far as it can, and `don {} sections` may show what survived",
+                    cli.file, cli.file, cli.file));
+            }
             return Err(e).context(format!("this command needs a Windows PE file; {} is {kind}. Try `don {} triage`, which works on any file type", cli.file, cli.file));
         }
     };
@@ -1098,6 +1347,9 @@ fn main() -> Result<()> {
                     println!("{:#010x}  {}{}", e.rva, e.name.clone().unwrap_or("<ordinal only>".into()), e.forwarded_to.as_ref().map(|f| format!("  -> {f}")).unwrap_or_default());
                 }
                 println!("({} exports)", p.exports.len());
+                if p.exports.is_empty() && p.export_dir != 0 {
+                    println!("export directory present at RVA {:#x} but no valid entries were recovered; the address table may be malformed", p.export_dir);
+                }
             }
         }
         Cmd::Pdb => match &p.pdb {
@@ -1129,13 +1381,44 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Cmd::Dynamic { server, token, machine, max_wait, json_file } => {
-            let d = run_dynamic(&cli.file, &p.bytes, server.as_deref(), token.as_deref(), machine.as_deref(), cli.yes, max_wait)?;
+        Cmd::Dynamic { server, token, machine, max_wait, task, shots, test, discover, port, json_file } => {
+            if discover {
+                println!("looking for a CAPEv2 on 127.0.0.1 and the local network, port {port} (nothing is uploaded)");
+                let hits = don::cape_client::discover(port, 700);
+                if hits.is_empty() {
+                    println!("no CAPEv2 answered. If the server is on another machine, type its address in Settings or with --server URL.");
+                } else {
+                    for h in &hits { println!("  found: {h}"); }
+                    println!("pick one and paste it in Settings (or use --server URL). Testing it: ");
+                    let cfg = don::cape_client::CapeConfig { url: hits[0].clone(), token: None, machine: None, timeout_secs: 5 };
+                    match don::cape_client::test_connection(&cfg) {
+                        Ok(m) => println!("{m}"),
+                        Err(e) => println!("  {e}"),
+                    }
+                }
+                return Ok(());
+            }
+            if test {
+                let mut c = don::config::load().cape();
+                if let Some(s) = server.as_deref() { c.url = s.to_string(); }
+                if let Some(t) = token.as_deref() { c.token = Some(t.to_string()); }
+                if c.url.is_empty() { bail!("no CAPE server configured: use --server URL or set cape_url in {}", don::config::config_path().display()); }
+                match don::cape_client::test_connection(&c) {
+                    Ok(msg) => { println!("{msg}"); return Ok(()); }
+                    Err(e) => bail!("{e}"),
+                }
+            }
+            let d = run_dynamic(&cli.file, &p.bytes, server.as_deref(), token.as_deref(), machine.as_deref(), cli.yes, max_wait, task, shots.as_deref())?;
             if let Some(f) = &json_file { std::fs::write(f, serde_json::to_string_pretty(&d)?)?; }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
-                println!("CAPE task {:?}, score {:?}", d.task_id, d.score);
+                match (d.task_id, d.score) {
+                    (Some(t), Some(sc)) => println!("CAPE task {t}, score {sc:.1}"),
+                    (Some(t), None) => println!("CAPE task {t}, no score reported"),
+                    (None, Some(sc)) => println!("CAPE task (id unknown), score {sc:.1}"),
+                    (None, None) => println!("CAPE task (id unknown), no score reported"),
+                }
                 println!("signatures: {}", d.signatures.len());
                 for s in &d.signatures { println!("  [sev {}] {} - {}", s.severity, s.name, s.description); }
                 println!("processes: {}  hosts: {}  domains: {}  http: {}  dropped: {}  payloads: {}", d.processes.len(), d.hosts.len(), d.domains.len(), d.http_requests.len(), d.dropped.len(), d.payloads.len());
@@ -1143,7 +1426,7 @@ fn main() -> Result<()> {
                 for x in &d.dropped { println!("  dropped {} {} bytes", x.name, x.size); }
             }
         }
-        Cmd::Why | Cmd::Diedb { .. } | Cmd::Ransom | Cmd::Vt { .. } | Cmd::AiSummary { .. } | Cmd::KnownGood { .. } | Cmd::Ioc { .. } | Cmd::Case { .. } | Cmd::Triage | Cmd::Archive | Cmd::Asar { .. } | Cmd::Yara | Cmd::Rules { .. } | Cmd::Decompile { .. } | Cmd::Py { .. } | Cmd::Elf | Cmd::Deobf => {}
+        Cmd::Why | Cmd::Diedb { .. } | Cmd::Ransom | Cmd::Vt { .. } | Cmd::AiSummary { .. } | Cmd::KnownGood { .. } | Cmd::Ioc { .. } | Cmd::Case { .. } | Cmd::Triage | Cmd::Archive | Cmd::Asar { .. } | Cmd::Yara | Cmd::Rules { .. } | Cmd::Capa { .. } | Cmd::Decode { .. } | Cmd::Decompile { .. } | Cmd::Py { .. } | Cmd::Elf | Cmd::Deobf => {}
         Cmd::ConfigExtract => {
             let items = don::capecfg::extract(&strings::extract(&p.bytes, 5));
             if cli.json {
@@ -1253,6 +1536,16 @@ fn main() -> Result<()> {
                 println!("Verdict: {} (score {})", v.level, v.score);
                 for r in &v.reasons { println!("  {r}"); }
                 if v.reasons.is_empty() { println!("  no packing signals"); }
+                // A named high-confidence hit is stronger evidence than the heuristic score, so say it
+                // here instead of letting `packed` and `packers` disagree in silence.
+                let named: Vec<String> = packers::detect(&p)
+                    .into_iter()
+                    .filter(|h| h.confidence == "high")
+                    .map(|h| format!("{} [{}, {} confidence]", h.name, h.kind, h.confidence))
+                    .collect();
+                if !named.is_empty() {
+                    println!("named detection: {}", named.join(", "));
+                }
             }
         }
         Cmd::Strings { min_len } => {
@@ -1389,14 +1682,44 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Unpack { output, emu } => {
-            let r = if emu {
-                unpack::unpack_emu(&cli.file, output.as_deref(), 20_000_000)
+            if emu {
+                let mut facts = unpack::UnpackFacts::default();
+                match unpack::unpack_emu_facts(&cli.file, output.as_deref(), 20_000_000, &mut facts) {
+                    Ok(text) => {
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&json!({
+                                "file": facts.file,
+                                "output": {"path": facts.output_path, "bytes": facts.output_bytes},
+                                "steps": facts.steps,
+                                "stop_reason": facts.stop_reason,
+                                "oep": {
+                                    "va": facts.oep_va.map(|v| format!("{v:#x}")),
+                                    "rva": facts.oep_rva.map(|v| format!("{v:#x}")),
+                                    "shape": facts.oep_shape,
+                                },
+                                "write_then_execute_events": facts.write_then_execute_events,
+                                "rebuilt": facts.rebuilt.as_ref().map(|(p, sz, entry, parses)| json!({
+                                    "path": p, "bytes": sz, "entry_rva": format!("{entry:#x}"), "headers_parse": parses,
+                                })),
+                                "imports": facts.imports.map(|(m, f)| json!({"modules": m, "functions": f})),
+                                "imports_note": facts.imports_note,
+                                "recovered": facts.recovered.iter().map(|(p, sz, from)| json!({
+                                    "path": p, "bytes": sz, "from": from,
+                                })).collect::<Vec<_>>(),
+                                "inner_layers": facts.inner_layers,
+                                "report": text,
+                            }))?);
+                        } else {
+                            println!("unpacked -> {text}");
+                        }
+                    }
+                    Err(e) => { eprintln!("unpack: {e}"); std::process::exit(1); }
+                }
             } else {
-                unpack::unpack(&cli.file, output.as_deref())
-            };
-            match r {
-                Ok(p) => println!("unpacked -> {p}"),
-                Err(e) => { eprintln!("unpack: {e}"); std::process::exit(1); }
+                match unpack::unpack(&cli.file, output.as_deref()) {
+                    Ok(p) => println!("unpacked -> {p}"),
+                    Err(e) => { eprintln!("unpack: {e}"); std::process::exit(1); }
+                }
             }
         }
         Cmd::Anomalies => {
@@ -1450,7 +1773,21 @@ fn main() -> Result<()> {
                     Err(e) => { eprintln!("note: emulation skipped ({e}); static evidence only"); None }
                 }
             } else { None };
-            let pr = don::profile::build(&p, &strs, er.as_ref());
+            let mut pr = don::profile::build(&p, &strs, er.as_ref());
+            // If a payload can be decoded, say so here: the profile is where a
+            // reader looks for "what does this file actually do".
+            let dec = don::autodecode::decode_file(&p.bytes, Some(&p));
+            if let Some(a) = &dec.artifact {
+                let chain: Vec<String> = dec
+                    .layers
+                    .iter()
+                    .map(|l| if l.key.is_empty() { l.method.clone() } else { format!("{} key {}", l.method, l.key) })
+                    .collect();
+                pr.does.push(format!("decodes its payload: {} -> {} ({} bytes)", chain.join(" -> "), a.kind, a.size));
+                for i in a.indicators.iter().take(4) {
+                    pr.does.push(format!("recovered indicator: {i}"));
+                }
+            }
             if cli.json { println!("{}", serde_json::to_string_pretty(&pr)?) } else { don::profile::print_human(&pr) }
         }
         Cmd::Xrefs { to, max } => {
@@ -1504,7 +1841,7 @@ fn main() -> Result<()> {
             let api_sites = xrefs::api_call_sites(&xrefs::build(&p, 2000), &hits);
             let mode = cli.mode.clone().unwrap_or_else(|| don::config::load().mode().to_string());
             let dynamic = if mode == "static" { None } else {
-                Some(run_dynamic(&cli.file, &p.bytes, None, None, None, cli.yes, 1800)?)
+                Some(run_dynamic(&cli.file, &p.bytes, None, None, None, cli.yes, 1800, None, None)?)
             };
             let vm_ev = match &vm_artifacts {
                 Some(dir) => Some(vmcorr::gather(std::path::Path::new(dir)).map_err(|e| anyhow::anyhow!("vm-artifacts: {e}"))?),
@@ -1699,6 +2036,9 @@ fn run_batch(dir: &str, html_file: Option<&std::path::Path>, baseline: Option<&s
             "capability_score": sc.score,
             "toolchain": dets.first().map(|d| d.toolchain.clone()),
             "packers": pk.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            // The name alone loses the detector's confidence, so a low-confidence hit read like a
+            // confirmed one. Keep "packers" for compatibility and say how sure each hit is here.
+            "packer_hits": pk.iter().map(|p| json!({"name": p.name, "kind": p.kind, "confidence": p.confidence})).collect::<Vec<_>>(),
             "imports": p.imports.len() + p.delay_imports.len(),
             "urls": io.urls.len(),
             "ips": io.ips.len(),

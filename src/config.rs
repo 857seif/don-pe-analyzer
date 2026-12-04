@@ -25,6 +25,8 @@ pub struct Config {
     /// API token (stored in plain text in this file; DON_CAPE_TOKEN env var overrides)
     pub cape_token: Option<String>,
     pub cape_machine: Option<String>,
+    /// window theme: "dark" (default) or "light", written by the Settings tab
+    pub theme: Option<String>,
 }
 
 impl Config {
@@ -39,7 +41,7 @@ impl Config {
         if let Some(p) = &self.diec_path {
             s.push_str(&format!("diec_path = \"{p}\"\n"));
         }
-        for (k, v) in [("cape_mode", &self.cape_mode), ("cape_url", &self.cape_url), ("cape_token", &self.cape_token), ("cape_machine", &self.cape_machine)] {
+        for (k, v) in [("theme", &self.theme), ("cape_mode", &self.cape_mode), ("cape_url", &self.cape_url), ("cape_token", &self.cape_token), ("cape_machine", &self.cape_machine)] {
             if let Some(v) = v {
                 s.push_str(&format!("{k} = \"{v}\"\n"));
             }
@@ -64,6 +66,7 @@ impl Config {
                 "cape_url" => c.cape_url = v,
                 "cape_token" => c.cape_token = v,
                 "cape_machine" => c.cape_machine = v,
+                "theme" => c.theme = v,
                 _ => {}
             }
         }
@@ -95,6 +98,13 @@ pub fn save(cfg: &Config) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&path, cfg.render())?;
+    // The file can hold the CAPE API token, so keep it owner-only on unix, the
+    // same way the AI key file is handled.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(path)
 }
 

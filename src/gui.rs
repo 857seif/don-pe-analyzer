@@ -63,7 +63,11 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 /// rounded content card with a custom border color (e.g. verdict)
 fn card_styled(ui: &mut egui::Ui, border: Color32, add: impl FnOnce(&mut egui::Ui)) {
-    let w = ui.available_width();
+    // clamp to the visible strip: a column inside a scroll area can report a
+    // width that runs under the scroll bar, which used to push the last card
+    // past the window edge
+    let vis_right = ui.clip_rect().right() - 2.0;
+    let w = ui.available_width().min((vis_right - ui.cursor().left()).max(80.0));
     egui::Frame::default()
         .fill(card_bg())
         .stroke(Stroke::new(1.0_f32, border))
@@ -73,7 +77,15 @@ fn card_styled(ui: &mut egui::Ui, border: Color32, add: impl FnOnce(&mut egui::U
             let iw = (w - 28.0).max(100.0);
             ui.set_min_width(iw);
             ui.set_max_width(iw);
+            // remember the real content width: a label's own available width can
+            // be wider than the card, which let long hex lines run past the border
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("don_card_w"), (iw - 26.0).max(60.0)));
+            // headings render as plain card titles inside a card and keep the
+            // accent bar outside one, so every card header looks the same
+            let prev: bool = ui.data(|d| d.get_temp(egui::Id::new("don_in_card")).unwrap_or(false));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("don_in_card"), true));
             add(ui);
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("don_in_card"), prev));
         });
 }
 
@@ -85,7 +97,7 @@ fn card_title(ui: &mut egui::Ui, icon: &str, text: &str, count: Option<usize>) {
         if let Some(n) = count {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(20.0);
-                ui.label(RichText::new(format!("{n}")).monospace().size(12.0).color(muted()));
+                wrap_mono(ui, &format!("{n}"), 12.0, muted());
             });
         }
     });
@@ -113,6 +125,98 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(color).size(11.5).strong());
         });
+}
+
+/// content width of the card currently being built (see card_styled)
+fn card_width(ui: &egui::Ui) -> f32 {
+    ui.data(|d| d.get_temp::<f32>(egui::Id::new("don_card_w"))).unwrap_or_else(|| ui.available_width())
+}
+
+/// mono line that breaks anywhere: long hex dumps, signatures and rules stay
+/// inside their card instead of painting under the next column. The galley is
+/// laid out and painted here so the wrap width is exactly what the card gives
+/// us - a plain Label allocates the whole available strip and can paint past
+/// the card border.
+fn wrap_mono(ui: &mut egui::Ui, text: impl AsRef<str>, size: f32, color: Color32) -> egui::Response {
+    let box_w = ui.available_width().min(card_width(ui));
+    let max_w = (box_w - 6.0).max(40.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text.as_ref(),
+        0.0,
+        egui::TextFormat { font_id: egui::FontId::monospace(size), color, ..Default::default() },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        break_anywhere: true,
+        ..Default::default()
+    };
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let widest = galley.rows.iter().map(|r| r.rect.right()).fold(0.0_f32, f32::max);
+    // take only the width the text needs, so a short line in a horizontal row
+    // does not push the next widget off the edge
+    let used_w = galley.size().x.min(box_w);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(used_w, galley.size().y), Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
+    if std::env::var_os("DON_GUI_DEBUG_WRAP").is_some() && widest > max_w + 0.5 {
+        eprintln!("wrapdbg over max_w={max_w:.1} widest={widest:.1} box={box_w:.1} x0={:.1}", rect.left());
+    }
+    resp
+}
+
+fn mono_w(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), egui::FontId::monospace(size), Color32::WHITE).size().x)
+}
+
+fn prop_w(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), Color32::WHITE).size().x)
+}
+
+fn mono_cell(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, width: f32) {
+    let mut shown = text.to_string();
+    if mono_w(ui, &shown, size) > width {
+        let chars: Vec<char> = text.chars().collect();
+        let (mut lo, mut hi) = (0usize, chars.len());
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let mut cand: String = chars[..mid].iter().collect();
+            cand.push('\u{2026}');
+            if mono_w(ui, &cand, size) <= width {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        shown = chars[..lo].iter().collect::<String>();
+        shown.push('\u{2026}');
+    }
+    let galley = ui.fonts(|f| f.layout_no_wrap(shown, egui::FontId::monospace(size), color));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, galley.size().y), Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
+}
+
+fn push_right(ui: &mut egui::Ui, w: f32) {
+    let left = ui.available_width() - w;
+    if left > 0.0 {
+        ui.add_space(left);
+    }
+}
+
+/// proportional line wrapped to the space left in the row (for headlines that
+/// can be long, such as the verdict level)
+fn wrap_prop(ui: &mut egui::Ui, text: impl AsRef<str>, size: f32, color: Color32) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text.as_ref(),
+        0.0,
+        egui::TextFormat { font_id: egui::FontId::proportional(size), color, ..Default::default() },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: ui.available_width().max(40.0),
+        break_anywhere: false,
+        ..Default::default()
+    };
+    ui.label(job)
 }
 
 #[allow(dead_code)]
@@ -278,7 +382,7 @@ fn metric_card(ui: &mut egui::Ui, icon: &str, label: &str, value: String, sub: &
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(label).size(10.5).color(muted()).strong());
-                    ui.label(RichText::new(value).monospace().size(15.0).color(fg()).strong());
+                    wrap_mono(ui, &value, 15.0, fg());
                     ui.label(RichText::new(sub).size(10.5).color(sub_color));
                 });
             });
@@ -287,7 +391,8 @@ fn metric_card(ui: &mut egui::Ui, icon: &str, label: &str, value: String, sub: &
 
 /// thin progress bar (MITRE techniques)
 fn thin_bar(ui: &mut egui::Ui, frac: f32, color: Color32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(60.0), 4.0), Sense::hover());
+    let bar_w = ui.available_width().clamp(60.0, 220.0);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 4.0), Sense::hover());
     ui.painter().rect_filled(r, 2.0, border());
     let f = egui::Rect::from_min_size(r.min, egui::vec2(r.width() * frac.clamp(0.0, 1.0), 4.0));
     ui.painter().rect_filled(f, 2.0, color);
@@ -443,6 +548,8 @@ enum Tab {
     Live,
     Memory,
     Rules,
+    Capa,
+    Decode,
     Sandbox,
     Diff,
     Settings,
@@ -478,6 +585,7 @@ impl Tab {
         Tab::Live,
         Tab::Memory,
         Tab::Rules,
+        Tab::Capa,
         Tab::Sandbox,
         Tab::Diff,
         Tab::Settings,
@@ -508,6 +616,8 @@ impl Tab {
             Tab::Live => "Live",
             Tab::Memory => "Memory",
             Tab::Rules => "Rules",
+            Tab::Capa => "Capa",
+            Tab::Decode => "Decode",
             Tab::Sandbox => "Sandbox",
             Tab::Diff => "Diff",
             Tab::Settings => "Settings",
@@ -569,8 +679,19 @@ struct App {
     last_live_refresh: std::time::Instant,
     // rules + diff tabs
     rules_path: String,
+    rules_dir: String,
+    rules_yara: bool,
+    rules_yara_out: Option<Result<crate::yara_engine::ScanResult, String>>,
+    rules_yara_pending: Option<mpsc::Receiver<Result<crate::yara_engine::ScanResult, String>>>,
     rules_out: Option<Result<(Vec<rules::RuleMatch>, String), String>>,
     rules_pending: Option<mpsc::Receiver<Result<(Vec<rules::RuleMatch>, String), String>>>,
+    capa_dir: String,
+    capa_out: Option<Result<crate::capa::CapaView, String>>,
+    capa_pending: Option<mpsc::Receiver<Result<crate::capa::CapaView, String>>>,
+    capa_filter: String,
+    decode_out: Option<Result<crate::autodecode::Report, String>>,
+    decode_pending: Option<mpsc::Receiver<Result<crate::autodecode::Report, String>>>,
+    decode_msg: Option<String>,
     script: Option<(String, crate::script_scan::ScriptReport, Vec<rules::RuleMatch>, bool)>, // bool: report came from triage (non-PE container)
     diff_path: String,
     // sandbox tab
@@ -594,7 +715,10 @@ struct App {
     dyn_consent: bool,
     dyn_status: std::sync::Arc<std::sync::Mutex<String>>,
     dyn_out: Option<Result<crate::cape_client::DynamicSummary, String>>,
-    dyn_pending: Option<mpsc::Receiver<Result<crate::cape_client::DynamicSummary, String>>>,
+    dyn_pending: Option<mpsc::Receiver<Result<(crate::cape_client::DynamicSummary, Vec<Vec<u8>>), String>>>,
+    dyn_task: String,
+    dyn_shots: Vec<Vec<u8>>,
+    dyn_tex: Vec<egui::TextureHandle>,
     vm_confirm: bool,
     view_cmd: String,
     view_dot: bool,
@@ -643,7 +767,12 @@ impl App {
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "Inter".into());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "JetBrainsMono".into());
         cc.egui_ctx.set_fonts(fonts);
-        if std::env::var("DON_THEME").map(|v| v == "light").unwrap_or(false) { LIGHT.store(true, std::sync::atomic::Ordering::Relaxed); }
+        // Theme: DON_THEME wins for one run, then the saved choice, then dark.
+        if let Ok(v) = std::env::var("DON_THEME") {
+            LIGHT.store(v.eq_ignore_ascii_case("light"), std::sync::atomic::Ordering::Relaxed);
+        } else if let Some(t) = config::load().theme {
+            LIGHT.store(t.eq_ignore_ascii_case("light"), std::sync::atomic::Ordering::Relaxed);
+        }
         apply_theme(&cc.egui_ctx);
         let tab = match std::env::var("DON_TAB").as_deref() {
             Ok("sections") => Tab::Sections,
@@ -665,6 +794,8 @@ impl App {
             Ok("live") => Tab::Live,
             Ok("memory") => Tab::Memory,
             Ok("rules") => Tab::Rules,
+            Ok("capa") => Tab::Capa,
+            Ok("decode") => Tab::Decode,
             Ok("sandbox") => Tab::Sandbox,
             Ok("diff") => Tab::Diff,
             Ok("settings") => Tab::Settings,
@@ -719,6 +850,10 @@ impl App {
             mem_error: None,
             last_live_refresh: std::time::Instant::now() - std::time::Duration::from_secs(3600),
             rules_path: String::new(),
+            rules_dir: String::new(),
+            rules_yara: false,
+            rules_yara_out: None,
+            rules_yara_pending: None,
             emu_steps: "1000000".into(),
             emu_filter: String::new(),
             emu_cat: "all".into(),
@@ -727,6 +862,13 @@ impl App {
             emu_cancel: None,
             rules_out: None,
             rules_pending: None,
+            capa_dir: String::new(),
+            capa_out: None,
+            capa_pending: None,
+            capa_filter: String::new(),
+            decode_out: None,
+            decode_pending: None,
+            decode_msg: None,
             script: None,
             diff_path: String::new(),
             diff_out: None,
@@ -743,6 +885,9 @@ impl App {
             dyn_status: Default::default(),
             dyn_out: None,
             dyn_pending: None,
+            dyn_task: String::new(),
+            dyn_shots: Vec::new(),
+            dyn_tex: Vec::new(),
             vm_confirm: false,
             view_cmd: "graph".to_string(),
             view_dot: false,
@@ -830,9 +975,9 @@ impl App {
 
 const GROUPS: &[(&str, &[Tab])] = &[
     ("Summary", &[Tab::Overview, Tab::Anomalies, Tab::Behavior, Tab::Mitre]),
-    ("Structure", &[Tab::Sections, Tab::Imports, Tab::Resources, Tab::Compiler, Tab::Packers, Tab::Advanced]),
+    ("Structure", &[Tab::Sections, Tab::Imports, Tab::Resources, Tab::Compiler, Tab::Packers, Tab::Decode, Tab::Advanced]),
     ("Code", &[Tab::Functions, Tab::Pseudo, Tab::Apis, Tab::Crypto, Tab::Hex, Tab::Reverse]),
-    ("Data", &[Tab::Search, Tab::Strings, Tab::Network, Tab::Rules, Tab::Diff]),
+    ("Data", &[Tab::Search, Tab::Strings, Tab::Network, Tab::Rules, Tab::Capa, Tab::Diff]),
     ("Runtime", &[Tab::Sandbox, Tab::Dynamic, Tab::Vmhandoff, Tab::Live, Tab::Memory]),
     ("Settings", &[Tab::Settings]),
     ("CLI", &[Tab::Cli]),
@@ -864,6 +1009,74 @@ macro_rules! slot {
     }};
 }
 
+/// Decode a PNG to (width, height, RGBA bytes) for an egui texture. Only the
+/// formats CAPE actually writes are handled: RGB, RGBA, grayscale, gray+alpha.
+fn png_to_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size().ok_or(()).ok()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let px = &buf[..info.buffer_size()];
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(px),
+        png::ColorType::Rgb => {
+            for c in px.chunks(3) {
+                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in px {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for c in px.chunks(2) {
+                rgba.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    if rgba.len() < w * h * 4 {
+        return None;
+    }
+    Some((w, h, rgba))
+}
+
+/// Order CAPE's flat process list into a tree: each process after its parent,
+/// indented one level. Processes whose parent is not in the list start at depth 0.
+fn proc_tree(d: &crate::cape_client::DynamicSummary) -> Vec<(usize, &crate::cape_client::Proc)> {
+    use std::collections::HashSet;
+    fn walk<'a>(
+        procs: &'a [crate::cape_client::Proc],
+        p: &'a crate::cape_client::Proc,
+        depth: usize,
+        out: &mut Vec<(usize, &'a crate::cape_client::Proc)>,
+        seen: &mut HashSet<i64>,
+    ) {
+        if depth > 12 || !seen.insert(p.pid) {
+            return;
+        }
+        out.push((depth, p));
+        for c in procs.iter().filter(|c| c.parent_pid == p.pid && c.pid != p.pid) {
+            walk(procs, c, depth + 1, out, seen);
+        }
+    }
+    let pids: HashSet<i64> = d.processes.iter().map(|p| p.pid).collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for p in d.processes.iter().filter(|p| p.parent_pid == 0 || p.parent_pid == p.pid || !pids.contains(&p.parent_pid)) {
+        walk(&d.processes, p, 0, &mut out, &mut seen);
+    }
+    for p in &d.processes {
+        if !seen.contains(&p.pid) {
+            walk(&d.processes, p, 0, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
 fn verdict_color(level: &str) -> Color32 {
     match level {
         "normal" => GOOD,
@@ -873,6 +1086,12 @@ fn verdict_color(level: &str) -> Color32 {
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {
+    let inside_card: bool = ui.data(|d| d.get_temp(egui::Id::new("don_in_card")).unwrap_or(false));
+    if inside_card {
+        ui.label(RichText::new(text).size(13.5).color(fg()).strong());
+        ui.add_space(4.0);
+        return;
+    }
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(3.0, 15.0), Sense::hover());
         ui.painter().rect_filled(r, 1.5, ACCENT);
@@ -917,10 +1136,13 @@ fn kv_copy(ui: &mut egui::Ui, k: &str, v: &str) {
 
 /// key/value row used by the PE Header panel: muted key, mono value (cyan if hex)
 fn kv2(ui: &mut egui::Ui, k: &str, v: &str) {
+    // Two fixed columns so values line up, sized so the longest label in the
+    // panel ("Size of Uninitialized Data" shortened to "Uninitialized Data")
+    // and a full timestamp both fit without clipping.
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{:<22}", trunc(k, 22))).size(11.0).color(muted()));
+        ui.label(RichText::new(format!("{:<20}", trunc(k, 20))).size(11.0).color(muted()));
         let col = if v.starts_with("0x") { ACCENT } else { fg() };
-        ui.label(RichText::new(trunc(v, 18)).monospace().size(11.0).color(col));
+        wrap_mono(ui, &trunc(v, 26), 11.0, col).on_hover_text(v);
     });
 }
 
@@ -1124,7 +1346,7 @@ impl eframe::App for App {
 
                     // center: current file (editable path) in monospace
                     let avail = ui.available_width();
-                    let right_w = if self.analysis.is_some() { 1130.0 } else if self.script.is_some() { 720.0 } else { 130.0 };
+                    let right_w = if self.analysis.is_some() { 940.0 } else if self.script.is_some() { 720.0 } else { 130.0 };
                     let field_w = (avail - right_w - 20.0).max(120.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(field_w, ui.available_height()),
@@ -1136,7 +1358,7 @@ impl eframe::App for App {
                                     .file_name()
                                     .map(|s| s.to_string_lossy().to_string())
                                     .unwrap_or_else(|| self.path_input.clone());
-                                ui.label(RichText::new(trunc(&base, ((field_w - 24.0) / 12.0).clamp(6.0, 40.0) as usize)).monospace().size(13.0).color(fg())).on_hover_text(self.path_input.clone());
+                                wrap_mono(ui, &trunc(&base, ((field_w - 24.0) / 12.0).clamp(6.0, 40.0) as usize), 13.0, fg()).on_hover_text(self.path_input.clone());
                             } else {
                                 let mut path = self.path_input.clone();
                                 let edit = egui::TextEdit::singleline(&mut path)
@@ -1200,52 +1422,50 @@ impl eframe::App for App {
                                 }
                             }
                             {
-                                let src = PathBuf::from(&self.path_input);
+                                // Secondary exports share one menu so the bar still fits a 1180 px window.
                                 if self.has_src_cache.0 != self.path_input {
-                                    let v = std::fs::read(&src).ok().map(|b| crate::triage::source_text(&b).is_some()).unwrap_or(false);
+                                    let v = std::fs::read(PathBuf::from(&self.path_input)).ok().map(|b| crate::triage::source_text(&b).is_some()).unwrap_or(false);
                                     self.has_src_cache = (self.path_input.clone(), v);
                                 }
                                 let has_src = self.has_src_cache.1;
-                                if has_src {
-                                    let b = egui::Button::new(RichText::new("Source").color(ACCENT)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, ACCENT));
-                                    if ui.add(b).on_hover_text("recovered source: Java decompile, Python bytecode or .NET IL, in a window").clicked() {
+                                let mut pick: Option<&'static str> = None;
+                                ui.menu_button(RichText::new("Export\u{2026}").color(fg()), |ui| {
+                                    if ui.button("Case folder (IOC, STIX, YARA, report)").on_hover_text("save a case folder: IOC, STIX, YARA, summary, report.html and recovered source (the sample itself is not copied)").clicked() { pick = Some("case"); ui.close_menu(); }
+                                    if ui.button("YARA rule").on_hover_text("generate a YARA rule from the file's static strings (review before use)").clicked() { pick = Some("yar"); ui.close_menu(); }
+                                    if ui.button("STIX 2.1 bundle").on_hover_text("save indicators (hashes, URLs, IPs, domains) as a STIX 2.1 bundle").clicked() { pick = Some("stix.json"); ui.close_menu(); }
+                                    if ui.button("IOC JSON").on_hover_text("save indicators as plain JSON").clicked() { pick = Some("ioc.json"); ui.close_menu(); }
+                                    if has_src && ui.button("Recovered source").on_hover_text("recovered source: Java decompile, Python bytecode or .NET IL, in a window").clicked() { pick = Some("source"); ui.close_menu(); }
+                                });
+                                if let Some(k) = pick {
+                                    let src = PathBuf::from(&self.path_input);
+                                    if k == "source" {
                                         if let Ok(b) = std::fs::read(&src) {
                                             if let Some((title, text)) = crate::triage::source_text(&b) { self.triage_title = title.into(); self.triage_text = Some(text); }
                                         }
-                                    }
-                                }
-                            }
-                            {
-                                let b = egui::Button::new(RichText::new("Case").color(fg())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, muted()));
-                                if ui.add(b).on_hover_text("save a case folder: IOC, STIX, YARA, summary, report.html and recovered source (the sample itself is not copied)").clicked() {
-                                    let src = PathBuf::from(&self.path_input);
-                                    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "don".into());
-                                    if let Some(dir) = rfd::FileDialog::new().set_title("choose a parent folder for the case").pick_folder() {
-                                        let out = dir.join(format!("{stem}-case"));
-                                        self.report_msg = Some(match std::fs::read(&src) {
-                                            Ok(bytes) => match crate::export::case(&bytes, &out, &stem) { Ok(w) => format!("case folder written: {} ({} files)", out.display(), w.len()), Err(e) => format!("case export failed: {e}") },
-                                            Err(e) => format!("cannot read {}: {e}", src.display()),
-                                        });
-                                    }
-                                }
-                            }
-                            for (label, tip, ext) in [("YARA", "generate a YARA rule from the file's static strings (review before use)", "yar"), ("STIX", "save indicators (hashes, URLs, IPs, domains) as a STIX 2.1 bundle", "stix.json"), ("IOC", "save indicators as plain JSON", "ioc.json")] {
-                                let b = egui::Button::new(RichText::new(label).color(fg())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, muted()));
-                                if ui.add(b).on_hover_text(tip).clicked() {
-                                    let src = PathBuf::from(&self.path_input);
-                                    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "don".into());
-                                    if let Some(out) = rfd::FileDialog::new().set_file_name(format!("{stem}.{ext}")).save_file() {
-                                        self.report_msg = Some(match std::fs::read(&src) {
-                                            Ok(bytes) => {
-                                                let body = match ext {
-                                                    "yar" => crate::export::yara(&bytes),
-                                                    "stix.json" => serde_json::to_string_pretty(&crate::export::stix(&crate::export::collect(&bytes))).unwrap_or_default(),
-                                                    _ => serde_json::to_string_pretty(&crate::export::collect(&bytes)).unwrap_or_default(),
-                                                };
-                                                match std::fs::write(&out, body) { Ok(()) => format!("wrote {}", out.display()), Err(e) => format!("export failed: {e}") }
-                                            }
-                                            Err(e) => format!("export failed: {e}"),
-                                        });
+                                    } else if k == "case" {
+                                        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "don".into());
+                                        if let Some(dir) = rfd::FileDialog::new().set_title("choose a parent folder for the case").pick_folder() {
+                                            let out = dir.join(format!("{stem}-case"));
+                                            self.report_msg = Some(match std::fs::read(&src) {
+                                                Ok(bytes) => match crate::export::case(&bytes, &out, &stem) { Ok(w) => format!("case folder written: {} ({} files)", out.display(), w.len()), Err(e) => format!("case export failed: {e}") },
+                                                Err(e) => format!("cannot read {}: {e}", src.display()),
+                                            });
+                                        }
+                                    } else {
+                                        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "don".into());
+                                        if let Some(out) = rfd::FileDialog::new().set_file_name(format!("{stem}.{k}")).save_file() {
+                                            self.report_msg = Some(match std::fs::read(&src) {
+                                                Ok(bytes) => {
+                                                    let body = match k {
+                                                        "yar" => crate::export::yara(&bytes),
+                                                        "stix.json" => serde_json::to_string_pretty(&crate::export::stix(&crate::export::collect(&bytes))).unwrap_or_default(),
+                                                        _ => serde_json::to_string_pretty(&crate::export::collect(&bytes)).unwrap_or_default(),
+                                                    };
+                                                    match std::fs::write(&out, body) { Ok(()) => format!("wrote {}", out.display()), Err(e) => format!("export failed: {e}") }
+                                                }
+                                                Err(e) => format!("export failed: {e}"),
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1324,6 +1544,12 @@ impl eframe::App for App {
         ));
         if k_open { self.palette_open = !self.palette_open; self.palette_q.clear(); }
         if k_esc { self.palette_open = false; }
+        // Ctrl+O: open a file without hunting for the button
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
+            if let Some(p) = rfd::FileDialog::new().set_title("open a file").pick_file() {
+                self.start_analysis(p);
+            }
+        }
         let order = all_tabs();
         let cur_i = order.iter().position(|t| *t == self.tab).unwrap_or(0);
         let mut goto: Option<Tab> = None;
@@ -1334,6 +1560,7 @@ impl eframe::App for App {
             .frame(egui::Frame::default().fill(panel()).inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 6 }))
             .show(ctx, |ui| {
                 let g = group_of(self.tab);
+                let narrow_nav = ui.available_width() < 1100.0;
                 ui.horizontal(|ui| {
                     for (gi, (name, ts)) in GROUPS.iter().enumerate() {
                         let sel = gi == g;
@@ -1346,8 +1573,15 @@ impl eframe::App for App {
                         if ui.add(btn).clicked() && !sel { goto = Some(ts[0]); }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !narrow_nav {
                         if ui.add(egui::Button::new(RichText::new("Ctrl+K  jump to\u{2026}").size(11.5).color(muted())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, border()))).clicked() {
                             self.palette_open = true; self.palette_q.clear();
+                        }
+                        if ui.add(egui::Button::new(RichText::new("Ctrl+O  open file").size(11.5).color(muted())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, border()))).clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_title("open a file").pick_file() {
+                                self.start_analysis(p);
+                            }
+                        }
                         }
                     });
                 });
@@ -1411,7 +1645,7 @@ impl eframe::App for App {
                                     if ui.selectable_label(selected, RichText::new(name).color(if selected { ACCENT } else { fg() })).clicked() {
                                         *clicked = Some(e.path.clone());
                                     }
-                                    ui.label(RichText::new(format!("{}", e.size)).monospace().size(11.5).color(muted()));
+                                    wrap_mono(ui, &format!("{}", e.size), 11.5, muted());
                                     ui.label(RichText::new(e.true_type.chars().take(30).collect::<String>()).size(11.5).color(fg()));
                                     let vc = if e.verdict.to_ascii_lowercase().starts_with("high") { BAD } else if e.verdict.to_ascii_lowercase().starts_with("suspicious") { WARN } else if e.verdict.to_ascii_lowercase().starts_with("clean") { GOOD } else { muted() };
                                     ui.label(RichText::new(e.verdict.chars().take(38).collect::<String>()).size(11.5).color(vc));
@@ -1450,7 +1684,7 @@ impl eframe::App for App {
                             if ui.button("Copy").clicked() { ui.ctx().copy_text(dt.clone()); }
                         });
                         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            ui.label(RichText::new(dt).monospace().size(11.5).color(fg()));
+                            wrap_mono(ui, &dt, 11.5, fg());
                         });
                     }
                     ui.label(RichText::new("static analysis only: the archive and everything in it was never run").size(10.5).color(muted()));
@@ -1467,10 +1701,16 @@ impl eframe::App for App {
             let mut open = true;
             let mut rerun_batch = false;
             let txt = { let t = self.triage_text.clone().unwrap_or_default(); if self.triage_explain && self.triage_title == "Triage" { crate::triage::explain(&t) } else { t } };
+            // The report is monospaced lines; a narrow window wraps every line
+            // mid-word, so the dialog takes most of the screen width.
+            let win_w = (ctx.screen_rect().width() * 0.78).clamp(720.0, 1180.0);
+            let win_h = (ctx.screen_rect().height() * 0.72).clamp(320.0, 660.0);
             egui::Window::new(self.triage_title.clone())
                 .open(&mut open)
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0))
-                .default_width(if self.triage_title == "Batch triage" { 960.0 } else { 720.0 })
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+                .default_width(if self.triage_title == "Batch triage" { win_w.max(960.0) } else { win_w })
+                .min_width(if self.triage_title == "Batch triage" { win_w.max(960.0) } else { win_w })
+                .resizable(true)
                 .frame(egui::Frame::default().fill(card_bg()).stroke(Stroke::new(1.5_f32, ACCENT)).corner_radius(10u8).inner_margin(egui::Margin::same(12)))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -1523,17 +1763,26 @@ impl eframe::App for App {
                     } else {
                         crate::triage::filter_lines(&txt, &self.triage_filter)
                     };
-                    egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
+                    // wrap_mono wraps to the card width kept in a temp value; inside
+                    // this dialog the text should use the dialog's width instead.
+                    let prev_cw = ui.data(|d| d.get_temp::<f32>(egui::Id::new("don_card_w")));
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("don_card_w"), win_w - 44.0));
+                    egui::ScrollArea::vertical().max_height(win_h).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         if shown.lines().count() <= 200 {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             for l in shown.lines() {
                                 let c = triage_line_color(l).unwrap_or_else(fg);
-                                ui.label(RichText::new(if l.is_empty() { " " } else { l }).monospace().size(12.5).color(c));
+                                wrap_mono(ui, &if l.is_empty() { " " } else { l }, 12.5, c);
                             }
                         } else {
-                            ui.label(RichText::new(shown).monospace().size(12.5).color(fg()));
+                            wrap_mono(ui, &shown, 12.5, fg());
                         }
                     });
+                    match prev_cw {
+                        Some(p) => ui.data_mut(|d| d.insert_temp(egui::Id::new("don_card_w"), p)),
+                        None => ui.data_mut(|d| d.remove::<f32>(egui::Id::new("don_card_w"))),
+                    }
                 });
             if rerun_batch { if let Some(dir) = self.batch_dir.clone() { crate::triage::RECURSIVE.store(self.batch_rec, std::sync::atomic::Ordering::Relaxed); self.triage_text = Some(crate::triage::batch_min(&dir, self.batch_min)); } }
             if !open { self.triage_text = None; self.triage_filter.clear(); }
@@ -1566,7 +1815,8 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(bg()).inner_margin(egui::Margin::same(12)))
+            // right gutter keeps the scroll bar off the last card's text
+            .frame(egui::Frame::default().fill(bg()).inner_margin(egui::Margin { left: 12, right: 24, top: 12, bottom: 12 }))
             .show(ctx, |ui| {
             if self.pending.is_some() {
                 ui.centered_and_justified(|ui| {
@@ -1585,6 +1835,8 @@ impl eframe::App for App {
                 Tab::Live => self.tab_live(ui),
                 Tab::Memory => self.tab_memory(ui),
                 Tab::Rules => self.tab_rules(ui),
+                Tab::Capa => self.tab_capa(ui),
+                Tab::Decode => self.tab_decode(ui),
                 Tab::Sandbox => self.tab_sandbox(ui),
                 Tab::Diff => self.tab_diff(ui),
                 Tab::Settings => self.tab_settings(ui),
@@ -1597,9 +1849,52 @@ impl eframe::App for App {
                 Tab::Hex => self.tab_hex(ui),
                 _ => {
                     let Some(a) = &self.analysis else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(RichText::new("open a .exe / .dll (or a script: .hta .vbs .js .ps1 .bat) to begin").size(16.0).color(Color32::from_rgb(0x6a, 0x77, 0x88)));
+                        // Empty state: say what to do, offer the action, and show the
+                        // files that were opened before, so the window is never a blank
+                        // screen with one line of small text in the middle.
+                        let mut open: Option<String> = None;
+                        let pad = (ui.available_height() * 0.18).max(24.0);
+                        ui.add_space(pad);
+                        ui.vertical_centered(|ui| {
+                          egui::Frame::default()
+                            .fill(card_bg())
+                            .stroke(Stroke::new(1.0_f32, border()))
+                            .corner_radius(12u8)
+                            .inner_margin(egui::Margin::symmetric(34, 26))
+                            .show(ui, |ui| {
+                            ui.set_min_width(430.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("Nothing loaded yet").size(20.0).color(fg()).strong());
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Open a Windows program (.exe, .dll, .sys), an archive, or a script (.hta, .vbs, .js, .ps1, .bat).").size(13.0).color(muted()));
+                            ui.label(RichText::new("You can also drag a file onto this window, or press Ctrl+O.").size(13.0).color(muted()));
+                            ui.add_space(14.0);
+                            if ui.add(egui::Button::new(RichText::new("Open a file...").size(15.0).color(Color32::BLACK)).fill(ACCENT)).clicked() {
+                                if let Some(p) = rfd::FileDialog::new().set_title("open a file").pick_file() {
+                                    open = Some(p.to_string_lossy().to_string());
+                                }
+                            }
                         });
+                        if !self.recent.is_empty() {
+                            ui.add_space(18.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("Recent").size(13.0).color(muted()).strong());
+                                ui.add_space(6.0);
+                                for r in self.recent.iter().take(8) {
+                                    let name = std::path::Path::new(r).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.clone());
+                                    if ui.add(egui::Button::new(RichText::new(format!("  {name}  ")).size(13.0)).frame(false)).on_hover_text(r).clicked() {
+                                        open = Some(r.clone());
+                                    }
+                                }
+                            });
+                        }
+                        });
+                        });
+                        if let Some(p) = open {
+                            self.start_analysis(std::path::PathBuf::from(p));
+                        }
                         return;
                     };
                     match self.tab {
@@ -1618,9 +1913,15 @@ impl eframe::App for App {
                                 self.fn_hl_applied = self.fn_highlight;
                                 self.fn_sel = None;
                             }
+                            // a toolbar card, so the button sits on the same surface as
+                            // everything else instead of floating on the page background
+                            card(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let busy = self.fnexp_msg.lock().unwrap().starts_with("exporting");
-                                if ui.add_enabled(!busy, egui::Button::new("Export all functions\u{2026}")).on_hover_text("write every function as pseudo-C into a folder you pick: one .c per function, all_functions.c and index.txt").clicked() {
+                                // the card body is a justified layout, so the button needs its own
+                                // left-to-right row or it stretches across the whole card
+                                let btn = ui.add_enabled_ui(!busy, |ui| ui.horizontal(|ui| ui.add_sized([230.0, 26.0], egui::Button::new("Export all functions\u{2026}"))).inner).inner.on_hover_text("write every function as pseudo-C into a folder you pick: one .c per function, all_functions.c and index.txt");
+                                if btn.clicked() {
                                     if let Some(dir) = rfd::FileDialog::new().set_title("Choose a folder for the exported pseudo-C").pick_folder() {
                                         let msg = self.fnexp_msg.clone();
                                         *msg.lock().unwrap() = "exporting\u{2026}".into();
@@ -1638,6 +1939,7 @@ impl eframe::App for App {
                                 let m = self.fnexp_msg.lock().unwrap().clone();
                                 if !m.is_empty() { ui.label(RichText::new(trunc(&m, 110)).size(11.5).color(if m.starts_with("export failed") { BAD } else { GOOD })); }
                                 if m.starts_with("exporting") { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
+                            });
                             });
                             tab_functions(ui, a, self.fn_highlight, &mut self.fn_sel, &mut self.fn_filter, &mut self.fn_cache)
                         }
@@ -1702,7 +2004,7 @@ fn tab_overview(ui: &mut egui::Ui, a: &Analysis) {
                         card_title(ui, "bars", "PE Header", None);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(20.0);
-                            ui.label(RichText::new(format!("ImageBase: {:#x}", h.image_base)).monospace().size(11.5).color(ACCENT));
+                            wrap_mono(ui, &format!("ImageBase: {:#x}", h.image_base), 11.5, ACCENT);
                         });
                     });
                     let dos_ascii = format!("{}{}", (h.dos_magic & 0xff) as u8 as char, (h.dos_magic >> 8) as u8 as char);
@@ -1715,27 +2017,27 @@ fn tab_overview(ui: &mut egui::Ui, a: &Analysis) {
                         kv2(&mut c[0], "Machine", &h.machine);
                         kv2(&mut c[0], "Number of Sections", &h.num_sections.to_string());
                         kv2(&mut c[0], "Time Date Stamp", &h.timestamp_utc);
-                        kv2(&mut c[0], "Pointer to Symbol Table", &format!("{:#010x}", h.pointer_to_symbol_table));
+                        kv2(&mut c[0], "Symbol Table Pointer", &format!("{:#010x}", h.pointer_to_symbol_table));
                         kv2(&mut c[0], "Number of Symbols", &h.number_of_symbols.to_string());
-                        kv2(&mut c[0], "Size of Optional Header", &format!("{:#06x}", h.size_of_optional_header));
+                        kv2(&mut c[0], "Optional Header Size", &format!("{:#06x}", h.size_of_optional_header));
                         let r = (ncols - 1).min(1);
                         kv2(&mut c[r], "Magic", &format!("{} (0x{:03X})", arch_sub, h.magic));
                         kv2(&mut c[r], "Linker Version", &h.linker_version);
                         kv2(&mut c[r], "Size of Code", &format!("{:#010x}", h.size_of_code));
-                        kv2(&mut c[r], "Size of Initialized Data", &format!("{:#010x}", h.size_of_initialized_data));
-                        kv2(&mut c[r], "Size of Uninitialized Data", &format!("{:#010x}", h.size_of_uninitialized_data));
-                        kv2(&mut c[r], "Address of Entry Point", &format!("{:#x}", entry_va));
+                        kv2(&mut c[r], "Initialized Data", &format!("{:#010x}", h.size_of_initialized_data));
+                        kv2(&mut c[r], "Uninitialized Data", &format!("{:#010x}", h.size_of_uninitialized_data));
+                        kv2(&mut c[r], "Entry Point", &format!("{:#x}", entry_va));
                         kv2(&mut c[r], "Base of Code", &format!("{:#x}", boc_va));
                         kv2(&mut c[r], "Image Size", &format!("{:#010x}", h.size_of_image));
                         kv2(&mut c[r], "Subsystem", &h.subsystem);
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{:<24}", "Characteristics")).size(11.0).color(muted()));
-                        ui.label(RichText::new(trunc(&format!("({})", h.characteristics.join(" | ")), 44)).monospace().size(11.0).color(fg()));
+                        wrap_mono(ui, &trunc(&format!("({})", h.characteristics.join(" | ")), 44), 11.0, fg());
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{:<24}", "Dll Characteristics")).size(11.0).color(muted()));
-                        ui.label(RichText::new(trunc(&format!("({})", h.dll_characteristics.join(" | ")), 44)).monospace().size(11.0).color(fg()));
+                        wrap_mono(ui, &trunc(&format!("({})", h.dll_characteristics.join(" | ")), 44), 11.0, fg());
                     });
                     ui.label(RichText::new("compile timestamps are forgeable").size(10.5).italics().color(muted()));
                 });
@@ -1759,11 +2061,21 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                             ui.label(RichText::new("Packing verdict").size(13.5).color(col).strong());
                         });
                         ui.add_space(4.0);
+                        // long levels ("ENCRYPTED / NOT STATICALLY RESOLVABLE") used to
+                        // run under the next column: shrink to fit, wrap as a fallback
+                        let head_sz = if txt.chars().count() > 26 { 12.5 } else if txt.chars().count() > 18 { 14.5 } else { 17.0 };
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&txt).size(17.0).color(col).strong());
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(&txt, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(head_sz), color: col, ..Default::default() });
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: (ui.available_width() - 74.0).max(60.0),
+                                break_anywhere: false,
+                                ..Default::default()
+                            };
+                            ui.label(job);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(20.0);
-                                ui.label(RichText::new(format!("{}/100", a.verdict.score)).monospace().size(16.0).color(col).strong());
+                                wrap_mono(ui, &format!("{}/100", a.verdict.score), 16.0, col);
                             });
                         });
                         ui.horizontal(|ui| {
@@ -1771,7 +2083,7 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                             if a.parsed.certs.is_empty() { chip(ui, "unsigned", muted()); } else { chip(ui, "cert table*", WARN); }
                         });
                         for r in a.verdict.reasons.iter().take(3) {
-                            ui.label(RichText::new(trunc(r, 46)).monospace().size(11.0).color(muted()));
+                            wrap_mono(ui, &trunc(r, 46), 11.0, muted());
                         }
                     });
                 }
@@ -1783,7 +2095,7 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                     }
                     for (i, pk) in a.packers.iter().take(4).enumerate() {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{}.", i + 1)).monospace().size(11.0).color(muted()));
+                            wrap_mono(ui, &format!("{}.", i + 1), 11.0, muted());
                             ui.label(RichText::new(trunc(&pk.name, 18)).color(fg()).size(12.0).strong());
                             ui.label(RichText::new(format!("({})", trunc(&pk.kind, 10))).size(10.5).color(muted()));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1804,11 +2116,13 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                     for m in a.mitre.iter().take(5) {
                         let pct = ((m.apis.len() as f32 / maxn as f32) * 100.0) as u32;
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&m.technique).monospace().size(11.0).color(ACCENT));
-                            ui.label(RichText::new(trunc(&m.name, 22)).color(fg()).size(11.0));
+                            wrap_mono(ui, &&m.technique, 11.0, ACCENT);
+                            // use the room that is actually left, minus the score column
+                            let n = (((ui.available_width() - 62.0) / 5.8) as usize).clamp(12, 64);
+                            ui.label(RichText::new(trunc(&m.name, n)).color(fg()).size(11.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(20.0);
-                                ui.label(RichText::new(format!("{pct}%")).monospace().size(10.5).color(muted()));
+                                wrap_mono(ui, &format!("{pct}%"), 10.5, muted());
                             });
                         });
                         thin_bar(ui, (m.apis.len() as f32 / maxn as f32).min(1.0), ACCENT);
@@ -1817,13 +2131,16 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                 });
                 ui.add_space(6.0);
                 card(ui, |ui| {
-                    let total = a.iocs.urls.len() + a.iocs.ips.len() + a.iocs.domains.len();
+                    // In a Go or Rust build, package paths are not hosts (see triage).
+                    let runtime_lang = a.detections.first().map(|d| d.toolchain.contains("Go") || d.toolchain.contains("Rust")).unwrap_or(false);
+                    let host_domains: Vec<&String> = a.iocs.domains.iter().filter(|d| !(runtime_lang && crate::triage::looks_like_package_path(d))).collect();
+                    let total = a.iocs.urls.len() + a.iocs.ips.len() + host_domains.len();
                     card_title(ui, "nodes", "Network IOCs", Some(total));
                     let mut shown = 0;
                     for u in a.iocs.urls.iter().take(3) {
                         ui.horizontal(|ui| {
                             nav_icon(ui, "circle", ACCENT);
-                            ui.label(RichText::new(trunc(u, 24)).monospace().size(11.0).color(ACCENT));
+                            wrap_mono(ui, &trunc(u, 24), 11.0, ACCENT);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(20.0);
                                 chip(ui, "suspicious", WARN);
@@ -1834,10 +2151,22 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                     for ip in a.iocs.ips.iter().take(3 - shown) {
                         ui.horizontal(|ui| {
                             nav_icon(ui, "circle", ACCENT);
-                            ui.label(RichText::new(trunc(ip, 24)).monospace().size(11.0).color(ACCENT));
+                            wrap_mono(ui, &trunc(ip, 24), 11.0, ACCENT);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(20.0);
                                 chip(ui, "suspicious", WARN);
+                            });
+                        });
+                        shown += 1;
+                    }
+                    // the card counts domains too, so it has to list them
+                    for d in host_domains.iter().take(3usize.saturating_sub(shown)) {
+                        ui.horizontal(|ui| {
+                            nav_icon(ui, "circle", ACCENT);
+                            wrap_mono(ui, &trunc(d, 24), 11.0, ACCENT);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(20.0);
+                                chip(ui, "host", WARN);
                             });
                         });
                         shown += 1;
@@ -1859,7 +2188,13 @@ fn tab_overview_bottom(ui: &mut egui::Ui, a: &Analysis, cw: f32) {
             .chain(a.classified.crypto_addresses.iter())
             .take(7).collect();
         card_title(ui, "quote", "Interesting Strings", Some(interesting.len()));
-        ui.label(RichText::new(format!("{:<3}{:<44}{}", "#", "String", "Location")).size(10.5).color(muted()));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("#").size(10.5).color(muted()));
+            ui.label(RichText::new("String").size(10.5).color(muted()));
+            let hw = prop_w(ui, "Location", 10.5);
+            push_right(ui, hw);
+            ui.label(RichText::new("Location").size(10.5).color(muted()));
+        });
         if interesting.is_empty() {
             ui.label(RichText::new("nothing classified as interesting").color(muted()).size(12.0));
         }
@@ -1874,31 +2209,50 @@ fn tab_overview_bottom(ui: &mut egui::Ui, a: &Analysis, cw: f32) {
                 })
                 .unwrap_or_else(|| "-".into());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:<3}", i + 1)).monospace().size(11.0).color(muted()));
-                ui.label(RichText::new(trunc(s, 34)).monospace().size(11.0).color(fg()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(20.0);
-                    ui.label(RichText::new(loc).monospace().size(10.5).color(muted()));
-                });
+                mono_cell(ui, &(i + 1).to_string(), 11.0, muted(), 14.0);
+                let loc_w = mono_w(ui, &loc, 10.5);
+                let s_w = (ui.available_width() - loc_w - 16.0).max(60.0);
+                mono_cell(ui, s, 11.0, fg(), s_w);
+                push_right(ui, loc_w);
+                mono_cell(ui, &loc, 10.5, muted(), loc_w);
             });
         }
     });
     ui.add_space(6.0);
     card(ui, |ui| {
-        card_title(ui, "gear", "Interesting APIs", Some(a.api_hits.len()));
-        ui.label(RichText::new(format!("{:<3}{:<30}{}", "#", "API", "Category")).size(10.5).color(muted()));
+        let notable: Vec<&apis::ApiHit> = a.api_hits.iter().filter(|h| !h.common).collect();
+        let common_n = a.api_hits.len() - notable.len();
+        card_title(ui, "gear", "Interesting APIs", Some(notable.len()));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("#").size(10.5).color(muted()));
+            ui.label(RichText::new("API").size(10.5).color(muted()));
+            let hw = prop_w(ui, "Category", 10.5);
+            push_right(ui, hw);
+            ui.label(RichText::new("Category").size(10.5).color(muted()));
+        });
         if a.api_hits.is_empty() {
             ui.label(RichText::new("no interesting imports").color(muted()).size(12.0));
         }
-        for (i, ap) in a.api_hits.iter().take(7).enumerate() {
+        for (i, ap) in notable.iter().take(7).enumerate() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:<3}", i + 1)).monospace().size(11.0).color(muted()));
-                ui.label(RichText::new(trunc(&ap.function, 24)).monospace().size(11.0).color(fg()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(20.0);
-                    chip(ui, &trunc(ap.category, 12), ACCENT);
-                });
+                mono_cell(ui, &(i + 1).to_string(), 11.0, muted(), 14.0);
+                let cat = ap.category;
+                let chip_w = prop_w(ui, cat, 11.5) + 22.0;
+                let name_w = (ui.available_width() - chip_w - 8.0).max(60.0);
+                mono_cell(ui, &ap.function, 11.0, fg(), name_w);
+                push_right(ui, chip_w);
+                chip(ui, cat, ACCENT);
             });
+        }
+        if common_n > 0 {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "+{common_n} common-capability import(s) (present in most executables, low signal on their own)"
+                ))
+                .size(11.0)
+                .color(muted()),
+            );
         }
     });
 }
@@ -1910,7 +2264,9 @@ fn tab_sections(ui: &mut egui::Ui, a: &Analysis) {
         table_header(ui, &["name            vaddr       vsize       raw_off     raw_size    flag entropy"]);
         for s in &a.parsed.sections {
             let compressed_debug = s.name.starts_with(".zdebug") || s.name.starts_with(".debug");
-            let col = if s.writable && s.executable { BAD } else if s.entropy > 7.2 && !compressed_debug { WARN } else { Color32::from_rgb(0xc9, 0xd4, 0xe3) };
+            let normal_row = Color32::from_rgb(0xc9, 0xd4, 0xe3);
+            let col = if s.writable && s.executable { BAD } else if s.entropy > 7.2 && !compressed_debug { WARN } else { normal_row };
+            let bar_col = if col == normal_row { Color32::from_rgb(0x6f, 0x8f, 0xb8) } else { col };
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
@@ -1920,7 +2276,7 @@ fn tab_sections(ui: &mut egui::Ui, a: &Analysis) {
                     .monospace()
                     .color(col),
                 );
-                thin_bar(ui, (s.entropy as f32 / 8.0).clamp(0.0, 1.0), col);
+                thin_bar(ui, (s.entropy as f32 / 8.0).clamp(0.0, 1.0), bar_col);
             });
         }
         ui.add_space(6.0);
@@ -1935,7 +2291,7 @@ fn tab_sections(ui: &mut egui::Ui, a: &Analysis) {
             ui.label(RichText::new("where the high-entropy data actually lives (256-byte sliding window)").color(muted()).size(11.5));
             for r in &a.entropy_regions {
                 let sec = r.section.clone().unwrap_or_else(|| "(outside sections)".into());
-                ui.label(RichText::new(format!("{:#09x} .. {:#09x}  peak {:.2}  {}", r.offset, r.offset + r.size, r.peak, sec)).monospace().size(12.0).color(WARN));
+                wrap_mono(ui, &format!("{:#09x} .. {:#09x}  peak {:.2}  {}", r.offset, r.offset + r.size, r.peak, sec), 12.0, WARN);
             }
         }
         });
@@ -1945,8 +2301,8 @@ fn tab_sections(ui: &mut egui::Ui, a: &Analysis) {
         ui.label(RichText::new("compare section hashes across samples to see what changed; sections with no raw bytes (e.g. UPX0) have none").color(muted()).size(11.5));
         for sh in &a.hashes.sections {
             match &sh.sha256 {
-                Some(h) => ui.label(RichText::new(format!("{:<10}{}", sh.name, h)).monospace().size(12.0).color(fg())),
-                None => ui.label(RichText::new(format!("{:<10}(no raw bytes)", sh.name)).monospace().size(12.0).color(muted())),
+                Some(h) => wrap_mono(ui, &format!("{:<10}{}", sh.name, h), 12.0, fg()),
+                None => wrap_mono(ui, &format!("{:<10}(no raw bytes)", sh.name), 12.0, muted()),
             };
         }
         });
@@ -2129,7 +2485,7 @@ fn tab_compiler(ui: &mut egui::Ui, a: &Analysis) {
                 }).clone());
                 ui.label(RichText::new("method bodies are read as CIL and shown as approximate C#. Same output from the CLI: don FILE il (add --raw for the opcode listing).").size(11.5).color(muted()));
                 egui::ScrollArea::both().id_salt("ilsrc_scroll").max_height(300.0).show(ui, |ui| {
-                    ui.label(RichText::new(src).monospace().size(11.5).color(fg()));
+                    wrap_mono(ui, &src, 11.5, fg());
                 });
             });
             ui.add_space(6.0);
@@ -2159,7 +2515,7 @@ fn tab_compiler(ui: &mut egui::Ui, a: &Analysis) {
                 for h in hits {
                     let label = if h.version.is_empty() { h.name.clone() } else { format!("{} ({})", h.name, h.version) };
                     let suffix = if h.info.is_empty() { String::new() } else { format!(" [{}]", h.info) };
-                    ui.label(RichText::new(format!("{}: {}{}", h.kind, label, suffix)).monospace().size(12.0).color(fg()));
+                    wrap_mono(ui, &format!("{}: {}{}", h.kind, label, suffix), 12.0, fg());
                 }
             }
             Some(_) => { ui.label(RichText::new("diec: no detections").color(muted()).size(12.0)); }
@@ -2220,7 +2576,7 @@ fn tab_network(ui: &mut egui::Ui, a: &Analysis) {
                     ui.horizontal(|ui| { chip(ui, &v.len().to_string(), ACCENT); ui.label(RichText::new(name).strong().color(fg())); });
                     for u in v {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(trunc(u, if show_noise { 44 } else { 70 })).monospace().size(11.5).color(WARN)).on_hover_text(u.as_str());
+                            wrap_mono(ui, &trunc(u, if show_noise { 44 } else { 70 }), 11.5, WARN).on_hover_text(u.as_str());
                             if ui.small_button("copy").clicked() { ui.ctx().copy_text(u.to_string()); }
                         });
                     }
@@ -2237,7 +2593,7 @@ fn tab_network(ui: &mut egui::Ui, a: &Analysis) {
                     ui.label(RichText::new(format!("{} {} [{}]", n.dll, n.function, n.category)).monospace().size(11.5));
                 }
             });
-            for (title, v) in [("IPv4 addresses", &a.iocs.ips), ("Domains", &a.iocs.domains), ("Emails", &a.iocs.emails)] {
+            for (title, v) in [("IP addresses", &a.iocs.ips), ("Domains", &a.iocs.domains), ("Emails", &a.iocs.emails)] {
                 ui.add_space(4.0);
                 card(ui, |ui| {
                     let shown = v.iter().filter(|x| show_noise || !is_noise_url(x)).count();
@@ -2247,7 +2603,7 @@ fn tab_network(ui: &mut egui::Ui, a: &Analysis) {
                         let noisy = is_noise_url(x);
                         if noisy && !show_noise { continue; }
                         let col = if x.contains("verify") { WARN } else if noisy { muted() } else { BAD };
-                        ui.label(RichText::new(trunc(x, 70)).monospace().size(11.5).color(col));
+                        wrap_mono(ui, &trunc(x, 70), 11.5, col);
                     }
                 });
             }
@@ -2257,7 +2613,7 @@ fn tab_network(ui: &mut egui::Ui, a: &Analysis) {
             egui::ScrollArea::vertical().id_salt("net_c2").max_height(h).auto_shrink([false, false]).show(&mut c[2], |ui| {
                 card(ui, |ui| {
                     heading(ui, &format!("Certificate / CRL / OCSP / schema ({})", noise.len()));
-                    for u in &noise { ui.label(RichText::new(trunc(u, 70)).monospace().size(11.0).color(muted())); }
+                    for u in &noise { wrap_mono(ui, &trunc(u, 70), 11.0, muted()); }
                 });
             });
         }
@@ -2310,7 +2666,7 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     ui.label(RichText::new(format!("{} confidence", h.confidence)).color(muted()).size(11.5));
                 });
                 for e in &h.evidence {
-                    ui.label(RichText::new(format!("    - {e}")).monospace().size(12.0).color(muted()));
+                    wrap_mono(ui, &format!("    - {e}"), 12.0, muted());
                 }
             });
         }
@@ -2320,9 +2676,9 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                 ui.label(RichText::new("no detections").color(muted()));
             }
             if let Some(e) = &a.die_db.entry {
-                ui.label(RichText::new(format!("entry point (stub on packed files): file offset {:#x}, RVA {:#x}, section {}", e.ep_offset, e.ep_rva, e.ep_section)).monospace().size(11.5).color(fg()));
+                wrap_mono(ui, &format!("entry point (stub on packed files): file offset {:#x}, RVA {:#x}, section {}", e.ep_offset, e.ep_rva, e.ep_section), 11.5, fg());
                 if e.overlay_size > 0 {
-                    ui.label(RichText::new(format!("overlay: file offset {:#x}, {} bytes", e.overlay_offset, e.overlay_size)).monospace().size(11.5).color(muted()));
+                    wrap_mono(ui, &format!("overlay: file offset {:#x}, {} bytes", e.overlay_offset, e.overlay_size), 11.5, muted());
                 }
             }
             for d in &a.die_db.results {
@@ -2333,9 +2689,9 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     if !d.options.is_empty() { t.push_str(&format!(" ({})", d.options)); }
                     ui.label(RichText::new(t).color(fg()).strong());
                 });
-                ui.label(RichText::new(format!("    rule: {}", d.script)).monospace().size(11.5).color(muted()));
+                wrap_mono(ui, &format!("    rule: {}", d.script), 11.5, muted());
                 for e in &d.evidence {
-                    ui.label(RichText::new(format!("    - {e}")).monospace().size(11.5).color(muted()));
+                    wrap_mono(ui, &format!("    - {e}"), 11.5, muted());
                 }
             }
             ui.label(RichText::new(format!("{} of {} DIE scripts ran", a.die_db.scripts_ran, a.die_db.scripts_total)).color(muted()).size(11.5));
@@ -2347,10 +2703,10 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     ui.horizontal(|ui| {
                         let col = if f.role == "likely stub/loader" { WARN } else if f.role == "likely packed payload" { BAD } else { muted() };
                         chip(ui, &f.role, col);
-                        ui.label(RichText::new(&f.section).color(fg()).monospace().size(12.5).strong());
+                        wrap_mono(ui, &&f.section, 12.5, fg());
                     });
                     for e in &f.evidence {
-                        ui.label(RichText::new(format!("    - {e}")).monospace().size(12.0).color(muted()));
+                        wrap_mono(ui, &format!("    - {e}"), 12.0, muted());
                     }
                 }
             });
@@ -2364,12 +2720,12 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     let col = if c.confidence == "high" { BAD } else { WARN };
                     ui.horizontal(|ui| {
                         chip(ui, &c.confidence, col);
-                        ui.label(RichText::new(format!("{} {}", c.va, c.instruction)).monospace().size(12.0).color(fg()));
+                        wrap_mono(ui, &format!("{} {}", c.va, c.instruction), 12.0, fg());
                         if c.in_loop {
                             ui.label(RichText::new("in-loop").color(muted()).size(11.5));
                         }
                     });
-                    ui.label(RichText::new(format!("    key {} - {}", c.key, c.note)).monospace().size(12.0).color(muted()));
+                    wrap_mono(ui, &format!("    key {} - {}", c.key, c.note), 12.0, muted());
                 }
             });
         }
@@ -2382,9 +2738,9 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     let col = if pv.confidence == "high" { BAD } else if pv.confidence == "speculative" { muted() } else { WARN };
                     ui.horizontal(|ui| {
                         chip(ui, &pv.confidence, col);
-                        ui.label(RichText::new(format!("{} key {} on {}", pv.op, pv.key, pv.scope)).monospace().size(12.0).color(fg()));
+                        wrap_mono(ui, &format!("{} key {} on {}", pv.op, pv.key, pv.scope), 12.0, fg());
                     });
-                    ui.label(RichText::new(format!("    {} new plausible string(s) - {}", pv.new_count, pv.note)).monospace().size(11.5).color(muted()));
+                    wrap_mono(ui, &format!("    {} new plausible string(s) - {}", pv.new_count, pv.note), 11.5, muted());
                     if ui.button("export decoded bytes").clicked() {
                         *export_msg = match deobf::render_bytes(&a.parsed, pv) {
                             Some(bytes) => {
@@ -2402,14 +2758,14 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     }
                     for s in &pv.strings {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("      {}  {}", s.va, s.text)).monospace().size(12.5).color(GOOD));
+                            wrap_mono(ui, &format!("      {}  {}", s.va, s.text), 12.5, GOOD);
                             if s.encoding == "utf16le" {
-                                ui.label(RichText::new("utf16").monospace().size(10.5).color(muted()));
+                                wrap_mono(ui, &"utf16", 10.5, muted());
                             }
                         });
                     }
                     if pv.new_count > pv.strings.len() {
-                        ui.label(RichText::new(format!("      ... and {} more", pv.new_count - pv.strings.len())).monospace().size(11.5).color(muted()));
+                        wrap_mono(ui, &format!("      ... and {} more", pv.new_count - pv.strings.len()), 11.5, muted());
                     }
                     ui.add_space(6.0);
                 }
@@ -2418,21 +2774,29 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                 }
             });
         }
-        if a.packers.iter().any(|h| h.kind == "packer" || h.kind == "protector") {
+        {
+            // always offered: the emulator path exists for exactly the files no
+            // signature matches, so hiding it behind "a packer was detected"
+            // would hide it from the samples that need it most
+            let known = a.packers.iter().any(|h| h.kind == "packer" || h.kind == "protector");
             slot!(cols, |ui| {
                 heading(ui, "unpack");
-                ui.label(RichText::new("Static recovery: UPX is decoded natively (official upx -d as fallback); MPRESS, ASPack and packrec engines are built in. Output is written next to the file as .unpacked and is only ever re-parsed inside don - it is NEVER executed. Not every protector can be recovered; failures say so honestly.").color(muted()).size(12.0));
+                ui.label(RichText::new(if known {
+                    "Static recovery: UPX is decoded natively (official upx -d as fallback); MPRESS, ASPack and packrec engines are built in. Output is written next to the file as .unpacked and is only ever re-parsed inside don - it is NEVER executed. Not every protector can be recovered; failures say so honestly."
+                } else {
+                    "No known packer or protector signature matched, which does not mean the file is unpacked: a custom stub has no name for Don to match. The emulator path follows such a stub anyway - it interprets the code, watches for the moment it executes bytes it wrote itself, dumps the image, rebuilds a PE with a real import directory and re-reads that file. Nothing is ever run on your computer."
+                }).color(muted()).size(12.0));
                 ui.add_space(4.0);
                 let busy = unpack_pending.is_some();
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("\u{1f4e6} unpack (static)")).on_hover_text("don unpack - native engines first, official upx -d fallback for exotic UPX").clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new("unpack (static)")).on_hover_text("don unpack - native engines first, official upx -d fallback for exotic UPX").clicked() {
                         let file = a.file.clone();
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack(&file, None).map_err(|e| e.to_string())); });
                         *unpack_pending = Some(rx);
                         *unpack_out = None;
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("\u{1f9ea} try emulator-assisted")).on_hover_text("don unpack --emu: watches for write-then-execute in the interpreted sandbox (64-bit only); the sample never runs natively").clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new("try emulator-assisted")).on_hover_text("don unpack --emu: watches for write-then-execute in the interpreted sandbox (64-bit only); the sample never runs natively").clicked() {
                         let file = a.file.clone();
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_emu(&file, None, 1_000_000).map_err(|e| e.to_string())); });
@@ -2441,10 +2805,11 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     }
                     if busy { ui.spinner(); }
                 });
+                ui.add_space(10.0);
                 if let Some(res) = &*unpack_out {
                     match res {
-                        Ok(m) => { ui.label(RichText::new(m).color(GOOD).size(12.0)); }
-                        Err(e) => { ui.label(RichText::new(e).color(BAD).size(12.0)); }
+                        Ok(m) => { wrap_mono(ui, &m, 11.5, GOOD); }
+                        Err(e) => { wrap_mono(ui, &e, 11.5, BAD); }
                     }
                 }
             });
@@ -2459,7 +2824,7 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     }
                     for h in pk {
                         let label = if h.version.is_empty() { h.name.clone() } else { format!("{} ({})", h.name, h.version) };
-                        ui.label(RichText::new(format!("{}: {}", h.kind, label)).monospace().size(12.0).color(WARN));
+                        wrap_mono(ui, &format!("{}: {}", h.kind, label), 12.0, WARN);
                     }
                 }
                 None => { ui.label(RichText::new("optional: the real DIE command-line tool (diec) is not set up. Not needed, the DIE database above is built in. Settings tab can point at diec for a cross-check.").color(muted()).size(12.0)); }
@@ -2493,7 +2858,7 @@ fn tab_mitre(ui: &mut egui::Ui, a: &Analysis) {
                     ui.label(RichText::new(&m.name).color(fg()).size(13.5).strong());
                 });
                 for ap in m.apis.iter().take(8) {
-                    ui.label(RichText::new(format!("    - {ap}")).monospace().size(12.0).color(muted()));
+                    wrap_mono(ui, &format!("    - {ap}"), 12.0, muted());
                 }
                 if m.apis.len() > 8 {
                     ui.label(RichText::new(format!("    ... +{} more", m.apis.len() - 8)).size(11.0).color(muted()));
@@ -2508,8 +2873,10 @@ fn tab_apis(ui: &mut egui::Ui, a: &Analysis, tab: &mut Tab, fn_highlight: &mut O
     egui::ScrollArea::vertical().show(ui, |ui| {
         card(ui, |ui| {
         heading(ui, "Interesting APIs");
+        let (notable, common): (Vec<&apis::ApiHit>, Vec<&apis::ApiHit>) =
+            a.api_hits.iter().partition(|h| !h.common);
         let mut cur = "";
-        for h in &a.api_hits {
+        for h in &notable {
             if h.category != cur {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -2520,8 +2887,8 @@ fn tab_apis(ui: &mut egui::Ui, a: &Analysis, tab: &mut Tab, fn_highlight: &mut O
             ui.label(RichText::new(format!("{:<36}{}", format!("{}!{}", h.dll, h.function), h.why)).monospace().size(12.5));
             if let Some((_, sites)) = a.api_sites.iter().find(|(n, _)| n.eq_ignore_ascii_case(&format!("{}!{}", h.dll, h.function))) {
                 let list: Vec<String> = sites.iter().take(8).map(|s| format!("{s:#x}")).collect();
-                let resp = ui.label(RichText::new(format!("    <- {} call site(s): {}{}  (click to open in Functions)", sites.len(), list.join(", "), if sites.len() > 8 { " ..." } else { "" })).monospace().size(11.5).color(ACCENT));
-                if resp.interact(egui::Sense::click()).clicked() {
+                let resp = wrap_mono(ui, &format!("    <- {} call site(s): {}{}  (click to open in Functions)", sites.len(), list.join(", "), if sites.len() > 8 { " ..." } else { "" }), 11.5, ACCENT);
+                if ui.interact(resp.rect, resp.id, egui::Sense::click()).clicked() {
                     *fn_highlight = Some(sites[0]);
                     *tab = Tab::Functions;
                 }
@@ -2529,6 +2896,33 @@ fn tab_apis(ui: &mut egui::Ui, a: &Analysis, tab: &mut Tab, fn_highlight: &mut O
         }
         if a.api_hits.is_empty() {
             ui.label("no interesting API imports");
+        }
+        if !common.is_empty() {
+            ui.add_space(10.0);
+            heading(ui, "Common capability (low signal)");
+            ui.label(
+                RichText::new(
+                    "Present in most modern executables: the program can do this, which says little about the file on its own.",
+                )
+                .size(11.5)
+                .color(muted()),
+            );
+            let mut cur2 = "";
+            for h in &common {
+                if h.category != cur2 {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        chip(ui, h.category, muted());
+                    });
+                    cur2 = h.category;
+                }
+                ui.label(
+                    RichText::new(format!("{:<36}{}", format!("{}!{}", h.dll, h.function), h.why))
+                        .monospace()
+                        .size(12.5)
+                        .color(muted()),
+                );
+            }
         }
         });
     });
@@ -2565,7 +2959,7 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                                     ui.label(RichText::new("ROT13-hidden indicators").color(fg()).size(12.5).strong());
                                 });
                                 for (orig, dec) in c.rot13_decoded.iter().take(10) {
-                                    ui.label(RichText::new(format!("{} -> {}", orig, dec)).color(muted()).size(11.5).monospace());
+                                    wrap_mono(ui, &format!("{} -> {}", orig, dec), 11.5, muted());
                                 }
                             }
                             for (name, v) in groups {
@@ -2575,7 +2969,7 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                                     ui.label(RichText::new(name).color(fg()).size(12.5).strong());
                                 });
                                 for s in v.iter().take(6) {
-                                    ui.label(RichText::new(trunc(s, 58)).monospace().size(11.5).color(muted()));
+                                    wrap_mono(ui, &trunc(s, 58), 11.5, muted());
                                 }
                                 if v.len() > 6 {
                                     ui.label(RichText::new(format!("   \u{2026} +{} more (use the filter)", v.len() - 6)).size(10.5).color(muted()));
@@ -2591,8 +2985,8 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                             ui.label(RichText::new("assembled on the stack by immediate-to-memory movs, recovered statically, nothing executed. Ordinary compiler code does this too: hits are leads, not proof.").color(muted()).size(11.0));
                             ui.add_space(4.0);
                             for s in a.stack_strings.iter().take(64) {
-                                ui.label(RichText::new(format!("{} ({} movs)", s.va, s.writes)).monospace().size(10.5).color(muted()));
-                                ui.label(RichText::new(trunc(&s.text, 60)).monospace().size(12.0).color(GOOD));
+                                wrap_mono(ui, &format!("{} ({} movs)", s.va, s.writes), 10.5, muted());
+                                wrap_mono(ui, &trunc(&s.text, 60), 12.0, GOOD);
                             }
                             if a.stack_strings.len() > 64 {
                                 ui.label(RichText::new(format!("... and {} more", a.stack_strings.len() - 64)).size(11.0).color(muted()));
@@ -2696,13 +3090,283 @@ impl App {
         }
     }
 
+    /// Automatic payload decode: the same engine as `don FILE decode`, run on
+    /// demand so the window never guesses a scheme on its own.
+    fn tab_decode(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.decode_pending {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.decode_out = Some(r);
+                    self.decode_pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.decode_out = Some(Err("the decode run stopped unexpectedly".into()));
+                    self.decode_pending = None;
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            heading(ui, "Decode payload");
+            let busy = self.decode_pending.is_some();
+            let can_run = self.analysis.is_some();
+            if ui
+                .add_enabled(can_run && !busy, egui::Button::new("try to decode"))
+                .on_hover_text("compression, base64/hex, XOR, RC4, AES, ChaCha20 and TEA family, layer after layer")
+                .clicked()
+            {
+                if let Some(a) = &self.analysis {
+                    let path = std::path::PathBuf::from(&a.file);
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let r = std::fs::read(&path)
+                            .map_err(|e| format!("cannot read {}: {e}", path.display()))
+                            .and_then(|bytes| {
+                                let parsed = crate::pe_info::parse(bytes.clone()).ok();
+                                Ok(crate::autodecode::decode_file(&bytes, parsed.as_ref()))
+                            });
+                        let _ = tx.send(r);
+                    });
+                    self.decode_pending = Some(rx);
+                    self.decode_out = None;
+                    self.decode_msg = None;
+                }
+            }
+            if busy {
+                ui.spinner();
+                ui.label(RichText::new("trying the schemes, bounded in time").size(11.0).color(muted()));
+            }
+        });
+        ui.add_space(6.0);
+        if let Some(m) = &self.decode_msg {
+            ui.label(RichText::new(m).color(GOOD));
+            ui.add_space(4.0);
+        }
+        match &self.decode_out {
+            None => {
+                ui.label(
+                    RichText::new(if self.analysis.is_some() {
+                        "try to decode an encrypted or compressed payload inside this file"
+                    } else {
+                        "open a file first"
+                    })
+                    .color(muted()),
+                );
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("decode: {e}")).color(BAD));
+            }
+            Some(Ok(r)) if r.layers.is_empty() => {
+                ui.horizontal(|ui| {
+                    chip(ui, "nothing decoded", muted());
+                    ui.label(RichText::new("no scheme produced readable output from any region").color(fg()));
+                });
+                if let Some(g) = &r.gave_up {
+                    ui.label(RichText::new(format!("({g})")).size(11.5).color(muted()));
+                }
+            }
+            Some(Ok(r)) => {
+                let bytes = crate::autodecode::last_bytes(r);
+                ui.horizontal(|ui| {
+                    chip(ui, &format!("{} layer(s)", r.layers.len()), ACCENT);
+                    ui.label(RichText::new(format!("from {}", r.region)).color(fg()));
+                    if let Some(b) = &bytes {
+                        if ui.button("save recovered bytes\u{2026}").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_file_name("recovered.bin").save_file() {
+                                self.decode_msg = Some(match std::fs::write(&p, b) {
+                                    Ok(_) => format!("wrote {} byte(s) to {}", b.len(), p.display()),
+                                    Err(e) => format!("could not write {}: {e}", p.display()),
+                                });
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                for (i, l) in r.layers.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("layer {}", i + 1)).strong().color(ACCENT));
+                        ui.label(RichText::new(&l.method).color(fg()));
+                        if !l.key.is_empty() {
+                            wrap_mono(ui, &format!("key {}", l.key), 11.5, muted());
+                        }
+                        ui.label(
+                            RichText::new(format!("{} -> {} bytes, confidence {}", l.in_len, l.out_len, l.score))
+                                .size(11.5)
+                                .color(muted()),
+                        );
+                    });
+                }
+                if let Some(a) = &r.artifact {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        chip(ui, a.kind, GOOD);
+                        ui.label(RichText::new(format!("{} bytes", a.size)).color(fg()));
+                    });
+                    if !a.sha_hint.is_empty() {
+                        ui.label(RichText::new(&a.sha_hint).size(11.5).color(muted()));
+                    }
+                    if !a.indicators.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("indicators").size(12.0).color(muted()));
+                        for i in &a.indicators {
+                            wrap_mono(ui, &format!("    - {i}"), 11.5, fg());
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("decoded in memory and re-read statically; nothing was executed")
+                        .size(11.0)
+                        .color(muted()),
+                );
+            }
+        }
+    }
+
+    /// Capa rules: run the vendored rule set (or a folder the user picks) over
+    /// the opened file and list what matched. The rule engine is in crate::capa.
+    fn tab_capa(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.capa_pending {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.capa_out = Some(r);
+                    self.capa_pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.capa_out = Some(Err("capa run stopped unexpectedly".into()));
+                    self.capa_pending = None;
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            heading(ui, "Capa");
+            let busy = self.capa_pending.is_some();
+            let can_run = self.analysis.is_some();
+            if ui
+                .add_enabled(can_run && !busy, egui::Button::new("run capa"))
+                .on_hover_text("match the capa rule set against this file")
+                .clicked()
+            {
+                if let Some(a) = &self.analysis {
+                    let path = std::path::PathBuf::from(&a.file);
+                    let dir = if self.capa_dir.trim().is_empty() {
+                        None
+                    } else {
+                        Some(std::path::PathBuf::from(self.capa_dir.clone()))
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::capa::run(&path, dir.as_deref()));
+                    });
+                    self.capa_pending = Some(rx);
+                    self.capa_out = None;
+                }
+            }
+            if busy {
+                ui.spinner();
+            }
+            if ui
+                .button("choose rules folder\u{2026}")
+                .on_hover_text("a folder of capa .yml rules, subfolders included")
+                .clicked()
+            {
+                if let Some(d) = rfd::FileDialog::new().set_title("choose a folder of capa rules").pick_folder() {
+                    self.capa_dir = d.display().to_string();
+                    self.capa_out = None;
+                }
+            }
+            if !self.capa_dir.is_empty() {
+                if ui.small_button("use bundled rules").clicked() {
+                    self.capa_dir.clear();
+                    self.capa_out = None;
+                }
+                ui.label(RichText::new(&self.capa_dir).size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88)))
+                    .on_hover_text(&self.capa_dir);
+            } else {
+                ui.label(RichText::new("bundled rule set").size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88)));
+            }
+        });
+        ui.add_space(6.0);
+
+        match &self.capa_out {
+            None => {
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new(if self.analysis.is_some() {
+                            "run the rule set to see which behaviours the file carries"
+                        } else {
+                            "open a Windows program first"
+                        })
+                        .color(Color32::from_rgb(0x6a, 0x77, 0x88)),
+                    );
+                });
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("capa: {e}")).color(BAD));
+            }
+            Some(Ok(v)) => {
+                let n = v.hits.len();
+                let summary = format!(
+                    "{} rule(s) matched out of {} loaded{}",
+                    n,
+                    v.loaded,
+                    if v.skipped.is_empty() { String::new() } else { format!(", {} skipped", v.skipped.len()) }
+                );
+                ui.label(RichText::new(summary).strong().color(if n > 0 { fg() } else { Color32::from_rgb(0x6a, 0x77, 0x88) }));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("filter:");
+                    ui.add(egui::TextEdit::singleline(&mut self.capa_filter).desired_width(220.0).hint_text("rule name, namespace, description"));
+                });
+                ui.add_space(4.0);
+                let q = self.capa_filter.to_lowercase();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let mut shown = 0usize;
+                    for h in &v.hits {
+                        let hay = format!("{} {} {}", h.name, h.namespace, h.description).to_lowercase();
+                        if !q.is_empty() && !hay.contains(&q) {
+                            continue;
+                        }
+                        shown += 1;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&h.name).strong().color(ACCENT));
+                            ui.label(RichText::new(format!("{} / {}", h.namespace, h.scope)).size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88)));
+                        });
+                        if !h.description.is_empty() {
+                            ui.label(RichText::new(&h.description).size(12.0));
+                        }
+                        if !h.mbc.is_empty() {
+                            ui.label(RichText::new(format!("MBC: {}", h.mbc.join(", "))).size(11.0).color(Color32::from_rgb(0x8a, 0x94, 0xa6)));
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if shown == 0 {
+                        ui.label(RichText::new("no rule matched").color(Color32::from_rgb(0x6a, 0x77, 0x88)));
+                    }
+                });
+            }
+        }
+    }
+
     fn tab_rules(&mut self, ui: &mut egui::Ui) {
         self.poll_rules();
+        if let Some(rx) = &self.rules_yara_pending {
+            if let Ok(r) = rx.try_recv() {
+                self.rules_yara_out = Some(r);
+                self.rules_yara_pending = None;
+            }
+        }
+        if self.rules_yara_pending.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)); }
         if self.rules_pending.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
         ui.horizontal(|ui| {
-            heading(ui, "Rules (YARA-style)");
+            heading(ui, "Rules (YARA)");
             if ui.button("choose .yar/.rules file\u{2026}").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("rules", &["yar", "rules", "txt"])
@@ -2719,8 +3383,30 @@ impl App {
                 }
                 ui.label(RichText::new(&self.rules_path).size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88)));
             }
+            if ui.button("choose rules folder\u{2026}").on_hover_text("every .yar / .yara file under the folder, subfolders included").clicked() {
+                if let Some(d) = rfd::FileDialog::new().set_title("choose a folder of .yar / .yara rules").pick_folder() {
+                    self.rules_dir = d.display().to_string();
+                    self.rules_yara = true;
+                    self.rules_out = None;
+                    self.rules_yara_out = None;
+                }
+            }
+            if !self.rules_dir.is_empty() {
+                if ui.small_button("clear folder").clicked() {
+                    self.rules_dir.clear();
+                    self.rules_yara_out = None;
+                }
+                ui.label(RichText::new(&self.rules_dir).size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88))).on_hover_text(&self.rules_dir);
+            }
+            if ui.checkbox(&mut self.rules_yara, "full YARA engine")
+                .on_hover_text("compile the rules with yara-x (the real YARA language) instead of the built-in subset matcher")
+                .changed()
+            {
+                self.rules_out = None;
+                self.rules_yara_out = None;
+            }
             let running = self.rules_pending.is_some();
-            if ui.add_enabled(!running, egui::Button::new("\u{25b6} run")).clicked() {
+            if ui.add_enabled(!running, egui::Button::new("\u{25b6}  run")).clicked() {
                 self.rules_out = None;
                 self.start_rules();
             }
@@ -2728,7 +3414,72 @@ impl App {
                 ui.label(RichText::new("scanning...").size(11.0).color(muted()));
             }
         });
-        ui.label(RichText::new("own engine, YARA subset: text/nocase/wide, hex ??, regex-lite (. .* \\xNN); conditions: any/all/N of, and/or/not, filesize, pe.imports, pe.number_of_sections. Hits are byte/import matches - heuristics, not proof.").size(11.0).italics().color(Color32::from_rgb(0x6a, 0x77, 0x88)));
+        let note = if self.rules_yara || !self.rules_dir.is_empty() {
+            "full YARA engine (yara-x): the real YARA language, including the pe/hash/math modules. A rule file that fails to compile is listed and skipped; the rest still run."
+        } else {
+            "own engine, YARA subset: text/nocase/wide, hex ??, regex-lite (. .* \\xNN); conditions: any/all/N of, and/or/not, filesize, pe.imports, pe.number_of_sections. Hits are byte/import matches - heuristics, not proof."
+        };
+        ui.label(RichText::new(note).size(11.0).italics().color(Color32::from_rgb(0x6a, 0x77, 0x88)));
+        if self.rules_yara || !self.rules_dir.is_empty() {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                card(ui, |ui| {
+                    match &self.rules_yara_out {
+                        None if self.rules_yara_pending.is_some() => {
+                            ui.label("compiling the rules and scanning - this runs off the UI thread; results appear here");
+                        }
+                        None => {
+                            let what = if self.rules_dir.is_empty() { "the bundled ruleset".to_string() } else { format!("every rule file under {}", self.rules_dir) };
+                            ui.label(format!("press run - {what} is compiled once, then run against this file"));
+                        }
+                        Some(Err(e)) => { ui.label(RichText::new(format!("error: {e}")).color(BAD)); }
+                        Some(Ok(r)) => {
+                            let head = if r.matches.is_empty() {
+                                format!("no rule matched - {} rule(s) from {} file(s)", r.rule_count, r.files)
+                            } else {
+                                format!("{} rule(s) matched - {} rule(s) loaded from {} file(s)", r.matches.len(), r.rule_count, r.files)
+                            };
+                            ui.label(RichText::new(head).size(14.0).color(if r.matches.is_empty() { GOOD } else { fg() }).strong());
+                            ui.label(RichText::new(&r.origin).size(11.0).color(muted()));
+                            ui.add_space(6.0);
+                            for m in &r.matches {
+                                let scol = match m.severity.to_ascii_lowercase().as_str() {
+                                    "critical" | "high" => BAD,
+                                    "medium" | "moderate" => WARN,
+                                    "low" => ACCENT,
+                                    _ => muted(),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("[{}]", m.severity)).color(scol).size(12.0).strong());
+                                    ui.label(RichText::new(&m.rule).size(14.0).strong());
+                                    ui.label(RichText::new(&m.namespace).size(11.0).color(muted()));
+                                });
+                                if !m.description.is_empty() {
+                                    ui.label(RichText::new(&m.description).size(12.0).color(muted()));
+                                }
+                                if !m.tags.is_empty() {
+                                    ui.label(RichText::new(format!("tags: {}", m.tags.join(", "))).size(11.0).color(muted()));
+                                }
+                                for sh in m.strings.iter().take(6) {
+                                    ui.label(RichText::new(format!("    {} at {:#x}: {}", sh.id, sh.offset, sh.data)).monospace().size(11.5));
+                                }
+                                if m.strings.len() > 6 {
+                                    ui.label(RichText::new(format!("    ... {} more match(es)", m.strings.len() - 6)).size(11.0).color(muted()));
+                                }
+                                ui.add_space(6.0);
+                            }
+                            if !r.errors.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(format!("{} rule file(s) did not compile:", r.errors.len())).size(12.0).color(WARN).strong());
+                                for e in &r.errors {
+                                    ui.label(RichText::new(e).size(11.5).color(muted()));
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            return;
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             card(ui, |ui| {
             match &self.rules_out {
@@ -2763,7 +3514,38 @@ impl App {
         });
     }
 
+    fn start_rules_yara(&mut self) {
+        let Some(a) = &self.analysis else {
+            self.rules_yara_out = Some(Err("open a file first".into()));
+            return;
+        };
+        let file = a.file.clone();
+        let dir = self.rules_dir.clone();
+        let single = self.rules_path.clone();
+        self.rules_yara_out = None;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let engine = if !dir.is_empty() {
+                crate::yara_engine::load_dir(std::path::Path::new(&dir))
+            } else if !single.is_empty() {
+                match std::fs::read_to_string(&single) {
+                    Ok(t) => crate::yara_engine::load_source(&single, &t),
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                crate::yara_engine::load_source("bundled", &rules::default_ruleset())
+            };
+            let r = engine.and_then(|e| crate::yara_engine::scan_path(&e, std::path::Path::new(&file)));
+            let _ = tx.send(r);
+        });
+        self.rules_yara_pending = Some(rx);
+    }
+
     fn start_rules(&mut self) {
+        if self.rules_yara || !self.rules_dir.is_empty() {
+            self.start_rules_yara();
+            return;
+        }
         let Some(a) = &self.analysis else {
             self.rules_out = Some(Err("open a file first".into()));
             return;
@@ -2828,7 +3610,7 @@ impl App {
             ui.label(RichText::new("steps:").size(12.0).color(muted()));
             ui.add(egui::TextEdit::singleline(&mut self.emu_steps).desired_width(90.0));
             let running = self.emu_pending.is_some();
-            if ui.add_enabled(!running, egui::Button::new(if running { "running\u{2026}" } else { "\u{25b6} emulate" })).clicked() {
+            if ui.add_enabled(!running, egui::Button::new(if running { "running\u{2026}" } else { "\u{25b6}  emulate" })).clicked() {
                 self.emu_out = None;
                 self.start_emulation();
             }
@@ -2866,7 +3648,7 @@ impl App {
                         card(ui, |ui| {
                             card_title(ui, "warn", "Behavior chains (multi-step patterns)", Some(r.chains.len()));
                             for c in &r.chains {
-                                ui.label(RichText::new(c).monospace().size(11.5).color(BAD));
+                                wrap_mono(ui, &c, 11.5, BAD);
                             }
                         });
                     }
@@ -2874,7 +3656,7 @@ impl App {
                         card(ui, |ui| {
                             card_title(ui, "warn", "Unpacking / decoding in memory", Some(r.unpack_events.len()));
                             for e in &r.unpack_events {
-                                ui.label(RichText::new(e).monospace().size(11.5).color(WARN));
+                                wrap_mono(ui, &e, 11.5, WARN);
                             }
                         });
                     }
@@ -2894,7 +3676,7 @@ impl App {
                             card_title(ui, "down", "Fake filesystem activity", Some(r.files.len()));
                             for f in &r.files {
                                 let bait = f.detail.contains("BAIT") || f.detail.contains("STEALER");
-                                ui.label(RichText::new(format!("{:<12} {} {}", f.op, f.path, f.detail)).monospace().size(11.5).color(if bait { BAD } else { fg() }));
+                                wrap_mono(ui, &format!("{:<12} {} {}", f.op, f.path, f.detail), 11.5, if bait { BAD } else { fg() });
                             }
                         });
                     }
@@ -2903,7 +3685,7 @@ impl App {
                             card_title(ui, "gear", "Fake registry activity", Some(r.registry.len()));
                             for e in &r.registry {
                                 let run = e.key.contains("CurrentVersion\\Run");
-                                ui.label(RichText::new(format!("{:<18} {} {}", e.op, e.key, e.detail)).monospace().size(11.5).color(if run { WARN } else { fg() }));
+                                wrap_mono(ui, &format!("{:<18} {} {}", e.op, e.key, e.detail), 11.5, if run { WARN } else { fg() });
                             }
                         });
                     }
@@ -2911,7 +3693,7 @@ impl App {
                         card(ui, |ui| {
                             card_title(ui, "nodes", "Network attempts (fake - nothing left the machine)", Some(r.network.len()));
                             for e in &r.network {
-                                ui.label(RichText::new(format!("{:<14} {} {}", e.op, e.target, e.detail)).monospace().size(11.5).color(ACCENT));
+                                wrap_mono(ui, &format!("{:<14} {} {}", e.op, e.target, e.detail), 11.5, ACCENT);
                             }
                         });
                     }
@@ -2919,7 +3701,7 @@ impl App {
                         card(ui, |ui| {
                             card_title(ui, "warn", "Process / injection primitives (fake)", Some(r.processes.len()));
                             for e in &r.processes {
-                                ui.label(RichText::new(e).monospace().size(11.5).color(WARN));
+                                wrap_mono(ui, &e, 11.5, WARN);
                             }
                         });
                     }
@@ -2955,7 +3737,7 @@ impl App {
                             }
                             shown += 1;
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{:<8}", cat)).monospace().size(11.0).color(api_cat_color(cat)));
+                                wrap_mono(ui, &format!("{:<8}", cat), 11.0, api_cat_color(cat));
                                 ui.label(RichText::new(line).monospace().size(11.5));
                             });
                         }
@@ -2968,7 +3750,7 @@ impl App {
                         card(ui, |ui| {
                             card_title(ui, "warn", "Coverage limits hit", Some(r.unsupported.len()));
                             for u in r.unsupported.iter().take(24) {
-                                ui.label(RichText::new(u).monospace().size(11.5).color(WARN));
+                                wrap_mono(ui, &u, 11.5, WARN);
                             }
                         });
                     }
@@ -2991,7 +3773,7 @@ impl App {
             }
             if !self.diff_path.is_empty() {
                 ui.label(RichText::new(&self.diff_path).size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88)));
-                if ui.button("\u{25b6} compare").clicked() {
+                if ui.button("\u{25b6}  compare").clicked() {
                     let res = (|| {
                         let a = self.analysis.as_ref().ok_or("open a file first")?;
                         let bytes = std::fs::read(&self.diff_path).map_err(|e| e.to_string())?;
@@ -3026,17 +3808,17 @@ impl App {
                         if added.is_empty() && removed.is_empty() { continue; }
                         ui.label(RichText::new(name).color(ACCENT).size(13.5));
                         for x in added.iter().take(20) {
-                            ui.label(RichText::new(format!("  + {x}")).monospace().size(12.0).color(GOOD));
+                            wrap_mono(ui, &format!("  + {x}"), 12.0, GOOD);
                         }
                         for x in removed.iter().take(20) {
-                            ui.label(RichText::new(format!("  - {x}")).monospace().size(12.0).color(BAD));
+                            wrap_mono(ui, &format!("  - {x}"), 12.0, BAD);
                         }
                         ui.add_space(4.0);
                     }
                     if !d.sections_changed.is_empty() {
                         ui.label(RichText::new("sections with changed bytes (same name, different SHA-256)").color(ACCENT).size(13.5));
                         for x in d.sections_changed.iter().take(20) {
-                            ui.label(RichText::new(format!("  ~ {x}")).monospace().size(12.0).color(WARN));
+                            wrap_mono(ui, &format!("  ~ {x}"), 12.0, WARN);
                         }
                     }
                 }
@@ -3070,7 +3852,7 @@ impl App {
             if ui.button("next \u{25b6}").clicked() {
                 self.hex_offset = (self.hex_offset + PAGE).min(total.saturating_sub(1));
             }
-            ui.label(RichText::new("offset").monospace().size(11.0).color(muted()));
+            wrap_mono(ui, &"offset", 11.0, muted());
             let r = ui.add(egui::TextEdit::singleline(&mut self.hex_input).desired_width(90.0).hint_text("0x0").font(egui::TextStyle::Monospace));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let t = self.hex_input.trim();
@@ -3138,7 +3920,7 @@ impl App {
                     let ascii: String = chunk.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '\u{00b7}' }).collect();
                     lines.push_str(&format!("{off:08x}  {:<48} {}\n", hexpart.join(" "), ascii));
                 }
-                ui.label(RichText::new(lines).monospace().size(12.0).color(fg()));
+                wrap_mono(ui, &lines, 12.0, fg());
             });
         });
     }
@@ -3305,9 +4087,9 @@ impl App {
             match &self.view_out {
                 Some(Ok(text)) => {
                     card(ui, |ui| {
-                        ui.label(RichText::new(format!("don {} {} {}", if self.view_cmd == "batch" { self.view_batch_dir.as_str() } else { file.as_str() }, self.view_cmd, self.view_args).trim_end().to_string()).monospace().size(11.5).color(ACCENT));
+                        wrap_mono(ui, &format!("don {} {} {}", if self.view_cmd == "batch" { self.view_batch_dir.as_str() } else { file.as_str() }, self.view_cmd, self.view_args).trim_end().to_string(), 11.5, ACCENT);
                         ui.add_space(4.0);
-                        ui.label(RichText::new(text).monospace().size(12.0).color(fg()));
+                        wrap_mono(ui, &text, 12.0, fg());
                     });
                 }
                 Some(Err(e)) => { card(ui, |ui| { ui.label(RichText::new(e).color(BAD).size(12.0)); }); }
@@ -3331,7 +4113,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             let full = if c.args.is_empty() { format!("don {file} {}", c.name) } else { format!("don {file} {} {}", c.name, c.args) };
                             if ui.button("copy").on_hover_text("copy the full command").clicked() { ui.ctx().copy_text(full.clone()); }
-                            ui.label(RichText::new(format!("{} {}", c.name, c.args).trim_end().to_string()).monospace().size(12.5).color(Color32::from_rgb(0x7e, 0xd4, 0xfc)));
+                            wrap_mono(ui, &format!("{} {}", c.name, c.args).trim_end().to_string(), 12.5, Color32::from_rgb(0x7e, 0xd4, 0xfc));
                             ui.label(RichText::new(c.desc).size(11.5).color(muted()));
                         });
                     });
@@ -3345,9 +4127,17 @@ impl App {
             heading(ui, "Theme");
             ui.horizontal(|ui| {
                 let light = is_light();
-                if ui.selectable_label(!light, "Dark").clicked() && light { LIGHT.store(false, std::sync::atomic::Ordering::Relaxed); apply_theme(ui.ctx()); }
-                if ui.selectable_label(light, "Light").clicked() && !light { LIGHT.store(true, std::sync::atomic::Ordering::Relaxed); apply_theme(ui.ctx()); }
-                ui.label(RichText::new("also set DON_THEME=light before starting").size(11.5).color(muted()));
+                if ui.selectable_label(!light, "Dark").clicked() && light {
+                    LIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
+                    apply_theme(ui.ctx());
+                    self.settings_msg = Some(save_theme(false));
+                }
+                if ui.selectable_label(light, "Light").clicked() && !light {
+                    LIGHT.store(true, std::sync::atomic::Ordering::Relaxed);
+                    apply_theme(ui.ctx());
+                    self.settings_msg = Some(save_theme(true));
+                }
+                ui.label(RichText::new("saved to the config file; DON_THEME overrides it for one run").size(11.5).color(muted()));
             });
             ui.add_space(8.0);
             heading(ui, "External tools");
@@ -3360,12 +4150,12 @@ impl App {
                 ui.label(RichText::new("don decodes UPX natively, including scrambled-UPX recovery - no helper needed. The official `upx -d` is an optional fallback for exotic variants (LZMA). MPRESS, ASPack and the packrec engine are also built in.").size(11.5).color(muted()));
                 ui.add_space(2.0);
                 match &self.resolved_upx {
-                    Some(p) => { ui.horizontal(|ui| { chip(ui, "found", GOOD); ui.label(RichText::new(trunc(p, 64)).monospace().size(11.0).color(fg())); }); }
+                    Some(p) => { ui.horizontal(|ui| { chip(ui, "found", GOOD); wrap_mono(ui, &trunc(p, 64), 11.0, fg()); }); }
                     None => { ui.horizontal(|ui| { chip(ui, "not found", WARN); ui.label(RichText::new("optional fallback not found - native UPX decoding and the built-in unpackers (MPRESS, ASPack, packrec) all still work").size(11.0).color(muted())); }); }
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("path").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"path", 11.0, muted());
                     ui.add(egui::TextEdit::singleline(&mut self.settings_upx).desired_width(360.0).hint_text("auto-detect").font(egui::TextStyle::Monospace));
                     if ui.button("Browse\u{2026}").clicked() {
                         if let Some(p) = rfd::FileDialog::new().add_filter("upx", &["exe"]).add_filter("all", &["*"]).pick_file() {
@@ -3381,12 +4171,12 @@ impl App {
                 ui.label(RichText::new("optional: adds the official DIE database on the Compiler and Packers tabs. don's built-in DIE-signature engine is always on either way.").size(11.5).color(muted()));
                 ui.add_space(2.0);
                 match &self.resolved_diec {
-                    Some(p) => { ui.horizontal(|ui| { chip(ui, "found", GOOD); ui.label(RichText::new(trunc(p, 64)).monospace().size(11.0).color(fg())); }); }
+                    Some(p) => { ui.horizontal(|ui| { chip(ui, "found", GOOD); wrap_mono(ui, &trunc(p, 64), 11.0, fg()); }); }
                     None => { ui.horizontal(|ui| { chip(ui, "not found", WARN); ui.label(RichText::new("using built-in signatures (always on); set a path to add the official database").size(11.0).color(muted())); }); }
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("path").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"path", 11.0, muted());
                     ui.add(egui::TextEdit::singleline(&mut self.settings_diec).desired_width(360.0).hint_text("auto-detect").font(egui::TextStyle::Monospace));
                     if ui.button("Browse\u{2026}").clicked() {
                         if let Some(p) = rfd::FileDialog::new().add_filter("diec", &["exe"]).add_filter("all", &["*"]).pick_file() {
@@ -3402,25 +4192,25 @@ impl App {
                 ui.label(RichText::new("Sends the finished static-analysis REPORT TEXT to the provider you choose and shows its plain-language summary. The file itself is never uploaded. The model id is used exactly as written - no paid fallback.").size(11.5).color(muted()));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("provider").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"provider", 11.0, muted());
                     for (slug, label) in [("openrouter", "OpenRouter"), ("openai", "OpenAI-compatible"), ("anthropic", "Anthropic"), ("gemini", "Gemini")] {
                         ui.selectable_value(&mut self.ai_provider, slug.to_string(), label);
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("model").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"model", 11.0, muted());
                     ui.add(egui::TextEdit::singleline(&mut self.ai_model).desired_width(520.0).hint_text("exact model id, e.g. nvidia/nemotron-3-ultra-550b-a55b:free").font(egui::TextStyle::Monospace));
                 });
                 if self.ai_provider == "openai" {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("endpoint").monospace().size(11.0).color(muted()));
+                        wrap_mono(ui, &"endpoint", 11.0, muted());
                         ui.add(egui::TextEdit::singleline(&mut self.ai_base).desired_width(360.0).hint_text("https://your-server/v1").font(egui::TextStyle::Monospace));
                     });
                 }
                 let prov = crate::ai::Provider::from_slug(&self.ai_provider).unwrap_or(crate::ai::Provider::OpenRouter);
                 let saved = crate::ai::load_key(prov);
                 match &saved {
-                    Some(k) => { ui.label(RichText::new(format!("saved key: {}", crate::ai::mask(k))).monospace().size(12.0).color(GOOD)); }
+                    Some(k) => { wrap_mono(ui, &format!("saved key: {}", crate::ai::mask(k)), 12.0, GOOD); }
                     None => { ui.label(RichText::new("no key saved for this provider yet").size(12.0).color(WARN)); }
                 }
                 ui.horizontal(|ui| {
@@ -3473,21 +4263,21 @@ impl App {
                 ui.label(RichText::new("Mode: Static is the default and never contacts anything. Dynamic / Both let the Dynamic tab upload the file to a CAPEv2 server YOU host; it runs only in that server's guest VM, never in don.").size(11.5).color(muted()));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("mode").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"mode", 11.0, muted());
                     for (v, l) in [("static", "Static"), ("dynamic", "Dynamic"), ("both", "Both")] {
                         ui.selectable_value(&mut self.settings_cape_mode, v.to_string(), l);
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("server URL").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"server URL", 11.0, muted());
                     ui.add(egui::TextEdit::singleline(&mut self.settings_cape_url).desired_width(320.0).hint_text("http://192.168.56.10:8000").font(egui::TextStyle::Monospace));
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("API token ").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"API token ", 11.0, muted());
                     ui.add(egui::TextEdit::singleline(&mut self.settings_cape_token).password(true).desired_width(320.0).hint_text("optional; DON_CAPE_TOKEN env var overrides").font(egui::TextStyle::Monospace));
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("VM name   ").monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &"VM name   ", 11.0, muted());
                     ui.add(egui::TextEdit::singleline(&mut self.settings_cape_machine).desired_width(320.0).hint_text("optional").font(egui::TextStyle::Monospace));
                 });
                 ui.label(RichText::new("http:// only (no TLS in this build). The token is saved in plain text in the config file below.").size(11.0).color(WARN));
@@ -3497,7 +4287,7 @@ impl App {
 
             card(ui, |ui| {
                 card_title(ui, "gear", "Configuration", None);
-                ui.label(RichText::new(format!("config file: {}", config::config_path().display())).monospace().size(11.0).color(muted()));
+                wrap_mono(ui, &format!("config file: {}", config::config_path().display()), 11.0, muted());
                 ui.label(RichText::new("detection order: DON_UPX / DON_DIEC env vars  >  this config file  >  bundled tools/ folder  >  PATH").size(11.0).color(muted()));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -3509,6 +4299,8 @@ impl App {
                             cape_url: non_empty(&self.settings_cape_url),
                             cape_token: non_empty(&self.settings_cape_token),
                             cape_machine: non_empty(&self.settings_cape_machine),
+                            // keep whatever theme is on screen, or the save would reset it
+                            theme: Some(if is_light() { "light".into() } else { "dark".into() }),
                         };
                         match config::save(&cfg) {
                             Ok(p) => {
@@ -3555,7 +4347,7 @@ impl App {
                 card_title(ui, "shield", "API key (stored only on this computer)", None);
                 let saved = crate::vt::load_key();
                 match &saved {
-                    Some(k) => { ui.label(RichText::new(format!("saved key: {}", crate::vt::mask(k))).monospace().size(12.0).color(GOOD)); }
+                    Some(k) => { wrap_mono(ui, &format!("saved key: {}", crate::vt::mask(k)), 12.0, GOOD); }
                     None => { ui.label(RichText::new("no key saved yet. Paste your own VirusTotal API key (free account works, about 4 requests/minute).").size(12.0).color(WARN)); }
                 }
                 ui.horizontal(|ui| {
@@ -3580,23 +4372,25 @@ impl App {
                 return;
             };
             let has_key = crate::vt::load_key().is_some();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("sha256 {sha}")).monospace().size(11.0).color(muted()));
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.vt_relations, "also fetch relations (domains, IPs, dropped files)");
-                let busy = self.vt_pending.is_some();
-                if ui.add_enabled(has_key && !busy, egui::Button::new("\u{1f50d} look up by hash")).clicked() {
-                    if let Some(key) = crate::vt::load_key() {
-                        let rel = self.vt_relations;
-                        let sha2 = sha.clone();
-                        let (tx, rx) = mpsc::channel();
-                        std::thread::spawn(move || { let _ = tx.send(crate::vt::lookup(&key, &sha2, rel)); });
-                        self.vt_pending = Some(rx);
-                        self.vt_msg = None;
+            card(ui, |ui| {
+                card_title(ui, "bolt", "Look up", None);
+                wrap_mono(ui, &format!("sha256 {sha}"), 11.0, muted());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.vt_relations, "also fetch relations (domains, IPs, dropped files)");
+                    let busy = self.vt_pending.is_some();
+                    if ui.add_enabled(has_key && !busy, egui::Button::new("\u{1f50d} look up by hash")).clicked() {
+                        if let Some(key) = crate::vt::load_key() {
+                            let rel = self.vt_relations;
+                            let sha2 = sha.clone();
+                            let (tx, rx) = mpsc::channel();
+                            std::thread::spawn(move || { let _ = tx.send(crate::vt::lookup(&key, &sha2, rel)); });
+                            self.vt_pending = Some(rx);
+                            self.vt_msg = None;
+                        }
                     }
-                }
-                if busy { ui.spinner(); ui.label(RichText::new("asking VirusTotal\u{2026}").color(muted())); }
+                    if busy { ui.spinner(); ui.label(RichText::new("asking VirusTotal\u{2026}").color(muted())); }
+                });
             });
             if let Some((m, ok)) = &self.vt_msg {
                 ui.label(RichText::new(m).size(12.0).color(if *ok { GOOD } else { BAD }));
@@ -3631,7 +4425,7 @@ impl App {
                     ui.add_space(6.0);
                     card(ui, |ui| {
                         card_title(ui, "grid", "Details", None);
-                        let row = |ui: &mut egui::Ui, k: &str, v: &str| { if !v.is_empty() { ui.horizontal(|ui| { ui.label(RichText::new(format!("{k:<14}")).monospace().size(11.5).color(muted())); ui.label(RichText::new(v).size(12.0).color(fg())); }); } };
+                        let row = |ui: &mut egui::Ui, k: &str, v: &str| { if !v.is_empty() { ui.horizontal(|ui| { wrap_mono(ui, &format!("{k:<14}"), 11.5, muted()); ui.label(RichText::new(v).size(12.0).color(fg())); }); } };
                         row(ui, "type", &r.type_description);
                         row(ui, "names", &r.names.iter().take(6).cloned().collect::<Vec<_>>().join(", "));
                         row(ui, "first seen", &r.first_seen);
@@ -3639,8 +4433,8 @@ impl App {
                         row(ui, "last analysis", &r.last_analysis);
                         row(ui, "reputation", &r.reputation.to_string());
                         row(ui, "votes", &format!("{} harmless / {} malicious", r.votes_harmless, r.votes_malicious));
-                        if !r.tags.is_empty() { ui.horizontal_wrapped(|ui| { ui.label(RichText::new("tags").monospace().size(11.5).color(muted())); for t in &r.tags { chip(ui, t, ACCENT); } }); }
-                        ui.horizontal(|ui| { ui.label(RichText::new("page").monospace().size(11.5).color(muted())); ui.hyperlink_to(&r.gui_link, &r.gui_link); });
+                        if !r.tags.is_empty() { ui.horizontal_wrapped(|ui| { wrap_mono(ui, &"tags", 11.5, muted()); for t in &r.tags { chip(ui, t, ACCENT); } }); }
+                        ui.horizontal(|ui| { wrap_mono(ui, &"page", 11.5, muted()); ui.hyperlink_to(&r.gui_link, &r.gui_link); });
                     });
                     ui.add_space(6.0);
                     card(ui, |ui| {
@@ -3650,14 +4444,14 @@ impl App {
                         for v in &flagged {
                             ui.horizontal(|ui| {
                                 chip(ui, &v.category, if v.category == "malicious" { BAD } else { WARN });
-                                ui.label(RichText::new(format!("{:<22}", v.engine)).monospace().size(11.5).color(fg()));
-                                ui.label(RichText::new(&v.result).monospace().size(11.5).color(muted()));
+                                wrap_mono(ui, &format!("{:<22}", v.engine), 11.5, fg());
+                                wrap_mono(ui, &&v.result, 11.5, muted());
                             });
                         }
                         ui.checkbox(&mut self.vt_all_vendors, "show all vendors");
                         if self.vt_all_vendors {
                             for v in r.vendors.iter().filter(|v| v.category != "malicious" && v.category != "suspicious") {
-                                ui.label(RichText::new(format!("{:<22} {:<12} {}", v.engine, v.category, v.result)).monospace().size(11.0).color(muted()));
+                                wrap_mono(ui, &format!("{:<22} {:<12} {}", v.engine, v.category, v.result), 11.0, muted());
                             }
                         }
                     });
@@ -3713,8 +4507,27 @@ impl App {
             let r = crate::cape_client::submit(&cape, &name, &bytes).and_then(|id| {
                 *st.lock().unwrap() = format!("task {id} submitted");
                 let rep = crate::cape_client::wait_for_report(&cape, id, 1800, 10, |s| { *st.lock().unwrap() = format!("task {id}: {s}"); })?;
-                Ok(crate::cape_client::summarize(&rep, Some(id)))
+                let shots = crate::cape_client::screenshots(&cape, id, 4).unwrap_or_default();
+                Ok((crate::cape_client::summarize(&rep, Some(id)), shots))
             });
+            let _ = tx.send(r);
+        });
+        self.dyn_pending = Some(rx);
+    }
+
+    /// Poll an already-submitted CAPE task. Nothing is uploaded, so no consent
+    /// checkbox is needed - the sample left the machine on the earlier run.
+    fn start_dynamic_task(&mut self, id: u64) {
+        let cape = config::load().cape();
+        let st = self.dyn_status.clone();
+        *st.lock().unwrap() = format!("collecting task {id}\u{2026}");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = crate::cape_client::wait_for_report(&cape, id, 1800, 10, |s| { *st.lock().unwrap() = format!("task {id}: {s}"); })
+                .and_then(|rep| {
+                    let shots = crate::cape_client::screenshots(&cape, id, 4).unwrap_or_default();
+                    Ok((crate::cape_client::summarize(&rep, Some(id)), shots))
+                });
             let _ = tx.send(r);
         });
         self.dyn_pending = Some(rx);
@@ -3729,7 +4542,7 @@ impl App {
         };
         ui.add_space(6.0);
         card_title(ui, "shield", "Safety checklist", None);
-        ui.label(RichText::new(crate::vmhandoff::CHECKLIST).monospace().size(11.0).color(fg()));
+        wrap_mono(ui, &crate::vmhandoff::CHECKLIST, 11.0, fg());
         ui.add_space(4.0);
         ui.checkbox(&mut self.vm_confirm, "Every point above is true for my VM right now");
         let can = self.vm_confirm;
@@ -3762,7 +4575,7 @@ impl App {
             self.vm_corr_out = Some(p);
         }
         match &self.vm_corr_out {
-            Some(Ok(s)) => { ui.label(RichText::new(s).monospace().size(11.0).color(fg())); }
+            Some(Ok(s)) => { wrap_mono(ui, &s, 11.0, fg()); }
             Some(Err(e)) => { ui.label(RichText::new(trunc(e, 160)).size(11.5).color(WARN)); }
             None => {}
         }
@@ -3771,7 +4584,20 @@ impl App {
     fn tab_dynamic(&mut self, ui: &mut egui::Ui) {
         if let Some(rx) = &self.dyn_pending {
             if let Ok(r) = rx.try_recv() {
-                self.dyn_out = Some(r);
+                match r {
+                    Ok((d, shots)) => {
+                        self.dyn_shots = shots;
+                        self.dyn_tex.clear();
+                        for (i, b) in self.dyn_shots.iter().enumerate() {
+                            if let Some((w, h, rgba)) = png_to_rgba(b) {
+                                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                                self.dyn_tex.push(ui.ctx().load_texture(format!("cape-shot-{i}"), img, egui::TextureOptions::LINEAR));
+                            }
+                        }
+                        self.dyn_out = Some(Ok(d));
+                    }
+                    Err(e) => self.dyn_out = Some(Err(e)),
+                }
                 self.dyn_pending = None;
             }
         }
@@ -3779,10 +4605,13 @@ impl App {
         let cfg = config::load();
         let mode = cfg.mode();
         heading(ui, "Dynamic analysis (CAPE server you host)");
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("mode:").size(12.0).color(muted()));
-            chip(ui, mode, if mode == "static" { muted() } else { ACCENT });
-            ui.label(RichText::new(if cfg.cape_url.is_some() { trunc(cfg.cape_url.as_deref().unwrap_or(""), 48) } else { "no server set".into() }).monospace().size(11.0).color(fg()));
+        card(ui, |ui| {
+            card_title(ui, "nodes", "Server", None);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("mode:").size(12.0).color(muted()));
+                chip(ui, mode, if mode == "static" { muted() } else { ACCENT });
+                wrap_mono(ui, &if cfg.cape_url.is_some() { trunc(cfg.cape_url.as_deref().unwrap_or(""), 48) } else { "no server set".into() }, 11.0, fg());
+            });
         });
         ui.add_space(4.0);
         card_styled(ui, WARN, |ui| {
@@ -3795,15 +4624,29 @@ impl App {
         } else if self.analysis.is_none() {
             ui.label(RichText::new("Open a file first.").color(muted()));
         } else {
-            ui.checkbox(&mut self.dyn_consent, "I control this CAPE server, its network is isolated, and I accept that this file will be uploaded to it");
-            let running = self.dyn_pending.is_some();
-            let ok = self.dyn_consent && cfg.cape_url.is_some() && !running;
-            ui.horizontal(|ui| {
-                if ui.add_enabled(ok, egui::Button::new(if running { "analyzing on server\u{2026}" } else { "Upload and analyze on CAPE" })).clicked() {
-                    self.dyn_out = None;
-                    self.start_dynamic();
-                }
-                if running { ui.label(RichText::new(self.dyn_status.lock().unwrap().clone()).size(11.5).color(muted())); }
+            card(ui, |ui| {
+                card_title(ui, "bolt", "Upload and collect", None);
+                ui.checkbox(&mut self.dyn_consent, "I control this CAPE server, its network is isolated, and I accept that this file will be uploaded to it");
+                let running = self.dyn_pending.is_some();
+                let ok = self.dyn_consent && cfg.cape_url.is_some() && !running;
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ok, egui::Button::new(if running { "analyzing on server\u{2026}" } else { "Upload and analyze on CAPE" })).clicked() {
+                        self.dyn_out = None;
+                        self.start_dynamic();
+                    }
+                    if running { ui.label(RichText::new(self.dyn_status.lock().unwrap().clone()).size(11.5).color(muted())); }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("or collect a task already submitted (no upload):").size(11.0).color(muted()));
+                    ui.add(egui::TextEdit::singleline(&mut self.dyn_task).desired_width(90.0).hint_text("task id").font(egui::TextStyle::Monospace));
+                    let id: Option<u64> = self.dyn_task.trim().parse().ok();
+                    if ui.add_enabled(id.is_some() && !running && cfg.cape_url.is_some(), egui::Button::new("collect")).clicked() {
+                        if let Some(id) = id {
+                            self.dyn_out = None;
+                            self.start_dynamic_task(id);
+                        }
+                    }
+                });
             });
         }
         ui.add_space(6.0);
@@ -3846,20 +4689,66 @@ impl App {
                     });
                     ui.add_space(4.0);
                     card(ui, |ui| {
-                        card_title(ui, "box", "Behavior", Some(d.processes.len()));
-                        for p in &d.processes { ui.label(RichText::new(format!("{:>6}  {}  {}", p.pid, p.name, trunc(&p.command_line, 80))).monospace().size(11.0).color(fg())); }
-                        for c in &d.commands { ui.label(RichText::new(format!("cmd  {}", trunc(c, 100))).monospace().size(11.0).color(muted())); }
-                        for m in &d.mutexes { ui.label(RichText::new(format!("mutex  {}", trunc(m, 100))).monospace().size(11.0).color(muted())); }
+                        card_title(ui, "box", "Process tree", Some(d.processes.len()));
+                        ui.label(RichText::new("indented by parent process: a child under a browser or office process is how an injection chain shows up").size(11.0).color(muted()));
+                        for (depth, p) in crate::gui::proc_tree(&d) {
+                            let arrow = if depth == 0 { "" } else { "\u{2514}\u{2500} " };
+                            ui.label(
+                                RichText::new(format!("{}{:>6}  {}  {}", "   ".repeat(depth), p.pid, p.name, trunc(&p.command_line, 80)))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(if depth == 0 { fg() } else { ACCENT }),
+                            );
+                            let _ = arrow;
+                        }
                     });
                     ui.add_space(4.0);
                     card(ui, |ui| {
-                        card_title(ui, "grid", "Network", Some(d.hosts.len() + d.domains.len() + d.http_requests.len()));
-                        for x in d.hosts.iter().chain(d.domains.iter()).chain(d.http_requests.iter()) { ui.label(RichText::new(trunc(x, 110)).monospace().size(11.0).color(fg())); }
+                        card_title(ui, "box", "Commands and mutexes", Some(d.commands.len() + d.mutexes.len()));
+                        for c in &d.commands { wrap_mono(ui, &format!("cmd  {}", trunc(c, 100)), 11.0, muted()); }
+                        for m in &d.mutexes { wrap_mono(ui, &format!("mutex  {}", trunc(m, 100)), 11.0, muted()); }
+                    });
+                    ui.add_space(4.0);
+                    card(ui, |ui| {
+                        card_title(ui, "folder", "What it touched", Some(d.reg_write.len() + d.reg_read.len() + d.files_write.len() + d.files_read.len() + d.files_delete.len() + d.reg_delete.len()));
+                        for (t, v) in [
+                            ("registry written", &d.reg_write),
+                            ("registry read", &d.reg_read),
+                            ("registry deleted", &d.reg_delete),
+                            ("file written", &d.files_write),
+                            ("file read", &d.files_read),
+                            ("file deleted", &d.files_delete),
+                        ] {
+                            if v.is_empty() { continue; }
+                            ui.add_space(3.0);
+                            chip(ui, &format!("{t} ({})", v.len()), if t.ends_with("written") { WARN } else { ACCENT });
+                            for x in v.iter().take(40) { wrap_mono(ui, &format!("   {}", trunc(x, 120)), 11.0, fg()); }
+                            if v.len() > 40 { ui.label(RichText::new(format!("   ... +{} more (full list in the exported report)", v.len() - 40)).size(11.0).color(muted())); }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    card(ui, |ui| {
+                        card_title(ui, "grid", "Network", Some(d.hosts.len() + d.domains.len() + d.http_requests.len() + d.dns.len()));
+                        for x in d.dns.iter() { wrap_mono(ui, &format!("dns  {}", trunc(x, 110)), 11.0, muted()); }
+                        for x in d.hosts.iter().chain(d.domains.iter()).chain(d.http_requests.iter()) { wrap_mono(ui, &trunc(x, 110), 11.0, fg()); }
+                    });
+                    ui.add_space(4.0);
+                    card(ui, |ui| {
+                        card_title(ui, "image", "Screenshots (what the guest VM displayed)", Some(self.dyn_tex.len()));
+                        if self.dyn_tex.is_empty() {
+                            ui.label(RichText::new("the server returned no screenshots for this task").size(11.0).color(muted()));
+                        }
+                        for (i, t) in self.dyn_tex.iter().enumerate() {
+                            let sz = t.size_vec2();
+                            let scale = (360.0 / sz.x.max(1.0)).min(1.0);
+                            ui.label(RichText::new(format!("screen {}", i + 1)).size(10.5).color(muted()));
+                            ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(t.id(), egui::vec2(sz.x * scale, sz.y * scale))));
+                        }
                     });
                     ui.add_space(4.0);
                     card(ui, |ui| {
                         card_title(ui, "box", "Dropped files and payloads", Some(d.dropped.len() + d.payloads.len()));
-                        for x in d.dropped.iter().chain(d.payloads.iter()) { ui.label(RichText::new(format!("{}  {} bytes  {}", trunc(&x.name, 40), x.size, trunc(&x.sha256, 20))).monospace().size(11.0).color(fg())); }
+                        for x in d.dropped.iter().chain(d.payloads.iter()) { wrap_mono(ui, &format!("{}  {} bytes  {}", trunc(&x.name, 40), x.size, trunc(&x.sha256, 20)), 11.0, fg()); }
                     });
                 });
             }
@@ -4061,7 +4950,7 @@ fn tab_crypto(ui: &mut egui::Ui, a: &Analysis) {
                         (Some(s), Some(o)) => format!("{s} @ {o:#x}"),
                         _ => String::new(),
                     };
-                    ui.label(RichText::new(loc).monospace().size(11.5).color(muted()));
+                    wrap_mono(ui, &loc, 11.5, muted());
                 });
                 ui.label(RichText::new(&h.detail).size(12.0).color(fg()));
                 ui.add_space(3.0);
@@ -4080,7 +4969,7 @@ fn tab_crypto(ui: &mut egui::Ui, a: &Analysis) {
                         (Some(s), Some(o)) => format!("{s} @ {o:#x}"),
                         _ => String::new(),
                     };
-                    ui.label(RichText::new(loc).monospace().size(11.5).color(muted()));
+                    wrap_mono(ui, &loc, 11.5, muted());
                 });
                 ui.label(RichText::new(&h.detail).size(12.0).color(fg()));
                 ui.add_space(3.0);
@@ -4093,7 +4982,7 @@ fn tab_crypto(ui: &mut egui::Ui, a: &Analysis) {
                 ui.label(RichText::new("no Windows crypto APIs imported").color(muted()).size(12.0));
             }
             for h in imps.iter().take(30) {
-                ui.label(RichText::new(&h.detail).monospace().size(12.0).color(fg()));
+                wrap_mono(ui, &&h.detail, 12.0, fg());
             }
             if imps.len() > 30 {
                 ui.label(RichText::new(format!("+{} more", imps.len() - 30)).color(muted()).size(11.5));
@@ -4111,7 +5000,7 @@ fn tab_crypto(ui: &mut egui::Ui, a: &Analysis) {
                     let col = if c.confidence == "high" { BAD } else { WARN };
                     ui.horizontal(|ui| {
                         chip(ui, &c.confidence, col);
-                        ui.label(RichText::new(format!("{} {}  key {}", c.va, c.instruction, c.key)).monospace().size(12.0).color(fg()));
+                        wrap_mono(ui, &format!("{} {}  key {}", c.va, c.instruction, c.key), 12.0, fg());
                     });
                 }
             }
@@ -4136,7 +5025,7 @@ fn tab_behavior(ui: &mut egui::Ui, a: &Analysis) {
                     ui.label(RichText::new(&g.label).color(fg()).strong());
                 });
                 for e in g.evidence.iter().take(4) {
-                    ui.label(RichText::new(format!("    - {e}")).monospace().size(11.0).color(muted()));
+                    wrap_mono(ui, &format!("    - {e}"), 11.0, muted());
                 }
             }
             for g in &a.profile.family_guesses {
@@ -4149,7 +5038,7 @@ fn tab_behavior(ui: &mut egui::Ui, a: &Analysis) {
                 if v.is_empty() { continue; }
                 ui.label(RichText::new(t).size(10.5).color(muted()).strong());
                 for x in v.iter().take(6) {
-                    ui.label(RichText::new(format!("    - {x}")).monospace().size(11.0).color(fg()));
+                    wrap_mono(ui, &format!("    - {x}"), 11.0, fg());
                 }
             }
         });
@@ -4173,7 +5062,7 @@ fn tab_behavior(ui: &mut egui::Ui, a: &Analysis) {
                 ui.add_space(3.0);
                 ui.label(RichText::new("evidence").size(10.5).color(muted()).strong());
                 for e in &b.evidence {
-                    ui.label(RichText::new(format!("    - {e}")).monospace().size(11.5).color(fg()));
+                    wrap_mono(ui, &format!("    - {e}"), 11.5, fg());
                 }
             });
         }
@@ -4219,16 +5108,20 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
         slot!(cols, |ui| {
             card_title(ui, "down", "Exports", Some(p.exports.len()));
             if let Some(name) = &p.export_dll_name {
-                ui.label(RichText::new(format!("export DLL name: {name}")).monospace().size(12.0).color(ACCENT));
+                wrap_mono(ui, &format!("export DLL name: {name}"), 12.0, ACCENT);
             }
             if p.exports.is_empty() {
-                ui.label(RichText::new("no export directory (normal for executables)").color(muted()).size(12.0));
+                if p.export_dir != 0 {
+                    ui.label(RichText::new(format!("export directory present at RVA {:#x} but no valid entries were recovered; the address table may be malformed", p.export_dir)).color(WARN).size(12.0));
+                } else {
+                    ui.label(RichText::new("no export directory (normal for executables)").color(muted()).size(12.0));
+                }
             }
             for e in p.exports.iter().take(40) {
                 let name = e.name.clone().unwrap_or_else(|| "(unnamed)".into());
                 match &e.forwarded_to {
-                    Some(f) => ui.label(RichText::new(format!("{name} @ {:#x} -> forwarded to {f}", e.rva)).monospace().size(12.0).color(WARN)),
-                    None => ui.label(RichText::new(format!("{name} @ {:#x}", e.rva)).monospace().size(12.0).color(fg())),
+                    Some(f) => wrap_mono(ui, &format!("{name} @ {:#x} -> forwarded to {f}", e.rva), 12.0, WARN),
+                    None => wrap_mono(ui, &format!("{name} @ {:#x}", e.rva), 12.0, fg()),
                 };
             }
             if p.exports.len() > 40 {
@@ -4258,7 +5151,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
                 Some(t) if !t.callbacks.is_empty() => {
                     ui.label(RichText::new("run BEFORE the entry point - a classic hiding place").color(WARN).size(11.5));
                     for c in &t.callbacks {
-                        ui.label(RichText::new(format!("callback @ {c:#x}")).monospace().size(12.0).color(fg()));
+                        wrap_mono(ui, &format!("callback @ {c:#x}"), 12.0, fg());
                     }
                 }
                 _ => { ui.label(RichText::new("no TLS callbacks").color(muted()).size(12.0)); }
@@ -4272,9 +5165,9 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
             } else {
                 ui.label(RichText::new("listed only - the signature is NOT verified; CN strings are parsed from the blob, not authenticated").color(WARN).size(11.5));
                 for c in &p.certs {
-                    ui.label(RichText::new(format!("offset {:#x}: {} bytes, revision {}, {}", c.file_offset, c.length, c.revision, c.cert_type)).monospace().size(12.0).color(fg()));
+                    wrap_mono(ui, &format!("offset {:#x}: {} bytes, revision {}, {}", c.file_offset, c.length, c.revision, c.cert_type), 12.0, fg());
                     for cn in &c.cns {
-                        ui.label(RichText::new(format!("    CN: {cn}")).monospace().size(12.0).color(ACCENT));
+                        wrap_mono(ui, &format!("    CN: {cn}"), 12.0, ACCENT);
                     }
                 }
                 let key = egui::Id::new(("sigchk", p.bytes.as_ptr() as usize, p.bytes.len()));
@@ -4302,7 +5195,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
                         format!("               sha256 {}", c.sha256_thumbprint),
                         format!("  self-signed: {}", if c.self_signed { "yes" } else { "no" }),
                     ] {
-                        ui.label(RichText::new(line).monospace().size(12.0).color(fg()));
+                        wrap_mono(ui, &line, 12.0, fg());
                     }
                 }
                 ui.label(RichText::new(format!("Timestamp countersignature: {}", if v.timestamp_countersignature { "present" } else { "absent" })).size(12.0).color(fg()));
@@ -4329,8 +5222,8 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
             }
             for x in list.iter().take(30) {
                 let col = if x.encoding != "plain" { BAD } else { WARN };
-                ui.label(RichText::new(format!("{:#x}  {} bytes  {}  {}", x.offset, x.size, x.kind, x.encoding)).monospace().size(12.0).color(col));
-                ui.label(RichText::new(format!("    md5 {}", x.md5)).monospace().size(11.0).color(muted()));
+                wrap_mono(ui, &format!("{:#x}  {} bytes  {}  {}", x.offset, x.size, x.kind, x.encoding), 12.0, col);
+                wrap_mono(ui, &format!("    md5 {}", x.md5), 11.0, muted());
             }
             if !list.is_empty() {
                 ui.label(RichText::new("CLI: don FILE carve --out DIR writes them as .bin (never executed)").size(11.0).color(muted()));
@@ -4352,7 +5245,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
                 ui.label(RichText::new("none found (pattern based: runtime-built values are not seen)").color(muted()).size(12.0));
             }
             for x in list.iter().take(25) {
-                ui.label(RichText::new(format!("[{}] {}", x.kind, x.value)).monospace().size(11.5).color(WARN));
+                wrap_mono(ui, &format!("[{}] {}", x.kind, x.value), 11.5, WARN);
             }
         });
 
@@ -4368,7 +5261,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
                         ui.label(RichText::new(format!("{:.3}", o.entropy)).monospace().color(col));
                     });
                     for (off, kind) in &o.embedded {
-                        ui.label(RichText::new(format!("embedded: {kind} @ {off:#x}")).monospace().size(12.0).color(WARN));
+                        wrap_mono(ui, &format!("embedded: {kind} @ {off:#x}"), 12.0, WARN);
                     }
                 }
                 None => { ui.label(RichText::new("no overlay (nothing appended after the last section)").color(muted()).size(12.0)); }
@@ -4412,7 +5305,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
 
 pub fn run(preload: Option<String>) -> eframe::Result<()> {
     let mut native = eframe::NativeOptions::default();
-    native.viewport = native.viewport.with_inner_size(Vec2::new(1360.0, 840.0)).with_title("don — static PE analyzer");
+    native.viewport = native.viewport.with_inner_size(Vec2::new(1360.0, 840.0)).with_min_inner_size(Vec2::new(1180.0, 700.0)).with_title("don — static PE analyzer");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         native.viewport = native.viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -4466,7 +5359,9 @@ fn search_items(a: &Analysis) -> Vec<(usize, String, String, Tab)> {
 fn tab_search(ui: &mut egui::Ui, a: &Analysis, q: &mut String, cat: &mut usize, goto: &mut Tab) {
     ui.horizontal(|ui| {
         heading(ui, "Search everything");
-        let r = ui.add(egui::TextEdit::singleline(q).desired_width(320.0).hint_text("string, API, function, URL, section, finding..."));
+        // a fixed box: desired_width alone let the row shrink the field to about
+        // 90 px, and the hint text then drew outside it
+        let r = ui.add_sized([380.0, 24.0], egui::TextEdit::singleline(q).hint_text("string, API, function, URL, section, finding..."));
         if r.changed() { ui.ctx().request_repaint(); }
         if !q.is_empty() && ui.small_button("clear").clicked() { q.clear(); }
     });
@@ -4505,7 +5400,7 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
     let (rw, rl) = rules::verdict(m);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(trunc(path, 70)).monospace().size(12.0).color(muted()));
+            wrap_mono(ui, &trunc(path, 70), 12.0, muted());
             pill_outlined(ui, &format!("rules: {rl}  {rw}/100"), col(rw));
             pill_outlined(ui, &format!("static scan  {}/100", rep.score), col(rep.score));
         });
@@ -4525,14 +5420,16 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
             for f in &rep.findings {
                 let c = match f.severity.as_str() { "high" => BAD, "warn" => WARN, _ => muted() };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("[{}]", f.severity)).monospace().size(12.0).color(c));
+                    wrap_mono(ui, &format!("[{}]", f.severity), 12.0, c);
                     if !from_triage {
-                        ui.label(RichText::new(format!("layer {}", f.layer)).monospace().size(11.0).color(muted()));
+                        wrap_mono(ui, &format!("layer {}", f.layer), 11.0, muted());
                     }
                     if f.kind != "triage" {
                         ui.label(RichText::new(&f.kind).strong().size(12.5).color(fg()));
                     }
-                    ui.label(RichText::new(trunc(&f.value, 110)).monospace().size(12.0).color(ACCENT));
+                    // the row wraps, so a long value is shown in full instead of cut
+                    // at 110 characters ("hijackable if its director...")
+                    wrap_mono(ui, &trunc(&f.value, 400), 12.0, ACCENT);
                 });
                 ui.label(RichText::new(format!("    {}", f.note)).size(11.5).color(muted()));
             }
@@ -4550,7 +5447,7 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
                 }).clone());
                 ui.label(RichText::new("bytecode is read and rendered as approximate Java. Same output from the CLI: don FILE decompile (add --raw for the instruction listing).").size(11.5).color(muted()));
                 egui::ScrollArea::both().id_salt("javasrc_scroll").max_height(360.0).show(ui, |ui| {
-                    ui.label(RichText::new(src).monospace().size(11.5).color(fg()));
+                    wrap_mono(ui, &src, 11.5, fg());
                 });
             });
         }
@@ -4564,6 +5461,17 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
             }
         });
     });
+}
+
+/// Write the chosen theme into the config file, keeping every other setting.
+/// Returns the message shown in Settings.
+fn save_theme(light: bool) -> (String, bool) {
+    let mut cfg = config::load();
+    cfg.theme = Some(if light { "light".into() } else { "dark".into() });
+    match config::save(&cfg) {
+        Ok(p) => (format!("theme saved to {}", p.display()), true),
+        Err(e) => (format!("theme could not be saved: {e}"), false),
+    }
 }
 
 fn apply_theme(ctx: &egui::Context) {
@@ -4584,6 +5492,11 @@ fn apply_theme(ctx: &egui::Context) {
         style.visuals.widgets.active.bg_fill = ACCENT.gamma_multiply(0.35);
         style.visuals.widgets.active.weak_bg_fill = ACCENT.gamma_multiply(0.35);
         style.visuals.hyperlink_color = ACCENT;
+        // solid scroll bars take their width out of the content instead of floating
+        // over it, so the last column is never clipped by the bar
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 8.0;
+        style.spacing.scroll.bar_inner_margin = 4.0;
         for r in [
             &mut style.visuals.widgets.noninteractive.corner_radius,
             &mut style.visuals.widgets.inactive.corner_radius,
@@ -4627,5 +5540,52 @@ mod api_cat_tests {
         assert_eq!(api_category("CreateServiceW"), "service");
         assert_eq!(api_category("WriteFile"), "file");
         assert_eq!(api_category("Frobnicate"), "other");
+    }
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::png_to_rgba;
+
+    fn enc(w: u32, h: u32, ct: png::ColorType, bd: png::BitDepth, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut e = png::Encoder::new(std::io::Cursor::new(&mut out), w, h);
+            e.set_color(ct);
+            e.set_depth(bd);
+            let mut wr = e.write_header().unwrap();
+            wr.write_image_data(data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_rgba_png() {
+        let px: Vec<u8> = (0..16u8).collect();
+        let p = enc(2, 2, png::ColorType::Rgba, png::BitDepth::Eight, &px);
+        let (w, h, rgba) = png_to_rgba(&p).expect("rgba png decodes");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 16);
+        assert_eq!(&rgba[..4], &px[..4]);
+    }
+
+    #[test]
+    fn decodes_rgb_and_grayscale_pngs() {
+        let p = enc(2, 1, png::ColorType::Rgb, png::BitDepth::Eight, &[10, 20, 30, 40, 50, 60]);
+        let (w, h, rgba) = png_to_rgba(&p).expect("rgb png decodes");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+        let p = enc(3, 1, png::ColorType::Grayscale, png::BitDepth::Eight, &[1, 2, 3]);
+        let (w, h, rgba) = png_to_rgba(&p).expect("gray png decodes");
+        assert_eq!((w, h), (3, 1));
+        assert_eq!(rgba, vec![1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255]);
+    }
+
+    #[test]
+    fn junk_bytes_are_refused_not_panicked() {
+        assert!(png_to_rgba(b"not a png at all").is_none());
+        assert!(png_to_rgba(&[]).is_none());
+        // truncated png header
+        assert!(png_to_rgba(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]).is_none());
     }
 }

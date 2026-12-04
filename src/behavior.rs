@@ -17,6 +17,8 @@ pub struct Behavior {
 #[derive(Default, Debug, Clone, Copy, Serialize)]
 pub struct OpcodeCounts {
     pub cpuid: usize,
+    /// cpuid sites that load a hypervisor leaf (0x40000000 and up) into eax first
+    pub cpuid_hv: usize,
     pub rdtsc: usize,
 }
 
@@ -47,6 +49,14 @@ pub fn count_marker_opcodes(p: &Parsed) -> OpcodeCounts {
                 });
                 if leaf_set {
                     c.cpuid += 1;
+                    // A hypervisor probe loads a leaf in 0x40000000..0x4fffffff. Anything else is
+                    // ordinary feature detection, which the Go and Rust runtimes do constantly.
+                    if let Some(k) = (0..pre.len()).rev().find(|&k| pre[k] == 0xb8 && pre.len() - k >= 5) {
+                        let leaf = u32::from_le_bytes([pre[k + 1], pre[k + 2], pre[k + 3], pre[k + 4]]);
+                        if leaf >= 0x4000_0000 {
+                            c.cpuid_hv += 1;
+                        }
+                    }
                 }
             } else if w[0] == 0x0f && w[1] == 0x31 {
                 c.rdtsc += 1;
@@ -184,13 +194,22 @@ pub fn scan(import_names: &[String], strings_l: &[String], ops: OpcodeCounts) ->
             confidence: "medium",
         });
     }
-    if ops.cpuid > 0 {
+    if ops.cpuid_hv > 0 {
         out.push(Behavior {
             category: "anti-VM / anti-sandbox",
             name: "CPUID hypervisor fingerprinting",
-            evidence: vec![format!("{} cpuid opcode(s) in executable sections", ops.cpuid)],
+            evidence: vec![format!("{} cpuid opcode(s), {} loading a hypervisor leaf (0x40000000+)", ops.cpuid, ops.cpuid_hv)],
             explanation: "cpuid with hypervisor leaves reveals VMware/Hyper-V/KVM - a common VM escape check",
             confidence: if vm_empty { "low" } else { "medium" },
+        });
+    } else if ops.cpuid > 0 {
+        // No hypervisor leaf anywhere: this is feature detection, not a VM probe.
+        out.push(Behavior {
+            category: "anti-VM / anti-sandbox",
+            name: "CPUID feature detection (no hypervisor leaf)",
+            evidence: vec![format!("{} cpuid opcode(s), none loading a hypervisor leaf", ops.cpuid)],
+            explanation: "ordinary CPU feature detection, as the Go and Rust runtimes do; not a VM check",
+            confidence: "low",
         });
     }
     let timing = any(import_names, &["GetTickCount", "QueryPerformanceCounter", "NtQueryPerformanceCounter"]);
@@ -203,7 +222,7 @@ pub fn scan(import_names: &[String], strings_l: &[String], ops: OpcodeCounts) ->
             category: "anti-VM / anti-sandbox",
             name: "timing checks",
             evidence: ev,
-            explanation: "measures elapsed time to spot emulators (which run too fast or too slow) or to delay execution past the sandbox window",
+            explanation: "reads the cycle counter or a tick count: used for timing checks against emulators, but the same instructions are ordinary timing in the Go runtime, in profilers and in retry loops",
             confidence: "low",
         });
     }

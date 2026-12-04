@@ -282,6 +282,9 @@ pub struct Parsed {
     pub exports: Vec<Export>,
     /// the DLL name stored in the export directory (the module's own name)
     pub export_dll_name: Option<String>,
+    /// export directory RVA, 0 when the file has none. Lets the output say "present but
+    /// unparsable" instead of "no exports" when the address table is malformed.
+    pub export_dir: u32,
     pub pdb: Option<Pdb>,
     pub resources: Vec<Resource>,
     pub version_info: Option<VersionInfo>,
@@ -336,14 +339,16 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
         counts[b as usize] += 1;
     }
     let n = data.len() as f64;
-    counts
+    let e: f64 = counts
         .iter()
         .filter(|&&c| c > 0)
         .map(|&c| {
             let p = c as f64 / n;
             -p * p.log2()
         })
-        .sum()
+        .sum();
+    // floating point can land a hair below zero; never show "-0.000"
+    if e.is_finite() && e > 0.0 { e } else { 0.0 }
 }
 
 fn machine_name(m: u16) -> String {
@@ -492,7 +497,7 @@ fn rich_tool_name(prod: u16) -> String {
 }
 
 pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
-    let (headers, sections, imports, exports, export_dll_name, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir) = {
+    let (headers, sections, imports, exports, export_dll_name, export_dir, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir) = {
         let pe = PE::parse(&bytes).context("not a valid PE file")?;
         let oh = pe
             .header
@@ -576,7 +581,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
                 iat_rva: i.rva as u64,
             })
             .collect::<Vec<_>>();
-        let exports = pe
+        let mut exports = pe
             .exports
             .iter()
             .map(|e| Export {
@@ -588,6 +593,14 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
                 }),
             })
             .collect::<Vec<_>>();
+        if let Some((er, es)) = dd.data_directories[0].as_ref().map(|(_, d)| (d.virtual_address, d.size)) {
+            if er != 0 {
+                let table = export_table_entries(&bytes, &sections, er, es);
+                if table.len() > exports.len() {
+                    exports = table;
+                }
+            }
+        }
         let pdb = pe
             .debug_data
             .as_ref()
@@ -606,6 +619,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
             imports,
             exports,
             pe.name.map(|s| s.to_string()),
+            dd.data_directories[0].as_ref().map(|(_, d)| d.virtual_address).unwrap_or(0),
             pdb,
             dir_rva(dd.get_import_table()).0,
             dir_rva(dd.get_delay_import_descriptor()).0,
@@ -630,6 +644,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         delay_imports: Vec::new(),
         exports,
         export_dll_name,
+        export_dir,
         pdb,
         resources: Vec::new(),
         version_info: None,
@@ -687,6 +702,64 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         p.clr = p.parse_clr(clr_dir.0);
     }
     Ok(p)
+}
+
+/// Names from the export directory's own tables.
+///
+/// goblin drops entries it cannot resolve to a function address, which includes
+/// forwarded exports whose target is a string inside the directory itself. This
+/// walks AddressOfNames / AddressOfNameOrdinals / AddressOfFunctions directly so
+/// those entries are reported with their forwarder target instead of vanishing.
+fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_size: u32) -> Vec<Export> {
+    let u32_at = |off: usize| -> Option<u32> { bytes.get(off..off + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) };
+    let u16_at = |off: usize| -> Option<u16> { bytes.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]])) };
+    let cstr = |off: usize| -> String {
+        let tail = &bytes[off.min(bytes.len())..];
+        let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+        String::from_utf8_lossy(&tail[..end]).to_string()
+    };
+    // tables must live in a section; a small RVA like 0x2 only resolves through the
+    // header fallback and would read junk, so it is refused here.
+    let in_section = |rva: u32| -> Option<usize> {
+        for s in sections {
+            let size = s.raw_size.max(s.virtual_size.min(s.raw_size));
+            if rva >= s.virtual_address && rva < s.virtual_address.saturating_add(size) {
+                let off = (rva - s.virtual_address + s.raw_offset) as usize;
+                return if off < bytes.len() { Some(off) } else { None };
+            }
+        }
+        None
+    };
+    let Some(d) = in_section(dir_rva) else { return Vec::new() };
+    let (Some(nfuncs), Some(nnames), Some(fa), Some(na), Some(oa)) =
+        (u32_at(d + 0x14), u32_at(d + 0x18), u32_at(d + 0x1c), u32_at(d + 0x20), u32_at(d + 0x24))
+    else {
+        return Vec::new();
+    };
+    if nnames == 0 || nnames > 4096 || nfuncs > 65536 {
+        return Vec::new();
+    }
+    let (Some(names_off), Some(ord_off), Some(funcs_off)) = (in_section(na), in_section(oa), in_section(fa)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..nnames as usize {
+        let (Some(nr), Some(ord)) = (u32_at(names_off + 4 * i), u16_at(ord_off + 2 * i)) else { break };
+        if ord as u32 >= nfuncs {
+            continue;
+        }
+        let Some(fr) = u32_at(funcs_off + 4 * (ord as usize)) else { continue };
+        let is_forwarder = fr >= dir_rva && fr < dir_rva.saturating_add(dir_size.max(1));
+        let Some(name) = in_section(nr).map(cstr).filter(|n| !n.is_empty() && n.len() <= 256 && n.chars().all(|c| c.is_ascii_graphic())) else {
+            continue;
+        };
+        out.push(Export {
+            name: Some(name),
+            rva: if is_forwarder { 0 } else { fr },
+            forwarded_to: if is_forwarder { in_section(fr).map(cstr) } else { None },
+        });
+    }
+    out
 }
 
 impl Parsed {
@@ -1499,5 +1572,76 @@ mod tests {
         assert_eq!(vi.file_flags, vec!["DEBUG".to_string(), "PRERELEASE".to_string()]);
         assert_eq!(vi.file_os, "Windows NT 32-bit");
         assert_eq!(vi.file_type, "DLL");
+    }
+}
+
+#[cfg(test)]
+mod export_table_tests {
+    use super::*;
+
+    fn sec() -> Vec<Section> {
+        vec![Section {
+            name: ".edata".into(),
+            virtual_address: 0x1000,
+            virtual_size: 0x1000,
+            raw_offset: 0x200,
+            raw_size: 0x800,
+            characteristics: 0,
+            flags: String::new(),
+            entropy: 0.0,
+            readable: true,
+            writable: false,
+            executable: false,
+        }]
+    }
+
+    fn put32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put16(b: &mut [u8], off: usize, v: u16) {
+        b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A directory with one real function and one forwarder: the forwarder must
+    /// come back with its target string, not be dropped.
+    fn build() -> Vec<u8> {
+        let mut b = vec![0u8; 0x1000];
+        let d = 0x200usize;
+        put32(&mut b, d + 0x14, 2);
+        put32(&mut b, d + 0x18, 2);
+        put32(&mut b, d + 0x1c, 0x1100);
+        put32(&mut b, d + 0x20, 0x1120);
+        put32(&mut b, d + 0x24, 0x1140);
+        put32(&mut b, d + 0x100, 0x1500);
+        put32(&mut b, d + 0x104, 0x1180);
+        put32(&mut b, d + 0x120, 0x1160);
+        put32(&mut b, d + 0x124, 0x1170);
+        put16(&mut b, d + 0x140, 0);
+        put16(&mut b, d + 0x142, 1);
+        b[d + 0x160..d + 0x165].copy_from_slice(b"Real\0");
+        b[d + 0x170..d + 0x174].copy_from_slice(b"Fwd\0");
+        b[d + 0x180..d + 0x18f].copy_from_slice(b"KERNEL32.Sleep\0");
+        b
+    }
+
+    #[test]
+    fn keeps_forwarded_exports_with_their_target() {
+        let b = build();
+        let out = export_table_entries(&b, &sec(), 0x1000, 0x200);
+        assert_eq!(out.len(), 2, "both names should survive: {out:?}");
+        assert_eq!(out[0].name.as_deref(), Some("Real"));
+        assert_eq!(out[0].rva, 0x1500);
+        assert_eq!(out[0].forwarded_to, None);
+        assert_eq!(out[1].name.as_deref(), Some("Fwd"));
+        assert_eq!(out[1].forwarded_to.as_deref(), Some("KERNEL32.Sleep"));
+    }
+
+    #[test]
+    fn refuses_tables_that_do_not_live_in_a_section() {
+        let mut b = build();
+        // point AddressOfFunctions at RVA 0x2, the malformed shape real files ship
+        put32(&mut b, 0x200 + 0x1c, 0x2);
+        let out = export_table_entries(&b, &sec(), 0x1000, 0x200);
+        assert!(out.is_empty(), "junk tables must not produce entries: {out:?}");
     }
 }

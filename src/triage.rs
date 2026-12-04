@@ -57,6 +57,15 @@ fn recommended_actions(core: &str, net: usize, packed: bool) -> Vec<String> {
 }
 
 /// One-screen triage text for any file. Adds an "indicators" line (URL/IP/domain/email/config counts) before the reasons.
+/// "reflect.flag.ro" and "runtime.work" are Go package paths, not hosts: their
+/// first label is a standard-library package name. Only consulted for Go/Rust
+/// builds, and the number set aside is printed.
+pub(crate) fn looks_like_package_path(domain: &str) -> bool {
+    const PKG: &[&str] = &["errors", "reflect", "runtime", "syscall", "map", "sync", "time", "os", "io", "net", "http", "sort", "strconv", "strings", "fmt", "bytes", "context", "crypto", "encoding", "internal", "unicode", "hash", "math", "path", "regexp", "unsafe", "testing", "debug", "log", "bufio", "container", "embed", "flag", "index", "mime", "plugin", "vendor", "golang"];
+    let first = domain.split('.').next().unwrap_or("");
+    PKG.contains(&first)
+}
+
 pub fn triage(bytes: &[u8]) -> String {
     let t = triage_core(bytes);
     let io = crate::export::collect(bytes);
@@ -73,10 +82,20 @@ pub fn triage(bytes: &[u8]) -> String {
             None => format!("{t}{block}"),
         }
     };
-    let parts: Vec<String> = [("URL", io.urls.len()), ("IP", io.ips.len()), ("domain", io.domains.len()), ("email", io.emails.iter().filter(|e| !e.split('@').next().unwrap_or("").contains('-') && !e.ends_with("@openssh.com") && !e.ends_with("@libssh.org") && !e.ends_with("@ssh.com")).count()), ("crypto address", io.crypto.len()), ("config value", io.config.len())]
+    // In a Go or Rust build, "reflect.flag.ro" is a package path, not a host: the
+    // first label is a standard-library package name. Set those aside for the
+    // count and say how many, so nothing disappears silently.
+    let runtime_lang = t.contains("Go (golang)") || t.contains("Rust (rustc)");
+    let pkg_like = if runtime_lang { io.domains.iter().filter(|d| looks_like_package_path(d)).count() } else { 0 };
+    let host_domains = io.domains.len() - pkg_like;
+    let parts: Vec<String> = [("URL", io.urls.len()), ("IP", io.ips.len()), ("domain", host_domains), ("email", io.emails.iter().filter(|e| !e.split('@').next().unwrap_or("").contains('-') && !e.ends_with("@openssh.com") && !e.ends_with("@libssh.org") && !e.ends_with("@ssh.com")).count()), ("crypto address", io.crypto.len()), ("config value", io.config.len())]
         .into_iter().filter(|(_, n)| *n > 0).map(|(l, n)| format!("{n} {l}{}", if n == 1 { "" } else { "s" })).collect();
     if parts.is_empty() { return t; }
-    let line = format!("indicators: {} (see: ioc)\n", parts.join(", "));
+    let line = if pkg_like > 0 {
+        format!("indicators: {} (see: ioc; {pkg_like} more host-like string(s) match Go/Rust package names and are not counted)\n", parts.join(", "))
+    } else {
+        format!("indicators: {} (see: ioc)\n", parts.join(", "))
+    };
     match t.find("top reasons:\n") {
         Some(i) => format!("{}{}{}", &t[..i], line, &t[i..]),
         None => t,
@@ -191,8 +210,12 @@ fn triage_core(bytes: &[u8]) -> String {
     let (w, label) = rules::verdict(&m);
     let kind = if p.clr.is_some() { ".NET assembly" } else { "Windows PE" };
     let mut o = header(&format!("{kind} ({})", p.headers.machine), bytes);
+    let runtime_lang = dets.first().map(|d| d.toolchain.contains("Go") || d.toolchain.contains("Rust")).unwrap_or(false);
     o.push_str(&format!("compiler  : {}\n", dets.first().map(|d| format!("{} [{} confidence]", d.toolchain, d.confidence)).unwrap_or_else(|| "unknown".into())));
     o.push_str(&format!("structure : {} (score {})\n", v.level, v.score));
+    if v.opaque {
+        o.push_str("payload   : ENCRYPTED or custom-crypted - NOT statically resolvable. The code behind the stub is ciphertext, so an empty strings/imports list here is expected and means nothing about safety. Direct syscalls and user-mode injection into a real system process are beyond this emulator, so the honest verdict is: encrypted, statically opaque, needs a sandbox or kernel-level tracing.\n");
+    }
     o.push_str(&format!("rules     : {label} ({w}/100)\n"));
     o.push_str(&format!("signature : {}\n", if p.certs.is_empty() { "unsigned" } else { "has a certificate table (not verified)" }));
     {
@@ -229,7 +252,10 @@ fn triage_core(bytes: &[u8]) -> String {
         let mut cats: Vec<&str> = hits.iter().map(|h| h.category).collect(); cats.sort(); cats.dedup();
         let more = cats.len().saturating_sub(4);
         let shown = cats.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-        o.push_str(&format!("api groups: {}{} ({} risky imports)\n", shown, if more > 0 { format!(" +{more} more") } else { String::new() }, hits.len()));
+        // In a Go or Rust binary these imports belong to the language runtime, so
+        // calling them "risky" claims intent the file does not have.
+        let note = if runtime_lang { " - these are the language runtime's imports, not code written for this task" } else { "" };
+        o.push_str(&format!("api groups: {}{} ({} import(s) in those groups{note})\n", shown, if more > 0 { format!(" +{more} more") } else { String::new() }, hits.len()));
     }
     let carved = crate::carve::carve(&p.bytes).into_iter().filter(|c| c.offset > 0).count();
     if carved > 0 { o.push_str(&format!("embedded  : {carved} possible embedded file(s), see: carve\n")); }
@@ -238,7 +264,13 @@ fn triage_core(bytes: &[u8]) -> String {
     for r in v.reasons.iter().take(2) { o.push_str(&format!("  [structure] {r}\n")); n += 1; }
     for h in pk.iter().filter(|h| h.kind != "heuristic").take(2) { o.push_str(&format!("  [packer] {} ({} confidence)\n", h.name, h.confidence)); n += 1; }
     let mut bsr: Vec<_> = bs.iter().collect(); bsr.sort_by_key(|b| match b.confidence { "high" => 0, "medium" => 1, _ => 2 });
-    for b in bsr.iter().take(4) { o.push_str(&format!("  [behavior/{}] {}\n", b.confidence, b.name)); n += 1; }
+    for b in bsr.iter().take(4) {
+        // cpuid and rdtsc in a Go or Rust binary are the runtime's, so the reason
+        // line says that instead of leaving it to read as a check on the analyst
+        let runtime = runtime_lang && (b.name.starts_with("CPUID feature detection") || b.name == "timing checks");
+        o.push_str(&format!("  [behavior/{}] {}{}\n", b.confidence, b.name, if runtime { " - language runtime, not intent" } else { "" }));
+        n += 1;
+    }
     for r in m.iter().take(3) { o.push_str(&format!("  [rule/{}] {}\n", r.severity, r.rule)); n += 1; }
     if n == 0 { o.push_str("  none found\n"); }
     let mut nx = vec!["behavior", "packers", "mitre", "net", "case --out DIR"];
@@ -1609,4 +1641,19 @@ pub fn to_report(t: &str) -> crate::script_scan::ScriptReport {
         }
     }
     crate::script_scan::ScriptReport { file_kind: kind, layers: 0, score, findings }
+}
+
+#[cfg(test)]
+mod pkg_path_tests {
+    use super::looks_like_package_path;
+
+    #[test]
+    fn go_package_paths_are_not_hosts() {
+        for d in ["reflect.flag.ro", "runtime.work", "runtime.link", "map.group", "errors.is"] {
+            assert!(looks_like_package_path(d), "{d} is a package path");
+        }
+        for d in ["evil.example.com", "c2.evil.tech", "godebugs.info", "ro.hu"] {
+            assert!(!looks_like_package_path(d), "{d} is not a package path");
+        }
+    }
 }

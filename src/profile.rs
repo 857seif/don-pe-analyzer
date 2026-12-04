@@ -124,6 +124,11 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
         for c in &e.chains {
             push_unique(&mut pr.does, format!("emulated behavior chain: {c}"));
         }
+        // Code written into memory and then executed is the signature of a
+        // packed or encrypted payload, and it is invisible to strings and rules.
+        for u in e.unpack_events.iter().take(4) {
+            push_unique(&mut pr.does, format!("emulated in-memory code write: {u}"));
+        }
     }
 
     // ---- persistence + network from imports/strings
@@ -204,6 +209,18 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     if sfind("sekurlsa").is_some() || (imp("lsass").is_some() || sfind("lsass.exe").is_some()) && imp("minidumpwritedump").is_some() {
         pr.type_guesses.push(Guess { label: "credential dumper-like".into(), confidence: "medium", evidence: vec!["LSASS / MiniDumpWriteDump or sekurlsa strings".into()] });
         pr.does.push("reads credentials out of the LSASS process".into());
+    }
+    // Write-then-execute outranks the "ordinary program" fallback: a file whose
+    // payload only exists after it decrypts itself is not an ordinary program,
+    // it is one we could not read statically.
+    let unpack_events: Vec<String> = emu.map(|e| e.unpack_events.clone()).unwrap_or_default();
+    if !unpack_events.is_empty() {
+        pr.type_guesses.push(Guess {
+            label: "unpacks or decrypts code in memory".into(),
+            confidence: "medium",
+            evidence: unpack_events.iter().take(3).cloned().collect(),
+        });
+        pr.does.push("writes code into memory and jumps into it - the payload is not visible until it decodes itself".into());
     }
     if pr.type_guesses.is_empty() {
         pr.type_guesses.push(Guess { label: "ordinary program: no malicious pattern matched".into(), confidence: "low", evidence: vec!["no combination of imports/strings matched a known behavior class (a miss is not proof of safety)".into()] });

@@ -140,6 +140,96 @@ fn multipart(filename: &str, file: &[u8], fields: &[(&str, String)]) -> (String,
 }
 
 /// Upload a sample. The caller must already have shown UPLOAD_WARNING and got consent.
+/// Ask a candidate address whether it speaks CAPEv2, without uploading anything.
+fn probe(url: &str, timeout_ms: u64) -> bool {
+    let cfg = CapeConfig { url: url.to_string(), token: None, machine: None, timeout_secs: (timeout_ms / 1000).max(1) };
+    matches!(http(&cfg, "GET", "/apiv2/cuckoo/status/", None), Ok(r) if r.status == 200 && r.body.starts_with(b"{"))
+}
+
+/// Local IPv4 address of the machine, found without sending any packet: a UDP
+/// socket "connected" to a public address only picks a route and reports the
+/// source address it would use.
+fn local_ipv4() -> Option<std::net::Ipv4Addr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("8.8.8.8:80").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+/// Look for a CAPEv2 on this machine and on the local /24, on the usual port.
+/// Nothing is uploaded and no sample is touched: this only asks each address for
+/// its API status page. Returns the addresses that answered, with a plain line
+/// for each so the user can pick one.
+pub fn discover(port: u16, timeout_ms: u64) -> Vec<String> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel::<(String, bool)>();
+    let mut targets: Vec<String> = vec![format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")];
+    if let Some(ip) = local_ipv4() {
+        let o = ip.octets();
+        for last in 1..=254u8 {
+            let host = std::net::Ipv4Addr::new(o[0], o[1], o[2], last);
+            if host == ip {
+                continue;
+            }
+            targets.push(format!("http://{host}:{port}"));
+        }
+    }
+    targets.dedup();
+    let mut out = Vec::new();
+    for chunk in targets.chunks(32) {
+        let mut handles = Vec::new();
+        for t in chunk {
+            let tx = tx.clone();
+            let url = t.clone();
+            handles.push(std::thread::spawn(move || {
+                let ok = probe(&url, timeout_ms);
+                let _ = tx.send((url, ok));
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+    drop(tx);
+    let mut hits: Vec<String> = rx.try_iter().filter(|(_, ok)| *ok).map(|(u, _)| u).collect();
+    hits.sort();
+    hits.dedup();
+    out.append(&mut hits);
+    out
+}
+
+/// One call that answers "can Don talk to this server, and is the token right?"
+/// in plain words. It asks for the API status document (`/apiv2/cuckoo/status/`),
+/// which every CAPEv2 answers with its version, task counts and machine states.
+/// Nothing is uploaded and no sample is involved.
+pub fn test_connection(cfg: &CapeConfig) -> Result<String, String> {
+    let r = match http(cfg, "GET", "/apiv2/cuckoo/status/", None) {
+        Ok(r) => r,
+        Err(e) if e.contains("token") || e.contains("unauthor") => return Err(e),
+        Err(e) => {
+            // http() already turns refused/unreachable into a readable message;
+            // add what the user can do about it
+            return Err(format!("{e}. Check the address and port (CAPEv2 usually listens on 8000) and that the server is running."));
+        }
+    };
+    let v: Value = serde_json::from_slice(&r.body).map_err(|_| {
+        format!("the server answered with something that is not CAPE JSON (HTTP {}). Is this really a CAPEv2 API endpoint?", r.status)
+    })?;
+    let d = &v["data"];
+    let version = d["version"].as_str().unwrap_or("unknown version");
+    let tasks = d["tasks"]["total"].as_u64().or_else(|| d["tasks"]["pending"].as_u64()).map(|n| format!("{n} task(s) known"));
+    let machines = d["machines"].as_array().map(|m| {
+        let ready = m.iter().filter(|x| x["status"].as_str() == Some("ready")).count();
+        format!("{ready}/{} machine(s) ready", m.len())
+    });
+    let mut parts = vec![format!("connected to CAPEv2 {version}")];
+    if let Some(t) = tasks { parts.push(t); }
+    if let Some(m) = machines { parts.push(m); }
+    Ok(format!("{} - the token works and the API answers.", parts.join(", ")))
+}
+
 pub fn submit(cfg: &CapeConfig, filename: &str, file: &[u8]) -> Result<u64, String> {
     let mut fields: Vec<(&str, String)> = Vec::new();
     if let Some(m) = &cfg.machine {
@@ -190,6 +280,7 @@ pub struct Sig {
 pub struct Proc {
     pub name: String,
     pub pid: i64,
+    pub parent_pid: i64,
     pub command_line: String,
 }
 #[derive(Serialize, Debug, Clone, Default)]
@@ -198,6 +289,54 @@ pub struct Dropped {
     pub sha256: String,
     pub size: i64,
 }
+/// Names of the screenshots CAPE kept for a task (the guest VM's screen).
+pub fn screenshot_names(cfg: &CapeConfig, task_id: u64) -> Result<Vec<String>, String> {
+    let r = http(cfg, "GET", &format!("/apiv2/tasks/get/screenshot/{task_id}/"), None)?;
+    if r.status >= 400 {
+        return Err(format!("screenshots: HTTP {}", r.status));
+    }
+    let v: Value = serde_json::from_slice(&r.body).map_err(|e| format!("screenshots: reply is not JSON ({e})"))?;
+    let mut out = Vec::new();
+    if let Some(a) = v["data"].as_array().or_else(|| v.as_array()) {
+        for x in a {
+            if let Some(n) = x.as_str() {
+                out.push(n.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Download up to `max` screenshots as PNG bytes. Screenshots are what the guest
+/// VM displayed, so they are the quickest way to see what a sample did.
+pub fn screenshots(cfg: &CapeConfig, task_id: u64, max: usize) -> Result<Vec<Vec<u8>>, String> {
+    let names = screenshot_names(cfg, task_id)?;
+    let mut out = Vec::new();
+    for n in names.iter().take(max) {
+        let path = format!("/apiv2/tasks/get/screenshot/{task_id}/?screenshot={}", urlencode(n));
+        let r = http(cfg, "GET", &path, None)?;
+        if r.status >= 400 {
+            continue;
+        }
+        // only keep things that really are PNGs
+        if r.body.starts_with(&[0x89, b'P', b'N', b'G']) {
+            out.push(r.body);
+        }
+    }
+    Ok(out)
+}
+
+fn urlencode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct DynamicSummary {
     pub source: String,
@@ -212,6 +351,16 @@ pub struct DynamicSummary {
     pub mutexes: Vec<String>,
     pub dropped: Vec<Dropped>,
     pub payloads: Vec<Dropped>,
+    /// Registry activity, split the way a responder reads it.
+    pub reg_read: Vec<String>,
+    pub reg_write: Vec<String>,
+    pub reg_delete: Vec<String>,
+    /// File activity beyond dropped files: what the sample opened, wrote, removed.
+    pub files_read: Vec<String>,
+    pub files_write: Vec<String>,
+    pub files_delete: Vec<String>,
+    /// DNS lookups the sample made (name and answer, when CAPE has one).
+    pub dns: Vec<String>,
     pub config_families: Vec<String>,
     pub ttps: Vec<String>,
 }
@@ -234,8 +383,46 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
     }
     if let Some(a) = rep["behavior"]["processes"].as_array() {
         for x in a.iter().take(200) {
-            d.processes.push(Proc { name: s(&x["process_name"]), pid: x["process_id"].as_i64().unwrap_or(0), command_line: s(&x["command_line"]) });
+            d.processes.push(Proc {
+                name: s(&x["process_name"]),
+                pid: x["process_id"].as_i64().unwrap_or(0),
+                parent_pid: x["parent_id"].as_i64().unwrap_or(0),
+                command_line: s(&x["command_line"]),
+            });
         }
+    }
+    // registry and file activity: "what did it touch". CAPE keeps both the flat
+    // lists (keys/files) and the split ones (read_keys/write_keys/...), so read
+    // whichever is present.
+    let summ = &rep["behavior"]["summary"];
+    let mut pick = |flat: &str, read: &str, write: &str, del: &str| -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut r = strs(&summ[read], 200);
+        let mut w = strs(&summ[write], 200);
+        let mut x = strs(&summ[del], 200);
+        if r.is_empty() && w.is_empty() && x.is_empty() {
+            // only the flat list is there: put it under "read" but label it honestly
+            r = strs(&summ[flat], 200);
+        }
+        (r, w, x)
+    };
+    let (kr, kw, kd) = pick("keys", "read_keys", "write_keys", "delete_keys");
+    d.reg_read = kr;
+    d.reg_write = kw;
+    d.reg_delete = kd;
+    let (fr, fw, fd) = pick("files", "read_files", "write_files", "delete_files");
+    d.files_read = fr;
+    d.files_write = fw;
+    d.files_delete = fd;
+    if let Some(a) = summ["dns_lookups"].as_array() {
+        for x in a.iter().take(200) {
+            let host = s(&x["hostname"]);
+            let ip = s(&x["ip"]);
+            if !host.is_empty() {
+                d.dns.push(if ip.is_empty() { host } else { format!("{host} -> {ip}") });
+            }
+        }
+    } else {
+        d.dns = strs(&rep["network"]["dns"], 200);
     }
     d.commands = strs(&rep["behavior"]["summary"]["executed_commands"], 100);
     d.mutexes = strs(&rep["behavior"]["summary"]["mutexes"], 100);
@@ -289,12 +476,25 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
 pub fn append_html(html: &str, d: &DynamicSummary) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let mut h = String::from("<h2>Dynamic analysis (from the user's CAPE server)</h2><p><em>The sample was run by the CAPE server inside its guest VM, never by Don.</em></p>");
-    h.push_str(&format!("<p>task {}, score {}</p><h3>Signatures</h3><ul>", d.task_id.map(|t| t.to_string()).unwrap_or_default(), d.score.map(|s| s.to_string()).unwrap_or_default()));
+    h.push_str(&format!("<p>task {}, score {}</p><h3>Signatures</h3><ul>", d.task_id.map(|t| t.to_string()).unwrap_or_else(|| "unknown".into()), d.score.map(|s| format!("{s:.1}")).unwrap_or_else(|| "not reported".into())));
     for x in &d.signatures {
         h.push_str(&format!("<li><b>{}</b> (severity {}): {}</li>", esc(&x.name), x.severity, esc(&x.description)));
     }
     h.push_str("</ul>");
-    for (t, v) in [("Network hosts", &d.hosts), ("Domains", &d.domains), ("HTTP requests", &d.http_requests), ("Executed commands", &d.commands), ("Mutexes", &d.mutexes)] {
+    for (t, v) in [
+        ("Network hosts", &d.hosts),
+        ("Domains", &d.domains),
+        ("HTTP requests", &d.http_requests),
+        ("DNS lookups", &d.dns),
+        ("Executed commands", &d.commands),
+        ("Mutexes", &d.mutexes),
+        ("Registry keys written", &d.reg_write),
+        ("Registry keys read", &d.reg_read),
+        ("Registry keys deleted", &d.reg_delete),
+        ("Files written", &d.files_write),
+        ("Files read", &d.files_read),
+        ("Files deleted", &d.files_delete),
+    ] {
         if !v.is_empty() {
             h.push_str(&format!("<h3>{t}</h3><ul>{}</ul>", v.iter().map(|x| format!("<li>{}</li>", esc(x))).collect::<String>()));
         }
@@ -313,11 +513,24 @@ pub fn append_html(html: &str, d: &DynamicSummary) -> String {
 }
 
 pub fn append_markdown(md: &str, d: &DynamicSummary) -> String {
-    let mut m = format!("{md}\n\n## Dynamic analysis (from the user's CAPE server)\n\n_Run by the CAPE server in its guest VM, never by Don._ task {:?}, score {:?}\n\n### Signatures\n", d.task_id, d.score);
+    let tid = d.task_id.map(|t| t.to_string()).unwrap_or_else(|| "unknown".into());
+    let sc = d.score.map(|v| format!("{v:.1}")).unwrap_or_else(|| "not reported".into());
+    let mut m = format!("{md}\n\n## Dynamic analysis (from the user's CAPE server)\n\n_Run by the CAPE server in its guest VM, never by Don._ task {}, score {}\n\n### Signatures\n", tid, sc);
     for x in &d.signatures {
         m.push_str(&format!("- **{}** (severity {}): {}\n", x.name, x.severity, x.description));
     }
-    for (t, v) in [("Network hosts", &d.hosts), ("Domains", &d.domains), ("HTTP requests", &d.http_requests), ("Executed commands", &d.commands)] {
+    for (t, v) in [
+        ("Network hosts", &d.hosts),
+        ("Domains", &d.domains),
+        ("HTTP requests", &d.http_requests),
+        ("DNS lookups", &d.dns),
+        ("Executed commands", &d.commands),
+        ("Registry keys written", &d.reg_write),
+        ("Registry keys read", &d.reg_read),
+        ("Files written", &d.files_write),
+        ("Files read", &d.files_read),
+        ("Files deleted", &d.files_delete),
+    ] {
         if !v.is_empty() {
             m.push_str(&format!("\n### {t}\n"));
             for x in v {
@@ -341,4 +554,59 @@ pub fn merge_json(report_json: &str, d: &DynamicSummary) -> String {
         o.insert("dynamic".into(), serde_json::to_value(d).unwrap_or(Value::Null));
     }
     serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod summarize_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_what_the_sample_touched() {
+        let rep = json!({
+            "malscore": 8.4,
+            "signatures": [{"name": "steals_browser_credentials", "description": "reads Login Data", "severity": 3}],
+            "behavior": {
+                "processes": [
+                    {"process_name": "sample.exe", "process_id": 100, "parent_id": 1, "command_line": "sample.exe"},
+                    {"process_name": "rundll32.exe", "process_id": 220, "parent_id": 100, "command_line": "rundll32 x.dll,Run"},
+                    {"process_name": "cmd.exe", "process_id": 320, "parent_id": 220, "command_line": "cmd /c whoami"}
+                ],
+                "summary": {
+                    "read_keys": ["HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"],
+                    "write_keys": ["HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"],
+                    "delete_keys": [],
+                    "read_files": ["C:\\Users\\user\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data"],
+                    "write_files": ["C:\\Users\\user\\AppData\\Roaming\\out.bin"],
+                    "delete_files": ["C:\\Windows\\Temp\\x.tmp"],
+                    "dns_lookups": [{"hostname": "c2.example.invalid", "ip": "203.0.113.9"}],
+                    "executed_commands": ["whoami"]
+                }
+            }
+        });
+        let d = summarize(&rep, Some(7));
+        assert_eq!(d.task_id, Some(7));
+        assert_eq!(d.score, Some(8.4));
+        assert!(d.reg_write[0].contains("\\Run"));
+        assert!(d.reg_read[0].contains("Explorer"));
+        assert!(d.files_read[0].ends_with("Login Data"));
+        assert_eq!(d.files_write.len(), 1);
+        assert_eq!(d.files_delete.len(), 1);
+        assert_eq!(d.dns, vec!["c2.example.invalid -> 203.0.113.9"]);
+        assert_eq!(d.processes[1].parent_pid, 100);
+        // the exported report carries the new sections
+        let md = append_markdown("# report", &d);
+        assert!(md.contains("Registry keys written"));
+        assert!(md.contains("Login Data"));
+        assert!(md.contains("DNS lookups"));
+    }
+
+    #[test]
+    fn flat_lists_are_not_lost() {
+        // older CAPE builds only ship the flat "keys"/"files" lists
+        let rep = json!({"behavior": {"summary": {"keys": ["HKEY_LOCAL_MACHINE\\Software\\X"], "files": ["C:\\a.txt"]}}});
+        let d = summarize(&rep, None);
+        assert_eq!(d.reg_read, vec!["HKEY_LOCAL_MACHINE\\Software\\X"]);
+        assert_eq!(d.files_read, vec!["C:\\a.txt"]);
+    }
 }
