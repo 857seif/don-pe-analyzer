@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-04 - a 32-bit fault is dispatched to the stub's own handler, and the stub's own code is no longer called an entry point
+
+PECompact's stub does not unpack first. Its entry is `mov eax,0x44a8dc; push eax; push dword [fs:0]; mov [fs:0],esp; xor eax,eax; mov [eax],ecx`: it installs an exception handler and then writes to address 0 on purpose, expecting the fault to be handed to that handler. The emulator stopped at step 6 with nothing measured.
+
+It now walks the handler chain at fs:[0] as EXCEPTION_REGISTRATION_RECORDs (next at +0, handler at +4 - read the other way round the first frame looks empty and the chain is silently missed), caps the walk at 8 frames and 8 dispatches, and enters the handler with the frame Windows would build: EXCEPTION_RECORD (0xC0000005, faulting address, 2 parameters), a CONTEXT with Eip/Esp/registers filled, then the four arguments and a return sentinel. On return, eax = -1 is CONTINUE_EXECUTION and the CONTEXT is applied back, including a patched Eip; anything else retries the faulting instruction so the next frame can take it, and a handler already tried is not dispatched twice. When every frame has been tried the run stops and says so. 64-bit files get no dispatch, and the output says the dispatch is emulated rather than a real exception dispatcher.
+
+Second half of the same problem: an address the stub wrote and then ran was printed as an OEP candidate even when it sat in the stub's own section. On the ASPack sample that was 0x4802f inside `.aspack`; on PECompact it was 0x401016, the fault site itself. A candidate now has to come from code written and executed outside the section that holds the entry point, and never from code entered as an exception handler. Otherwise the run reports "no OEP candidate" with the address and the reason, and the verdict stays "no verifiable original entry point".
+
+Measured on the two real samples: PECompact now runs 100,010 steps with 5 write-then-execute events and 599 bytes rewritten (.00cfg 571, .rsrc 28), and reports no OEP candidate; ASPack reports no OEP candidate at 0x4802f. Both keep "no verifiable original entry point".
+
+There is also a synthetic-value path: when a pointer-returning API returns 0 and the run then dereferences that zero, the register is pointed at a mapped page and the run continues, with a line naming the API and saying the value is invented. No sample has exercised it yet, so it is not claimed as working; its test drives the substitution directly.
+
+Two tests cover the dispatch and the substitution. Suite: 218 passed, 0 failed across 61 test binaries. Two of those binaries (compiler_audit, ai_mock) fail when launched directly and pass 10/10 and 5/5 when launched by cargo, which is how they normally run.
+
 ## 2026-12-04 - an entry point is judged by where it lands, not by existing
 
 The emulator takes the first byte the stub wrote and then executed as the OEP candidate. On the real ASPack sample from corpus 2 that byte is inside `.aspack`, the packer's own section: the run spent all 2,584,420 steps there, rewrote `.rdata` (23,897 of 24,064 bytes) and 49 bytes of its own section, and never entered `.text` once. The output still called the address an OEP candidate and rebuilt a file whose entry pointed into the stub's own code.
