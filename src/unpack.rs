@@ -295,6 +295,14 @@ fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) ->
     ))
 }
 
+fn header_suffix(steps: u64) -> &'static str {
+    if steps > 0 {
+        "the run proceeded as a loader would map it"
+    } else {
+        "the stub was not emulated"
+    }
+}
+
 fn sections_point_into_headers(p: &crate::pe_info::Parsed) -> Option<String> {
     let b = &p.bytes;
     if b.len() < 0x40 {
@@ -329,7 +337,7 @@ fn sections_point_into_headers(p: &crate::pe_info::Parsed) -> Option<String> {
         None
     } else {
         Some(format!(
-            "the section table cannot be loaded as written, so the stub was not emulated: {}. The file's own header block and its section table disagree, and emulating it would run header bytes as code",
+            "the section table cannot be loaded as written: {}. The file's own header block and its section table disagree",
             bad.join("; ")
         ))
     }
@@ -588,7 +596,7 @@ pub fn unpack_emu_facts(
     let Some(dump) = dump else {
         if extra.is_empty() {
             bail!("{}no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}",
-                header_note.as_ref().map(|n| format!("note: {n}\n")).unwrap_or_default(), report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
+                header_note.as_ref().map(|n| format!("note: {n}; {}\n", header_suffix(report.steps))).unwrap_or_default(), report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
         }
         return recovered_without_oep(path, output, &report, &extra, facts);
     };
@@ -606,7 +614,7 @@ pub fn unpack_emu_facts(
     facts.oep_rva = oep.and_then(|v| v.checked_sub(base));
     let mut out = String::new();
     if let Some(note) = &header_note {
-        out.push_str(&format!("note: {note}\n"));
+        out.push_str(&format!("note: {note}; {}\n", header_suffix(report.steps)));
     }
     out.push_str(&format!("{out_path} ({} bytes, OEP candidate {}{}, {} steps: {})",
         dump.len(),
@@ -649,8 +657,15 @@ pub fn unpack_emu_facts(
         let sect_of = |rva: u64| -> Option<String> {
             p.sections
                 .iter()
-                .find(|s| rva >= s.virtual_address as u64 && rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
-                .map(|s| s.name.clone())
+                .enumerate()
+                .find(|(_, s)| rva >= s.virtual_address as u64 && rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+                .map(|(i, s)| {
+                    if s.name.trim().is_empty() {
+                        format!("[blank #{i}]")
+                    } else {
+                        s.name.clone()
+                    }
+                })
         };
         let alloc_hit = extra.iter().find(|(va0, b)| va >= *va0 && va < *va0 + b.len() as u64);
         let heuristic = if let Some((va0, b)) = alloc_hit {
