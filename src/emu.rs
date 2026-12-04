@@ -315,6 +315,7 @@ pub struct EmuReport {
     pub summary: Vec<String>,
     /// SSE/AVX instructions skipped (no vector register file; values are not modeled)
     pub vector_skipped: u64,
+    pub syscalls: Vec<String>,
     pub trace_capped: bool,
     /// every fake API stub: (stub VA, dll, function). The unpack rebuild uses
     /// this to turn the stubs the payload actually calls into real imports.
@@ -467,6 +468,7 @@ impl Emu {
                 network: Vec::new(),
                 mutexes: Vec::new(),
                 vector_skipped: 0,
+                syscalls: Vec::new(),
                 processes: Vec::new(),
                 unpack_events: Vec::new(),
                 mem_events: Vec::new(),
@@ -1251,6 +1253,16 @@ impl Emu {
                 }
             }
             Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 | Mnemonic::Cld | Mnemonic::Std => {}
+            Mnemonic::Syscall => {
+                let ssn = self.cpu.regs[RAX] & 0xFFFF;
+                self.report.syscalls.push(format!("{ssn:#06x} at {:#x}", self.cpu.rip));
+                self.stop = Some(format!(
+                    "direct syscall (SSN {ssn:#06x}) at {:#x}: the interpreter cannot follow kernel calls, so everything recovered up to here is all this run can give; going further needs kernel-level tracing",
+                    self.cpu.rip
+                ));
+                self.cpu.rip = next;
+                return Ok(());
+            }
             Mnemonic::Pause | Mnemonic::Mfence | Mnemonic::Lfence | Mnemonic::Sfence
             | Mnemonic::Prefetchnta | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2
             | Mnemonic::Ldmxcsr | Mnemonic::Stmxcsr | Mnemonic::Emms => {}
@@ -2161,6 +2173,13 @@ pub fn detect_chains(r: &mut EmuReport) {
 pub fn print_human(r: &EmuReport) {
     println!("emulation stopped: {}", r.stop_reason);
     println!("{}\n", r.summary.join("\n"));
+    if !r.syscalls.is_empty() {
+        println!("direct syscalls the interpreter cannot follow ({}):", r.syscalls.len());
+        for c in &r.syscalls {
+            println!("  {c}");
+        }
+        println!();
+    }
     if !r.chains.is_empty() {
         println!("behavior chains (multi-step patterns in the API trace):");
         for c in &r.chains {
@@ -2261,7 +2280,7 @@ mod tests {
             report: EmuReport {
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
-                unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0,
+                unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 api_stubs: Vec::new(),
                 returned_after_oep: false,
             },
@@ -2289,6 +2308,16 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_direct_syscall_stops_with_an_honest_reason() {
+        let code = [0x48, 0xC7, 0xC0, 0x3A, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3];
+        let mut e = blob_emu(&code);
+        let r = e.run();
+        assert!(r.stop_reason.contains("direct syscall"), "{}", r.stop_reason);
+        assert!(r.stop_reason.contains("kernel-level tracing"), "{}", r.stop_reason);
+        assert_eq!(r.syscalls.len(), 1, "{:?}", r.syscalls);
+    }
+
     fn run_and_dump_captures_written_code() {
         // a tiny "packing stub": write two decoded bytes to a fresh page, then jump there
         let code = [
