@@ -1808,6 +1808,12 @@ impl Emu {
                 };
                 let rep = ins.has_rep_prefix();
                 let mut count = if rep { self.cpu.regs[RCX] } else { 1 };
+                if self.trace {
+                    eprintln!(
+                        "[emu copy] dst={:#x} src={:#x} count={count} at {:#x}",
+                        self.cpu.regs[RDI], self.cpu.regs[RSI], self.cpu.rip
+                    );
+                }
                 if rep && count > 1_000_000 {
                     return Err(format!("rep with rcx={count} exceeds emulator cap"));
                 }
