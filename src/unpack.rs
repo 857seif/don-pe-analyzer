@@ -43,6 +43,12 @@ fn emu_asm_spec() -> Option<(u64, usize)> {
     }
 }
 
+fn emu_trace_at() -> Option<u64> {
+    std::env::var("DON_EMU_TRACE_AT")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+}
+
 fn emu_trace_from() -> Option<u64> {
     std::env::var("DON_EMU_TRACE_FROM")
         .ok()
@@ -835,6 +841,7 @@ pub fn unpack_emu_facts(
     let e = crate::emu::Emu::load(&p, max_steps)
         .map_err(|e| anyhow::anyhow!(e))?
         .with_trace(emu_trace_on(), emu_trace_from())
+        .with_trace_at(emu_trace_at())
         .with_asm(emu_asm_spec())
         .with_debug(emu_trace_step(), emu_dump_spec());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);

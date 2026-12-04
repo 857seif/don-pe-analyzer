@@ -685,6 +685,7 @@ pub struct Emu {
     trace: bool,
     /// when set, capture starts at this address instead of keeping a trailing ring
     trace_from: Option<u64>,
+    trace_at: Option<u64>,
     trace_step: u64,
     dump_spec: Option<(u64, usize)>,
     asm_spec: Option<(u64, usize)>,
@@ -765,6 +766,12 @@ impl Emu {
     pub fn with_trace(mut self, trace: bool, trace_from: Option<u64>) -> Self {
         self.trace = trace;
         self.trace_from = trace_from;
+        self
+    }
+
+    /// record every execution of one address, keeping the most recent ones
+    pub fn with_trace_at(mut self, trace_at: Option<u64>) -> Self {
+        self.trace_at = trace_at;
         self
     }
 
@@ -880,6 +887,7 @@ impl Emu {
             // layer itself must never read the host environment
             trace: false,
             trace_from: None,
+            trace_at: None,
             trace_step: 0,
             dump_spec: None,
             asm_spec: None,
@@ -1207,8 +1215,11 @@ impl Emu {
             self.steps += 1;
         }
         if self.trace && !self.ring.is_empty() {
-            eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip);
-            let show = if self.trace_from.is_some() || self.trace_step > 0 { self.ring.len() } else { 40 };
+            match self.trace_at {
+                Some(at) => eprintln!("[emu trace] the last {} execution(s) of {at:#x}:", self.ring.len()),
+                None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip),
+            }
+            let show = if self.trace_from.is_some() || self.trace_at.is_some() || self.trace_step > 0 { self.ring.len() } else { 40 };
             for (a, r) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
                 eprintln!(
                     "  {a:#x}  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
@@ -1361,13 +1372,15 @@ impl Emu {
         }
         if self.trace {
             let r = &self.cpu.regs;
-            let capture = match self.trace_from {
-                Some(from) => rip >= from && self.ring.len() < 256,
-                None => self.steps >= self.trace_step,
+            let capture = match (self.trace_at, self.trace_from) {
+                (Some(at), _) => rip == at,
+                (None, Some(from)) => rip >= from && self.ring.len() < 256,
+                (None, None) => self.steps >= self.trace_step,
             };
             if capture {
                 self.ring.push((rip, [r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]]));
-                if self.trace_from.is_none() && self.ring.len() > 256 {
+                let keep_last = self.trace_at.is_some() || self.trace_from.is_none();
+                if keep_last && self.ring.len() > 256 {
                     self.ring.remove(0);
                 }
             }
@@ -4113,6 +4126,7 @@ mod tests {
             oep_precise: false,
             trace: false,
             trace_from: None,
+            trace_at: None,
             trace_step: 0,
             dump_spec: None,
             asm_spec: None,
@@ -4259,6 +4273,18 @@ mod tests {
             r.seh
         );
         assert_eq!(r.stop_reason, "returned from entry point (clean exit)", "{:?}", r.seh);
+    }
+
+    #[test]
+    fn trace_at_keeps_the_most_recent_executions_of_one_address() {
+        let mut e = blob_emu32(&[0x90, 0xEB, 0xFD]);
+        e = e.with_trace(true, None).with_trace_at(Some(0x0040_1000));
+        for _ in 0..600 {
+            e.step();
+            e.steps += 1;
+        }
+        assert_eq!(e.ring.len(), 256, "the ring keeps its window, not the first hits");
+        assert!(e.ring.iter().all(|(rip, _)| *rip == 0x0040_1000), "only the requested address is recorded");
     }
 
     #[test]
