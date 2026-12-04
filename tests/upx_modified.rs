@@ -13,19 +13,45 @@ fn text_of(pe: &[u8]) -> Vec<u8> {
     Vec::new()
 }
 
-#[test]
-fn modified_upx_variants_unpack_to_the_original_code_section() {
-    let orig = text_of(&std::fs::read("tests/fixtures/t64.exe").unwrap());
-    assert!(!orig.is_empty());
-    for v in ["names", "magic", "header", "all"] {
-        let bytes = std::fs::read(format!("tests/fixtures/upxmod-{v}.exe")).unwrap();
-        let u = don::gpl::upx::unpack_pe(&bytes).unwrap_or_else(|e| panic!("{v}: {e}"));
-        assert_eq!(text_of(&u.pe), orig, "{v}");
+fn unpack_text(path: &str) -> Vec<u8> {
+    let bytes = std::fs::read(path).unwrap();
+    let u = don::gpl::upx::unpack_pe(&bytes).unwrap_or_else(|e| panic!("{path}: {e}"));
+    text_of(&u.pe)
+}
+
+fn check(orig: &str, prefix: &str) {
+    let want = text_of(&std::fs::read(orig).unwrap());
+    assert!(!want.is_empty());
+    for v in ["names", "magic", "header", "all", "stub", "stuball"] {
+        let got = unpack_text(&format!("tests/fixtures/{prefix}-{v}.exe"));
+        assert_eq!(got, want, "{prefix}-{v}");
     }
 }
 
 #[test]
+fn modified_upx_variants_unpack_to_the_original_code_section() {
+    check("tests/fixtures/t64.exe", "upxmod");
+}
+
+#[test]
+fn lzma_packed_upx_variants_unpack_to_the_original_code_section() {
+    check("tests/fixtures/t64.exe", "upxlz");
+}
+
+#[test]
+fn thirty_two_bit_upx_variants_unpack_to_the_original_code_section() {
+    check("tests/fixtures/c32-plain.exe", "upx32");
+}
+
+#[test]
+fn thirty_two_bit_lzma_upx_variants_unpack_to_the_original_code_section() {
+    check("tests/fixtures/c32-plain.exe", "upx32lz");
+}
+
+#[test]
 fn zeroed_lengths_and_checksums_are_beyond_the_static_path() {
-    let bytes = std::fs::read("tests/fixtures/upxmod-sizes.exe").unwrap();
-    assert!(don::gpl::upx::unpack_pe(&bytes).is_err());
+    for p in ["upxmod-sizes", "upxlz-sizes", "upx32-sizes", "upx32lz-sizes"] {
+        let bytes = std::fs::read(format!("tests/fixtures/{p}.exe")).unwrap();
+        assert!(don::gpl::upx::unpack_pe(&bytes).is_err(), "{p}");
+    }
 }
