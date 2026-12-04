@@ -1070,6 +1070,40 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     }
 }
 
+fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
+    let mut o = format!("{name}: this protector has no static unpack, and Don does not claim one.\nwhat the file still shows:");
+    let gone: Vec<String> = p.sections.iter().filter(|s| s.raw_size == 0).map(|s| s.name.clone()).collect();
+    if !gone.is_empty() {
+        o.push_str(&format!(
+            "\n  sections that hold no data on disk: {} (raw size 0 - their contents are restored at runtime)",
+            gone.join(", ")
+        ));
+    }
+    let mut prot: Vec<String> = Vec::new();
+    for s in p.sections.iter().filter(|s| s.raw_size > 0) {
+        prot.push(format!("{} {} bytes {} entropy {:.2}", s.name, s.raw_size, s.flags, s.entropy));
+    }
+    if !prot.is_empty() {
+        o.push_str(&format!("\n  sections that do hold data: {}", prot.join("; ")));
+    }
+    let entry_sec = p.section_of_rva(p.headers.entry_rva).map(|s| s.name.clone()).unwrap_or_default();
+    o.push_str(&format!(
+        "\n  entry point RVA {:#x} is inside {}",
+        p.headers.entry_rva,
+        if entry_sec.is_empty() { "no section".to_string() } else { format!("{entry_sec}") }
+    ));
+    o.push_str(&format!("\n  imports: {} function(s) in {} module(s)", p.imports.len(), p.imports.iter().map(|i| &i.dll).collect::<std::collections::BTreeSet<_>>().len()));
+    let vm: Vec<&str> = p.sections.iter().filter(|s| s.raw_size > 0x1000 && s.entropy >= 7.0).map(|s| s.name.as_str()).collect();
+    if !vm.is_empty() {
+        o.push_str(&format!(
+            "\n  the protected code lives in {} at high entropy: the original machine code is not in this file in a form a static reader can follow",
+            vm.join(", ")
+        ));
+    }
+    o.push_str("\nstatic analysis stops here. There is no unpacked image to hand on: getting one needs the program running under a debugger or an isolated machine, and Don does neither.");
+    o
+}
+
 /// Non-UPX packer path: static recovery via src/packrec.rs (ported from
 /// orcastor/unpack, MIT). Full decode only where a public codec exists
 /// (ASPack legacy block layouts today); otherwise OEP + imports are restored
@@ -1090,6 +1124,9 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         n if n.contains("WinUpack") => "WinUpack",
         n if n.contains("MEW") => "MEW",
         n if n.contains("kkrunchy") => "kkrunchy",
+        n if n.contains("VMProtect") || n.contains("Themida") || n.contains("WinLicense") || n.contains("Enigma") || n.contains("ASProtect") || n.contains("Obsidium") => {
+            return Ok(protector_verdict(&p, n))
+        }
         n => bail!("{n} is detected but has no public static unpack method Don can use (try `unpack --emu` for a sandbox dump)"),
     };
     // ASPack: pin the stub layout from the version markers in the entry code

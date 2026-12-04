@@ -1777,7 +1777,7 @@ fn main() -> Result<()> {
                 }
             } else {
                 match unpack::unpack(&cli.file, output.as_deref()) {
-                    Ok(p) => println!("unpacked -> {p}"),
+                    Ok(p) => println!("{p}"),
                     Err(e) => { eprintln!("unpack: {e}"); std::process::exit(1); }
                 }
             }
