@@ -498,7 +498,16 @@ fn rich_tool_name(prod: u16) -> String {
 
 pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     let (headers, sections, imports, exports, export_dll_name, export_dir, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir) = {
-        let pe = PE::parse(&bytes).context("not a valid PE file")?;
+        let pe = match PE::parse(&bytes) {
+            Ok(pe) => pe,
+            Err(strict) => {
+                let mut opts = goblin::pe::options::ParseOptions::default();
+                opts.parse_attribute_certificates = false;
+                opts.parse_mode = goblin::pe::options::ParseMode::Permissive;
+                PE::parse_with_opts(&bytes, &opts)
+                    .with_context(|| format!("not a valid PE file (strict parse: {strict})"))?
+            }
+        };
         let oh = pe
             .header
             .optional_header
