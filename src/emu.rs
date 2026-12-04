@@ -688,6 +688,7 @@ pub struct Emu {
     oep_outside_entry: bool,
     returned_after_oep: bool,
     sec_ranges: Vec<(String, u64, u64)>,
+    sec_code: Vec<bool>,
     sec_steps: Vec<u64>,
     sec_first: Vec<Option<u64>>,
     exec_rips: HashSet<u64>,
@@ -872,6 +873,7 @@ impl Emu {
                 .iter()
                 .map(|s| (s.name.clone(), base + s.virtual_address as u64, base + s.virtual_address as u64 + s.virtual_size as u64))
                 .collect(),
+            sec_code: p.sections.iter().map(|s| s.executable).collect(),
             sec_steps: vec![0; p.sections.len()],
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
@@ -1272,6 +1274,7 @@ impl Emu {
 
     fn step(&mut self) {
         let rip = self.cpu.rip;
+        let mut cur_sec: Option<usize> = None;
         for i in 0..self.sec_ranges.len() {
             let (_, lo, hi) = &self.sec_ranges[i];
             if rip >= *lo && rip < *hi {
@@ -1282,7 +1285,28 @@ impl Emu {
                 if self.exec_rips.len() < 4_000_000 {
                     self.exec_rips.insert(rip);
                 }
+                cur_sec = Some(i);
                 break;
+            }
+        }
+        if self.unpack_armed && self.oep_va.is_none() && self.steps > 2000 {
+            if let Some(i) = cur_sec {
+                let code = self.sec_code.get(i).copied().unwrap_or(false);
+                let outside_entry = match self.entry_span {
+                    Some((lo, hi)) => !(rip >= lo && rip < hi),
+                    None => true,
+                };
+                if code && outside_entry && !self.seh_handlers.contains(&rip) && !self.in_handler {
+                    let name = self.sec_ranges[i].0.clone();
+                    self.oep_step = Some(self.steps);
+                    self.oep_va = Some(rip);
+                    self.oep_outside_entry = true;
+                    self.report.unpack_events.push(format!(
+                        "entry-point boundary: control reached {rip:#x} (step {}), executable code in section {} - a different section from the one holding the entry point, so that transfer is the line between the stub and the code it started",
+                        self.steps,
+                        if name.trim().is_empty() { "(no name)" } else { name.as_str() }
+                    ));
+                }
             }
         }
         if self.trace {
@@ -3904,6 +3928,7 @@ mod tests {
             oep_outside_entry: false,
             returned_after_oep: false,
             sec_ranges: Vec::new(),
+            sec_code: Vec::new(),
             sec_steps: Vec::new(),
             sec_first: Vec::new(),
             exec_rips: HashSet::new(),
