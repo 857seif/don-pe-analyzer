@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - a section table that points into the header block is named before the stub runs
+
+The NSPack sample's section table says `nsp0` raw data starts at 0x63 and `nsp1` at 0x200, while the file's own header block ends at 0x400. Both pointers land inside the headers, so the entry point at RVA 0x101b resolves to file offset 0x7e, which is optional-header bytes - and the first instruction the emulator decoded was `add [eax],al` reading from address 0.
+
+The run now says that before it starts, instead of leaving a one-step mystery:
+
+  note: the section table cannot be loaded as written ... nsp0 raw data starts at 0x63, inside the headers (which end at 0x400); nsp1 raw data starts at 0x200, inside the headers (which end at 0x400)
+
+It is a note and not a refusal: a real Windows loader maps those bytes as the table says, so refusing to emulate would overstate what the file proves. Suite: 63 test binaries, 394 passed, 0 failed.
+
 ## 2026-12-04 - a blanked section name prints as [blank #n]
 
 Packed files routinely blank their section names, and the emulator's per-section report printed those as empty strings: "never executed: , , , , , ," on the PEtite sample. The report now names them by position, so the line reads "never executed: [blank #0], [blank #1], ..." and a reader can tell seven sections apart.
