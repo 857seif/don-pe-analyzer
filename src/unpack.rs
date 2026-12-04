@@ -471,6 +471,18 @@ fn push_emulated(out: &mut String, report: &crate::emu::EmuReport) {
     }
 }
 
+fn signature_overwritten_line(p: &crate::pe_info::Parsed, dump: &[u8], report: &crate::emu::EmuReport) -> Option<String> {
+    let base = p.headers.image_base;
+    if p.bytes.len() < 2 || dump.len() < 2 || p.bytes[..2] == dump[..2] {
+        return None;
+    }
+    let hit = report.write_log.iter().find(|(_, a, _, len)| *a == base && *len >= 1)?;
+    Some(format!(
+        "the stub overwrote its own image signature at {base:#x} from {:#x}: the file holds {:02x} {:02x} there and the image now holds {:02x} {:02x}, so a byte-level dump of the image cannot be recognised as a PE even where the rest is intact",
+        hit.0, p.bytes[0], p.bytes[1], dump[0], dump[1]
+    ))
+}
+
 fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
     let mut parts: Vec<(String, usize, usize)> = Vec::new();
     for s in &p.sections {
@@ -957,6 +969,9 @@ pub fn unpack_emu_facts(
         if let Some(line) = rewritten_line(&p, &dump) {
             out.push_str(&format!("\n{line}"));
         }
+        if let Some(line) = signature_overwritten_line(&p, &dump, &report) {
+            out.push_str(&format!("\n{line}"));
+        }
         push_emulated(&mut out, &report);
     }
     if let Some(note) = zero_fill_note(&p, &report) {
@@ -988,6 +1003,9 @@ pub fn unpack_emu_facts(
             out.push_str(&line);
         }
         if let Some(line) = rewritten_line(&p, &dump) {
+            out.push_str(&format!("\n{line}"));
+        }
+        if let Some(line) = signature_overwritten_line(&p, &dump, &report) {
             out.push_str(&format!("\n{line}"));
         }
         push_emulated(&mut out, &report);
