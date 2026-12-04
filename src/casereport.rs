@@ -29,6 +29,7 @@ pub struct CaseFacts {
     pub emails: Vec<String>,
     pub unpack: Option<String>,
     pub recovered: Vec<(String, usize)>,
+    pub recovered_iocs: Vec<String>,
 }
 
 fn esc(t: &str) -> String {
@@ -43,6 +44,21 @@ pub fn facts(name: &str, bytes: &[u8], unpack: Option<(String, Vec<(String, usiz
     f.ips = io.ips;
     f.domains = io.domains;
     f.emails = io.emails;
+    if let Some((_, rec)) = &unpack {
+        for (path, _) in rec {
+            let Ok(rb) = std::fs::read(path) else { continue };
+            let rs = strings::extract(&rb, 5);
+            let rio = strings::find_iocs(&rs);
+            let mut gained = 0usize;
+            gained += merge(&mut f.urls, rio.urls);
+            gained += merge(&mut f.ips, rio.ips);
+            gained += merge(&mut f.domains, rio.domains);
+            gained += merge(&mut f.emails, rio.emails);
+            if gained > 0 {
+                f.recovered_iocs.push(path.clone());
+            }
+        }
+    }
     if let Ok(p) = crate::pe_info::parse(bytes.to_vec()) {
         f.kind = format!("{} PE ({} bit)", p.headers.machine, p.headers.bits);
         let h = hashes::compute(bytes, &p.imports, &p.sections);
@@ -72,6 +88,17 @@ pub fn facts(name: &str, bytes: &[u8], unpack: Option<(String, Vec<(String, usiz
         f.recovered = rec;
     }
     f
+}
+
+fn merge(into: &mut Vec<String>, from: Vec<String>) -> usize {
+    let mut gained = 0;
+    for v in from {
+        if !into.iter().any(|x| x == &v) {
+            into.push(v);
+            gained += 1;
+        }
+    }
+    gained
 }
 
 fn card(title: &str, body: &str) -> String {
@@ -189,6 +216,12 @@ pub fn html(f: &CaseFacts) -> String {
                 ind.push_str(&format!("<p class=dim>{} more not shown</p>", items.len() - 120));
             }
         }
+    }
+    if !f.recovered_iocs.is_empty() {
+        ind.push_str(&format!(
+            "<p class=warn>this list includes indicators found inside the unpacked image ({})</p>",
+            esc(&f.recovered_iocs.join(", "))
+        ));
     }
     ind.push_str("<p class=dim>extracted from strings and structure; a list being empty proves nothing about safety</p>");
     o.push_str(&card("Indicators", &ind));
