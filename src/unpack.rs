@@ -2074,6 +2074,14 @@ mod recovery_tests {
     }
 
     #[test]
+    fn a_crypter_around_a_upx_packed_payload_is_unpacked_layer_by_layer() {
+        let mut facts = super::UnpackFacts::default();
+        let out = super::unpack_emu_facts("tests/fixtures/crypt-xoralloc-upx.exe", Some("/tmp/don-two-layer-test.bin"), 4_000_000, &mut facts).expect("report");
+        assert!(out.contains("still looks packed, so it was emulated in turn"), "{out}");
+        assert!(out.contains("OEP candidate 0x14000427c"), "{out}");
+    }
+
+    #[test]
     fn plain_pe_yields_nothing_and_does_not_panic() {
         let (found, _oep) = run(include_bytes!("../tests/fixtures/crypt-xor1.exe").as_slice());
         assert!(!found.is_empty());
