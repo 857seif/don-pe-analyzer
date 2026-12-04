@@ -1033,7 +1033,7 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     // destroy the PackHeader magic: when neither names nor signatures match,
     // route by a structurally recovered PackHeader. `gpl::upx::unpack_pe`
     // proves the candidate by full decode before any output is produced.
-    if !looks_upx(&p) && crate::gpl::upx::scrambled_pack_header_candidates(&bytes).is_empty() {
+    if !looks_upx(&p) {
         return unpack_other(path, &bytes, &p, output);
     }
     let out_path = match output {

@@ -523,7 +523,7 @@ pub fn detect(p: &Parsed) -> Vec<PackerHit> {
         hits.retain(|h| {
             if h.kind == "compiler" || h.kind == "linker" { return true; }
             let ep_only = h.evidence.iter().all(|e| e.starts_with("DIE sig: EP bytes match"));
-            let generic = h.evidence.iter().any(|e| ["558bec6a", "558bec83", "558bec5", "558bec81", "5589e5", "e8"].iter().any(|g| e.starts_with(&format!("DIE sig: EP bytes match {g}"))));
+            let generic = h.evidence.iter().any(|e| ["558bec6a", "558bec83", "558bec5", "558bec81", "5589e5", "e8", "4883ec", "40534883ec", "48895c24", "4883ec2", "4883ec3"].iter().any(|g| e.starts_with(&format!("DIE sig: EP bytes match {g}"))));
             !(ep_only && generic)
         });
         // same idea across different long patterns: a generic MSVC/SEH prologue must not name installers
