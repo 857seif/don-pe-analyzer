@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - A version diff says how much is shared and what changed
+
+Diffing two builds of a family listed added and removed sections, imports and indicators, which answers "what is different" but not "how different" - a one-byte patch and a rebuild from new source produced the same shape of output.
+
+`don A.exe diff B.exe` now leads with the shared-byte ratio: the fraction of A's 4 KiB blocks whose MD5 also appears in B. Changed sections carry their before-and-after size and entropy, the entry point and the packer are compared, and the run ends with plain sentences about what the difference means: identical imports and exports mean the same program rebuilt, new cross-process primitives are called out by name, a packer change and a change of hosts are named.
+
+Checked on a copy of mpress-real.exe with one byte flipped at 0x1000: shared bytes 96%, `.MPRESS1` listed as changed with `90112 -> 90112 bytes, entropy 7.71 -> 7.71`, and the summary reads "96% of A's 4 KiB blocks are byte-identical in B", "imports and exports are identical: the same program shape, rebuilt", "section layout is the same; 1 section(s) carry different bytes". The test builds that case and asserts the ratio, the section name, the detail line and two summary sentences.
+
+Full suite: 381 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A folder answers with its indicators, rolled up by count
 
 `don FILE ioc` exported one file's indicators and `don DIR triage` scored a folder, but nothing joined the two: to see what a set of samples pointed at you had to run the exporter once per file and merge the results by hand.
