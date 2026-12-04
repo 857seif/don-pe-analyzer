@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 - an entry point is judged by where it lands, not by existing
+
+The emulator takes the first byte the stub wrote and then executed as the OEP candidate. On the real ASPack sample from corpus 2 that byte is inside `.aspack`, the packer's own section: the run spent all 2,584,420 steps there, rewrote `.rdata` (23,897 of 24,064 bytes) and 49 bytes of its own section, and never entered `.text` once. The output still called the address an OEP candidate and rebuilt a file whose entry pointed into the stub's own code.
+
+The run now prints where its steps went and which sections it rewrote, next to the candidate, and says plainly when the candidate sits in the packer's own section that the original entry point was not observed. The rebuilt file carries the same note about its entry, and the import line says what the stub resolved rather than claiming the unpacked code called it.
+
+The suite counts in the two entries above were overstated, because the summary that produced them only counted passing binaries. The real figure for this run is 377 passed, 0 failed across 62 test binaries.
+
 ## 2026-12-04 - real packed files are no longer rejected as damaged headers
 
 Six real pre-packed samples from corpus 2 were tried, and five of them never reached their own unpack path: the PE reader refused the file outright. Four failed on an attribute-certificate entry that points past the end of the file, and MEW sets its PE header pointer to 0xc, inside the DOS header, which the strict reader rejects even though the PE signature is right there.
