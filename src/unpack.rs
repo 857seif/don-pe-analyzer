@@ -115,6 +115,33 @@ fn injection_calls(report: &crate::emu::EmuReport) -> Vec<String> {
     v
 }
 
+fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
+    let fault = report.recent.last().map(|(rip, _, _, _)| *rip)?;
+    let mut slots: Vec<u64> = Vec::new();
+    for (rip, ea) in report.ea_log.iter().rev() {
+        if *rip != fault && !slots.contains(ea) {
+            slots.push(*ea);
+        }
+        if slots.len() >= 4 {
+            break;
+        }
+    }
+    if slots.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for slot in slots {
+        let hits: Vec<&(u64, u64, u64)> = report.write_log.iter().filter(|(_, addr, _)| *addr == slot).collect();
+        if hits.is_empty() {
+            parts.push(format!("{slot:#x} was never written after load"));
+        } else {
+            let w: Vec<String> = hits.iter().rev().take(2).map(|(rip, _, v)| format!("{rip:#x} stored {v:#x}")).collect();
+            parts.push(format!("{slot:#x}: {}", w.join(", ")));
+        }
+    }
+    Some(format!("\nwhere the operands before the stop came from: {}", parts.join("; ")))
+}
+
 fn map_line(report: &crate::emu::EmuReport) -> Option<String> {
     if report.map_events.is_empty() {
         return None;
@@ -244,6 +271,9 @@ fn recovered_without_oep(
         out.push_str(&line);
     }
     if let Some(line) = map_line(report) {
+        out.push_str(&line);
+    }
+    if let Some(line) = write_origin_line(report) {
         out.push_str(&line);
     }
     if !report.ea_log.is_empty() {

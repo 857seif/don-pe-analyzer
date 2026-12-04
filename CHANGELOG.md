@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 - the stopped run names the instruction that produced the bad pointer
+
+The report already showed where a run stopped and what the last operands addressed. It now answers the next question too: for the slots those operands came from, which instruction last wrote them and what value it stored. On the aegis VMProtect sample that closes the loop from "write to unmapped 0x48" to `0x1408757da` storing 0x48 into the stack slot at 0x1ff560.
+
+Writes after load are recorded with the instruction that made them, capped at 200,000 entries; the report prints the last two writes for up to four slots around the stop.
+
+Full suite: 392 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - a stopped run explains itself: last instructions, effective addresses, mapped pages
 
 When the VMProtect run stops, the report used to name the faulting instruction and nothing else, so the question "where did that value come from" needed a hand-driven trace. The report now carries the last instructions with their registers, the effective address of the last memory operands, and any page mapped after load with the instruction that mapped it. All three are printed when a run stops without an image.
