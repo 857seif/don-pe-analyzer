@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 - a run that walks past the file's raw data says so
+
+The MEW sample stops after 58,770 steps executing `or [eax-76BDF515h],cl` at RVA 0x66238. That address is past the end of the file's raw data for its section, which ends at RVA 0x65d13: the bytes there are the zero fill a loader supplies, not the file's own bytes, so the stub ran into memory the file never wrote. The report now names that instead of leaving a decoded instruction that means nothing:
+
+  the run reached RVA 0x66238, past the end of the file's raw data for section ? (which ends at RVA 0x65d13): everything from there to the section's declared size is the zero fill a loader supplies, so the stub ran into memory the file never wrote
+
+Before that, the stub walks the loader structures a real Windows loader builds - the trace shows it reading around the canonical PEB address and computing targets from what it finds - so the next attempt is a fuller PEB/Ldr model, not another instruction fix. Suite: 63 test binaries, 394 passed, 0 failed.
+
 ## 2026-12-04 - a section table that points into the header block is named before the stub runs
 
 The NSPack sample's section table says `nsp0` raw data starts at 0x63 and `nsp1` at 0x200, while the file's own header block ends at 0x400. Both pointers land inside the headers, so the entry point at RVA 0x101b resolves to file offset 0x7e, which is optional-header bytes - and the first instruction the emulator decoded was `add [eax],al` reading from address 0.
