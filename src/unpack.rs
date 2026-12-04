@@ -122,9 +122,19 @@ fn recovered_without_oep(
     extra: &[(u64, Vec<u8>)],
     facts: &mut UnpackFacts,
 ) -> Result<String> {
-    let mut regions: Vec<&(u64, Vec<u8>)> = extra.iter().filter(|(_, b)| !b.is_empty()).collect();
-    regions.sort_by_key(|(_, b)| std::cmp::Reverse(b.len()));
-    let (va, bytes) = (regions[0].0, &regions[0].1);
+    let regions: Vec<&(u64, Vec<u8>)> = extra.iter().filter(|(_, b)| !b.is_empty()).collect();
+    let best = regions
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            let pa = !find_pe_images(&a.1, 0).is_empty();
+            let pb = !find_pe_images(&b.1, 0).is_empty();
+            pa.cmp(&pb)
+                .then(shannon(&a.1).partial_cmp(&shannon(&b.1)).unwrap_or(std::cmp::Ordering::Equal))
+                .then(a.1.len().cmp(&b.1.len()))
+        })
+        .unwrap();
+    let (va, bytes) = (best.0, &best.1);
     let out_path = match output {
         Some(o) => o.to_string(),
         None => format!("{path}.recovered.bin"),
@@ -155,11 +165,11 @@ fn recovered_without_oep(
     for c in &report.chains {
         out.push_str(&format!("\nchain: {c}"));
     }
-    for (rva, b) in regions.iter().skip(1).take(3) {
+    for (rva, b) in regions.iter().filter(|(rva, _)| *rva != best.0).take(3) {
         out.push_str(&format!("\nalso written: {rva:#x}, {} byte(s), entropy {:.2}", b.len(), shannon(b)));
     }
-    let mut queue: Vec<Vec<u8>> = find_pe_images(bytes, 0);
-    for (_rva, b) in regions.iter().skip(1).take(3) {
+    let mut queue: Vec<Vec<u8>> = Vec::new();
+    for (_rva, b) in &regions {
         queue.extend(find_pe_images(b, 0));
     }
     let mut written = 0usize;
@@ -1082,6 +1092,29 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         Err(e) => {
             bail!("{engine} recovery failed ({e}). Try `unpack --emu` for generic sandbox unpacking")
         }
+    }
+}
+
+#[cfg(test)]
+mod injector_tests {
+    use super::*;
+
+    #[test]
+    fn an_injector_stub_yields_the_payload_and_the_write_call() {
+        let path = "tests/fixtures/inject-alloc-wpm.exe";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let mut facts = UnpackFacts::default();
+        let out = unpack_emu_facts(path, Some("/tmp/don-inject-test.bin"), 400_000, &mut facts).expect("report");
+        assert!(out.contains("injection shape"), "{out}");
+        assert!(out.contains("WriteProcessMemory"), "{out}");
+        assert!(facts.oep_va.is_none());
+        assert!(
+            facts.recovered.iter().any(|(p, _, _)| p.contains("recovered")),
+            "{:?}",
+            facts.recovered
+        );
     }
 }
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-04 - The injector shape end to end, and picking the region that matters
+
+- The recovered region is chosen by what it holds now, not by size: a region containing a PE image wins, then the highest entropy, then the biggest. Two equal 4096-byte regions used to resolve to the first, which was an empty scratch buffer, so the report said no PE was found while the payload sat in the other one.
+- tests/fixtures/mk_inject.py builds the case: a 4096-byte stub that VirtualAllocs, XOR-decrypts an embedded PE into the fresh buffer and calls WriteProcessMemory without ever jumping to it. `don inject-alloc-wpm.exe unpack --emu` reports the decrypt, the WriteProcessMemory call, writes the buffer out, and recovers the payload as a real PE (2048 bytes, 2 sections, 1 import) that re-parses.
+- mkalloc.py wrote a broken import table for more than one function per DLL: one descriptor was emitted but room was reserved for one per function, so any multi-import fixture read its DLL name as garbage. Fixed; single-import fixtures were unaffected.
+- New test `unpack::injector_tests` runs the fixture through the emulator and requires the injection line, the WriteProcessMemory call, no OEP, and a recovered payload.
+
+The generated fixture binary is not committed; `python3 tests/fixtures/mk_inject.py` recreates it and the test skips when it is absent.
+
+Full suite: 372 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - Triage points at the unpacker that can actually help
 
 A packed or encrypted sample got one recommendation: "unpack first (don FILE unpack)". For a custom crypter that command answers "no known packer detected", so the trail ended there.

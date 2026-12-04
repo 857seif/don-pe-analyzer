@@ -22,7 +22,7 @@ def pe64_import(sections, entry_rva, imports, image_base=0x140000000):
     dll,names,idata_rva=imports
     struct.pack_into('<I',opt,56,total); struct.pack_into('<I',opt,60,0x400)
     # data dir 1 = import
-    desc=20*(len(names)+1)
+    desc=20*2
     ilt_rva=idata_rva+desc
     iat_rva=ilt_rva+8*(len(names)+1)
     hn_rva=iat_rva+8*(len(names)+1)
