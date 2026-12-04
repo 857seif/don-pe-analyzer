@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - A folder answers with its indicators, rolled up by count
+
+`don FILE ioc` exported one file's indicators and `don DIR triage` scored a folder, but nothing joined the two: to see what a set of samples pointed at you had to run the exporter once per file and merge the results by hand.
+
+`don DIR ioc` now walks the folder (top level by default, `--recursive` for depth 8), collects indicators from every file, and reports them deduplicated with the number of files each appears in, sorted by that count, plus a per-file line with the type, the indicator counts and a short sha256. `--csv` gives `kind,value,files` rows for a spreadsheet; `--json` gives the full set with every file's own record.
+
+Checked on a two-file folder: a URL shared by both files is reported once with `[2 file(s)]`, the CSV row reads `url,http://shared.test/x,2`, and the JSON carries both file records. The test builds that folder, asserts the count, the CSV header and the JSON keys, then removes it.
+
+Full suite: 380 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - The injector fixtures are inert by construction
 
 The generators for the injection fixtures wrote a `.exe`: a 4096-byte stub that calls `OpenProcess` and `WriteProcessMemory` and would perform real cross-process memory writes if anyone double-clicked it. Don is analysis-only and the repository is public, so shipping a generator for a working injector works against that even though the tool never runs it.
