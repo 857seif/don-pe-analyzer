@@ -37,12 +37,15 @@ fn emu_trace_from() -> Option<u64> {
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
 }
 
-fn looks_upx(p: &Parsed) -> bool {
+fn looks_upx(p: &Parsed, bytes: &[u8]) -> bool {
     let names: Vec<String> = p.sections.iter().map(|s| s.name.to_lowercase()).collect();
     if names.iter().any(|n| n.starts_with("upx")) {
         return true;
     }
-    packers::detect(p).iter().any(|h| h.name.contains("UPX"))
+    if packers::detect(p).iter().any(|h| h.name.contains("UPX")) {
+        return true;
+    }
+    crate::gpl::upx::has_pack_header(bytes)
 }
 
 /// Generic sandbox unpacking: run the packing stub inside the CPU interpreter
@@ -1562,7 +1565,7 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     // destroy the PackHeader magic: when neither names nor signatures match,
     // route by a structurally recovered PackHeader. `gpl::upx::unpack_pe`
     // proves the candidate by full decode before any output is produced.
-    if !looks_upx(&p) {
+    if !looks_upx(&p, &bytes) {
         return unpack_other(path, &bytes, &p, output);
     }
     let out_path = match output {
