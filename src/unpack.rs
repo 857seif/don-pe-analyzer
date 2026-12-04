@@ -161,6 +161,18 @@ fn recovered_without_oep(
     if !calls.is_empty() {
         out.push_str(&format!("\ninjection shape: the stub called {}", calls.join(", ")));
         out.push_str("\nthe payload was prepared for another process instead of being executed here, which is why there is no OEP to report");
+        let opened: Vec<&str> = report
+            .processes
+            .iter()
+            .filter(|x| x.starts_with("OpenProcess") || x.starts_with("NtOpenProcess"))
+            .map(|x| x.as_str())
+            .collect();
+        if !opened.is_empty() {
+            out.push_str(&format!(
+                "\ninjection target: {} - the handle is fake, so the write landed in this interpreter's own memory, not in that process. Following the injection into the real process needs kernel-level tracing or an isolated VM; nothing here does it",
+                opened.join("; ")
+            ));
+        }
     }
     for c in &report.chains {
         out.push_str(&format!("\nchain: {c}"));
@@ -1147,12 +1159,39 @@ mod injector_tests {
         let out = unpack_emu_facts(path, Some("/tmp/don-inject-test.bin"), 400_000, &mut facts).expect("report");
         assert!(out.contains("injection shape"), "{out}");
         assert!(out.contains("WriteProcessMemory"), "{out}");
+
         assert!(facts.oep_va.is_none());
         assert!(
             facts.recovered.iter().any(|(p, _, _)| p.contains("recovered")),
             "{:?}",
             facts.recovered
         );
+    }
+
+    #[test]
+    fn an_opened_target_process_is_named_with_the_kernel_tracing_limit() {
+        let mut report = crate::emu::EmuReport::default();
+        report.steps = 40;
+        report.stop_reason = "step limit reached (20000 instructions)".into();
+        for (n, a) in [("OpenProcess", "access 0x1f0fff, pid 2104"), ("VirtualAllocEx", "0xffff, 0x0, 0x1000, 0x3000, 0x4"), ("WriteProcessMemory", "0xffff, 0x5000000, 0x400, 0x0")] {
+            report.api_calls.push(crate::emu::ApiCall {
+                step: 1,
+                dll: "kernel32.dll".into(),
+                name: n.into(),
+                args: a.into(),
+                ret: String::new(),
+            });
+        }
+        report.processes.push("OpenProcess pid 2104 access 0x1f0fff (possible injection target)".into());
+        let extra = vec![(0x500_0000u64, b"MZ".to_vec())];
+        let mut facts = UnpackFacts::default();
+        let dir = std::env::temp_dir().join("don-opened-target-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.exe");
+        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, &extra, &mut facts).unwrap();
+        assert!(out.contains("injection target"), "{out}");
+        assert!(out.contains("pid 2104"), "{out}");
+        assert!(out.contains("kernel-level tracing"), "{out}");
     }
 }
 

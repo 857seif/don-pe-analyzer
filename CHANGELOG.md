@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - An opened target process is named, and the write is not claimed to have landed
+
+An injector stub that opens a process and writes into it reported the injection calls by name but never said which process it had opened, and the write primitive returned a fake success with nothing behind it. Read quickly that looks like an injection that worked.
+
+The unpack report now adds a line under the injection shape: `injection target: OpenProcess pid 2104 access 0x1f0fff (possible injection target) - the handle is fake, so the write landed in this interpreter's own memory, not in that process. Following the injection into the real process needs kernel-level tracing or an isolated VM; nothing here does it`.
+
+Checked by test: a report carrying OpenProcess, VirtualAllocEx and WriteProcessMemory against pid 2104 produces the target line, the pid and the kernel-tracing sentence.
+
+Full suite: 375 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - A large high-entropy section is named, not left silent
 
 A file whose real code sits in one big high-entropy section used to get nothing but a score: triage said "likely packed" and stopped, and the report listed section entropies without saying which one held the payload. The Reddit case - a large random `.rdata` carrying an encrypted virus that the stub decrypts and injects - hit exactly this, so the answer was silence about the part that mattered.
