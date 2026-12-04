@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-04 - A 32-bit stack stays in step for APIs outside the stdcall table
+
+The 32-bit run popped arguments on return from a fixed table of 40 APIs; anything else popped only the return address, so a stub calling an API outside the table drifted by one argument per call and then misread its own stack. The dispatcher implements 325 APIs, so the table was the wrong shape for the problem.
+
+The interpreter now records how many arguments each API handler actually reads, and pops the larger of that and the table's count. The handler's own code is the signature: `GetSystemTimeAsFileTime` reads one argument, so four bytes come off the stack even though no table entry names it.
+
+`tests/fixtures/mk32crypt.py` now builds two fixtures: `crypt32-xor.exe` (VirtualAlloc, XOR loop, ExitProcess) and `crypt32-calls.exe`, which calls `GetSystemTimeAsFileTime` - outside the table - before the same decrypt. It runs 14351 instructions to `ExitProcess` with all three calls in the trace, which it could not do if the stack had drifted by four bytes after the first call.
+
+Known limit: a handler that ignores an argument it was given (SetUnhandledExceptionFilter reads none of its one argument) still under-pops, so a stub that relies on callee cleanup there drifts and the run stops with a reason. The fix for that class is to give those handlers explicit counts, not to guess.
+
+Full suite: 378 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - 32-bit stubs run in the interpreter instead of being refused
 
 Every unpack feature was 64-bit only because the emulator refused a 32-bit file at load. That is the most common malware shape, so the refusal was the largest hole in the tool.

@@ -10,14 +10,11 @@ NAMES = ["VirtualAlloc", "ExitProcess"]
 def name_rva(i):
     return IDATA_RVA + 0x70 + i * 0x20
 
-def build_stub(blob_len, key=0x5A):
+def iat(i):
+    return BASE + IAT_RVA + 4 * i
+
+def decrypt_loop(blob_len, key=0x5A):
     c = bytearray()
-    c += b"\x68" + struct.pack("<I", 0x40)
-    c += b"\x68" + struct.pack("<I", 0x3000)
-    c += b"\x68" + struct.pack("<I", 0x1000)
-    c += b"\x68" + struct.pack("<I", 0)
-    c += b"\xFF\x15" + struct.pack("<I", BASE + IAT_RVA)
-    c += b"\x89\xC7"
     c += b"\xBE" + struct.pack("<I", BASE + DATA_RVA)
     c += b"\xB9" + struct.pack("<I", blob_len)
     loop = len(c)
@@ -29,24 +26,50 @@ def build_stub(blob_len, key=0x5A):
     c += b"\x49"
     back = len(c) + 2 - loop
     c += b"\x75" + bytes([(256 - back) & 0xFF])
-    c += b"\x6A\x00"
-    c += b"\xFF\x15" + struct.pack("<I", BASE + IAT_RVA + 4)
     return bytes(c)
 
-def idata():
+def build_stub(blob_len, key=0x5A):
+    c = bytearray()
+    c += b"\x68" + struct.pack("<I", 0x40)
+    c += b"\x68" + struct.pack("<I", 0x3000)
+    c += b"\x68" + struct.pack("<I", 0x1000)
+    c += b"\x68" + struct.pack("<I", 0)
+    c += b"\xFF\x15" + struct.pack("<I", iat(0))
+    c += b"\x89\xC7"
+    c += decrypt_loop(blob_len, key)
+    c += b"\x6A\x00"
+    c += b"\xFF\x15" + struct.pack("<I", iat(1))
+    return bytes(c)
+
+def build_calls(blob_len, key=0x5A):
+    c = bytearray()
+    c += b"\x68" + struct.pack("<I", BASE + DATA_RVA + 0x1F0)
+    c += b"\xFF\x15" + struct.pack("<I", iat(0))
+    c += b"\x68" + struct.pack("<I", 0x40)
+    c += b"\x68" + struct.pack("<I", 0x3000)
+    c += b"\x68" + struct.pack("<I", 0x1000)
+    c += b"\x68" + struct.pack("<I", 0)
+    c += b"\xFF\x15" + struct.pack("<I", iat(1))
+    c += b"\x89\xC7"
+    c += decrypt_loop(blob_len, key)
+    c += b"\x6A\x00"
+    c += b"\xFF\x15" + struct.pack("<I", iat(2))
+    return bytes(c)
+
+def idata_for(names):
     d = bytearray(0x200)
     struct.pack_into("<IIIII", d, 0x00, ILT_RVA, 0, 0, DLL_RVA, IAT_RVA)
-    for i in range(len(NAMES)):
+    for i in range(len(names)):
         struct.pack_into("<I", d, 0x40 + 4 * i, name_rva(i))
         struct.pack_into("<I", d, 0x50 + 4 * i, name_rva(i))
     d[0x60:0x60 + len(b"kernel32.dll\0")] = b"kernel32.dll\0"
-    for i, n in enumerate(NAMES):
+    for i, n in enumerate(names):
         off = 0x70 + i * 0x20
         struct.pack_into("<H", d, off, 0)
         d[off + 2: off + 2 + len(n) + 1] = n.encode() + b"\0"
     return bytes(d)
 
-def pe32(text, data_blob):
+def pe32(text, data_blob, names):
     hdr = bytearray(b"MZ" + b"\0" * 0x3E)
     struct.pack_into("<I", hdr, 0x3C, 0x40)
     hdr += b"PE\0\0"
@@ -76,11 +99,13 @@ def pe32(text, data_blob):
     out = bytes(hdr) + bytes(opt) + sh
     out += b"\0" * (0x200 - len(out))
     out += text.ljust(0x200, b"\0")
-    out += idata()
+    out += idata_for(names)
     out += data_blob.ljust(0x200, b"\0")
     return out
 
 inner = open("syscall-stub.exe", "rb").read()
 blob = bytes(b ^ 0x5A for b in inner)
-open("crypt32-xor.exe", "wb").write(pe32(build_stub(len(inner)), blob))
+open("crypt32-xor.exe", "wb").write(pe32(build_stub(len(inner)), blob, NAMES))
+CALLS = ["GetSystemTimeAsFileTime", "VirtualAlloc", "ExitProcess"]
+open("crypt32-calls.exe", "wb").write(pe32(build_calls(len(inner)), blob, CALLS))
 print("written", len(inner))
