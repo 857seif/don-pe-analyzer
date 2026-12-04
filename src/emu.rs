@@ -265,7 +265,7 @@ pub struct Cpu {
 }
 
 /// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
-const FAKE_MODULE_SIZE: u64 = 0x10000;
+const FAKE_MODULE_SIZE: u64 = 0x40000;
 const EXPORT_RVA: u64 = 0x400;
 
 fn fake_module_bases(wide: bool) -> (u64, u64) {
@@ -374,6 +374,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("NtFreeVirtualMemory", 4),
     ("NtProtectVirtualMemory", 5),
     ("RtlInitUnicodeString", 2),
+    ("RtlAddFunctionTable", 3),
     ("LdrLoadDll", 4),
     ("VirtualAllocEx", 5),
     ("VirtualProtectEx", 5),
@@ -636,6 +637,7 @@ pub struct Emu {
     pub cpu: Cpu,
     pub bits: u8,
     arg_seen: std::cell::Cell<usize>,
+    extra_exports: std::collections::BTreeSet<String>,
     /// stub VA -> (dll, name)
     apis: HashMap<u64, (String, String)>,
     /// fake module handle -> module name, so GetProcAddress can name its dll
@@ -792,6 +794,7 @@ impl Emu {
             cpu: Cpu { rip: base + p.headers.entry_rva as u64, fs_base: TEB_VA, ..Default::default() },
             bits: p.headers.bits as u8,
             arg_seen: std::cell::Cell::new(0),
+            extra_exports: Default::default(),
             apis: HashMap::new(),
             next_stub: if p.headers.bits == 32 { STUB_BASE_32 } else { STUB_BASE },
             heap_next: HEAP_BASE,
@@ -894,9 +897,37 @@ impl Emu {
         Ok(emu)
     }
 
+    fn publish_payload_imports(&mut self) {
+        let regions: Vec<(u64, u64)> = self
+            .report
+            .mem_events
+            .iter()
+            .filter(|ev| ev.op == "ZwAllocateVirtualMemory" || ev.op == "NtAllocateVirtualMemory")
+            .map(|ev| (ev.addr, ev.size))
+            .collect();
+        let before = self.extra_exports.len();
+        for (addr, size) in regions {
+            let Ok(bytes) = self.mem.read(addr, size.min(0x800_0000) as usize) else { continue };
+            if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
+                continue;
+            }
+            if let Ok(parsed) = crate::pe_info::parse(bytes) {
+                for imp in parsed.imports.iter().chain(parsed.delay_imports.iter()) {
+                    if !imp.name.is_empty() {
+                        self.extra_exports.insert(imp.name.clone());
+                    }
+                }
+            }
+        }
+        if self.extra_exports.len() != before {
+            let _ = self.publish_exports();
+        }
+    }
+
     fn publish_exports(&mut self) -> Result<(), String> {
         let (ntdll_base, k32_base) = fake_module_bases(self.bits != 32);
-        let mut names: Vec<&str> = STDCALL_TABLE.iter().map(|(n, _)| *n).chain(CDECL_APIS.iter().copied()).collect();
+        let extra: Vec<String> = self.extra_exports.iter().cloned().collect();
+        let mut names: Vec<&str> = STDCALL_TABLE.iter().map(|(n, _)| *n).chain(CDECL_APIS.iter().copied()).chain(extra.iter().map(|s| s.as_str())).collect();
         names.sort_unstable();
         names.dedup();
         for (base, dll, is_nt) in [(ntdll_base, "ntdll.dll", true), (k32_base, "kernel32.dll", false)] {
@@ -2740,6 +2771,7 @@ impl Emu {
                 if self.arg(4) != 0 { let _ = self.mem.write_int(self.arg(4), 0x04, 4); }
                 self.ret(0);
             }
+            (_, "RtlAddFunctionTable") => { self.log_api(dll, n, format!("table {:#x}, entries {}, base {:#x}", self.arg(0), self.arg(1), self.arg(2)), "1".into()); self.ret(1); }
             (_, "ZwFreeVirtualMemory") | (_, "NtFreeVirtualMemory") => { self.ret(0); }
             (_, "RtlInitUnicodeString") => {
                 let pw = (self.bits / 8) as usize;
@@ -2758,6 +2790,7 @@ impl Emu {
                 let (ntdll_base, k32_base) = fake_module_bases(self.bits != 32);
                 let h = if name.to_ascii_lowercase().starts_with("ntdll") { ntdll_base } else { k32_base };
                 let _ = self.mem.write_int(self.arg(3), h, pw);
+                self.publish_payload_imports();
                 self.log_api(dll, n, format!("\"{name}\""), format!("{h:#x}"));
                 self.ret(0);
             }
@@ -3612,6 +3645,7 @@ mod tests {
             apis: HashMap::new(),
             bits: 64,
             arg_seen: std::cell::Cell::new(0),
+            extra_exports: Default::default(),
             next_stub: STUB_BASE,
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
@@ -4224,6 +4258,33 @@ mod tests {
         e.dispatch_api("ntdll.dll", "ZwAllocateVirtualMemory");
         assert_eq!(e.cpu.regs[RAX], 0xC000_0018);
         assert_eq!(e.mem.read_int(0x302000, 8).unwrap(), 0x140000000);
+    }
+
+    #[test]
+    fn extra_import_names_are_published_in_fake_exports() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(TEB_VA, PAGE * 4);
+        e.mem.map(PEB_VA, PAGE * 4);
+        build_peb_ldr(&mut e.mem, 64, 0x140000000, 0x1000).unwrap();
+        e.extra_exports.insert("IsBadStringPtrA".into());
+        e.extra_exports.insert("AaaNotInAnyTable".into());
+        e.publish_exports().unwrap();
+        let (_, k32) = fake_module_bases(true);
+        let nt = k32 + e.mem.read_int(k32 + 0x3C, 4).unwrap();
+        let dir = k32 + e.mem.read_int(nt + 0x88, 4).unwrap();
+        let count = e.mem.read_int(dir + 24, 4).unwrap();
+        let names = k32 + e.mem.read_int(dir + 32, 4).unwrap();
+        let listed: Vec<String> = (0..count).map(|i| e.mem.read_cstr(k32 + e.mem.read_int(names + i * 4, 4).unwrap(), false, 128)).collect();
+        assert!(listed.iter().any(|n| n == "IsBadStringPtrA"));
+        assert!(listed.iter().any(|n| n == "AaaNotInAnyTable"));
+        assert!(listed.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn rtl_add_function_table_reports_success() {
+        let mut e = blob_emu(&[0xC3]);
+        e.dispatch_api("ntdll.dll", "RtlAddFunctionTable");
+        assert_eq!(e.cpu.regs[RAX], 1);
     }
 
     #[test]
