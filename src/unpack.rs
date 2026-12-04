@@ -954,6 +954,114 @@ fn recover_compressed(dump: &[u8], extra: &[(u64, Vec<u8>)]) -> Vec<String> {
 /// Complete PE images inside a buffer, as raw bytes (up to four). Used to write
 /// the payload the stub produced next to the original file, so it can be looked
 /// at with any tool instead of only being described in the report.
+fn le32(b: &[u8], o: usize) -> Option<usize> {
+    b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+}
+
+fn le16(b: &[u8], o: usize) -> Option<usize> {
+    b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
+}
+
+fn rva_to_off(b: &[u8], pe: usize, rva: usize) -> Option<usize> {
+    let nsec = le16(b, pe + 6)?;
+    let sec = pe + 24 + le16(b, pe + 20)?;
+    for i in 0..nsec {
+        let o = sec + i * 40;
+        let vs = le32(b, o + 8)?.max(le32(b, o + 16)?);
+        let va = le32(b, o + 12)?;
+        if rva >= va && rva < va + vs {
+            return Some(le32(b, o + 20)? + rva - va);
+        }
+    }
+    None
+}
+
+fn unmap_image(buf: &[u8], at: usize) -> Option<Vec<u8>> {
+    let b = buf.get(at..)?;
+    if b.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = le32(b, 0x3c)?;
+    if !(0x40..=0x1000).contains(&pe) || b.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let nsec = le16(b, pe + 6)?;
+    let optsz = le16(b, pe + 20)?;
+    let opt = pe + 24;
+    let magic = le16(b, opt)?;
+    let (dd, wide) = if magic == 0x20b { (opt + 112, true) } else { (opt + 96, false) };
+    let image_size = le32(b, opt + 56)?;
+    let hdr_size = le32(b, opt + 60)?;
+    if nsec == 0 || nsec > 96 || image_size < 0x1000 || image_size > b.len() || hdr_size > image_size {
+        return None;
+    }
+    let imp_rva = le32(b, dd + 8)?;
+    let first = le32(b, imp_rva + 12)?;
+    let name = b.get(first..first + 64)?;
+    let end = name.iter().position(|c| *c == 0)?;
+    if !name[..end].to_ascii_lowercase().ends_with(b".dll") {
+        return None;
+    }
+    let sec = opt + optsz;
+    let mut out = b[..hdr_size.min(b.len())].to_vec();
+    for i in 0..nsec {
+        let o = sec + i * 40;
+        let raw_sz = le32(b, o + 16)?;
+        let raw_off = le32(b, o + 20)?;
+        let va = le32(b, o + 12)?;
+        if raw_sz == 0 {
+            continue;
+        }
+        let avail = image_size.checked_sub(va)?;
+        let n = raw_sz.min(avail);
+        if out.len() < raw_off {
+            out.resize(raw_off, 0);
+        }
+        let body = b.get(va..va + n)?;
+        if out.len() < raw_off + n {
+            out.resize(raw_off + n, 0);
+        }
+        out[raw_off..raw_off + n].copy_from_slice(body);
+    }
+    let step = if wide { 8 } else { 4 };
+    let mut d = imp_rva;
+    while let (Some(int_rva), Some(name_rva), Some(iat_rva)) = (le32(b, d), le32(b, d + 12), le32(b, d + 16)) {
+        if name_rva == 0 || iat_rva == 0 {
+            break;
+        }
+        if int_rva != 0 && int_rva != iat_rva {
+            let mut k = 0;
+            loop {
+                let src = int_rva + k * step;
+                let Some(v) = b.get(src..src + step) else { break };
+                if v.iter().all(|c| *c == 0) {
+                    break;
+                }
+                let Some(dst) = rva_to_off(&out, pe, iat_rva + k * step) else { break };
+                if dst + step > out.len() {
+                    break;
+                }
+                out[dst..dst + step].copy_from_slice(v);
+                k += 1;
+            }
+        }
+        d += 20;
+    }
+    Some(out)
+}
+
+fn image_at(buf: &[u8], at: usize) -> Option<Vec<u8>> {
+    if let Some(m) = unmap_image(buf, at) {
+        return Some(m);
+    }
+    let sz = crate::carve::pe_size(&buf[at..])?;
+    if sz >= 0x200 && at + sz <= buf.len() {
+        Some(buf[at..at + sz].to_vec())
+    } else {
+        None
+    }
+}
+
 fn find_pe_images(buf: &[u8], skip: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = skip.min(buf.len());
@@ -962,10 +1070,11 @@ fn find_pe_images(buf: &[u8], skip: usize) -> Vec<Vec<u8>> {
             i += 1;
             continue;
         }
-        match crate::carve::pe_size(&buf[i..]) {
-            Some(sz) if sz >= 0x200 && i + sz <= buf.len() => {
-                out.push(buf[i..i + sz].to_vec());
-                i += sz;
+        match image_at(buf, i) {
+            Some(img) if img.len() >= 0x200 => {
+                let step = img.len().max(2);
+                out.push(img);
+                i += step;
             }
             _ => i += 1,
         }
@@ -987,15 +1096,16 @@ fn recover_inside(dump: &[u8], depth: usize, skip_primary: bool) -> Vec<String> 
             i += 1;
             continue;
         }
-        let Some(sz) = crate::carve::pe_size(&dump[i..]) else {
+        let Some(owned) = image_at(dump, i) else {
             i += 1;
             continue;
         };
-        if sz < 0x200 || i + sz > dump.len() {
+        let sz = owned.len();
+        if sz < 0x200 {
             i += 1;
             continue;
         }
-        let img = &dump[i..i + sz];
+        let img: &[u8] = &owned;
         let Ok(inner) = crate::pe_info::parse(img.to_vec()) else {
             i += 1;
             continue;
@@ -1889,6 +1999,37 @@ mod recovery_tests {
         let text = found.join("\n");
         assert!(text.contains("recovered layer 1"), "{text}");
         assert!(text.contains("c2.evil.tech"), "{text}");
+    }
+
+    #[test]
+    fn a_mapped_image_is_laid_back_out_with_its_import_slots_unbound() {
+        let mut m = vec![0u8; 0x3000];
+        m[0..2].copy_from_slice(b"MZ");
+        m[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        m[0x80..0x84].copy_from_slice(b"PE\0\0");
+        m[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        m[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        let opt = 0x98;
+        m[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        m[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+        m[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        m[opt + 112 + 8..opt + 112 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        let sec = opt + 0xf0;
+        m[sec..sec + 6].copy_from_slice(b".idata");
+        m[sec + 8..sec + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        m[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        m[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        m[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        m[0x100c..0x1010].copy_from_slice(&0x1100u32.to_le_bytes());
+        m[0x1000..0x1004].copy_from_slice(&0x1200u32.to_le_bytes());
+        m[0x1010..0x1014].copy_from_slice(&0x1300u32.to_le_bytes());
+        m[0x1100..0x110c].copy_from_slice(b"kernel32.dll");
+        m[0x1200..0x1208].copy_from_slice(&0x1400u64.to_le_bytes());
+        m[0x1300..0x1308].copy_from_slice(&0xdead_beef_u64.to_le_bytes());
+        let out = super::unmap_image(&m, 0).expect("unmapped");
+        let slot = 0x400 + 0x300;
+        assert_eq!(u64::from_le_bytes(out[slot..slot + 8].try_into().unwrap()), 0x1400);
+        assert_eq!(out.len(), 0x400 + 0x1000);
     }
 
     #[test]
