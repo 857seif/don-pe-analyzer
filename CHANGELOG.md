@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - VMProtect: say what survives, and list the API names the virtualised code reaches for
+
+The section recovery printed a verdict about imports that the file does not support: it said the loader writes the table back at runtime. That is an explanation, not a measurement. The output now states what can be proved, that no descriptor chain or IAT survives in the recovered sections, and leaves the explanation to this entry.
+
+One thing does survive. Inside the virtualised section, `MessageBoxA` and `USER32.DLL` sit next to each other, and that is real signal for an analyst: it names an API the protected code calls, even with the descriptors gone. Don now walks the recovered sections for module names and for the name stored beside each one, and prints them under their own heading, worded as references seen in the section rather than a rebuilt import table. On the aegis sample that is one module and one API.
+
+The entry point keeps its honest answer: the file does not name one, and nothing is printed in its place.
+
+Checked by running `don unpack` on the protected file and by the tests, which now assert the module and API names found on that sample. Full suite: 388 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - VMProtect's compressed sections come back, six of them, from the file alone
 
 A VMProtect build keeps the original sections compressed inside a high-entropy section and restores them at load time, so a static reader saw six sections with no data on disk and nothing to follow. Those contents are raw LZMA1 streams with no container header of their own.
