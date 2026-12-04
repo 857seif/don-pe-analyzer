@@ -33,6 +33,7 @@ const TEB_VA: u64 = 0x7F00_0000;
 const PEB_VA: u64 = 0x7F01_0000;
 const EXIT_SENTINEL: u64 = 0xDEAD_0000;
 const SEH_RETURN: u64 = 0xDEAD_1000;
+const INITTERM_RETURN: u64 = 0xDEAD_2000;
 
 pub fn is_stack_region(va: u64) -> bool {
     va >= STACK_BASE && va < STACK_TOP
@@ -703,6 +704,8 @@ pub struct Emu {
     oep_own_section: Option<u64>,
     seh_handlers: Vec<u64>,
     in_handler: bool,
+    initterm_queue: Vec<u64>,
+    initterm_ret: u64,
     seh_step: u64,
     handler_faults: u32,
     recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
@@ -891,6 +894,8 @@ impl Emu {
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
             prev_regs: [0; 16],
+            initterm_queue: Vec::new(),
+            initterm_ret: 0,
         };
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
@@ -1328,6 +1333,24 @@ impl Emu {
         }
         if rip == EXIT_SENTINEL {
             self.stop = Some("returned from entry point (clean exit)".into());
+            return;
+        }
+        if rip == INITTERM_RETURN {
+            match self.initterm_queue.pop() {
+                Some(next) => {
+                    let w = self.word() as u64;
+                    self.cpu.regs[RSP] -= w;
+                    let _ = self.mem.write_int(self.cpu.regs[RSP], INITTERM_RETURN, w as usize);
+                    self.cpu.rip = next;
+                }
+                None => {
+                    self.cpu.rip = self.initterm_ret;
+                    self.report.unpack_events.push(format!(
+                        "crt initializers: ran the table the startup code handed to _initterm up to {:#x}",
+                        self.initterm_ret
+                    ));
+                }
+            }
             return;
         }
         // API stub?
@@ -3370,7 +3393,34 @@ impl Emu {
                 self.ret(1);
             }
             (_, "__security_check_cookie") | (_, "_guard_check_icall") => { self.ret(0); }
-            (_, "_initterm") | (_, "_initterm_e") => { self.ret(0); }
+            (_, "_initterm") | (_, "_initterm_e") => {
+                let (start, end) = (self.arg(0), self.arg(1));
+                let w = self.word() as u64;
+                let mut table: Vec<u64> = Vec::new();
+                if start != 0 && end > start && (end - start) <= 0x4000 {
+                    let mut a = start;
+                    while a < end && table.len() < 512 {
+                        if let Ok(v) = self.mem.read_int(a, w as usize) {
+                            if v != 0 {
+                                table.push(v);
+                            }
+                        }
+                        a += w;
+                    }
+                }
+                let shown: Vec<String> = table.iter().take(6).map(|v| format!("{v:#x}")).collect();
+                let table: Vec<u64> = table.into_iter().filter(|v| self.mem.is_mapped(*v)).collect();
+                self.log_api(dll, n, format!("{:#x}..{:#x}: {} entries {}", start, end, table.len(), shown.join(" ")), "0".into());
+                self.ret(0);
+                if !table.is_empty() {
+                    let ret_addr = self.mem.read_int(self.cpu.regs[RSP], w as usize).unwrap_or(EXIT_SENTINEL);
+                    self.initterm_ret = ret_addr;
+                    self.initterm_queue = table;
+                    self.initterm_queue.reverse();
+                    let _ = self.mem.write_int(self.cpu.regs[RSP], INITTERM_RETURN, w as usize);
+                    self.cpu.rip = INITTERM_RETURN;
+                }
+            }
             (_, "_controlfp") => {
                 let cw = if self.bits == 32 { 0x027Fu64 } else { 0x1F80u64 };
                 self.log_api(dll, n, format!("{:#x}", self.arg(0)), format!("{cw:#x}"));
@@ -3860,6 +3910,8 @@ mod tests {
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
             prev_regs: [0; 16],
+            initterm_queue: Vec::new(),
+            initterm_ret: 0,
         };
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
