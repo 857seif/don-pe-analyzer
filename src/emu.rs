@@ -2887,6 +2887,26 @@ impl Emu {
                 self.log_api(dll, n, "".into(), format!("{a:#x} (fake CRT variable)"));
                 self.ret(a);
             }
+            (_, "__wgetmainargs") | (_, "__getmainargs") => {
+                let wide = n == "__wgetmainargs";
+                let (p_argc, p_argv, p_env) = (self.arg(0), self.arg(1), self.arg(2));
+                let base = self.heap_next;
+                self.heap_next += 0x100;
+                self.mem.map(base, 0x100);
+                let name = if wide { "don.exe\0".encode_utf16().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>() } else { b"don.exe\0".to_vec() };
+                for (i, b) in name.iter().enumerate() {
+                    let _ = self.mem.write_int(base + i as u64, *b as u64, 1);
+                }
+                let (argv_va, env_va) = (base + 0x40, base + 0x60);
+                let _ = self.mem.write_int(argv_va, base, 4);
+                let _ = self.mem.write_int(argv_va + 4, 0, 4);
+                let _ = self.mem.write_int(env_va, 0, 4);
+                let _ = self.mem.write_int(p_argc, 1, 4);
+                let _ = self.mem.write_int(p_argv, argv_va, 4);
+                let _ = self.mem.write_int(p_env, env_va, 4);
+                self.log_api(dll, n, format!("{p_argc:#x}, {p_argv:#x}, {p_env:#x}"), "0 (fake argc/argv/env: one argument)".into());
+                self.ret(0);
+            }
             (_, "__set_app_type") | (_, "__setusermatherr") | (_, "_set_fmode") => { self.log_api(dll, n, "".into(), "0".into()); self.ret(0); }
             (_, "HeapValidate") | (_, "HeapQueryInformation") | (_, "HeapSetInformation") => { self.ret(1); }
             (_, "HeapAlloc") => {
