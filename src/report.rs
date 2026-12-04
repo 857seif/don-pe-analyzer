@@ -88,6 +88,24 @@ pub fn html(d: &ReportData) -> String {
             })
             .collect()
     };
+    let hot_html: String = {
+        let hot = crate::entropy::hot_regions(p);
+        if hot.is_empty() {
+            "<span class=dim>none: no section is both large and high-entropy</span>".into()
+        } else {
+            let items: String = hot
+                .iter()
+                .take(4)
+                .map(|(n, sz, e, sh)| {
+                    format!(
+                        "<li><code>{}</code> - {} bytes, entropy {:.2}, {:.0}% of the file: compressed or encrypted payload, not recovered by the static report</li>",
+                        esc(n), sz, e, sh
+                    )
+                })
+                .collect();
+            format!("<p class=dim>a large high-entropy region holds the real code, not the stub; <code>don FILE unpack --emu</code> follows the stub in the interpreter and tries to pull it out</p><ul>{items}</ul>")
+        }
+    };
     let mitre_html: String = d
         .mitre
         .iter()
@@ -174,6 +192,7 @@ td.k{{color:#6a7788}}ul{{margin:4px 0}}li{{margin:1px 0}}
 <div class=card><h2 style=margin-top:0>Sections ({nsec})</h2><table><tr><td class=k>name</td><td class=k>VA</td><td class=k>raw size</td><td class=k>entropy</td><td class=k>flags</td></tr>{sections}</table></div>
 <div class=card><h2 style=margin-top:0>Compiler / toolchain</h2>{compiler}</div>
 <div class=card><h2 style=margin-top:0>Packer detection</h2>{packers}</div>
+<div class=card><h2 style=margin-top:0>High-entropy regions</h2>{regions}</div>
 <div class=card><h2 style=margin-top:0>Decode preview (static)</h2>{previews}</div>
 <div class=card><h2 style=margin-top:0>Stack strings (heuristic)</h2>{stacks}</div>
 <div class=card><h2 style=margin-top:0>Interesting-API call sites</h2>{sites}</div>
@@ -199,6 +218,7 @@ td.k{{color:#6a7788}}ul{{margin:4px 0}}li{{margin:1px 0}}
         sections = sections,
         compiler = compiler_html,
         packers = packer_html,
+        regions = hot_html,
         previews = prev_html,
         stacks = stack_html,
         sites = sites_html,
@@ -247,6 +267,19 @@ pub fn markdown(d: &ReportData) -> String {
             s.push_str(&format!("- {e}\n"));
         }
         s.push('\n');
+    }
+    s.push_str("## high-entropy regions\n\n");
+    {
+        let hot = crate::entropy::hot_regions(p);
+        if hot.is_empty() {
+            s.push_str("none: no section is both large and high-entropy\n\n");
+        }
+        for (n, sz, e, sh) in hot.iter().take(4) {
+            s.push_str(&format!("- `{}` - {} bytes, entropy {:.2}, {:.0}% of the file: compressed or encrypted payload, not recovered by the static report\n", n, sz, e, sh));
+        }
+        if !hot.is_empty() {
+            s.push_str("\na large high-entropy region holds the real code, not the stub; `don FILE unpack --emu` follows the stub in the interpreter and tries to pull it out\n\n");
+        }
     }
     s.push_str("## decode preview (static)\n\n");
     if d.previews.is_empty() {
