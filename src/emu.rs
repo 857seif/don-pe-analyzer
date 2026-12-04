@@ -267,6 +267,7 @@ pub struct Cpu {
 /// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
 const FAKE_MODULE_SIZE: u64 = 0x40000;
 const EXPORT_RVA: u64 = 0x400;
+const INVERTED_TABLE_RVA: u64 = 0x108F0;
 
 fn fake_module_bases(wide: bool) -> (u64, u64) {
     if wide { (0x7FEF_F000_0000, 0x7FEF_F100_0000) } else { (0x7E00_0000, 0x7E10_0000) }
@@ -894,6 +895,10 @@ impl Emu {
         let sentinel = if p.headers.bits == 32 { (EXIT_SENTINEL as u32).to_le_bytes().to_vec() } else { EXIT_SENTINEL.to_le_bytes().to_vec() };
         emu.mem.write_at_load(emu.cpu.regs[RSP], &sentinel)?;
         emu.publish_exports()?;
+        if emu.bits != 32 {
+            let (ntdll_base, _) = fake_module_bases(true);
+            emu.apis.insert(ntdll_base + INVERTED_TABLE_RVA, ("ntdll.dll".into(), "RtlInsertInvertedFunctionTable".into()));
+        }
         Ok(emu)
     }
 
@@ -2813,6 +2818,7 @@ impl Emu {
                 self.ret(0);
             }
             (_, "RtlAddFunctionTable") => { self.log_api(dll, n, format!("table {:#x}, entries {}, base {:#x}", self.arg(0), self.arg(1), self.arg(2)), "1".into()); self.ret(1); }
+            (_, "RtlInsertInvertedFunctionTable") => { self.log_api(dll, n, format!("image {:#x}, size {:#x}", self.arg(0), self.arg(1)), "0".into()); self.ret(0); }
             (_, "ZwFreeVirtualMemory") | (_, "NtFreeVirtualMemory") => { self.ret(0); }
             (_, "RtlInitUnicodeString") => {
                 let pw = (self.bits / 8) as usize;
@@ -4336,6 +4342,18 @@ mod tests {
         let mut e = blob_emu(&[0xC3]);
         e.dispatch_api("ntdll.dll", "RtlAddFunctionTable");
         assert_eq!(e.cpu.regs[RAX], 1);
+    }
+
+    #[test]
+    fn hardcoded_ntdll_offset_resolves_to_inverted_table_stub() {
+        let mut e = blob_emu(&[0xC3]);
+        e.mem.map(0x7FEF_F000_0000, FAKE_MODULE_SIZE);
+        e.apis.insert(0x7FEF_F000_0000 + INVERTED_TABLE_RVA, ("ntdll.dll".into(), "RtlInsertInvertedFunctionTable".into()));
+        e.cpu.regs[RCX] = 0x506c010;
+        e.cpu.regs[RDX] = 0x73000;
+        e.dispatch_api("ntdll.dll", "RtlInsertInvertedFunctionTable");
+        assert_eq!(e.cpu.regs[RAX], 0);
+        assert_eq!(e.apis[&(0x7FEF_F000_0000 + INVERTED_TABLE_RVA)].1, "RtlInsertInvertedFunctionTable");
     }
 
     #[test]
