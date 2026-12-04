@@ -3164,6 +3164,24 @@ impl Emu {
                 self.log_api(dll, n, format!("pid {}, file handle {:#x}", self.arg(1), self.arg(2)), "1 (fake dump of nothing)".into());
                 self.ret(1);
             }
+            (_, "GetSysColorBrush") | (_, "CreateSolidBrush") | (_, "CreateBitmap") | (_, "CreateIconIndirect") | (_, "LoadIconW") | (_, "LoadIconA")
+            | (_, "LoadCursorW") | (_, "LoadCursorA") | (_, "CreateCompatibleDC") | (_, "CreateCompatibleBitmap") | (_, "SelectObject") | (_, "CreateWindowExW") | (_, "CreateWindowExA") | (_, "AddVectoredExceptionHandler") => {
+                let h = self.handle();
+                self.log_api(dll, n, String::new(), format!("{h:#x} (fake handle)"));
+                self.ret(h);
+            }
+            (_, "RegisterClassW") | (_, "RegisterClassA") | (_, "RegisterClassExW") | (_, "RegisterClassExA") => {
+                self.log_api(dll, n, String::new(), "0xc001 (fake atom)".into());
+                self.ret(0xC001);
+            }
+            (_, "AdjustWindowRect") | (_, "SetThreadStackGuarantee") | (_, "FillRect") | (_, "DeleteObject") | (_, "FlushInstructionCache") | (_, "ShowWindow") | (_, "UpdateWindow") => {
+                self.ret(1);
+            }
+            (_, "GetMessageW") | (_, "GetMessageA") | (_, "SendMessageW") | (_, "SendMessageA") | (_, "IsBadStringPtrA") | (_, "IsBadStringPtrW") => { self.ret(0); }
+            (_, "fputc") | (_, "putc") => {
+                let c = self.arg(0) & 0xFF;
+                self.ret(c);
+            }
             (_, "MessageBoxA") | (_, "MessageBoxW") => {
                 let (text, title) = (self.arg_str(1, wide), self.arg_str(2, wide));
                 self.log_api(dll, n, format!("[{title}] {text}"), "1".into());
@@ -4353,6 +4371,16 @@ mod tests {
         let nlisted: Vec<String> = (0..ncount).map(|i| e.mem.read_cstr(nt_base + e.mem.read_int(nnames + i * 4, 4).unwrap(), false, 128)).collect();
         assert!(nlisted.iter().any(|n| n == "LdrLoadDll"));
         assert!(nlisted.iter().any(|n| n == "RtlInitUnicodeString"));
+    }
+
+    #[test]
+    fn gui_registration_apis_return_nonzero_fake_values() {
+        let mut e = blob_emu(&[0xC3]);
+        for n in ["RegisterClassW", "GetSysColorBrush", "CreateBitmap", "FillRect", "AddVectoredExceptionHandler", "SelectObject"] {
+            e.cpu.regs[RAX] = 0;
+            e.dispatch_api("user32.dll", n);
+            assert_ne!(e.cpu.regs[RAX], 0, "{n}");
+        }
     }
 
     #[test]
