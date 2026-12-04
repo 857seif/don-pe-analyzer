@@ -171,7 +171,7 @@ pub fn scan(p: &Parsed) -> Vec<Behavior> {
     let lower: Vec<String> = found.iter().map(|f| f.text.to_ascii_lowercase()).collect();
     let hay = lower.join("\n");
     for g in GROUPS {
-        let hits: Vec<&str> = g.needles.iter().copied().filter(|n| hay.contains(n)).collect();
+        let hits: Vec<&str> = g.needles.iter().copied().filter(|n| needle_hit(&hay, n)).collect();
         if hits.len() >= g.min && !hits.is_empty() {
             out.push(b(g.category, g.name, hits.iter().take(6).map(|s| s.to_string()).collect(), g.mitre, g.why, g.conf));
         }
@@ -212,6 +212,22 @@ pub fn scan(p: &Parsed) -> Vec<Behavior> {
     out
 }
 
+/// A needle only counts when it is not glued to surrounding letters. Without
+/// this, "mpress" hits inside "traceCompressStackSize" and every Go binary
+/// looks like an MPRESS packer. Digits are allowed next to a needle because
+/// real markers carry versions: ".MPRESS1", "VMProtect3", "dotfuscator4".
+fn needle_hit(hay: &str, needle: &str) -> bool {
+    // A needle that ends in punctuation ("mshta ", "\\sample\\") already carries its
+    // own separation, so only its left edge is checked.
+    let ends_open = !needle.as_bytes().last().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false);
+    hay.match_indices(needle).any(|(p, _)| {
+        let before_ok = p == 0 || !hay.as_bytes()[p - 1].is_ascii_alphabetic();
+        let e = p + needle.len();
+        let after_ok = ends_open || e >= hay.len() || !hay.as_bytes()[e].is_ascii_alphabetic();
+        before_ok && after_ok
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +238,22 @@ mod tests {
         assert_eq!((n, at), (2, 1));
         assert_eq!(count_pattern(&d, &[(0, 5)], "0F 05").0, 0);
     }
+    #[test]
+    fn needle_boundaries_stop_substring_hits() {
+        // "mpress" sits inside ordinary words; a real packer marker is a standalone token.
+        assert!(!needle_hit("runtime.tracecompressstacksize", "mpress"));
+        assert!(needle_hit("this file was mpress packed", "mpress"));
+        assert!(needle_hit("mpress", "mpress"));
+        // real markers carry a version digit right after the name
+        assert!(needle_hit(".mpress1", "mpress"));
+        assert!(needle_hit(".m press2", "mpress") == false);
+        // trailing-space needles still match before a command word
+        assert!(needle_hit("mshta http://x", "mshta "));
+        assert!(!needle_hit("aschtml mshta", "mshta "));
+        // leading-dot needles must not hit inside longer names
+        assert!(!needle_hit("myfile.docx", ".doc"));
+    }
+
     #[test]
     fn op_table_is_well_formed() {
         for o in OPS { for p in o.pats { assert!(!parse_pat(p).is_empty(), "{}", o.name); assert!(parse_pat(p).iter().all(|x| x.is_some() || p.contains("??"))); } assert!(o.mitre.starts_with('T')); }

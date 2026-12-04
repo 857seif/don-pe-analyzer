@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🛡️ DON
+# DON
 
 ### Static analyzer for Windows programs and many other file types
 
@@ -68,7 +68,7 @@ Practical advice that goes with the tool:
 2. You land on the **Summary** tab. The top bar shows the file name, a **rules** badge (`rules: low 10/100`) and an **API capability** badge (`ELEVATED 23/100`).
 3. Use the nine main tabs: **Summary, Structure, Code, Data, Runtime, Settings, CLI, Views, VirusTotal**. Most have a second row of smaller tabs.
 4. Press **Ctrl+K** to jump to any tab by name.
-5. Press **Triage** for the quick verdict panel, or **Export report / IOC / STIX / YARA / Case** for files you can share.
+5. Press **Triage** for the quick verdict panel, or **Export report** and the **Export…** menu next to it (case folder, YARA rule, STIX bundle, IOC JSON, recovered source) for files you can share.
 
 The bottom bar always shows the file path, size and architecture on the left, and the words *static analysis only: the file is never executed* on the right.
 
@@ -92,9 +92,21 @@ don /path/to/folder triage --csv
 
 If you leave out the command, Don runs `info`. Add `--json` to almost any command to get machine-readable output for your own scripts. Run `don --help` for every command, or `don FILE COMMAND --help` for one command.
 
+### 3.3 Building it yourself
+
+```
+cargo build --release
+```
+
+The binaries land in `target/release/` (`don` and `don-gui`). Always pass `--release`: a debug build is several times larger and much slower, and it is not what you want to hand to anyone. The release profile in `Cargo.toml` already strips symbols, uses thin LTO and builds one codegen unit, so a release build is a single self-contained executable with no runtime to install.
+
+Don needs Windows 10 or newer (or a current Linux/macOS) because it is built with a current Rust toolchain, whose standard library targets Windows 10+. Windows 7 and 8 are below that floor.
+
 ## 4. Video guide
 
 There are 13 videos. Each section of this document that a video covers has a marked slot where that video belongs. Narration is in English, and every video uses harmless test files that were built for teaching.
+
+The shooting script for all 13 - which sample to open, what to click, what to say, and how long each beat runs - is in [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md). Page copy for the project page is in [`docs/LANDING.md`](docs/LANDING.md).
 
 | # | Video | Covers | Section |
 |---|---|---|---|
@@ -102,7 +114,7 @@ There are 13 videos. Each section of this document that a video covers has a mar
 | 2 | Summary and Structure tabs | Summary and Structure | 5, 6 |
 | 3 | Packers and unpacking | Packers, UPX unpack, Go + UPX | 6.5 |
 | 4 | The Code tab | Functions, Pseudo C, Hex, APIs, Crypto, Reverse engineering | 7 |
-| 5 | The Data tab | Strings, Network IOCs, carve, Search, Diff | 8 |
+| 5 | The Data tab | Strings, Network IOCs, Rules, Capa, Search, Diff | 8 |
 | 6 | The 13 Views | All 13 Views | 11 |
 | 7 | Runtime, Settings and VirusTotal | Sandbox emulator, Dynamic, VM hand-off, Live, Memory, Settings, VirusTotal | 9, 10 |
 | 8 | Command line, part 1: looking inside a file | Command line: look inside a file | 14 |
@@ -117,11 +129,8 @@ There are 13 videos. Each section of this document that a video covers has a mar
 > ### 🎬 VIDEO 1 of 13: Complete tour of Don
 >
 > `[ PLACEHOLDER: VIDEO 01 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/8d6549f9-7366-4a28-a8e7-a193e43350f0
-
-
+>
+> *This slot is reserved for the English walkthrough video number 1.*
 
 ## 5. The Summary tab
 
@@ -138,13 +147,15 @@ Below the cards:
 | Card | What it shows |
 |---|---|
 | **PE Header** | DOS and PE signatures, machine, number of sections, time date stamp, symbol table fields, optional header size, magic, linker version, sizes of code and data, entry point address, base of code, image base and size, subsystem, characteristics and DLL characteristics. A note reminds you that compile timestamps are forgeable. |
-| **Packing verdict** | A label such as `NORMAL` with a score out of 100 (`0/100`), and whether the file is signed or `unsigned`. |
+| **Packing verdict** | A label such as `NORMAL` with a score out of 100 (`0/100`), and whether the file is signed or `unsigned`. A file that is plainly encrypted reads `ENCRYPTED / NOT STATICALLY RESOLVABLE` in red instead of a quiet score. |
 | **Detected Packers** | The packers or protectors found, or `none`. |
 | **Top MITRE Techniques** | The strongest matched ATT&CK techniques with a percentage bar (for example `T1027 Obfuscated Files or Information`). |
 | **Network IOCs** | Network indicators found in the file, such as an IP address, with a note when it also matches a version-number pattern. |
 | **Interesting Strings** | Strings worth reading, with their location (for example a PDB path in `.rdata`). |
-| **Interesting APIs** | Imported functions grouped by category: `anti-debug`, `dynamic resolution`, `execution`, and more. |
+| **Interesting APIs** | Imported functions grouped by category: `anti-debug`, `dynamic resolution`, `execution`, and more. Imports that ship in nearly every modern executable (IsDebuggerPresent, GetProcAddress, LoadLibrary, FindFirstFile, VirtualProtect, service and registry plumbing) are listed apart as **common capability**: they say what the program can do, not what this file does. |
 | **Hashes** | SHA-256, MD5, import hash (imphash), ssdeep fuzzy hash, and the PDB path, each with a copy button. |
+
+**A hidden or encrypted payload is never reported as quiet.** When most of the file's bytes sit in one high-entropy section, or the entry point itself is in ciphertext, or a single non-executable data section of at least 32 KB holds at least 30% of the file at entropy 7.5 or higher, the packing verdict becomes `encrypted / not statically resolvable` and the reasons carry the evidence: the section name, its entropy, its share of the file, and the import count. One line states the limits plainly: Don does not unpack unknown crypters, and direct syscalls and user-mode injection into a real system process are beyond the built-in emulator, so the honest answer for such a sample is *encrypted, statically opaque, needs a sandbox or kernel-level tracing*, not "nothing found". Dynamic evidence cannot pull that level back down.
 
 In the top bar, the **rules** badge shows the detection-rule verdict and score (`rules: low 10/100`), and the **API capability** badge shows how much risky-API capability was found (`ELEVATED 23/100`). For non-PE files the bar shows a **static scan** score instead.
 
@@ -153,11 +164,8 @@ In the top bar, the **rules** badge shows the detection-rule verdict and score (
 > ### 🎬 VIDEO 2 of 13: Summary and Structure tabs
 >
 > `[ PLACEHOLDER: VIDEO 02 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/c2f560cb-f5f5-4495-b6c3-e64e33035710
-
-
+>
+> *This slot is reserved for the English walkthrough video number 2.*
 
 
 ### 5.2 Anomalies
@@ -196,19 +204,74 @@ Don tries to tell what built the file: the language and the toolchain, with the 
 
 Packers looks for protectors such as UPX, Themida and VMProtect. For a normal program the answer is a green **clean** badge. For a packed file you get the packer name, a confidence level and the evidence (section names such as `UPX0` and `UPX1`, the `UPX!` marker, a Detect It Easy signature match at the entry point), a **stub section analysis** (the section holding the entry point, very high entropy, writable plus executable, unusual names), a **decode preview (static)** with candidate keys and an **export decoded bytes** button, and an **unpack** area.
 
-Unpacking: press **unpack (static)**. Don decodes UPX itself (the official `upx -d` is only an optional fallback), writes the result next to the original with `.unpacked` in the name, then re-reads the new file and reports whether the structure is valid. *Structurally valid means the headers parse correctly. It does not mean the program is safe to run, and Don never runs it.* MPRESS, ASPack and packrec engines are built in as well. Commercial protectors are detected but not unpacked, and failures are reported honestly.
+### 6.5a Recovering an encrypted payload (emulator-assisted unpack)
+
+When a sample is encrypted or packed by something Don has no codec for, the stub is still ordinary code: it decrypts itself and then jumps into what it wrote. **unpack --emu** (the *try emulator-assisted* button) follows that.
+
+What happens, in order:
+1. The stub runs inside the built-in interpreter. Nothing is executed on your computer, ever.
+2. Don watches memory for the hand-off: the first executed byte that lies inside a range the stub itself wrote. That address is the original-entry-point candidate. It is tracked byte by byte, not page by page, because a decryptor that writes its buffer inside its own code page would otherwise be mistaken for the hand-off. The report names the shape it saw: a jump into memory the stub allocated (`jump into memory the stub allocated itself (0x5000000, 4096 bytes written)`), a section hop (`section hop: entry point was in .text, execution continued in .data`), or a jump back into the same section after decrypting in place. It also separates a `call` from a jump: if execution comes back into the stub's own section afterwards, the report says the stub called the recovered code and got control back, because a stub that jumps never returns. The same distinction applies to a buffer the stub allocated for itself - `jump into memory the stub allocated itself (0x5000000, 4096 bytes written)` when control goes there for good, `the stub called code it wrote into memory it allocated itself (0x5000000, 4096 bytes written) and got control back` when it comes back.
+3. The waiting window is adaptive. A fixed budget used to cut long decryption loops in half, so Don keeps running while memory is still being written and stops 2,000 quiet steps after the last write. A hard ceiling ends a stub that never finishes, and says so.
+4. Don dumps the memory and looks for a complete PE image in what the stub produced: inside the loaded image when the stub decrypts in place, and inside the buffers the stub allocated for itself when it decrypts into fresh memory.
+4b. If there is no complete PE anywhere - the usual custom-packer shape, where the original sections are decrypted in place and execution jumps straight to the recovered code - Don rebuilds one from the live image: header block, section map and section table from the dump, entry point set to the OEP candidate, written next to the original as `<name>.rebuilt.exe`. That file is then parsed and re-read like any other, and the report says it is *structurally valid and re-parsed, never run*.
+4c. Imports are rebuilt in that file. The interpreter hands every imported function a fake stub address, so the unpacked code's IAT slots hold addresses that mean nothing outside Don. Don finds every such address the payload actually uses, groups them by module (a `GetProcAddress` call is attributed to the module handle it came from), and appends a new `.idata` section: descriptors, import name table, IAT and hint/name strings, with each used slot repointed at its thunk. A rebuilt image therefore lists real imports instead of fake addresses.
+5. A recovered image is analysed as a new file: sections, imports, strings, indicators and packer hits, and the payload itself is written next to the original as `<name>.recovered1.exe` (then `2`, `3` for further layers) so you can hand it to another tool. Writing a file is still not running it: the line in the report says "structurally valid and re-parsed, never run". A recovered layer is searched again for another layer, up to three deep, so a stub that unpacks twice reports *stub -> layer 1 -> layer 2* with what was found at each step.
+
+On a self-built XOR crypter the outer file shows nothing at all, and the recovered layer prints the hidden address, for example:
+
+```
+recovered from allocated region 0x5000000 (4096 bytes written by the stub):
+recovered layer 1: PE image at dump offset 0x0 (2048 bytes, 2 sections, 0 imported functions, entry RVA 0x1000)
+  URLs inside the recovered image: hxxp://c2.example.tech/gate.php
+  domains inside the recovered image: c2.example.tech
+```
+
+When nothing comes out, Don says so in plain words and the encrypted verdict stands. A failed recovery is never reported as a clean result.
+
+`--json` prints the same run as data: `file`, `output` (path and bytes), `steps`, `stop_reason`, `oep` (`va`, `rva`, `shape`), `write_then_execute_events`, `rebuilt` (path, bytes, `entry_rva`, `headers_parse`), `imports` (`modules`, `functions`) with `imports_note`, `recovered` (path, bytes, where each file came from), `inner_layers`, and the whole human `report` string as the last field, so a script can read the numbers and still keep the prose.
+
+If a stub stops somewhere unexpected, `DON_EMU_TRACE=1 don FILE unpack --emu` prints the last 40 executed addresses with the register state at each one, which is usually enough to see which pointer went wrong and which instruction produced it. Add `DON_EMU_TRACE_FROM=0x140022760` (an address, hex) to capture the first 256 steps from that address instead of the trailing ring, which is what you want when the interesting part is early in a long run.
+
+Honest limits, unchanged: this is 64-bit only; the interpreter models ordinary x86-64 and stops with a message when it meets something it cannot decode; direct syscalls, kernel-level tricks, and anything that only decrypts inside a real system process are out of reach; a recovered image is static material to read, not something Don runs. Tested on self-built crypter stubs (XOR in place, XOR into an allocated buffer, RC4, AES-128-CTR in place and into an allocated buffer, a two-layer chain, an in-place decryptor that jumps to the bytes it decrypted, and a stub that decrypts into `.data` and calls `VirtualAlloc`, `LoadLibraryA` and `GetProcAddress` from there), not on real in-the-wild crypters. On the last one the rebuilt image carries 4 imports in 2 modules, and the file parses back with the same list. The assembly for the RC4 and AES fixtures ships in `tests/fixtures/` so you can read the exact code the interpreter followed.
+
+The unpack block on the Packers tab is always there, including when no packer signature matched - a custom stub has no name for Don to match, and that is exactly when the emulator path is the useful one. Press **unpack (static)**. Don decodes UPX itself (the official `upx -d` is only an optional fallback), writes the result next to the original with `.unpacked` in the name, then re-reads the new file and reports whether the structure is valid. *Structurally valid means the headers parse correctly. It does not mean the program is safe to run, and Don never runs it.* MPRESS, ASPack and packrec engines are built in as well. Commercial protectors are detected but not unpacked, and failures are reported honestly. **try emulator-assisted** is the other button in the same block: it is the window's `unpack --emu` (section 6.5a), it shows the same lines the terminal prints, and it is the one to press when the file says "no packer detected" but still looks wrong.
 
 
 <!-- VIDEO-PLACEHOLDER-03 -->
 > ### 🎬 VIDEO 3 of 13: Packers and unpacking
 >
 > `[ PLACEHOLDER: VIDEO 03 GOES HERE ]`
+>
+> *This slot is reserved for the English walkthrough video number 3.*
 
 
-https://github.com/user-attachments/assets/16c97e79-e8c3-4754-a0c3-e624a13a1107
+### 6.5b Reading a payload that is encrypted or compressed (`decode`)
 
+Plenty of files carry a second file inside them, encrypted or compressed, and nothing about the outer file says which method was used. `decode` tries the schemes that hand-written crypters and packers actually use, layer after layer, and says what it found instead of guessing:
 
+- **Compression:** zlib, gzip, raw deflate, LZMA.
+- **Encoding:** base64 and hex.
+- **XOR:** single byte (brute forced), repeating key (derived from known plaintext such as `MZ` or a zlib header), and a repeating key with a single-byte XOR stacked on top - that single byte falls out of the zlib header, because it has to turn the first byte into `0x78` and the second into one of the three zlib flags.
+- **Stream and block ciphers:** RC4, AES-128/192/256 in ECB, CBC (zero IV, or the 16 bytes stored in front of the payload) and CTR (counter 0 and 1), ChaCha20, and TEA/XTEA/XXTEA.
 
+Keys come from the file itself: text strings, raw byte windows anywhere in the image, and the bytes around the payload. Every attempt is bounded by one time budget for the whole file, and the output names the region, the method, the key and every layer:
+
+```
+don FILE decode
+
+decoded 1 layer(s) from section .data +0x510:
+  layer 1: aes-128-ctr counter=0 key 000102030405060708090a0b0c0d0e0f  2288 -> 2288 bytes  (confidence 120)
+recovered: PE image (2288 bytes)
+  it is a Windows program: 2 section(s), 0 import(s)
+  indicators:
+    - http://c2.evil.tech/gate.php
+    - c2.evil.tech
+(decoded in memory and re-read statically; nothing was executed)
+```
+
+`--json` prints the same thing as data (`region`, `layers[]` with `method`, `key`, `in`, `out`, `confidence`, then `artifact` with the kind, size, indicators and strings). `--out FILE` writes the recovered blob if you want to look at it separately.
+
+Two honest limits. A file that decodes to something is only *structurally valid and re-parsed*: Don reads the recovered bytes as a file, it does not run them, and "recovered PE image" means the headers parsed, not that the program is safe. And a payload whose key is not in the file at all - derived at runtime from something else - cannot be recovered this way; the report says nothing was decoded rather than inventing a result. When the stub itself can be followed, `unpack --emu` (section 6.5a) is the next step.
 
 ### 6.6 Advanced
 
@@ -220,7 +283,7 @@ The Code tab is for reading the program itself. Tabs: **Functions, Pseudo-C, Int
 
 - **Functions** lists the functions Don found by following the code from the entry point (for the test program: 277 functions). The list shows address, name, size in bytes and instruction count. Use the filter box to narrow by name or address. An **Export all functions** button saves the list. Select a function to see the functions it calls and the functions that call it.
 - **Pseudo-C** shows a simple C-like version of the selected function with `if` statements, loops and stack variables. It is built from machine code, so it helps you follow the flow but it is not the original source. A **Copy** button copies the text.
-- **Interesting APIs** groups risky imported functions by capability: network, registry, files, processes, anti-debug, dynamic resolution, injection, crypto and more, with a one-line explanation of each.
+- **Interesting APIs** groups risky imported functions by capability: network, registry, files, processes, anti-debug, dynamic resolution, injection, crypto and more, with a one-line explanation of each. Under the notable list sits a **Common capability (low signal)** block for imports present in most modern executables; those also count at half weight in the capability score, and the summary card shows the notable count with a "+N common-capability imports" note underneath.
 - **Crypto** looks for known algorithm constants: the AES S-box, SHA-256 round constants, CRC-32 tables, ChaCha/Salsa sigma constants, RC4 identity tables, and decode-loop key candidates from the disassembly. It also lists encoding tables and Windows crypto API imports. These are clues, because normal programs contain such tables too. They do not say a file encrypts your files, but they tell you where to look.
 - **Hex** shows the raw bytes with jump buttons for the headers and each section.
 - **Reverse engineering** is a bigger decompile of the whole program. The **Built-in** engine is Don's own x86/x64 disassembler and pseudo-C writer: it reads the file and never runs it, and its output is heuristic, not compilable C. You can instead point Don at an external **RetDec** install (a folder that contains `bin/` and `share/retdec/`). Set an output folder to save `<name>.c` there. The result is good for orientation only.
@@ -232,20 +295,18 @@ Disassembly (the actual machine instructions) is available from the command line
 > ### 🎬 VIDEO 4 of 13: The Code tab
 >
 > `[ PLACEHOLDER: VIDEO 04 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/2a60d165-7405-42c2-a2aa-7d7b49c9eea7
-
-
+>
+> *This slot is reserved for the English walkthrough video number 4.*
 
 
 ## 8. The Data tab
 
-The Data tab is about what the file contains. Tabs: **Search all, Strings, Network IOCs, Rules, Diff**.
+The Data tab is about what the file contains. Tabs: **Search all, Strings, Network IOCs, Rules, Capa, Diff**.
 
 - **Strings** lists the text found in the file, as ASCII and UTF-16, with offset, section and encoding. **Classified strings** groups them by kind: file paths, registry keys, mutex names, addresses, wallets, base64-looking blobs and more. Type in the **filter** box and the list narrows at once.
 - **Network IOCs** collects links, IP addresses, domains and e-mail addresses written in the file, including data placed after the last section. Entries are grouped (social / gaming services, other URLs, network imports, IPv4 addresses, domains, e-mails). It tells you who the file *could* talk to, not who it did. Hard-coded links that look like a service webhook are listed as hard-coded URLs with a warning; you recognize the shape yourself.
 - **Rules** runs the built-in detection rules (a YARA-style engine) and shows the verdict, the rule names with weights (`+55 weight`), a short description of each, and the matched string ids. You can also choose your own `.yar` or `.rules` file.
+- **Capa** runs the bundled Mandiant capa rule set (620 rules) over the file and lists what matched: the rule name, its namespace and scope, the description, and the MBC behaviours it maps to. The summary line says how many matched out of how many loaded and how many were skipped, a filter box narrows the list, and a folder button runs a different rule set. Static only: capa rules here are matched against parsed facts (sections, imports, strings, entry-point behaviour), and no code from the file runs.
 - **Diff** compares two files. Choose the second file with the button; Don shows what changed in sections, imports, exports, indicators, toolchain and verdict (for example `normal (0) -> likely packed (16)` when comparing a program with its UPX-packed copy).
 - **Search all** looks across the whole report at once, so you can find a word wherever it appears.
 
@@ -258,11 +319,8 @@ The `carve` command (and the Embedded payloads card) finds a whole PE file hidde
 > ### 🎬 VIDEO 5 of 13: The Data tab
 >
 > `[ PLACEHOLDER: VIDEO 05 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/632b0977-bb92-466b-ab06-bf14374cec1e
-
-
+>
+> *This slot is reserved for the English walkthrough video number 5.*
 
 
 ## 9. The Runtime tab
@@ -275,7 +333,20 @@ The Sandbox is an **emulator**. Don interprets the instructions one by one insid
 
 ### 9.2 Dynamic
 
-Dynamic sends a file to a **CAPE sandbox server that you host yourself**. You enter its address in Settings. Upload happens only after you confirm. Don itself never runs the file. This feature needs setup and was not tested against a real server, so the videos show only the setup screen.
+Dynamic sends a file to a **CAPE sandbox server that you host yourself**. You enter its address in Settings. Upload happens only after you confirm, in the GUI or with `--yes` on the command line. Don itself never runs the file.
+
+What comes back is shown in the tab and in the HTML, Markdown and JSON exports:
+
+- **The verdict and the score** the sandbox gave, its signatures, and the process list.
+- **A parent/child process tree**: every process carries its parent id, so an injection chain reads as a chain (`explorer.exe (1234)` then `\_ rundll32.exe (4321)`) instead of a flat list.
+- **What it touched**, in separate groups: registry keys read, written and deleted, file paths read, written and deleted, and DNS lookups. Flat lists from older server versions are still read, so nothing is lost when the report layout differs.
+- **Screenshots** of the sandbox desktop, fetched from the server for that task and shown in the tab as images (PNG, up to four, scaled to the window). A file that is not a PNG is skipped instead of breaking the view.
+
+**Resuming without uploading again.** A long analysis can outlast the wait. When a wait times out, the message names the task id, and `don FILE dynamic --task <id>` collects that task's report without uploading anything (no `--yes` needed, because nothing leaves the machine). The Dynamic tab has the same field and button ("collect a task already submitted"). This matters on a slow line: the sample is not sent twice.
+
+**The server address and token** live in the config file, which is written `0600` on unix, so other accounts on the machine cannot read the token.
+
+This feature needs your own server and was not tested against a real CAPE server, so the videos show only the setup screen. Uploads are plain `http` to your server, with no TLS, so keep it on a network you trust.
 
 ### 9.3 VM hand-off
 
@@ -294,11 +365,8 @@ Memory reads regions of a running process that you choose. It may need special p
 > ### 🎬 VIDEO 7 of 13: Runtime, Settings and VirusTotal
 >
 > `[ PLACEHOLDER: VIDEO 07 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/18d62510-a031-4b8c-a2c7-d20f4a1f4f0a
-
-
+>
+> *This slot is reserved for the English walkthrough video number 7.*
 
 
 ## 10. Settings and VirusTotal
@@ -553,18 +621,13 @@ Terminal equivalent: `don FILE vm-correlate` (needs a folder or artifacts folder
 > ### 🎬 VIDEO 6 of 13: The 13 Views
 >
 > `[ PLACEHOLDER: VIDEO 06 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/5c8b141f-3460-49c4-ac77-366c915e26d4
-
-
-
-
+>
+> *This slot is reserved for the English walkthrough video number 6.*
 
 ## 12. Triage, exports and shortcuts
 
 - **Triage** (button in the top bar) opens a floating panel with a one-screen verdict: file type, true type (from content, not the name), size, MD5 and SHA-256, compiler, structure score, rules verdict, signature state, build time, entry point, version info, imports, indicators and the top reasons, with recommended next steps. The panel has **Copy**, **Save**, **explain**, **Save JSON** and **Save Markdown** buttons and a line filter. Close it with its X button.
-- **Export report** writes a self-contained report (HTML and/or Markdown). **IOC**, **STIX** and **YARA** export indicators, a STIX 2.1 bundle and a draft YARA rule. **Case** writes a case folder (IOC json, STIX, YARA, report and summary; the sample is not copied). **Folder** opens a folder, **Recent** lists recent files.
+- **Export report** writes a self-contained report (HTML and/or Markdown). The **Export…** menu beside it holds **Case folder** (IOC json, STIX, YARA, report and summary; the sample is not copied), **YARA rule**, **STIX 2.1 bundle**, **IOC JSON**, and **Recovered source** (that entry only appears when the file has recoverable source). **Folder** opens a folder, **Recent** lists recent files.
 - **Ctrl+K** jumps to any tab by name.
 
 ## 13. The CLI tab
@@ -592,10 +655,8 @@ Each command below shows its description, its own options and a real example fro
 > ### 🎬 VIDEO 8 of 13: Command line, part 1: looking inside a file
 >
 > `[ PLACEHOLDER: VIDEO 08 GOES HERE ]`
-
-https://github.com/user-attachments/assets/72745e0a-6056-48c3-a643-1145da80adfb
-
-
+>
+> *This slot is reserved for the English walkthrough video number 8.*
 
 ### 14.1 Looking inside a PE file
 
@@ -1989,7 +2050,7 @@ Options specific to this command:
 
 ```text
       --output <OUTPUT>        Output path (default: <file>.unpacked)
-      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter and dump the live image after the first write-then-execute jump (64-bit only)
+      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter, take the original entry point from the first executed byte the stub wrote, dump the live image, rebuild a PE from it (with a real import directory) and re-read that file statically. 64-bit only; nothing is ever run on your computer
 ```
 
 Example:
@@ -2642,6 +2703,8 @@ $ don corpus batch
 {"capability_score":15,"digest_matches":null,"domains":0,"file":"corpus/go64-hello-upx.exe","imports":4,"ips":0,"md5":"044a74d86b5d4c5f13a76d65d4d5b2ad","packers":["
 ```
 
+Each line is one file. `packers` is the plain list of names; `packer_hits` carries the same hits with their `kind` and `confidence` (`high`, `medium` or `low`), so a low-confidence guess is not read as a confirmed one.
+
 ### 14.8 Needs setup (your own server, VM or account)
 
 #### `dynamic`
@@ -2657,6 +2720,8 @@ Options specific to this command:
       --token <TOKEN>          API token (default: DON_CAPE_TOKEN env var or cape_token from the config file)
       --machine <MACHINE>      analysis VM name (optional)
       --max-wait <MAX_WAIT>    give up after this many seconds [default: 1800]
+      --task <TASK>            collect an ALREADY-SUBMITTED task id instead of uploading again (no upload, no --yes needed)
+      --shots <SHOTS>          save the guest VM's screenshots (PNG) into this folder
       --json-file <JSON_FILE>  write the summarized dynamic result as JSON to this file
 ```
 
@@ -2738,7 +2803,7 @@ None of these run unless you set them up, and none of them run the file on your 
 | Feature | What it needs | What is sent | Status in the videos |
 |---|---|---|---|
 | `vt` / VirusTotal tab | Your own VirusTotal API key | SHA-256 hash only. The file only with `--upload --yes` (or the separate GUI button) | Shown as setup screen |
-| `dynamic` / Dynamic tab | Your own CAPE server and token (`--server`, `--token` or `DON_CAPE_TOKEN`, or the config file) | The file, only to your server, only with `--yes` | Help screen only, not tested against a real server |
+| `dynamic` / Dynamic tab | Your own CAPE server and token (`--server`, `--token` or `DON_CAPE_TOKEN`, or the config file) | The file, only to your server, only with `--yes`; `--task <id>` collects a report and sends nothing | Help screen only, not tested against a real server |
 | `vm-handoff` / VM hand-off tab | Your own isolated, offline virtual machine. `--i-have-an-isolated-offline-vm` is required every time | Nothing. Writes a checklist and manifest package (`--out`) | Help screen only, not tested against a real machine |
 | `vm-correlate` / `vm-correlate` view | A folder of artifacts exported from your VM run (`--artifacts`) | Nothing. Read-only | Help screen only |
 | `ai-summary` / AI summary in Settings | Your own provider key and model id | The finished report text, to the provider you choose | Setup screen, key masked |
@@ -2749,11 +2814,8 @@ None of these run unless you set them up, and none of them run the file on your 
 > ### 🎬 VIDEO 9 of 13: Command line, part 2: folders, exports, reports, integrations
 >
 > `[ PLACEHOLDER: VIDEO 09 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/f955e57c-dae0-40bf-a249-d34e9b60162e
-
-
+>
+> *This slot is reserved for the English walkthrough video number 9.*
 
 ## 16. Worked example: a ransomware-like look-alike
 
@@ -2775,11 +2837,8 @@ Real ransomware is more complex, and Don does not claim to catch everything. In 
 > ### 🎬 VIDEO 10 of 13: Analyzing a ransomware-like look-alike (harmless test file)
 >
 > `[ PLACEHOLDER: VIDEO 10 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/10532954-62d3-47cf-b914-30bc300cd419
-
-
+>
+> *This slot is reserved for the English walkthrough video number 10.*
 
 ## 17. Other file types
 
@@ -2804,22 +2863,16 @@ Don decides the type from the content and says when the name disagrees (for exam
 > ### 🎬 VIDEO 11 of 13: JAR files, archives, Android and Office documents
 >
 > `[ PLACEHOLDER: VIDEO 11 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/eeed8b20-818c-4a9c-b25c-895d708d5458
-
-
+>
+> *This slot is reserved for the English walkthrough video number 11.*
 
 
 <!-- VIDEO-PLACEHOLDER-12 -->
 > ### 🎬 VIDEO 12 of 13: Other file types: scripts, installers, drivers, libraries, Python, Electron, Linux
 >
 > `[ PLACEHOLDER: VIDEO 12 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/d3a1013e-3600-4190-bbaf-d0480d824a7f
-
-
+>
+> *This slot is reserved for the English walkthrough video number 12.*
 
 ## 18. Which programming languages can Don analyze?
 
@@ -2842,11 +2895,8 @@ The rule is simple: Windows programs get the full analysis whatever the language
 > ### 🎬 VIDEO 13 of 13: Compiled languages: C/C++, Go, Rust and Linux ELF
 >
 > `[ PLACEHOLDER: VIDEO 13 GOES HERE ]`
-
-
-https://github.com/user-attachments/assets/d6607a94-ce8a-4799-b960-6eb0fb05a476
-
-
+>
+> *This slot is reserved for the English walkthrough video number 13.*
 
 ## 19. Concepts, glossary and FAQ
 
@@ -2981,6 +3031,7 @@ Commands:
   vm-correlate    Correlate VM-run artifacts (ProcMon CSV / Regshot / dropped files) with the static analysis. Read-only
   vm-handoff      Package the file for YOUR OWN isolated offline VM (checklist + sha256 manifest). Don never touches a VM
   emulate         Emulate the file in don's own user-mode "mini VM": interpreted x86-64 (never runs natively) + fake Windows API layer (fake files/registry/network). Step-limited. Coverage is a documented subset; unsupported instructions stop the run
+  decode          Try to decode an unknown payload automatically: compression (zlib, gzip, raw deflate, LZMA), base64/hex, single-byte and repeating-key XOR (including a repeating key under a single-byte one), RC4, AES-128/192/256 in ECB, CBC and CTR, ChaCha20 and TEA/XTEA/XXTEA - layer after layer - and report the method, the key and what came out. Bounded in time and depth. Nothing is executed
   rules           Match YARA-style rules (own engine, subset: text/nocase/wide/hex/regex-lite strings, any/all/N of, and/or/not, filesize, pe.imports, pe.number_of_sections). With no file, runs the default ruleset: bundled generic heuristics plus the embedded community bundle (signature-base, Elastic protections-artifacts)
   diff            Diff against another PE file (imports/exports/sections/IOCs/toolchain/verdict)
   xstrings        Single-byte-XOR encrypted string discovery (tries all 255 keys)
@@ -3261,9 +3312,11 @@ Options:
       --yes                    Confirm that the sample may be uploaded to the configured CAPE server
       --csv                    With a folder and `triage`: print the batch result as CSV (file,type,verdict,score,sha256)
       --max-wait <MAX_WAIT>    give up after this many seconds [default: 1800]
-      --json-file <JSON_FILE>  write the summarized dynamic result as JSON to this file
   -r, --recursive              With a folder and `triage`: also walk sub-folders (depth 8, at most 5000 files)
+      --task <TASK>            collect an ALREADY-SUBMITTED task id instead of uploading again (no upload, no --yes needed)
       --explain                With `triage`: add a plain-language "meaning" line under each known reason
+      --shots <SHOTS>          save the guest VM's screenshots (PNG) into this folder
+      --json-file <JSON_FILE>  write the summarized dynamic result as JSON to this file
       --min-score <MIN_SCORE>  With a folder and `triage`: only show files whose score is at least N
       --markdown               With `triage`: print the result as a Markdown report (single file or folder)
   -h, --help                   Print help
@@ -3879,7 +3932,7 @@ Usage: don <FILE> unpack [OPTIONS]
 Options:
       --json                   Print JSON instead of text
       --output <OUTPUT>        Output path (default: <file>.unpacked)
-      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter and dump the live image after the first write-then-execute jump (64-bit only)
+      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter, take the original entry point from the first executed byte the stub wrote, dump the live image, rebuild a PE from it (with a real import directory) and re-read that file statically. 64-bit only; nothing is ever run on your computer
       --mode <MODE>            Analysis mode: static (default), dynamic or both. dynamic/both upload the file to YOUR OWN CAPE server (configured in the Settings tab / don.conf) and need --yes to confirm the upload. Applies to `report` and `dynamic`. Don itself never runs the file [possible values: static, dynamic, both]
       --yes                    Confirm that the sample may be uploaded to the configured CAPE server
       --csv                    With a folder and `triage`: print the batch result as CSV (file,type,verdict,score,sha256)
@@ -5311,6 +5364,24 @@ diec: not found (set its path in the GUI Settings tab, set DON_DIEC, or install 
 
 ```text
 unpacked -> t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38640 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltr
+```
+
+### B: `don crypt-iatcall.exe unpack --emu`
+
+```text
+unpacked -> crypt-iatcall.exe.unpacked.bin (12800 bytes, OEP candidate 0x140002000, RVA 0x2000, 985 steps: returned from entry point (clean exit))
+OEP heuristic: section hop: entry point was in .text, execution continued in .data
+  write-then-execute events: 2
+rebuilt crypt-iatcall.exe.rebuilt.exe from the memory image (6144 bytes, entry set to RVA 0x2000): the headers parse - structurally valid and re-parsed, never run
+imports rebuilt in the new image: 4 function(s) in 2 module(s) - every stub the unpacked code actually called now points at a real import entry
+re-analysis of the rebuilt image (static, nothing executed):
+  static decode of the recovered bytes: nothing further to decode
+  rules on the recovered bytes: 1 match(es): dynamic_api_resolution
+  capa on the recovered bytes: 3 of 620 rule(s) matched: check for trap flag exception, encrypt data using DES, encrypt data using RC6
+re-analysis of what the stub produced (static, nothing executed):
+  static decode of the recovered bytes: nothing further to decode
+  rules on the recovered bytes: no match
+  capa on the recovered bytes: 3 of 620 rule(s) matched: check for trap flag exception, encrypt data using DES, encrypt data using RC6
 ```
 
 ### B: `don inert-crypto.exe crypto`
