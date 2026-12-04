@@ -48,7 +48,7 @@ fn recommended_actions(core: &str, net: usize, packed: bool) -> Vec<String> {
         out.push("block or watch the listed URLs, domains and IPs at the perimeter".into());
     }
     if packed {
-        out.push("it is packed: unpack first (don FILE unpack) to see the real code".into());
+        out.push("it is packed or encrypted: unpack first - (don FILE unpack --emu) follows the stub in the interpreter and recovers what it decrypts, nothing runs on your machine; plain (don FILE unpack) handles the known packers".into());
     }
     if core.starts_with("Office") || core.contains("Office document") || core.contains("RTF document") {
         out.push("do not enable macros or editing; the extracted macro text is shown above".into());
@@ -70,7 +70,11 @@ pub fn triage(bytes: &[u8]) -> String {
     let t = triage_core(bytes);
     let io = crate::export::collect(bytes);
     let net = io.urls.len() + io.ips.len() + io.domains.len();
-    let packed = t.contains("UPX") || t.contains("packed") || t.contains("Packer");
+    let packed = t.contains("UPX")
+        || t.contains("packed")
+        || t.contains("Packer")
+        || t.contains("not statically resolvable")
+        || t.contains("custom-crypt");
     let rec = recommended_actions(&t, net, packed);
     let t = if rec.is_empty() { t } else {
         let block = format!("recommended:
