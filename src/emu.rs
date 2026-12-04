@@ -1166,6 +1166,16 @@ impl Emu {
                 }
             }
             if self.steps >= self.max_steps {
+                let still_writing = self.mem.writes > 0 && self.steps.saturating_sub(self.last_write_step) < 2_000_000;
+                if still_writing && self.max_steps < 100_000_000 {
+                    let before = self.max_steps;
+                    self.max_steps = (self.max_steps * 2).min(100_000_000);
+                    self.report.unpack_events.push(format!(
+                        "step budget raised from {before} to {} while the stub was still writing memory (last write at step {}, {} writes so far)",
+                        self.max_steps, self.last_write_step, self.mem.writes
+                    ));
+                    continue;
+                }
                 self.stop = Some(format!("step limit reached ({} instructions)", self.max_steps));
                 break;
             }
