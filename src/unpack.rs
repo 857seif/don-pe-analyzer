@@ -983,9 +983,9 @@ pub fn unpack_emu_facts(
     }
     // Write the payload itself next to the original: describing a dropped PE is
     // less useful than handing it over as a file, and writing is still not running.
-    let mut layers: Vec<Vec<u8>> = find_pe_images(&dump, 0x400);
-    for (_va, bytes) in &extra {
-        layers.append(&mut find_pe_images(bytes, 0));
+    let mut layers: Vec<Vec<u8>> = find_pe_images_at(&dump, 0x400, base);
+    for (va, bytes) in &extra {
+        layers.append(&mut find_pe_images_at(bytes, 0, *va));
     }
     // A second layer can sit inside the first one (a stub that decrypts twice),
     // so each written image is searched again and its inner image written next.
@@ -1315,6 +1315,96 @@ fn unmap_image(buf: &[u8], at: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn image_base_of(b: &[u8]) -> Option<(u64, bool)> {
+    let pe = le32(b, 0x3c)?;
+    let opt = pe + 24;
+    let magic = le16(b, opt)?;
+    let wide = magic == 0x20b;
+    if wide {
+        let v = b.get(opt + 24..opt + 32)?;
+        Some((u64::from_le_bytes(v.try_into().ok()?), true))
+    } else {
+        Some((le32(b, opt + 28)? as u64, false))
+    }
+}
+
+fn rebase_image(img: &mut [u8], actual: u64) -> bool {
+    let Some((preferred, wide)) = image_base_of(img) else {
+        return false;
+    };
+    let delta = preferred.wrapping_sub(actual);
+    if delta == 0 || actual == 0 {
+        return false;
+    }
+    let pe = match le32(img, 0x3c) {
+        Some(v) => v,
+        None => return false,
+    };
+    let opt = pe + 24;
+    let dd = if wide { opt + 112 } else { opt + 96 };
+    let reloc_rva = match le32(img, dd + 40) {
+        Some(v) => v,
+        None => return false,
+    };
+    let reloc_size = match le32(img, dd + 44) {
+        Some(v) => v,
+        None => return false,
+    };
+    if reloc_rva == 0 || reloc_size == 0 {
+        return false;
+    }
+    let Some(start) = rva_to_off(img, pe, reloc_rva) else {
+        return false;
+    };
+    let end = (start + reloc_size).min(img.len());
+    let mut p = start;
+    let mut moved = 0usize;
+    while p + 8 <= end {
+        let page = match le32(img, p) {
+            Some(v) => v,
+            None => break,
+        };
+        let block = match le32(img, p + 4) {
+            Some(v) => v as usize,
+            None => break,
+        };
+        if block < 8 || p + block > end {
+            break;
+        }
+        let mut e = p + 8;
+        while e + 2 <= p + block {
+            let ent = match le16(img, e) {
+                Some(v) => v,
+                None => break,
+            };
+            let kind = ent >> 12;
+            let ofs = (ent & 0x0fff) as u32;
+            e += 2;
+            if kind == 0 {
+                continue;
+            }
+            let Some(off) = rva_to_off(img, pe, page.wrapping_add(ofs as usize)) else {
+                continue;
+            };
+            match kind {
+                3 if off + 4 <= img.len() => {
+                    let v = u32::from_le_bytes(img[off..off + 4].try_into().unwrap());
+                    img[off..off + 4].copy_from_slice(&(v.wrapping_add(delta as u32)).to_le_bytes());
+                    moved += 1;
+                }
+                10 if off + 8 <= img.len() => {
+                    let v = u64::from_le_bytes(img[off..off + 8].try_into().unwrap());
+                    img[off..off + 8].copy_from_slice(&v.wrapping_add(delta).to_le_bytes());
+                    moved += 1;
+                }
+                _ => {}
+            }
+        }
+        p += block;
+    }
+    moved > 0
+}
+
 fn image_at(buf: &[u8], at: usize) -> Option<Vec<u8>> {
     if let Some(m) = unmap_image(buf, at) {
         return Some(m);
@@ -1328,6 +1418,10 @@ fn image_at(buf: &[u8], at: usize) -> Option<Vec<u8>> {
 }
 
 fn find_pe_images(buf: &[u8], skip: usize) -> Vec<Vec<u8>> {
+    find_pe_images_at(buf, skip, 0)
+}
+
+fn find_pe_images_at(buf: &[u8], skip: usize, base_va: u64) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = skip.min(buf.len());
     while i + 0x40 < buf.len() && out.len() < 4 {
@@ -1336,7 +1430,10 @@ fn find_pe_images(buf: &[u8], skip: usize) -> Vec<Vec<u8>> {
             continue;
         }
         match image_at(buf, i) {
-            Some(img) if img.len() >= 0x200 => {
+            Some(mut img) if img.len() >= 0x200 => {
+                if base_va != 0 {
+                    rebase_image(&mut img, base_va + i as u64);
+                }
                 let step = img.len().max(2);
                 out.push(img);
                 i += step;
