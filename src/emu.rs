@@ -33,6 +33,10 @@ const TEB_VA: u64 = 0x7F00_0000;
 const PEB_VA: u64 = 0x7F01_0000;
 const EXIT_SENTINEL: u64 = 0xDEAD_0000;
 
+pub fn is_stack_region(va: u64) -> bool {
+    va >= STACK_BASE && va < STACK_TOP
+}
+
 // ---------------------------------------------------------------- memory
 
 #[derive(Default)]
@@ -46,6 +50,10 @@ pub struct Memory {
     /// how many write calls happened since load: the unpacking window uses this
     /// to tell "still decrypting" from "finished writing"
     writes: u64,
+    /// rip of the instruction being executed, so a map can say who asked for it
+    cur_rip: u64,
+    /// pages mapped after load, with the instruction that mapped them
+    map_log: Vec<(u64, u64)>,
 }
 
 impl Memory {
@@ -53,6 +61,9 @@ impl Memory {
         let first = va / PAGE;
         let last = (va + size.saturating_sub(1)) / PAGE;
         for pg in first..=last {
+            if !self.pages.contains_key(&pg) && self.cur_rip != 0 && self.map_log.len() < 64 {
+                self.map_log.push((pg * PAGE, self.cur_rip));
+            }
             self.pages.entry(pg).or_insert_with(|| Box::new([0; PAGE as usize]));
         }
     }
@@ -452,6 +463,12 @@ pub struct EmuReport {
     pub sec_exec: Vec<(String, u64, Option<u64>)>,
     /// distinct instruction addresses the run executed inside the image
     pub distinct_exec: usize,
+    /// the last instructions before the stop: (rip, rax, rdx, r11)
+    pub recent: Vec<(u64, u64, u64, u64)>,
+    /// pages mapped after load, with the instruction that mapped them
+    pub map_events: Vec<(u64, u64)>,
+    /// the last effective addresses of memory operands: (rip, address)
+    pub ea_log: Vec<(u64, u64)>,
 }
 
 // ---------------------------------------------------------------- emulator
@@ -505,6 +522,8 @@ pub struct Emu {
     last_rip: u64,
     last_regs: [u64; 8],
     spin_streak: u64,
+    recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
+    ea_log: std::cell::RefCell<std::collections::VecDeque<(u64, u64)>>,
 }
 
 fn fake_bait() -> Vec<(String, Vec<u8>)> {
@@ -619,6 +638,9 @@ impl Emu {
                 returned_after_oep: false,
                 sec_exec: Vec::new(),
                 distinct_exec: 0,
+                recent: Vec::new(),
+                map_events: Vec::new(),
+                ea_log: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -650,6 +672,8 @@ impl Emu {
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            recent: std::collections::VecDeque::new(),
+            ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
         };
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
@@ -748,6 +772,9 @@ impl Emu {
         r.returned_after_oep = self.returned_after_oep;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
+        r.recent = self.recent.iter().copied().collect();
+        r.map_events = self.mem.map_log.clone();
+        r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
@@ -807,6 +834,9 @@ impl Emu {
         r.steps = self.steps;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
+        r.recent = self.recent.iter().copied().collect();
+        r.map_events = self.mem.map_log.clone();
+        r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
         detect_chains(&mut r);
         r.summary = summarize(&r);
@@ -840,6 +870,11 @@ impl Emu {
                     self.ring.remove(0);
                 }
             }
+        }
+        self.mem.cur_rip = rip;
+        self.recent.push_back((rip, self.cpu.regs[RAX], self.cpu.regs[RDX], self.cpu.regs[11]));
+        if self.recent.len() > 24 {
+            self.recent.pop_front();
         }
         let regs = [
             self.cpu.regs[RAX],
@@ -1028,6 +1063,13 @@ impl Emu {
         }
         if self.bits == 32 {
             addr &= 0xFFFF_FFFF;
+        }
+        {
+            let mut log = self.ea_log.borrow_mut();
+            log.push_back((self.cpu.rip, addr));
+            if log.len() > 32 {
+                log.pop_front();
+            }
         }
         Ok((addr, ins.memory_size().size().max(1)))
     }
@@ -2753,6 +2795,9 @@ mod tests {
                 returned_after_oep: false,
                 sec_exec: Vec::new(),
                 distinct_exec: 0,
+                recent: Vec::new(),
+                map_events: Vec::new(),
+                ea_log: Vec::new(),
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
@@ -2778,6 +2823,8 @@ mod tests {
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            recent: std::collections::VecDeque::new(),
+            ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
         };
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
