@@ -537,6 +537,35 @@ fn recovered_without_oep(
     Ok(out)
 }
 
+thread_local! {
+    static LAYER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn emulate_inner_layer(path: &str, max_steps: u64) -> Option<String> {
+    if LAYER_DEPTH.with(|d| d.get()) >= 2 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let p = crate::pe_info::parse(bytes).ok()?;
+    if p.headers.bits != 64 || crate::packers::detect(&p).is_empty() {
+        return None;
+    }
+    LAYER_DEPTH.with(|d| d.set(d.get() + 1));
+    let mut inner_facts = UnpackFacts::default();
+    let res = unpack_emu_facts(path, None, (max_steps / 2).max(1_000_000), &mut inner_facts);
+    LAYER_DEPTH.with(|d| d.set(d.get() - 1));
+    Some(match res {
+        Ok(text) => format!(
+            "inner layer {path} still looks packed, so it was emulated in turn: {} steps, stop: {}, {} image(s) recovered from it (structurally valid and re-parsed, never run)\n{}",
+            inner_facts.steps,
+            inner_facts.stop_reason,
+            inner_facts.recovered.len(),
+            text.lines().next().unwrap_or("")
+        ),
+        Err(e) => format!("inner layer {path} still looks packed; emulating it recovered nothing: {e}"),
+    })
+}
+
 /// Emulator-assisted unpack, text report only (the GUI and the plain CLI use this).
 pub fn unpack_emu(path: &str, output: Option<&str>, max_steps: u64) -> Result<String> {
     let mut facts = UnpackFacts::default();
@@ -767,6 +796,12 @@ pub fn unpack_emu_facts(
         }
         for inner_img in find_pe_images(&img, 0x400) {
             queue.push((inner_img, format!("layer {written}")));
+        }
+    }
+    for (rp, _, _) in facts.recovered.clone() {
+        if let Some(line) = emulate_inner_layer(&rp, max_steps) {
+            out.push('\n');
+            out.push_str(&line);
         }
     }
     let mut rebuilt_ok = false;
@@ -2030,6 +2065,12 @@ mod recovery_tests {
         let slot = 0x400 + 0x300;
         assert_eq!(u64::from_le_bytes(out[slot..slot + 8].try_into().unwrap()), 0x1400);
         assert_eq!(out.len(), 0x400 + 0x1000);
+    }
+
+    #[test]
+    fn an_inner_layer_that_does_not_look_packed_is_not_emulated_again() {
+        assert!(super::emulate_inner_layer("tests/fixtures/t64.exe", 1_000_000).is_none());
+        assert!(super::emulate_inner_layer("tests/fixtures/does-not-exist.exe", 1_000_000).is_none());
     }
 
     #[test]
