@@ -307,6 +307,32 @@ fn api_tail_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(format!("the last API calls before the stop, newest first: {}", tail.join("; ")))
 }
 
+fn stub_failure_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if report.stop_reason.contains("clean exit") {
+        return None;
+    }
+    let n = report.api_calls.len();
+    if n == 0 {
+        return None;
+    }
+    let tail = &report.api_calls[n.saturating_sub(3)..];
+    let call = tail.iter().find(|c| {
+        let name = c.name.to_ascii_lowercase();
+        name == "messageboxa" || name == "messageboxw"
+    })?;
+    let text = call.args.to_ascii_lowercase();
+    let rejected = ["corrupt", "error", "invalid", "failed", "wrong", "damaged"]
+        .iter()
+        .any(|w| text.contains(w));
+    if !rejected {
+        return None;
+    }
+    Some(format!(
+        "the stub gave up on its own work: its last call showed a message box with {} - the bytes it produced up to that point failed its own check, so treat them as suspect rather than as the payload",
+        call.args
+    ))
+}
+
 fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> Option<String> {
     let last = report.recent.last().map(|(rip, _, _, _)| *rip)?;
     let rva = last.checked_sub(p.headers.image_base)?;
@@ -786,6 +812,9 @@ pub fn unpack_emu_facts(
     }
     if let Some(line) = watch_line(&report) {
         out.push_str(&line);
+    }
+    if let Some(line) = stub_failure_line(&report) {
+        out.push_str(&format!("\n{line}"));
     }
     if let Some(line) = api_tail_line(&report) {
         out.push_str(&format!("\n{line}"));
