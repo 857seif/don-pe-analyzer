@@ -117,6 +117,20 @@ cargo +nightly build --release -Z build-std --target x86_64-win7-windows-msvc
 
 This has not been run on Windows 7 here, so treat it as a recipe, not a tested result: only a run on the target machine proves it.
 
+### 3.5 Tests
+
+```
+cargo test --release --features gui -- --test-threads=1
+```
+
+The suite reads binary fixtures from `tests/fixtures/`, and those binaries are not in the repository. Build them first:
+
+```
+tools/build-fixtures.sh
+```
+
+It runs the generators in `tests/fixtures/` and packs the UPX fixtures with `DON_UPX`, a `upx` on `PATH`, or `tools/upx.exe` on Windows. It ends by printing every fixture the tests read that it could not build, so a fixture that needs a compiler or an external sample is named instead of silently missing.
+
 ## 4. Video guide
 
 There are 13 videos. Each section of this document that a video covers has a marked slot where that video belongs. Narration is in English, and every video uses harmless test files that were built for teaching.
