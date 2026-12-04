@@ -73,5 +73,5 @@ sections = [
     (".data", bytes(b ^ 0x5A for b in payload), 0xC0000040, BLOB_RVA),
 ]
 img = pe64_import(sections, TEXT_RVA, ("kernel32.dll", IMPORTS, IDATA_RVA), image_base=BASE)
-open("inject-alloc-wpm.exe", "wb").write(img)
-print(len(img))
+open("inject-alloc-wpm.bin", "wb").write(img)
+print(len(img), "bytes written to inject-alloc-wpm.bin - a .bin, so the OS will not load it as an executable; the parser and the interpreter read it by content")

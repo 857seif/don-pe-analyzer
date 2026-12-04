@@ -1151,7 +1151,7 @@ mod injector_tests {
 
     #[test]
     fn an_injector_stub_yields_the_payload_and_the_write_call() {
-        let path = "tests/fixtures/inject-alloc-wpm.exe";
+        let path = "tests/fixtures/inject-alloc-wpm.bin";
         if !std::path::Path::new(path).exists() {
             return;
         }
@@ -1170,7 +1170,8 @@ mod injector_tests {
 
     #[test]
     fn a_stub_that_opens_a_target_process_names_it_and_still_gives_the_payload() {
-        let path = "tests/fixtures/inject-openproc.exe";
+        let path = "tests/fixtures/inject-openproc.bin";
+        assert!(path.ends_with(".bin"), "the injector fixture must not be a loadable executable");
         if !std::path::Path::new(path).exists() {
             return;
         }
