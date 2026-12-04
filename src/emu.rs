@@ -210,7 +210,12 @@ pub struct Cpu {
 }
 
 /// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
-fn stdcall_args(name: &str) -> usize {
+fn stdcall_args(name: &str, seen: usize) -> usize {
+    let known = stdcall_table(name);
+    known.max(seen)
+}
+
+fn stdcall_table(name: &str) -> usize {
     const TABLE: [(&str, usize); 40] = [
         ("VirtualAlloc", 4),
         ("VirtualProtect", 4),
@@ -379,6 +384,7 @@ pub struct Emu {
     pub mem: Memory,
     pub cpu: Cpu,
     pub bits: u8,
+    arg_seen: std::cell::Cell<usize>,
     /// stub VA -> (dll, name)
     apis: HashMap<u64, (String, String)>,
     /// fake module handle -> module name, so GetProcAddress can name its dll
@@ -501,6 +507,7 @@ impl Emu {
             mem,
             cpu: Cpu { rip: base + p.headers.entry_rva as u64, fs_base: TEB_VA, ..Default::default() },
             bits: p.headers.bits as u8,
+            arg_seen: std::cell::Cell::new(0),
             apis: HashMap::new(),
             next_stub: if p.headers.bits == 32 { STUB_BASE_32 } else { STUB_BASE },
             heap_next: HEAP_BASE,
@@ -587,6 +594,9 @@ impl Emu {
     }
 
     fn arg(&self, n: usize) -> u64 {
+        if n + 1 > self.arg_seen.get() {
+            self.arg_seen.set(n + 1);
+        }
         if self.bits == 32 {
             return self.mem.read_int(self.cpu.regs[RSP] + 4 + 4 * n as u64, 4).unwrap_or(0);
         }
@@ -724,10 +734,11 @@ impl Emu {
         }
         // API stub?
         if let Some((dll, name)) = self.apis.get(&rip).cloned() {
+            self.arg_seen.set(0);
             self.dispatch_api(&dll, &name);
             // emulate `ret`: pop return address
             let width = self.word();
-            let cleanup = if self.bits == 32 { width as u64 * stdcall_args(&name) as u64 } else { 0 };
+            let cleanup = if self.bits == 32 { width as u64 * stdcall_args(&name, self.arg_seen.get()) as u64 } else { 0 };
             match self.mem.read_int(self.cpu.regs[RSP], width) {
                 Ok(ret) => {
                     self.cpu.regs[RSP] += width as u64 + cleanup;
@@ -2339,6 +2350,7 @@ mod tests {
             cpu: Cpu { rip: 0x140001000, fs_base: TEB_VA, ..Default::default() },
             apis: HashMap::new(),
             bits: 64,
+            arg_seen: std::cell::Cell::new(0),
             next_stub: STUB_BASE,
             heap_next: HEAP_BASE,
             next_handle: 0x1000,

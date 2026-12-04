@@ -1497,6 +1497,20 @@ mod emu32_tests {
     use super::*;
 
     #[test]
+    fn a_32bit_call_outside_the_stdcall_table_keeps_the_stack_in_step() {
+        let path = "tests/fixtures/crypt32-calls.exe";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let p = crate::pe_info::parse(std::fs::read(path).unwrap()).expect("fixture parses");
+        let e = crate::emu::Emu::load(&p, 400_000).expect("emulator loads a 32-bit image");
+        let r = e.run();
+        assert!(r.stop_reason.contains("ExitProcess"), "{}", r.stop_reason);
+        assert!(r.api_calls.iter().any(|c| c.name == "GetSystemTimeAsFileTime"), "{:?}", r.api_calls.len());
+        assert!(r.api_calls.iter().any(|c| c.name == "VirtualAlloc"), "{:?}", r.api_calls.len());
+    }
+
+    #[test]
     fn a_32bit_crypter_runs_in_the_interpreter_and_gives_its_payload() {
         let path = "tests/fixtures/crypt32-xor.exe";
         if !std::path::Path::new(path).exists() {
