@@ -371,6 +371,16 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
             if glued(before) || glued(after) {
                 continue;
             }
+            let pre = &t[..a + lead];
+            let bad_prefix = match pre.chars().next_back() {
+                Some('.') => true,
+                Some('/') | Some('\\') => !pre.to_ascii_lowercase().contains("://"),
+                Some(c) if c.is_ascii_alphanumeric() => true,
+                _ => false,
+            };
+            if bad_prefix {
+                continue;
+            }
             if let Some((user, host)) = tok.split_once('@') {
                 if !user.is_empty() && is_domain(host) {
                     // "http://user:pass@example.com/x" - the userinfo of a URL is
@@ -437,7 +447,8 @@ fn is_lang_symbol(tok: &str) -> bool {
         "runtime", "reflect", "errors", "sync", "internal", "vendor", "syscall", "unsafe", "strings",
         "bytes", "sort", "fmt", "math", "crypto", "encoding", "unicode", "hash", "context", "strconv",
         "testing", "atomic", "bufio", "regexp", "exec", "signal", "debug", "goroutine", "filepath",
-        "time", "map", "type", "struct", "chan", "func", "interface", "range", "nil", "main", "init",
+        "time", "map", "type", "struct", "chan", "func", "interface", "range", "nil", "main", "init", "go",
+        "shape", "godebug", "godebugs",
     ];
     const COMMERCIAL: &[&str] = &["com", "net", "org", "io", "co", "tech", "dev", "app", "ru", "cn", "info", "biz"];
     if !tok.chars().all(|c| c.is_ascii_lowercase() || c == '.') {
