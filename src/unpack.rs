@@ -461,7 +461,7 @@ fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) ->
 
 fn header_suffix(steps: u64) -> &'static str {
     if steps > 0 {
-        "Windows refuses such an image outright, so the run used a reconstruction of the layout, not the one the system would build"
+        "the loader aligns a section's file offset down to the 0x200 sector before it maps it, so the section's bytes come from that aligned offset - the run followed the loader's rule"
     } else {
         "the stub was not emulated"
     }
@@ -501,7 +501,7 @@ fn sections_point_into_headers(p: &crate::pe_info::Parsed) -> Option<String> {
         None
     } else {
         Some(format!(
-            "the section table cannot be loaded as written: {}. The file's own header block and its section table disagree",
+            "the section table points its raw data into the header block: {}. The header block and the section table disagree about where each section's data starts",
             bad.join("; ")
         ))
     }
