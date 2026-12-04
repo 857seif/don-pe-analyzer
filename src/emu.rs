@@ -2324,6 +2324,22 @@ impl Emu {
             Mnemonic::Cld => self.cpu.df = false,
             Mnemonic::Std => self.cpu.df = true,
             Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 => {}
+            Mnemonic::Int => {
+                let n = if ins.op_count() > 0 && ins.op_kind(0) == OpKind::Immediate8 { ins.immediate8() } else { 3 };
+                self.stop = Some(match n {
+                    0x29 => format!(
+                        "the program reached the MSVC fast-fail instruction (int 29h) at {:#x} - Windows treats it as an immediate abort, so the run stops here; a CRT check or an argument was rejected earlier in this run",
+                        self.cpu.rip
+                    ),
+                    0x2C | 0x2D | 0x2E => format!(
+                        "the program issued a debug-service interrupt ({n:#04x}) at {:#x}; that service belongs to the host debugger, which the interpreter does not provide",
+                        self.cpu.rip
+                    ),
+                    _ => format!("software interrupt {n:#04x} at {:#x}: the interpreter has no handler for it", self.cpu.rip),
+                });
+                self.cpu.rip = next;
+                return Ok(());
+            }
             Mnemonic::Syscall => {
                 let ssn = self.cpu.regs[RAX] & 0xFFFF;
                 self.report.syscalls.push(format!("{ssn:#06x} at {:#x}", self.cpu.rip));
