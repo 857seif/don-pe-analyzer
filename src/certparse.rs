@@ -159,7 +159,7 @@ fn parse_cert(b: &[u8], off: usize) -> Option<(CertDetail, usize)> {
     let (na, na_ts) = validity.get(1).and_then(|t| time_str(b, t)).unwrap_or(("?".into(), 0));
     let subject = name_str(b, &f[4]);
     let der = &b[off..top.next];
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let now = crate::wallclock::unix_now() as i64;
     Some((CertDetail {
         self_signed: subject == issuer && !subject.is_empty(),
         subject, issuer, serial_hex,

@@ -57,7 +57,7 @@ fn save_to(p: &std::path::Path, v: &[Entry]) -> std::io::Result<()> {
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    crate::wallclock::unix_now()
 }
 
 pub fn add_to(p: &std::path::Path, kind: &str, key: &str, note: &str) -> std::io::Result<()> {

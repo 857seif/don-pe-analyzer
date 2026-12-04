@@ -220,7 +220,7 @@ fn triage_core(bytes: &[u8]) -> String {
     o.push_str(&format!("signature : {}\n", if p.certs.is_empty() { "unsigned" } else { "has a certificate table (not verified)" }));
     {
         let ts = p.headers.timestamp;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let now = crate::wallclock::unix_now();
         let note = if ts == 0 { "zero (stripped or reproducible build)" } else if (ts as u64) > now + 86400 { if p.clr.is_some() { "in the future: normal for deterministic .NET builds (the field is a hash, not a date)" } else { "in the future (forged or wrong)" } } else if ts < 946684800 { "before 2000 (likely forged)" } else { "plausible (can still be forged)" };
         o.push_str(&format!("built     : {} - {}\n", p.headers.timestamp_utc, note));
         let ep = p.headers.entry_rva;
