@@ -264,7 +264,15 @@ pub struct Cpu {
 }
 
 /// Map an iced Register to (gp index, byte offset in the 64-bit reg, byte size).
+const CDECL_APIS: &[&str] = &[
+    "malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp",
+    "_initterm", "_initterm_e",
+];
+
 fn stdcall_args(name: &str, seen: usize) -> usize {
+    if CDECL_APIS.contains(&name) {
+        return 0;
+    }
     let known = stdcall_table(name);
     known.max(seen)
 }
@@ -380,8 +388,6 @@ fn stdcall_table(name: &str) -> usize {
         ("ReleaseMutex", 1),
         ("WaitForSingleObject", 2),
         ("InternetCloseHandle", 1),
-        ("_initterm", 2),
-        ("_initterm_e", 2),
         ("_guard_check_icall", 1),
         ("__security_check_cookie", 1),
     ];
@@ -2827,6 +2833,32 @@ impl Emu {
                 self.ret(1);
             }
             (_, "__security_check_cookie") | (_, "_guard_check_icall") | (_, "_initterm") | (_, "_initterm_e") => { self.ret(0); }
+            (_, "malloc") | (_, "calloc") | (_, "realloc") => {
+                let (count, each) = if n == "calloc" { (self.arg(0), self.arg(1)) } else if n == "realloc" { (1, self.arg(1)) } else { (1, self.arg(0)) };
+                let size = count.saturating_mul(each).clamp(1, 1 << 28);
+                let a = self.heap_next;
+                self.heap_next += (size + 15) & !15;
+                self.mem.map(a, size);
+                if n == "realloc" {
+                    let old = self.arg(0);
+                    if old != 0 {
+                        if let Ok(b) = self.mem.read(old, (size as usize).min(1 << 20)) { let _ = self.mem.write(a, &b); }
+                    }
+                }
+                self.report.mem_events.push(MemEvent { op: n.to_string(), addr: a, size, detail: "fake allocation".into() });
+                self.ret(a);
+            }
+            (_, "free") => { self.ret(0); }
+            (_, "memcpy") | (_, "memmove") => {
+                let (d, sr, len) = (self.arg(0), self.arg(1), (self.arg(2) as usize).min(1 << 24));
+                if let Ok(b) = self.mem.read(sr, len) { let _ = self.mem.write(d, &b); }
+                self.ret(d);
+            }
+            (_, "memset") => {
+                let (d, c, len) = (self.arg(0), self.arg(1) as u8, (self.arg(2) as usize).min(1 << 24));
+                let _ = self.mem.write(d, &vec![c; len]);
+                self.ret(d);
+            }
             (_, "_cexit") | (_, "exit") => { self.stop = Some("sample called exit()".into()); }
             // --- beta 63: deeper fake-API coverage (launch, download, services, recon, crypto) ---
             (_, "WinExec") => {
