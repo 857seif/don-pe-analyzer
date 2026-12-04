@@ -1357,7 +1357,7 @@ impl Emu {
                 self.returned_after_oep = true;
             }
         }
-        if !self.oep_precise && self.mem.was_written(rip) {
+        if (!self.oep_precise || self.oep_va.is_none()) && self.mem.was_written(rip) {
             let refined = self.oep_va.is_some_and(|old| old != rip);
             if self.oep_step.is_none() {
                 self.oep_step = Some(self.steps);
@@ -1366,16 +1366,21 @@ impl Emu {
                 Some((lo, hi)) => !(rip >= lo && rip < hi),
                 None => true,
             } && !self.seh_handlers.contains(&rip) && !self.in_handler;
-            self.oep_precise = true;
-            self.oep_outside_entry = outside;
             if outside {
+                let first = self.oep_va.is_none();
+                self.oep_precise = true;
+                self.oep_outside_entry = true;
                 self.oep_va = Some(rip);
                 self.report.unpack_events.push(if refined {
                     format!("write-then-execute: first executed byte the program wrote itself is {rip:#x} - OEP refined from the earlier dirty-page guess (step {})", self.steps)
-                } else {
+                } else if first {
                     format!("write-then-execute: executing code at {rip:#x} that the program wrote itself (step {})", self.steps)
+                } else {
+                    format!("write-then-execute: the stub decrypted its own section first and then handed control to {rip:#x}, outside it - that is the entry point of the code it unpacked (step {})", self.steps)
                 });
-            } else {
+            } else if !self.oep_precise {
+                self.oep_precise = true;
+                self.oep_outside_entry = false;
                 self.oep_own_section = Some(rip);
                 self.report.unpack_events.push(format!(
                     "write-then-execute: the first code the program wrote and then ran is at {rip:#x} (step {}), inside the section that holds the entry point or entered as an exception handler - that is the stub's own code, not an entry point",
@@ -1405,7 +1410,7 @@ impl Emu {
             // half. Keep going while the program is still writing memory (that is
             // what decryption looks like), and stop 2000 quiet steps after the last
             // write - with a hard ceiling so a write loop cannot run forever.
-            if self.unpack_armed && self.oep_precise && self.steps >= os + 100_000 {
+            if self.unpack_armed && self.oep_va.is_some() && self.steps >= os + 100_000 {
                 self.stop = Some(format!(
                     "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
                     self.oep_label(),
