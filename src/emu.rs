@@ -502,6 +502,9 @@ pub struct Emu {
     sec_steps: Vec<u64>,
     sec_first: Vec<Option<u64>>,
     exec_rips: HashSet<u64>,
+    last_rip: u64,
+    last_regs: [u64; 8],
+    spin_streak: u64,
 }
 
 fn fake_bait() -> Vec<(String, Vec<u8>)> {
@@ -644,6 +647,9 @@ impl Emu {
             sec_steps: vec![0; p.sections.len()],
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
+            last_rip: 0,
+            last_regs: [0; 8],
+            spin_streak: 0,
         };
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
@@ -834,6 +840,30 @@ impl Emu {
                     self.ring.remove(0);
                 }
             }
+        }
+        let regs = [
+            self.cpu.regs[RAX],
+            self.cpu.regs[RBX],
+            self.cpu.regs[RCX],
+            self.cpu.regs[RDX],
+            self.cpu.regs[RSI],
+            self.cpu.regs[RDI],
+            self.cpu.regs[RBP],
+            self.cpu.regs[RSP],
+        ];
+        if rip == self.last_rip && regs == self.last_regs {
+            self.spin_streak += 1;
+            if self.spin_streak >= 500 {
+                self.stop = Some(format!(
+                    "the instruction at {rip:#x} repeated {} times with identical registers - a handler that does not advance the pointer, so the run stops here instead of burning the step budget",
+                    self.spin_streak
+                ));
+                return;
+            }
+        } else {
+            self.spin_streak = 0;
+            self.last_rip = rip;
+            self.last_regs = regs;
         }
         if rip == EXIT_SENTINEL {
             self.stop = Some("returned from entry point (clean exit)".into());
@@ -2745,6 +2775,9 @@ mod tests {
             sec_steps: Vec::new(),
             sec_first: Vec::new(),
             exec_rips: HashSet::new(),
+            last_rip: 0,
+            last_regs: [0; 8],
+            spin_streak: 0,
         };
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
@@ -2752,6 +2785,15 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_self_jump_stops_instead_of_burning_the_budget() {
+        let code = [0xEB, 0xFE];
+        let mut e = blob_emu(&code);
+        let r = e.run();
+        assert!(r.stop_reason.contains("repeated"), "{}", r.stop_reason);
+        assert!(r.steps < 1000, "{}", r.steps);
+    }
+
     #[test]
     fn a_rotate_by_zero_still_advances() {
         let code = [0xB1, 0x00, 0xD2, 0xD0, 0xD2, 0xC0, 0xC3];
