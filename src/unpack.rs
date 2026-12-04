@@ -171,7 +171,11 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
 fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     let spec = std::env::var("DON_EMU_WATCH").ok()?;
     let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
-    let hits: Vec<&(u64, u64, u64)> = report.write_log.iter().filter(|(_, a, _)| *a <= want && want < a.saturating_add(8)).collect();
+    let hits: Vec<&(u64, u64, u64)> = report
+        .write_log
+        .iter()
+        .filter(|(_, a, _)| (*a <= want && want < a.saturating_add(8)) || (*a >= want && *a < want.saturating_add(8)))
+        .collect();
     if hits.is_empty() {
         let readers: Vec<String> = report
             .ea_log
@@ -195,7 +199,16 @@ fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     }
     let first = hits.first().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
     let last = hits.last().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
-    Some(format!("\nwatch {want:#x}: {} write(s) landed on it; first {first}; last {last}", hits.len()))
+    let mut line = format!("\nwatch {want:#x}: {} write(s) landed on it; first {first}; last {last}", hits.len());
+    if hits.len() > 2 {
+        let all: Vec<String> = hits
+            .iter()
+            .take(12)
+            .map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}"))
+            .collect();
+        line.push_str(&format!("\n  every write, oldest first: {}", all.join("; ")));
+    }
+    Some(line)
 }
 
 fn reg_last_line(report: &crate::emu::EmuReport) -> Option<String> {
