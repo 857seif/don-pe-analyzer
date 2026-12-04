@@ -190,6 +190,32 @@ fn recent_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(format!("\nthe last instructions before the stop: {}", parts.join(", ")))
 }
 
+fn stuck_loop_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if !report.stop_reason.starts_with("step limit reached") || report.recent.len() < 8 || report.steps < 100_000 {
+        return None;
+    }
+    let lo = report.recent.iter().map(|r| r.0).min()?;
+    let hi = report.recent.iter().map(|r| r.0).max()?;
+    if hi.saturating_sub(lo) > 0x400 {
+        return None;
+    }
+    let outside = report
+        .write_log
+        .iter()
+        .filter(|(_, a, _)| !crate::emu::is_stack_region(*a))
+        .count();
+    let mut line = format!("\nthe run did not finish: it stays inside one loop at {lo:#x}-{hi:#x} consuming input");
+    if outside == 0 {
+        line.push_str(" and writes nothing to the image");
+    } else {
+        line.push_str(&format!(" and writes {outside} byte(s) outside the stack"));
+        if report.unpack_events.is_empty() {
+            line.push_str(", none of it executed as new code");
+        }
+    }
+    Some(line)
+}
+
 fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
     let label = |i: usize, name: &str| -> String {
         if name.trim().is_empty() {
@@ -400,6 +426,9 @@ fn recovered_without_oep(
     ));
     if !report.stop_reason.is_empty() {
         out.push_str(&format!("\nthe run stopped after {} steps: {}", report.steps, report.stop_reason));
+    }
+    if let Some(line) = stuck_loop_line(report) {
+        out.push_str(&line);
     }
     if let Some(line) = sec_exec_line(report) {
         out.push_str(&line);
@@ -1643,6 +1672,40 @@ mod injector_tests {
         assert!(out.contains("pid 2116"), "{out}");
         assert!(out.contains("kernel-level tracing"), "{out}");
         assert!(facts.recovered.iter().any(|(p, _, _)| p.ends_with(".recovered1.exe")), "{:?}", facts.recovered);
+    }
+
+    #[test]
+    fn a_run_that_stays_in_one_loop_is_reported_as_unfinished() {
+        let mut report = crate::emu::EmuReport::default();
+        report.steps = 30_000_000;
+        report.stop_reason = "step limit reached (30000000 instructions)".into();
+        for i in 0..12u64 {
+            report.recent.push((0x5e7d6a + i * 8, 0, 0, 0));
+        }
+        report.write_log.push((0x5e7d70, 0x1ff000, 0x41));
+        let line = stuck_loop_line(&report).expect("a loop that never leaves its range must be reported");
+        assert!(line.contains("did not finish"), "{line}");
+        assert!(line.contains("0x5e7d6a-0x5e7dc2"), "{line}");
+        assert!(line.contains("writes nothing to the image"), "{line}");
+
+        report.recent.clear();
+        for i in 0..12u64 {
+            report.recent.push((0x5e7d6a + i * 0x400, 0, 0, 0));
+        }
+        assert!(stuck_loop_line(&report).is_none(), "a run spread over the image is not stuck in one loop");
+
+        report.recent.clear();
+        for i in 0..12u64 {
+            report.recent.push((0x5e7d6a + i, 0, 0, 0));
+        }
+        report.stop_reason = "read fault at 0x401000".into();
+        assert!(stuck_loop_line(&report).is_none(), "only a step limit means the run did not finish");
+
+        report.stop_reason = "step limit reached (30000000 instructions)".into();
+        report.write_log.push((0x5e7d70, 0x5e1000, 0x41));
+        let line = stuck_loop_line(&report).unwrap();
+        assert!(line.contains("writes 1 byte(s) outside the stack"), "{line}");
+        assert!(line.contains("none of it executed as new code"), "{line}");
     }
 
     #[test]
