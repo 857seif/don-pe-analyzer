@@ -2006,7 +2006,9 @@ impl Emu {
             }
             Mnemonic::Pause | Mnemonic::Mfence | Mnemonic::Lfence | Mnemonic::Sfence
             | Mnemonic::Prefetchnta | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2
-            | Mnemonic::Ldmxcsr | Mnemonic::Stmxcsr | Mnemonic::Emms => {}
+            | Mnemonic::Ldmxcsr | Mnemonic::Stmxcsr | Mnemonic::Emms
+            | Mnemonic::Fninit | Mnemonic::Fnclex | Mnemonic::Wait | Mnemonic::Fldcw => {}
+            Mnemonic::Fnstcw => { self.set_op(ins, 0, 0x037F)?; }
             other => {
                 // SSE/AVX: no vector register file is modeled. Skipping keeps the
                 // scalar execution going; the count is reported as a coverage limit.
