@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-04 - VMProtect's compressed sections come back, six of them, from the file alone
+
+A VMProtect build keeps the original sections compressed inside a high-entropy section and restores them at load time, so a static reader saw six sections with no data on disk and nothing to follow. Those contents are raw LZMA1 streams with no container header of their own.
+
+Don now decodes them through liblzma, giving it the properties these streams use (literal context bits 3, literal position bits 0, position bits 2, a 16 MB dictionary) behind a synthesized `.lzma` header. Streams are found by the length they decode to rather than by a signature: a candidate is accepted only when its decoded length is a whole number of 0x200 blocks, is not a constant run of one byte, and fits the section it is claimed for. That rule is what keeps a run of zero bytes from being read as a stream, which is how the earlier scan reported a section that started nowhere.
+
+On the aegis pair the recovery restores `.text` 0x15800, `.rdata` 0xb000, `.data` 0xc00, `.pdata` 0x1400, `.fptable` 0x200 and `.vmp00` 0x335c00 from the streams at 0x2fcbf1, 0x308a7d, 0x320956, 0x40b832, 0x422dc9 and 0xe500. The recovered `.text` begins with the same sixteen bytes as the plain build's `.text`. Imports are not repaired and the entry point is not restored, so the output is labelled partially recovered, sections only, and never a working image.
+
+Checked by running `don unpack` on the protected file (1.6 s) and by three tests that skip when the pair is absent: the six sizes, the `.text` head against the plain build, and each written section against a fresh decode at the offset Don printed, with the offset one byte earlier required to fail.
+
+Full suite: 388 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - The desktop app collects a folder's indicators
 
 Folder triage in the app produced a table of files and could save it as CSV or Markdown, but the indicators inside those files stayed out of reach: seeing what a folder pointed at meant dropping to the CLI.
