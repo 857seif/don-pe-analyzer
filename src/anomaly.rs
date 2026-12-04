@@ -225,10 +225,7 @@ pub fn scan(p: &Parsed) -> Vec<Anomaly> {
             },
         });
     } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = crate::wallclock::unix_now();
         if h.timestamp as u64 > now + 86400 {
             out.push(Anomaly {
                 severity: "warn",
