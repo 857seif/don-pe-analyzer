@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - A direct syscall stops the run with a reason instead of a shrug
+
+The interpreter had no case for the `syscall` instruction, so a sample that issues its own kernel calls ended on the generic "unsupported instruction" line with nothing said about what had been recovered or what blocked the run.
+
+A syscall now stops the run with the number, the address and the plain reason: "direct syscall (SSN 0x003a) at 0x140001007: the interpreter cannot follow kernel calls, so everything recovered up to here is all this run can give; going further needs kernel-level tracing". The report lists every syscall it stopped on, next to the API trace.
+
+Checked with a 2048-byte stub whose entry sets RAX and executes `syscall`: the emulator stops on it and prints that line and the syscall list. New test `emu::tests::a_direct_syscall_stops_with_an_honest_reason` covers it.
+
+Full suite: 373 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - The injector shape end to end, and picking the region that matters
 
 - The recovered region is chosen by what it holds now, not by size: a region containing a PE image wins, then the highest entropy, then the biggest. Two equal 4096-byte regions used to resolve to the first, which was an empty scratch buffer, so the report said no PE was found while the payload sat in the other one.
