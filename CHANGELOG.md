@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 - A partial unpack says it is partial
+
+When the interpreter stopped before the stub finished - a coverage limit, a step limit, an unsupported instruction or a direct syscall - the report still presented the rebuilt image as if the unpack had completed. For a virtualised protector that is exactly the wrong impression: the stub is a virtual machine the interpreter cannot follow, so the image it dumps is whatever the stub had produced up to that point.
+
+Any of those four stop reasons now adds a line to the top of the report: "the run stopped before the stub finished unpacking (...), so what is written below is partial: it is what the stub had produced up to that point, not a complete image".
+
+Checked: vmprotect-like.exe (30903 steps, stopped on a write to an unmapped address) carries the warning; crypt-callret.exe, which returns cleanly from its entry point, does not.
+
+Full suite: 373 passed, 0 failed across 65 test binaries.
+
 ## 2026-12-04 - 32-bit packed files get an answer, and a named packer shows its evidence
 
 - `unpack --emu` refused 32-bit files with "emulator-assisted unpacking is 64-bit only ... use stream carving", which is a pointer, not a result. The 32-bit case now carves the file itself and reports what is inside: every embedded payload with its offset, size, encoding and md5, plus the plain sentence that carving is not decryption, so a payload the stub decrypts at runtime is not in the list and recovering it needs a 32-bit interpreter or an isolated VM. When carving finds nothing, it says that instead of handing over a command name.

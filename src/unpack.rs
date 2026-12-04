@@ -276,6 +276,16 @@ pub fn unpack_emu_facts(
         oep.map(|v| format!("{v:#x}")).unwrap_or_else(|| "unknown".into()),
         oep.map(|v| if (base..base + p.headers.size_of_image as u64).contains(&v) { format!(", RVA {:#x}", v - base) } else { String::new() }).unwrap_or_default(),
         report.steps, report.stop_reason);
+    let partial = report.stop_reason.contains("coverage limit")
+        || report.stop_reason.contains("step limit")
+        || report.stop_reason.contains("unsupported")
+        || report.stop_reason.contains("direct syscall");
+    if partial {
+        out.push_str(&format!(
+            "\nthe run stopped before the stub finished unpacking ({}), so what is written below is partial: it is what the stub had produced up to that point, not a complete image",
+            report.stop_reason
+        ));
+    }
     // Say which OEP pattern the run actually matched, so a reader can judge the
     // result instead of trusting one generic sentence.
     if let Some(va) = oep {
