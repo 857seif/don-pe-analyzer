@@ -867,9 +867,17 @@ impl Emu {
             // half. Keep going while the program is still writing memory (that is
             // what decryption looks like), and stop 2000 quiet steps after the last
             // write - with a hard ceiling so a write loop cannot run forever.
+            if self.unpack_armed && self.oep_precise && self.steps >= os + 100_000 {
+                self.stop = Some(format!(
+                    "the stub handed control to code it wrote itself at {:#x} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
+                    self.oep_va.unwrap_or(0),
+                    self.steps - os
+                ));
+                return;
+            }
             if self.unpack_armed && self.steps >= os + 2000 {
                 let quiet = self.steps.saturating_sub(self.last_write_step.max(os));
-                let ceiling = os + 600_000;
+                let ceiling = os + 5_000_000;
                 if quiet >= 2000 {
                     self.stop = Some(format!(
                         "unpacking heuristic: stopped 2000 steps after the last memory write (OEP candidate {:#x}, {} steps total, decryption window extended while writes continued)",
@@ -951,6 +959,9 @@ impl Emu {
         }
         if matches!(ins.segment_prefix(), Register::FS | Register::GS) || base == Register::FS || base == Register::GS {
             addr = addr.wrapping_add(self.cpu.fs_base);
+        }
+        if self.bits == 32 {
+            addr &= 0xFFFF_FFFF;
         }
         Ok((addr, ins.memory_size().size().max(1)))
     }
@@ -1042,6 +1053,29 @@ impl Emu {
                 let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
                 self.cpu.regs[RSP] += w as u64;
                 self.set_op(ins, 0, v)?;
+            }
+            Mnemonic::Pushad | Mnemonic::Pusha => {
+                let w = self.word();
+                let orig = self.cpu.regs[RSP];
+                for r in [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI] {
+                    let v = if r == RSP { orig } else { self.cpu.regs[r] };
+                    self.cpu.regs[RSP] -= w as u64;
+                    self.mem.write_int(self.cpu.regs[RSP], v, w)?;
+                }
+            }
+            Mnemonic::Popad | Mnemonic::Popa => {
+                let w = self.word();
+                for r in [RDI, RSI, RBP, RSP, RBX, RDX, RCX, RAX] {
+                    let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
+                    self.cpu.regs[RSP] += w as u64;
+                    if r != RSP {
+                        self.cpu.regs[r] = match w {
+                            4 => v & 0xFFFF_FFFF,
+                            2 => v & 0xFFFF,
+                            _ => v,
+                        };
+                    }
+                }
             }
             Mnemonic::Popfq | Mnemonic::Popfd => {
                 let w = self.word();
@@ -1330,6 +1364,69 @@ impl Emu {
                         self.cpu.regs[RDI] += size as u64;
                     }
                     count -= 1;
+                }
+                if rep {
+                    self.cpu.regs[RCX] = 0;
+                }
+            }
+            Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq => {
+                let size = match m {
+                    Mnemonic::Lodsb => 1,
+                    Mnemonic::Lodsw => 2,
+                    Mnemonic::Lodsd => 4,
+                    _ => 8,
+                };
+                let mask = if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
+                let rep = ins.has_rep_prefix();
+                let mut count = if rep { self.cpu.regs[RCX] } else { 1 };
+                if rep && count > 1_000_000 {
+                    return Err(format!("rep with rcx={count} exceeds emulator cap"));
+                }
+                while count > 0 {
+                    let v = self.mem.read_int(self.cpu.regs[RSI], size)?;
+                    self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !mask) | (v & mask);
+                    self.cpu.regs[RSI] += size as u64;
+                    count -= 1;
+                }
+                if rep {
+                    self.cpu.regs[RCX] = 0;
+                }
+            }
+            Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq
+            | Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq => {
+                let size = match m {
+                    Mnemonic::Scasb | Mnemonic::Cmpsb => 1,
+                    Mnemonic::Scasw | Mnemonic::Cmpsw => 2,
+                    Mnemonic::Scasd | Mnemonic::Cmpsd => 4,
+                    _ => 8,
+                };
+                let scas = matches!(m, Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq);
+                let rep = ins.has_rep_prefix();
+                let repe = ins.has_repe_prefix();
+                let mut count = if rep { self.cpu.regs[RCX] } else { 1 };
+                if rep && count > 1_000_000 {
+                    return Err(format!("rep with rcx={count} exceeds emulator cap"));
+                }
+                while count > 0 {
+                    let a = if scas {
+                        self.cpu.regs[RAX]
+                    } else {
+                        self.mem.read_int(self.cpu.regs[RSI], size)?
+                    };
+                    let b = self.mem.read_int(self.cpu.regs[RDI], size)?;
+                    self.cpu.cf = (a & if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 }) < b;
+                    self.set_szp(a.wrapping_sub(b), size);
+                    self.cpu.regs[RDI] += size as u64;
+                    if !scas {
+                        self.cpu.regs[RSI] += size as u64;
+                    }
+                    count -= 1;
+                    if rep && self.cpu.regs[RCX] > 0 {
+                        self.cpu.regs[RCX] -= 1;
+                    }
+                    if rep && ((repe && !self.cpu.zf) || (!repe && self.cpu.zf)) {
+                        break;
+                    }
                 }
                 if rep {
                     self.cpu.regs[RCX] = 0;
