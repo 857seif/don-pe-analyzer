@@ -161,7 +161,25 @@ fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
     let hits: Vec<&(u64, u64, u64)> = report.write_log.iter().filter(|(_, a, _)| *a <= want && want < a.saturating_add(8)).collect();
     if hits.is_empty() {
-        return Some(format!("\nwatch {want:#x}: nothing the run wrote landed on that address"));
+        let readers: Vec<String> = report
+            .ea_log
+            .iter()
+            .rev()
+            .filter(|(_, ea)| *ea <= want && want < ea.saturating_add(8))
+            .map(|(rip, _)| format!("{rip:#x}"))
+            .fold(Vec::new(), |mut acc, rip| {
+                if !acc.contains(&rip) {
+                    acc.push(rip);
+                }
+                acc
+            });
+        if readers.is_empty() {
+            return Some(format!("\nwatch {want:#x}: nothing the run wrote or read that address"));
+        }
+        return Some(format!(
+            "\nwatch {want:#x}: nothing the run wrote there; it was read from {}",
+            readers.iter().rev().take(3).cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
     let first = hits.first().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
     let last = hits.last().map(|(rip, a, v)| format!("{rip:#x} wrote {v:#x} at {a:#x}")).unwrap_or_default();
@@ -305,6 +323,21 @@ fn api_tail_line(report: &crate::emu::EmuReport) -> Option<String> {
         .map(|c| format!("{}!{}({}) -> {}", c.dll, c.name, c.args, c.ret))
         .collect();
     Some(format!("the last API calls before the stop, newest first: {}", tail.join("; ")))
+}
+
+fn sec_of(p: &crate::pe_info::Parsed, va: u64) -> Option<String> {
+    let rva = va.checked_sub(p.headers.image_base as u64)?;
+    p.sections
+        .iter()
+        .enumerate()
+        .find(|(_, s)| rva >= s.virtual_address as u64 && rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+        .map(|(i, s)| {
+            if s.name.trim().is_empty() {
+                format!("[blank #{i}]")
+            } else {
+                s.name.clone()
+            }
+        })
 }
 
 fn stub_failure_line(report: &crate::emu::EmuReport) -> Option<String> {
@@ -822,7 +855,8 @@ pub fn unpack_emu_facts(
     if oep.is_none() {
         if let Some(va) = report.oep_own_section {
             out.push_str(&format!(
-                "\nno OEP candidate: the only code the stub wrote and then ran is at {va:#x}, inside the section that holds its own entry point, so it is the stub's patched code and not the original entry point"
+                "\nentry point not confirmed: the only code the stub wrote and then ran is at {va:#x}, inside {}, the section its own entry point is in, so this is the stub's patched code and not a payload entry point",
+                sec_of(&p, va).map(|n| format!("[{n}]")).unwrap_or_else(|| "the entry section".to_string())
             ));
         }
         if let Some(line) = sec_exec_line(&report) {
