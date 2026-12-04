@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-04 - a Themida file now reports what the packed file actually shows
+
+The protector verdict was one generic paragraph for every commercial protector. On a real Themida file it printed section names as runs of spaces and said nothing about the structure that makes the file recognisable.
+
+The verdict now names the pieces: the stub section that holds the entry point and its entropy, the section the protector reserves to fill at run time (`.themida`, 0x44c000 bytes on the Pageant sample, nothing on disk), the originals with their names blanked out - nine of them on that sample, 140,288 bytes at entropy 5.50-7.98 - the stub's own import list, and a state line that says no static recovery is possible because the originals are encrypted with a key the stub builds at run time. Blanked section names print as `[blank #n]` instead of a run of spaces.
+
+Checked by running `don unpack` on both Themida samples from corpus 2 (Pageant 2,922,552 bytes, PuTTYtel 3,264,560 bytes); both report the stub in `.boot`, the reserved space, nine blanked originals and 6 and 8 imports. Full suite: 392 passed, 0 failed across 66 test binaries.
+
 ## 2026-12-04 - the stopped run also shows which instruction set each register
 
 The backward walk from a fault needed one more step: which instruction put a small value in a register. The report now keeps the last four writes per register and prints the chain for any register that ends up holding a value under 0x100000, with the address of each write.
