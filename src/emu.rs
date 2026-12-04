@@ -584,6 +584,8 @@ pub struct Emu {
     oep_own_section: Option<u64>,
     seh_handlers: Vec<u64>,
     in_handler: bool,
+    seh_step: u64,
+    handler_faults: u32,
     recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
     ea_log: std::cell::RefCell<std::collections::VecDeque<(u64, u64)>>,
     reg_last: [std::collections::VecDeque<(u64, u64)>; 16],
@@ -751,6 +753,8 @@ impl Emu {
             oep_own_section: None,
             seh_handlers: Vec::new(),
             in_handler: false,
+            seh_step: 0,
+            handler_faults: 0,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
@@ -1130,6 +1134,9 @@ impl Emu {
                         return;
                     }
                 }
+            }
+            if self.in_handler {
+                self.handler_faults += 1;
             }
             let msg = format!("{e} at {rip:#x} (`{text}`)");
             if self.report.unsupported.len() < 32 {
@@ -2102,6 +2109,8 @@ impl Emu {
         self.cpu.rip = handler;
         self.seh_handlers.push(handler);
         self.in_handler = true;
+        self.seh_step = self.steps;
+        self.handler_faults = 0;
         self.seh_used += 1;
         self.seh_last = Some((fault, handler));
         self.seh_tried.push(handler);
@@ -2136,9 +2145,18 @@ impl Emu {
             ));
             self.seh_last = None;
         } else {
+            let ran = self.steps.saturating_sub(self.seh_step);
+            let calls: Vec<String> = self
+                .report
+                .api_calls
+                .iter()
+                .filter(|c| c.step >= self.seh_step)
+                .map(|c| format!("{}!{} -> {}", c.dll, c.name, c.ret))
+                .collect();
+            let calls = if calls.is_empty() { "no API calls".to_string() } else { calls.join(", ") };
             self.report.seh.push(format!(
-                "the handler returned {eax} (CONTINUE_SEARCH): the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
-                self.seh_fault_rip
+                "the handler returned {eax} (CONTINUE_SEARCH) after {ran} step(s), {} fault(s) inside itself, {calls}: the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
+                self.handler_faults, self.seh_fault_rip
             ));
             self.cpu.rip = self.seh_fault_rip;
         }
@@ -2304,6 +2322,17 @@ impl Emu {
                 self.report.mem_events.push(MemEvent { op: "HeapAlloc".into(), addr: a, size, detail: String::new() });
                 self.ret(a);
             }
+            (_, "GlobalAlloc") | (_, "LocalAlloc") => {
+                let size = self.arg(1).max(1);
+                let a = self.heap_next;
+                self.heap_next += (size + 15) & !15;
+                self.mem.map(a, size);
+                self.report.mem_events.push(MemEvent { op: n.to_string(), addr: a, size, detail: "fake allocation".into() });
+                self.log_api(dll, n, format!("flags {:#x}, size {size:#x}", self.arg(0)), format!("{a:#x}"));
+                self.ret(a);
+            }
+            (_, "GlobalLock") | (_, "LocalLock") => { let h = self.arg(0); self.ret(h); }
+            (_, "GlobalUnlock") | (_, "LocalUnlock") | (_, "GlobalFree") | (_, "LocalFree") => { self.ret(0); }
             (_, "HeapSize") => { self.ret(0x1000); }
             (_, "HeapReAlloc") => { let mem = self.arg(2); self.report.mem_events.push(MemEvent { op: "HeapReAlloc".into(), addr: mem, size: self.arg(3), detail: "fake: same block returned".into() }); self.ret(mem); }
             (_, "HeapFree") | (_, "HeapDestroy") => { self.ret(1); }
@@ -3156,6 +3185,8 @@ mod tests {
             oep_own_section: None,
             seh_handlers: Vec::new(),
             in_handler: false,
+            seh_step: 0,
+            handler_faults: 0,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
