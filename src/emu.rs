@@ -711,7 +711,7 @@ pub struct Emu {
     trace_step: u64,
     dump_spec: Option<(u64, usize)>,
     asm_spec: Option<(u64, usize)>,
-    ring: Vec<(u64, [u64; 8])>,
+    ring: Vec<(u64, [u64; 16], u8)>,
     /// the entry point's own section, as (lo, hi) virtual addresses
     entry_span: Option<(u64, u64)>,
     /// the OEP landed outside the entry section, so a later return into that
@@ -1249,10 +1249,11 @@ impl Emu {
                 None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip),
             }
             let show = if self.trace_from.is_some() || self.trace_at.is_some() || self.trace_step > 0 { self.ring.len() } else { 40 };
-            for (a, r) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
+            for (a, r, f) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
                 eprintln!(
-                    "  {a:#x}  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
-                    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+                    "  {a:#x}  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} cf={} zf={} sf={} of={} pf={} df={}",
+                    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15],
+                    f & 1, (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 4) & 1, (f >> 5) & 1
                 );
             }
             let r = &self.cpu.regs;
@@ -1408,7 +1409,20 @@ impl Emu {
                 (None, None) => self.steps >= self.trace_step,
             };
             if capture {
-                self.ring.push((rip, [r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]]));
+                let f = (self.cpu.cf as u8)
+                    | ((self.cpu.zf as u8) << 1)
+                    | ((self.cpu.sf as u8) << 2)
+                    | ((self.cpu.of as u8) << 3)
+                    | ((self.cpu.pf as u8) << 4)
+                    | ((self.cpu.df as u8) << 5);
+                self.ring.push((
+                    rip,
+                    [
+                        r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP], r[8], r[9], r[10], r[11], r[12],
+                        r[13], r[14], r[15],
+                    ],
+                    f,
+                ));
                 let keep_last = self.trace_at.is_some() || self.trace_from.is_none();
                 if keep_last && self.ring.len() > 256 {
                     self.ring.remove(0);
