@@ -4994,6 +4994,29 @@ mod depth_tests {
     }
 
     #[test]
+    fn the_packing_fact_counts_the_same_population_as_the_structure_line() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let sh = opt + u16::from_le_bytes([src[pe + 20], src[pe + 21]]) as usize;
+        let mut b = src.clone();
+        put32(&mut b, sh + 16, 0);
+        let p = parse(b).expect("parse");
+        let pr = crate::profile::build(&p, &[], None);
+        let (hot, measurable) = crate::profile::hot_tally(&pr.sections);
+        assert!(pr.sections.len() > measurable, "the fixture lost a section to the patch");
+        let line = format!("{hot} of {measurable} section(s) with bytes on disk sit at or above 7.0 bits per byte");
+        assert!(pr.structure.iter().any(|l| l == &line), "{:?}", pr.structure);
+        if let Some(fact) = &pr.packing {
+            for seg in fact.split("; ") {
+                if seg.contains("at or above 7.0 bits per byte") {
+                    assert!(seg.starts_with(&format!("{hot} of {measurable} section(s) with bytes on disk")), "packing fact and structure line disagree: {fact}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_checksum_line_states_the_good_case_and_the_unset_one() {
         let src = fixture("t64-signed-real.exe");
         let pe = rd32(&src, 0x3c) as usize;
