@@ -3222,16 +3222,31 @@ fn tab_profile(ui: &mut egui::Ui, a: &Analysis) {
 
         let wide = cw >= 1120.0;
         if wide {
-            let left_w = (cw * 0.72).round();
-            let right_w = (cw - left_w - 14.0).max(240.0);
+            // The rail takes the width the drawing gives it and the table takes
+            // the rest. Before, the rail was only what was left over and its own
+            // content then pushed it wider than the window, which is what clipped
+            // the entropy numbers off the right edge at every window size. Each
+            // column is now clipped to its own width as well, so a row that is a
+            // few pixels too long cannot paint under the next column again.
+            let right_w = 320.0_f32.min((cw - 420.0).max(260.0));
+            let left_w = (cw - right_w - 14.0).max(400.0);
             ui.horizontal_top(|ui| {
+                let clip_bottom = ui.clip_rect().bottom();
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    let x0 = ui.cursor().min.x;
+                    let r = egui::Rect::from_min_max(ui.cursor().min, egui::pos2(x0 + left_w, clip_bottom));
+                    ui.set_clip_rect(r.intersect(ui.clip_rect()));
                     profile_left(ui, a, &rows, left_w);
                 });
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
+                    ui.set_max_width(right_w);
+                    let x0 = ui.cursor().min.x;
+                    let r = egui::Rect::from_min_max(ui.cursor().min, egui::pos2(x0 + right_w, clip_bottom));
+                    ui.set_clip_rect(r.intersect(ui.clip_rect()));
                     profile_right(ui, a, n_present, n_unreadable, n_absent, right_w);
                 });
             });
@@ -3315,7 +3330,7 @@ fn profile_left(ui: &mut egui::Ui, a: &Analysis, rows: &[(String, pe_info::Prese
 fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable: usize, n_absent: usize, w: f32) {
     let p = &a.profile;
     card(ui, |ui| {
-        ui.set_max_width((w - 24.0).max(120.0));
+        ui.set_max_width((w - 40.0).max(120.0));
         ui.label(RichText::new("THIS FILE - FROM THE OLD OVERVIEW CARDS").size(9.5).color(muted()).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -3339,14 +3354,14 @@ fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable
         let arch = if h.bits == 64 { "PE32+" } else { "PE32" };
         let sha = a.hashes.sha256.clone();
         let short = if sha.len() > 16 { format!("{}{}{}", &sha[..8], "\u{2026}", &sha[sha.len() - 6..]) } else { sha };
-        wrap_cell(ui, &format!("{arch}, {}, {} B, entropy {:.3}", h.machine, grouped(h.file_size as u64), h.file_entropy), 10.5, muted(), (w - 24.0).max(120.0));
-        wrap_cell(ui, &format!("sha256 {short}"), 10.5, muted(), (w - 24.0).max(120.0));
+        wrap_cell(ui, &format!("{arch}, {}, {} B, entropy {:.3}", h.machine, grouped(h.file_size as u64), h.file_entropy), 10.5, muted(), (w - 40.0).max(120.0));
+        wrap_cell(ui, &format!("sha256 {short}"), 10.5, muted(), (w - 40.0).max(120.0));
         let comp = a.detections.first().map(|d| d.toolchain.clone()).unwrap_or_else(|| "unknown".into());
-        wrap_cell(ui, &format!("{} sections, {} imports, {comp}", p.sections_total, a.parsed.imports.len()), 10.5, muted(), (w - 24.0).max(120.0));
+        wrap_cell(ui, &format!("{} sections, {} imports, {comp}", p.sections_total, a.parsed.imports.len()), 10.5, muted(), (w - 40.0).max(120.0));
     });
     ui.add_space(8.0);
     card(ui, |ui| {
-        ui.set_max_width((w - 24.0).max(120.0));
+        ui.set_max_width((w - 40.0).max(120.0));
         card_title(ui, "vbars", "SECTION MAP", Some(p.sections.len()));
         for (i, s) in p.sections.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -3354,7 +3369,7 @@ fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable
                 mono_cell(ui, &nm, 11.0, fg(), 74.0);
                 if s.no_bytes_on_disk {
                     mono_cell(ui, "0 B", 10.5, muted(), 32.0);
-                    wrap_cell(ui, "nothing on disk", 9.5, muted(), (w - 130.0).max(60.0));
+                    wrap_cell(ui, "nothing on disk", 9.5, muted(), (w - 150.0).max(60.0));
                 } else {
                     let col = if s.high_entropy { WARN } else if s.entropy >= 4.0 { GOOD } else { muted() };
                     let bw = (ui.available_width() - 44.0).max(30.0);
@@ -3368,15 +3383,15 @@ fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable
             });
         }
         ui.add_space(4.0);
-        wrap_cell(ui, "bars are entropy over the bytes on disk; a section with nothing on disk has nothing to measure", 9.5, muted(), (w - 24.0).max(120.0));
+        wrap_cell(ui, "bars are entropy over the bytes on disk; a section with nothing on disk has nothing to measure", 9.5, muted(), (w - 40.0).max(120.0));
     });
     ui.add_space(8.0);
     card(ui, |ui| {
-        ui.set_max_width((w - 24.0).max(120.0));
+        ui.set_max_width((w - 40.0).max(120.0));
         card_title(ui, "info", "NOT ATTEMPTED", Some(p.not_attempted.len()));
         for n in &p.not_attempted {
             ui.label(RichText::new(format!("- {}", n.what)).size(11.5).color(fg()).strong());
-            wrap_cell(ui, &n.why, 10.0, muted(), (w - 40.0).max(100.0));
+            wrap_cell(ui, &n.why, 10.0, muted(), (w - 52.0).max(100.0));
             ui.add_space(3.0);
         }
     });
