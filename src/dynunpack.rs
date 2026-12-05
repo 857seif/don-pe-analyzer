@@ -51,6 +51,8 @@ pub struct Outcome {
     pub files: Vec<(String, usize)>,
     pub stage_events: usize,
     pub text: String,
+    pub notes: Vec<String>,
+    pub stages: Vec<(String, usize, bool)>,
 }
 
 /// Emulator strings are quoted as evidence; none of them may say the file was unpacked.
@@ -61,6 +63,30 @@ fn plain(s: &str) -> String {
 /// Rule 1. Strict: only a clean return from the entry point or a normal exit.
 pub fn finished_cleanly(stop: &str) -> bool {
     stop.contains("clean exit") || stop.contains("(code 0)") || stop == "sample called exit()"
+}
+
+/// Rule 3 threshold. A stub that only patches a section (relocations, a few fixups,
+/// an import slot) changes well under 1% of it; observed on real samples, a section
+/// that really received decoded code differs from the packed file in 72% (Themida
+/// .themida, partial) to 95% (MPRESS .MPRESS1). 10% sits ten times above patching
+/// noise and well below real decoding, so a section that merely got touched cannot
+/// satisfy the rule (the PECompact cmd sample changed 28 of 40,960 bytes, 0.07%).
+/// The changed share must also reach MIN_CHANGED_BYTES so a tiny section cannot pass
+/// on a handful of bytes.
+pub const MIN_CHANGED_PERCENT: usize = 10;
+pub const MIN_CHANGED_BYTES: usize = 64;
+
+/// Rule 2 also rejects sections that cannot hold the entry of a program: resources,
+/// relocations and import/export/exception data, whatever flags the packer gave them.
+const DATA_ONLY_SECTIONS: &[&str] = &[".rsrc", ".reloc", ".idata", ".edata", ".pdata", ".tls", ".data", ".rdata", ".bss"];
+
+fn data_only_section(name: &str) -> bool {
+    let n = name.trim_matches(char::from(0)).trim().to_ascii_lowercase();
+    DATA_ONLY_SECTIONS.iter().any(|p| *p == n)
+}
+
+pub fn change_is_meaningful(changed: usize, len: usize) -> bool {
+    len > 0 && changed >= MIN_CHANGED_BYTES && changed * 100 >= len * MIN_CHANGED_PERCENT
 }
 
 fn protector_section(name: &str) -> bool {
@@ -117,6 +143,8 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
             files,
             stage_events: facts.write_then_execute_events,
             text: String::new(),
+            notes: Vec::new(),
+            stages: Vec::new(),
         };
         return Ok(finish(path, o));
     }
@@ -126,7 +154,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         passed.push(format!("rule 1: the run finished cleanly ({})", plain(&facts.stop_reason)));
     } else {
         failed.push(format!(
-            "rule 1: the run did not finish cleanly after {} instructions: {}",
+            "rule 1: the run stopped after {} instructions without a clean finish: {}",
             facts.steps,
             plain(&facts.stop_reason)
         ));
@@ -139,16 +167,20 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         (Some(rva), Some(img)) => match section_diff(&p, img, rva) {
             Some((name, len, differ)) => {
                 entry_section = Some(name.clone());
-                if protector_section(&name) {
+                if data_only_section(&name) {
+                    failed.push(format!(
+                        "rule 2: the entry point (RVA {rva:#x}) is in {name}, a resource, relocation or data section, which cannot hold the program's entry"
+                    ));
+                } else if protector_section(&name) {
                     failed.push(format!(
                         "rule 2: the entry point (RVA {rva:#x}) is in the protector section {name}, so it is stub code and not the original program"
                     ));
                 } else {
                     passed.push(format!("rule 2: the entry point (RVA {rva:#x}) is in section {name}, not a protector section"));
                 }
-                if differ == 0 {
+                if !change_is_meaningful(differ, len) {
                     failed.push(format!(
-                        "rule 3: the bytes of the entry section {name} ({len} bytes checked) are identical to the packed file, so no original code was written there"
+                        "rule 3: only {differ} of {len} bytes of the entry section {name} differ from the packed file; at least {MIN_CHANGED_PERCENT}% and {MIN_CHANGED_BYTES} bytes are needed before this counts as original code written there"
                     ));
                 } else {
                     passed.push(format!("rule 3: {differ} of {len} bytes of the entry section {name} differ from the packed file"));
@@ -205,6 +237,21 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
             }
         }
     }
+    let notes: Vec<String> = res
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .map(|l| plain(l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let stages: Vec<(String, usize, bool)> = facts
+        .recovered
+        .iter()
+        .map(|(p, n, from)| {
+            let ok = std::fs::read(p).ok().map(|b| crate::pe_info::parse(b).is_ok()).unwrap_or(false);
+            (format!("{p} ({})", plain(from)), *n, ok)
+        })
+        .collect();
     let o = Outcome {
         verdict,
         steps: facts.steps,
@@ -215,7 +262,9 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         passed,
         files,
         stage_events: facts.write_then_execute_events,
-        text: res.unwrap_or_default(),
+        text: String::new(),
+        notes,
+        stages,
     };
     Ok(finish(path, o))
 }
@@ -247,6 +296,18 @@ fn finish(path: &str, mut o: Outcome) -> Outcome {
     for (f, n) in &o.files {
         t.push_str(&format!("file: {f} ({n} bytes)\n"));
     }
+    for (f, n, ok) in &o.stages {
+        t.push_str(&format!(
+            "stage file: {f} ({n} bytes), {}\n",
+            if *ok { "re-parses" } else { "does NOT re-parse" }
+        ));
+    }
+    if !o.notes.is_empty() {
+        t.push_str("emulator notes (facts the run established; they do not change the verdict above):\n");
+        for l in &o.notes {
+            t.push_str(&format!("  {l}\n"));
+        }
+    }
     o.text = t;
     o
 }
@@ -263,6 +324,8 @@ pub fn to_json(o: &Outcome) -> serde_json::Value {
         "files": o.files.iter().map(|(p, n)| json!({"path": p, "bytes": n})).collect::<Vec<_>>(),
         "write_then_execute_events": o.stage_events,
         "stage_list_available": false,
+        "stage_files": o.stages.iter().map(|(p, n, ok)| json!({"path": p, "bytes": n, "re_parses": ok})).collect::<Vec<_>>(),
+        "emulator_notes": o.notes,
     })
 }
 
@@ -285,6 +348,16 @@ mod tests {
         assert!(protector_section(".boot"));
         assert!(protector_section(".Themida"));
         assert!(!protector_section(".text"));
+    }
+
+    #[test]
+    fn a_touched_section_is_not_a_decoded_section() {
+        assert!(!change_is_meaningful(28, 40_960)); // PECompact cmd .rsrc
+        assert!(!change_is_meaningful(0, 27_648)); // VMProtect .vmp0
+        assert!(!change_is_meaningful(63, 100)); // too few bytes
+        assert!(change_is_meaningful(2_438, 2_560)); // MPRESS .MPRESS1
+        assert!(change_is_meaningful(3_123_184, 4_300_800)); // Themida .themida
+        assert!(data_only_section(".rsrc") && data_only_section(".RELOC") && !data_only_section(".text"));
     }
 
     #[test]
