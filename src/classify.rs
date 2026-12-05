@@ -21,6 +21,33 @@ pub struct Classified {
     #[serde(default)]
     pub decoded_b64: Vec<(String, String)>,
     pub hex_blobs: Vec<String>,
+    /// command lines the file can run (shell, LOLBin and admin commands)
+    pub commands: Vec<String>,
+    /// endpoints whose only common use is receiving stolen data
+    pub exfil_endpoints: Vec<String>,
+}
+
+const COMMAND_STARTS: &[&str] = &[
+    "cmd.exe", "cmd /c", "cmd /k", "powershell", "pwsh", "wscript", "cscript", "rundll32", "regsvr32",
+    "mshta", "schtasks", "wmic", "certutil", "bitsadmin", "net user", "net localgroup", "net stop",
+    "net start", "vssadmin", "bcdedit", "sc create", "sc config", "reg add", "reg delete", "taskkill",
+    "wevtutil", "attrib +h", "icacls", "takeown", "netsh advfirewall", "netsh firewall", "psexec",
+    "curl ", "wget ", "invoke-expression", "invoke-webrequest", "start-process", "add-mppreference",
+    "set-mppreference", "new-scheduledtask", "register-scheduledtask",
+];
+
+const EXFIL_MARKERS: &[&str] = &[
+    "api.telegram.org", "discord.com/api/webhooks", "discordapp.com/api/webhooks", "hooks.slack.com",
+    "pastebin.com/raw", "transfer.sh", "ngrok.io", "ngrok-free.app", "webhook.site", "requestbin",
+    "burpcollaborator", "interact.sh", "oast.", ".onion", "sendmessage?chat_id", "bot_token",
+];
+
+fn command_line(low: &str) -> Option<&'static str> {
+    COMMAND_STARTS.iter().copied().find(|c| low.starts_with(c))
+}
+
+fn exfil_endpoint(low: &str) -> Option<&'static str> {
+    EXFIL_MARKERS.iter().copied().find(|m| low.contains(m))
 }
 
 fn is_base64ish(s: &str) -> bool {
@@ -190,6 +217,16 @@ pub fn classify(strings: &[Found]) -> Classified {
                 }
             }
         }
+        if command_line(&low).is_some() {
+            let v: String = s.chars().take(300).collect();
+            push(&mut c.commands, &v, &mut seen);
+            continue;
+        }
+        if exfil_endpoint(&low).is_some() {
+            let v: String = s.chars().take(300).collect();
+            push(&mut c.exfil_endpoints, &v, &mut seen);
+            continue;
+        }
         if is_guid(s) {
             push(&mut c.guids, s, &mut seen);
             continue;
@@ -235,6 +272,8 @@ pub fn print_human(c: &Classified) {
         ("GUIDs", &c.guids),
         ("base64-looking blobs", &c.base64_blobs),
         ("hex blobs (keys? hashes?)", &c.hex_blobs),
+        ("command lines", &c.commands),
+        ("exfiltration endpoints", &c.exfil_endpoints),
     ];
     let mut any = false;
     for (name, v) in groups {
