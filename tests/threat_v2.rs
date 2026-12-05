@@ -589,3 +589,35 @@ fn a_section_table_larger_than_the_file_states_the_overflow() {
     let t = verdict::analyze(&p);
     assert!(!t.reasons.is_empty());
 }
+
+#[test]
+fn a_hand_made_section_header_is_stated_at_every_reader() {
+    let mut b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64-signed-real.exe")).unwrap();
+    let pe = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+    b[pe + 6] = 200;
+    b[pe + 7] = 0;
+    let p = pe_info::parse(b).expect("a 200-section header still parses");
+
+    let h = don::hashes::compute(&p.bytes, &p.imports, &p.sections);
+    assert!(
+        h.sections.iter().any(|s| s.note.as_deref().map(|n| n.contains("overflows 32 bits")).unwrap_or(false)),
+        "a section whose extent cannot exist must say so instead of hashing nothing quietly: {:?}",
+        h.sections.iter().map(|s| (&s.name, &s.note)).collect::<Vec<_>>()
+    );
+
+    for r in don::entropy::scan(&p) {
+        if let Some(n) = &r.section {
+            assert!(p.sections.iter().any(|s| &s.name == n), "entropy attributed a region to a section that is not in the table: {n}");
+        }
+    }
+
+    let prevs = don::deobf::preview(&p, &[]);
+    assert!(prevs.len() < 4096, "the decode preview pass ran away: {}", prevs.len());
+
+    let a = don::anomaly::scan(&p);
+    assert!(
+        a.iter().any(|x| x.title.contains("overflows a 32-bit")),
+        "the overflow is stated once, in the anomaly list: {:?}",
+        a.iter().map(|x| x.title.clone()).collect::<Vec<_>>()
+    );
+}
