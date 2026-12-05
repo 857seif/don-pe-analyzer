@@ -261,6 +261,26 @@ One row per section with name, virtual address, virtual size, raw offset, raw si
 
 Imported functions grouped by DLL, including delay-loaded ones, with a count of functions and DLLs and the number of exports. Reading imports tells you which Windows features the file asks for.
 
+### 6.2a Naming an import that has no name (the offline export catalogue)
+
+Most imports carry their name. When one does not, Don has to say what a number means without a Windows install to ask. A data file that ships with Don answers it: `data/export-catalogue.bin`, 132 KB, holding module names, export names, ordinals and forwarders, read by the emulator and by the import view.
+
+Every entry carries its provenance, and the sentence Don prints says which one it is:
+
+- **export table**: read from the module's own export directory. Authoritative, and the only source of ordinals.
+- **ordinal table**: a short table of ordinals that are stable across Windows versions (ws2_32, wsock32, oleaut32).
+- **API metadata**: the name and the module come from the Windows API metadata our own dependency tree carries. It says Microsoft declares that function as belonging to that module. It is not a read of that module's export table, and it has no ordinals.
+
+What it carries today: 313 modules and 18,254 names, among them kernel32 (1,349), user32 (761), ntdll (631), advapi32 (618), ws2_32 (160 plus 28 ordinals), oleaut32 (405 plus 24 ordinals), and 59 api-set stubs. What it does not carry: ordinals for any metadata module, and nothing at all for msvcrt or ucrtbase. An ordinal import from kernel32 is therefore reported as unresolved, with the reason, and never with a nearby name.
+
+To rebuild it, or to replace it with a real table read:
+
+```
+cargo run --no-default-features --example exportcat -- data/export-catalogue.bin <paths>
+```
+
+A path may be a PE file or a directory, and directories are walked. Pointing it at `C:\Windows\System32` produces the authoritative version with real ordinals and forwarders, reading export directories only; nothing is executed. The output is deterministic, so the same inputs give a byte-identical file, and a test rebuilds the committed one and compares.
+
 ### 6.3 Resources
 
 The resource tree (icons, version, manifest), the **version information** (company, file description, file version, internal name, legal copyright, original file name, product name), and the interpreted **manifest** (for example `requestedExecutionLevel asInvoker`). A small card also shows TLS callbacks, relocation counts, certificates and overlay.
