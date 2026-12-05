@@ -1,3 +1,4 @@
+pub mod packer_tail;
 pub mod secrecov;
 pub mod gpl;
 pub mod wallclock;
