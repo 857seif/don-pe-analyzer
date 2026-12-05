@@ -198,7 +198,16 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     for slot in slots {
         let hits: Vec<&(u64, u64, u64, u64)> = report.write_log.iter().filter(|(_, addr, _, _)| *addr == slot).collect();
         if hits.is_empty() {
-            parts.push(format!("{slot:#x} was never written after load"));
+            if slot >= crate::emu::INITIAL_SP {
+                parts.push(format!(
+                    "{slot:#x} was never written after load and lies at or above the initial stack pointer {:#x}: read from the unmodeled initial frame",
+                    crate::emu::INITIAL_SP
+                ));
+            } else {
+                parts.push(format!(
+                    "{slot:#x} was never written after load: a zero-filled stack slot below the initial frame that the run never touched"
+                ));
+            }
         } else {
             let w: Vec<String> = hits.iter().rev().take(2).map(|(rip, _, v, _)| format!("{rip:#x} stored {v:#x}")).collect();
             parts.push(format!("{slot:#x}: {}", w.join(", ")));
