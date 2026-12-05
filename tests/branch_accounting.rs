@@ -37,7 +37,7 @@ fn fixtures() -> Vec<PathBuf> {
 /// exists so that number can only go down. When a fix lands, lower it by the number of
 /// functions it repaired. If it goes up, the message names the functions that started
 /// dropping one.
-const KNOWN_DROPS: usize = 733;
+const KNOWN_DROPS: usize = 0;
 
 #[test]
 fn every_conditional_jump_is_visible_in_the_pseudo_c() {
