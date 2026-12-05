@@ -20,6 +20,10 @@ fn emu_trace_on() -> bool {
     std::env::var_os("DON_EMU_TRACE").is_some()
 }
 
+fn emu_audit_on() -> bool {
+    std::env::var_os("DON_EMU_AUDIT").is_some()
+}
+
 fn emu_trace_max() -> usize {
     std::env::var("DON_EMU_TRACE_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
 }
@@ -176,6 +180,15 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
         }
     }
     Some(format!("\nwhere the operands before the stop came from: {}", parts.join("; ")))
+}
+
+fn audit_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if !emu_audit_on() || report.step_states.is_empty() {
+        return None;
+    }
+    let r = crate::audit::audit(&report.step_states);
+    let all = std::env::var("DON_EMU_AUDIT").map(|v| v.trim() == "all").unwrap_or(false);
+    Some(format!("\n{}", if all { r.detail() } else { r.line() }))
 }
 
 fn watch_min() -> u64 {
@@ -717,6 +730,9 @@ fn recovered_without_oep(
     if let Some(line) = write_origin_line(report) {
         out.push_str(&line);
     }
+    if let Some(line) = audit_line(report) {
+        out.push_str(&line);
+    }
     if let Some(line) = watch_line(report) {
         out.push_str(&line);
     }
@@ -952,7 +968,7 @@ pub fn unpack_emu_facts(
         .collect();
     let e = crate::emu::Emu::load(&p, max_steps)
         .map_err(|e| anyhow::anyhow!(e))?
-        .with_trace(emu_trace_on(), emu_trace_from()).with_trace_max(emu_trace_max())
+        .with_trace(emu_trace_on(), emu_trace_from()).with_trace_max(emu_trace_max()).with_step_log(emu_audit_on())
         .with_trace_at(emu_trace_at())
         .with_asm(emu_asm_spec())
         .with_debug(emu_trace_step(), emu_dump_spec());
@@ -1011,6 +1027,9 @@ pub fn unpack_emu_facts(
             out.push_str(&line);
         }
         if let Some(line) = write_origin_line(&report) {
+            out.push_str(&line);
+        }
+        if let Some(line) = audit_line(&report) {
             out.push_str(&line);
         }
         if let Some(line) = watch_line(&report) {
@@ -1095,6 +1114,9 @@ pub fn unpack_emu_facts(
     }
     if let Some(note) = zero_fill_note(&p, &report) {
         out.push_str(&format!("\n{note}"));
+    }
+    if let Some(line) = audit_line(&report) {
+        out.push_str(&line);
     }
     if let Some(line) = watch_line(&report) {
         out.push_str(&line);

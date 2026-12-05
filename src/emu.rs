@@ -654,6 +654,8 @@ pub struct EmuReport {
     pub ea_log: Vec<(u64, u64)>,
     /// writes after load: (rip, address, value, byte count)
     pub write_log: Vec<(u64, u64, u64, u64)>,
+    /// every executed step with its pre and post machine state, for the independent audit
+    pub step_states: Vec<crate::audit::Step>,
     /// every store the run attempted, including the ones the log dropped
     pub writes: u64,
     /// the last few instructions that changed each register: (index, rip, value)
@@ -710,6 +712,8 @@ pub struct Emu {
     trace_at: Option<u64>,
     trace_step: u64,
     trace_max: usize,
+    step_log: bool,
+    step_states: Vec<crate::audit::Step>,
     dump_spec: Option<(u64, usize)>,
     asm_spec: Option<(u64, usize)>,
     ring: Vec<(u64, [u64; 16], u8)>,
@@ -793,6 +797,11 @@ impl Emu {
     }
 
     /// record every execution of one address, keeping the most recent ones
+    pub fn with_step_log(mut self, on: bool) -> Self {
+        self.step_log = on;
+        self
+    }
+
     pub fn with_trace_max(mut self, n: usize) -> Self {
         self.trace_max = n.max(1);
         self
@@ -872,6 +881,7 @@ impl Emu {
                 writes: 0,
                 stop_reason: String::new(),
                 steps: 0,
+                step_states: Vec::new(),
                 api_calls: Vec::new(),
                 files: Vec::new(),
                 registry: Vec::new(),
@@ -925,6 +935,8 @@ impl Emu {
             trace_at: None,
             trace_step: 0,
             trace_max: 256,
+            step_log: false,
+            step_states: Vec::new(),
             dump_spec: None,
             asm_spec: None,
             ring: Vec::new(),
@@ -1282,6 +1294,7 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         let ds = self.disasm_now();
@@ -1357,6 +1370,7 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         r.reg_last = self
@@ -1629,6 +1643,14 @@ impl Emu {
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
             return;
         }
+        let pre_regs = self.cpu.regs;
+        let pre_flags = (self.cpu.cf as u8)
+            | ((self.cpu.zf as u8) << 1)
+            | ((self.cpu.sf as u8) << 2)
+            | ((self.cpu.of as u8) << 3)
+            | ((self.cpu.pf as u8) << 4)
+            | ((self.cpu.df as u8) << 5);
+        let mut exec_ok = true;
         let writes_before = self.mem.writes;
         if let Err(e) = self.exec(&ins) {
             let text = fmt_insn(&ins);
@@ -1654,6 +1676,23 @@ impl Emu {
                 self.report.unsupported.push(msg.clone());
             }
             self.stop = Some(format!("unsupported instruction - coverage limit: {msg}"));
+            exec_ok = false;
+        }
+        if self.step_log && exec_ok && self.step_states.len() < 200_000 {
+            let n = ins.len().min(bytes.len());
+            self.step_states.push(crate::audit::Step {
+                rip,
+                bytes: bytes[..n].to_vec(),
+                pre: pre_regs,
+                pre_flags,
+                post: self.cpu.regs,
+                post_flags: (self.cpu.cf as u8)
+                    | ((self.cpu.zf as u8) << 1)
+                    | ((self.cpu.sf as u8) << 2)
+                    | ((self.cpu.of as u8) << 3)
+                    | ((self.cpu.pf as u8) << 4)
+                    | ((self.cpu.df as u8) << 5),
+            });
         }
         for i in 0..16 {
             let v = self.cpu.regs[i];
@@ -2007,8 +2046,7 @@ impl Emu {
                     _ => unreachable!(),
                 };
                 if n > 0 {
-                    self.set_szp(r, size);
-                    self.cpu.cf = match m {
+                    let cfv = match m {
                         _ if over => false,
                         Mnemonic::Shl | Mnemonic::Sal => (a >> (bits - n_eff)) & 1 == 1,
                         Mnemonic::Shr | Mnemonic::Sar => (a >> (n_eff - 1)) & 1 == 1,
@@ -2016,6 +2054,24 @@ impl Emu {
                         Mnemonic::Ror => (r >> (bits - 1)) & 1 == 1,
                         _ => false,
                     };
+                    self.cpu.cf = cfv;
+                    if matches!(m, Mnemonic::Rol | Mnemonic::Ror) {
+                        if n_eff == 1 {
+                            self.cpu.of = match m {
+                                Mnemonic::Rol => ((r >> (bits - 1)) & 1 == 1) ^ cfv,
+                                _ => ((r >> (bits - 1)) & 1 == 1) ^ ((r >> (bits - 2)) & 1 == 1),
+                            };
+                        }
+                    } else {
+                        self.set_szp(r, size);
+                        if n_eff == 1 {
+                            self.cpu.of = match m {
+                                Mnemonic::Shl | Mnemonic::Sal => ((r >> (bits - 1)) & 1 == 1) ^ cfv,
+                                Mnemonic::Shr => sign,
+                                _ => false,
+                            };
+                        }
+                    }
                 }
                 self.set_op(ins, 0, r)?;
             }
@@ -2481,7 +2537,8 @@ impl Emu {
             }
             Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
                 let a = self.op_value(ins, 0)?;
-                let bit = self.op_value(ins, 1)? & 63;
+                let obits = 8 * self.op_size(ins, 0) as u64;
+                let bit = self.op_value(ins, 1)? & (obits - 1);
                 self.cpu.cf = (a >> bit) & 1 == 1;
                 let r = match m {
                     Mnemonic::Bts => a | (1u64 << bit),
@@ -4319,6 +4376,7 @@ mod tests {
                 write_log: Vec::new(),
                 reg_last: Vec::new(),
                 dump: None,
+                step_states: Vec::new(),
                 disasm: Vec::new(),
             },
             executed_dirty: HashSet::new(),
@@ -4339,6 +4397,8 @@ mod tests {
             trace_at: None,
             trace_step: 0,
             trace_max: 256,
+            step_log: false,
+            step_states: Vec::new(),
             dump_spec: None,
             asm_spec: None,
             ring: Vec::new(),
@@ -4530,6 +4590,22 @@ mod tests {
         assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0xFFFF, "sar ax by 20 fills with the sign");
         let e = run32(&[0xB0, 0x81, 0xC0, 0xC0, 0x09, 0xC3], 2);
         assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x03, "rol al by 9 rotates by one bit");
+    }
+
+    #[test]
+    fn a_rotate_leaves_the_sign_zero_and_parity_flags_alone() {
+        let e = run32(&[0xB8, 0x00, 0x00, 0x00, 0x80, 0x09, 0xC0, 0xD1, 0xC0, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 1, "rol eax by one turns the top bit into the low bit");
+        assert!(e.cpu.sf, "rol must not clear a sign flag it did not set");
+        assert!(!e.cpu.zf, "rol must not set a zero flag it did not earn");
+        assert!(e.cpu.pf, "rol must leave the parity flag the way the or left it");
+        assert!(e.cpu.cf, "rol puts the bit it rotated out into the carry");
+    }
+
+    #[test]
+    fn a_bit_index_on_a_narrow_operand_is_taken_modulo_that_operand() {
+        let e = run32(&[0x66, 0xB8, 0x22, 0x14, 0xBE, 0x0F, 0x00, 0x00, 0x00, 0x66, 0x0F, 0xAB, 0xF0, 0xC3], 3);
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0x9422, "bts ax,si with si=15 sets bit 15 of the 16-bit operand");
     }
 
     #[test]
