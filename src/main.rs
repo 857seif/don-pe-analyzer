@@ -1836,13 +1836,7 @@ fn main() -> Result<()> {
                             println!("{}", serde_json::to_string_pretty(&obj)?);
                         } else {
                             println!("{p}");
-                            let outcome = if p.contains("no static recovery possible") {
-                                "detected, not recovered"
-                            } else if p.contains("partially recovered") {
-                                "partially recovered, sections only"
-                            } else {
-                                "statically extracted"
-                            };
+                            let outcome = unpack::unpack_outcome(&p);
                             if let Some(line) = unpack::families_line_with_known(&cli.file, Some(outcome), known) {
                                 println!("{line}");
                             }
