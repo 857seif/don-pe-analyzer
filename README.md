@@ -18,7 +18,46 @@
 
 ## Contents
 
-1. What Don is · 2. Safety model · 3. Quick start · 4. Video guide · 5. Summary tab · 6. Structure tab · 7. Code tab · 8. Data tab · 9. Runtime tab · 10. Settings and VirusTotal · 11. The 13 Views · 12. Triage, exports, shortcuts · 13. CLI tab · 14. Command line reference · 15. Optional integrations · 16. Ransomware-like look-alike · 17. Other file types · 18. Compiled languages · 19. Concepts, glossary, FAQ · 20. Research references · Appendix A. Complete help text · Appendix B. Extra real outputs
+- [1. What Don is](#1-what-don-is)
+- [2. Safety model (read this once)](#2-safety-model-read-this-once)
+- [3. Quick start](#3-quick-start)
+- [4. Video guide](#4-video-guide)
+- [5. The Summary tab](#5-the-summary-tab)
+- [6. The Structure tab](#6-the-structure-tab)
+- [7. The Code tab](#7-the-code-tab)
+- [8. The Data tab](#8-the-data-tab)
+- [9. The Runtime tab](#9-the-runtime-tab)
+- [10. Settings and VirusTotal](#10-settings-and-virustotal)
+- [11. The Views tab: thirteen focused reports](#11-the-views-tab-thirteen-focused-reports)
+- [12. Triage, exports and shortcuts](#12-triage-exports-and-shortcuts)
+- [13. The CLI tab](#13-the-cli-tab)
+- [14. Command line reference](#14-command-line-reference)
+- [15. Optional integrations (need your own setup)](#15-optional-integrations-need-your-own-setup)
+- [16. Worked example: a ransomware-like look-alike](#16-worked-example-a-ransomware-like-look-alike)
+- [17. Other file types](#17-other-file-types)
+- [18. Which programming languages can Don analyze?](#18-which-programming-languages-can-don-analyze)
+- [19. Concepts, glossary and FAQ](#19-concepts-glossary-and-faq)
+- [20. Research references](#20-research-references)
+- [Appendix A. Complete help text](#appendix-a-complete-help-text)
+- [Appendix B. Extra real outputs](#appendix-b-extra-real-outputs)
+- [Appendix C. Static VMProtect unpacking](#appendix-c-static-vmprotect-unpacking)
+
+## Find it by task
+
+| I want to | Go to |
+|---|---|
+| know whether a file is dangerous, fast | [5.1 Overview](#51-overview), then the Triage button ([12](#12-triage-exports-and-shortcuts)) |
+| see why a verdict was reached | [5.1 Overview](#51-overview) ("Why this verdict"), the `why` command ([14.1](#141-looking-inside-a-pe-file)) |
+| identify the packer and get the payload out | [6.5 Packers](#65-packers), [6.5a emulator-assisted unpack](#65a-recovering-an-encrypted-payload-emulator-assisted-unpack) |
+| decode an encrypted or compressed blob | [6.5b Decode](#65b-reading-a-payload-that-is-encrypted-or-compressed-decode) |
+| analyse a JAR, APK, Office document, script or ELF | [17 Other file types](#17-other-file-types) |
+| watch the emulator step through a stub | [9.1 Sandbox](#91-sandbox-emulator) |
+| send a sample to my own CAPE server | [9.2 Dynamic](#92-dynamic) |
+| hand a sample to an isolated VM | [9.3 VM hand-off](#93-vm-hand-off) |
+| export a report, a case folder or YARA | [12 Triage, exports and shortcuts](#12-triage-exports-and-shortcuts) |
+| run everything from a terminal | [14 Command line reference](#14-command-line-reference) |
+| set up VirusTotal or an AI summary | [10 Settings and VirusTotal](#10-settings-and-virustotal) |
+| read the full text of every command | [Appendix A](#appendix-a-complete-help-text) |
 
 ---
 
@@ -67,8 +106,9 @@ Practical advice that goes with the tool:
 1. Start `don-gui`, press **Open File** (top right), and choose a file. You can also start `don-gui FILE` from a terminal.
 2. You land on the **Summary** tab. The top bar shows the file name, a **rules** badge (`rules: low 10/100`) and an **API capability** badge (`ELEVATED 23/100`).
 3. Use the nine main tabs: **Summary, Structure, Code, Data, Runtime, Settings, CLI, Views, VirusTotal**. Most have a second row of smaller tabs.
-4. Press **Ctrl+K** to jump to any tab by name.
-5. Press **Triage** for the quick verdict panel, or **Export report** and the **Export…** menu next to it (case folder, YARA rule, STIX bundle, IOC JSON, recovered source) for files you can share.
+4. The left rail names every section: **Summary, Structure, Code, Data, Runtime, Settings, CLI, Views, VirusTotal**. The open section is filled with the accent, and its pages sit in the second column of the rail beside it, so the page you want is always one click away and the navigation never wraps or hides a page. Hovering a page shows one line about what it is for.
+5. Press **Ctrl+K** to jump to any page, or to reach the actions (open a file, triage the loaded file, settings). **Ctrl+O** opens a file, **Ctrl+Left/Right** steps through the pages.
+6. Press **Triage** for the quick verdict panel, or **Export report** and the **Export…** menu next to it (case folder, YARA rule, STIX bundle, IOC JSON, recovered source) for files you can share.
 
 The bottom bar always shows the file path, size and architecture on the left, and the words *static analysis only: the file is never executed* on the right.
 
