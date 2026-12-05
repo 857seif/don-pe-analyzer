@@ -1029,8 +1029,11 @@ impl Emu {
         let mut mem = Memory::default();
         let base = p.headers.image_base;
         mem.map(base, p.headers.size_of_image as u64);
-        // headers
-        let hdr_end = p.bytes.len().min(0x400);
+        // headers: the loader maps the whole first page from the file, not just
+        // SizeOfHeaders, so whatever the file has between the end of the headers
+        // and the page boundary is visible to the program. Petite stores the
+        // original headers in that gap and reads them back from 0xffc in the page.
+        let hdr_end = p.bytes.len().min(PAGE as usize);
         mem.write_at_load(base, &p.bytes[..hdr_end])?;
         for s in &p.sections {
             let dst = base + s.virtual_address as u64;
