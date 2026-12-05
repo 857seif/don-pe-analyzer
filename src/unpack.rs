@@ -2838,6 +2838,24 @@ fn entry_jump_target(p: &crate::pe_info::Parsed) -> Option<u64> {
     Some(t as u64)
 }
 
+fn unchanged_section(p: &crate::pe_info::Parsed) -> Option<(String, usize, usize)> {
+    let prot = p
+        .sections
+        .iter()
+        .find(|s| s.name.to_ascii_lowercase().contains(".vmp") && s.raw_size > 0)?;
+    let t = entry_jump_target(p)?;
+    let lo = prot.virtual_address as u64;
+    let hi = lo + prot.virtual_size.max(prot.raw_size) as u64;
+    if t < lo || t >= hi {
+        return None;
+    }
+    let sec = p.section_of_rva(p.headers.entry_rva)?;
+    if sec.entropy >= 5.0 || sec.raw_size == 0 {
+        return None;
+    }
+    Some((sec.name.clone(), sec.raw_offset as usize, sec.raw_size as usize))
+}
+
 fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
     let opening = if name.contains("VMProtect") {
         let prot = p
@@ -2983,6 +3001,16 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         n if n.contains("kkrunchy") => "kkrunchy",
         n if n.contains("VMProtect") => {
             let mut text = protector_verdict(&p, n);
+            if let Some((name, off, len)) = unchanged_section(&p) {
+                if off + len <= bytes.len() {
+                    let sec_path = format!("{path}.{name}.unchanged.bin");
+                    if std::fs::write(&sec_path, &bytes[off..off + len]).is_ok() {
+                        text.push_str(&format!(
+                            "\n  {name} as it sits in the file: {len} bytes written unchanged to {sec_path}, because the protector replaced only the entry. This is the section from the file, not a recovered image, and no entry point or import table comes with it"
+                        ));
+                    }
+                }
+            }
             if let Some(rec) = crate::vmprotect::recover(bytes, &p) {
                 text.push_str(&format!("\nstatic section recovery: {} section(s) restored from LZMA streams in the file", rec.sections.len()));
                 for (i, (name, rva, size)) in rec.sections.iter().enumerate() {
