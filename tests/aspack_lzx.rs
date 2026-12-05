@@ -15,7 +15,7 @@ fn aspack_lzx_decodes_reference_stream() {
 fn aspack_lzx_rejects_garbage() {
     // Random bytes must fail (bad tables or truncation), never panic.
     for seed in 0u8..16 {
-        let junk: Vec<u8> = (0..128).map(|i| i as u8 ^ (seed * 37)).collect();
+        let junk: Vec<u8> = (0..128).map(|i| i as u8 ^ seed.wrapping_mul(37)).collect();
         let _ = don::aspack_lzx::aspack_lzx_decompress(&junk, 256);
     }
     // Truncated valid stream must fail cleanly.
