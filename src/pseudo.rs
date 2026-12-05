@@ -141,6 +141,34 @@ fn op(fm: &mut IntelFormatter, i: &Instruction, n: u32, ctx: &mut Ctx) -> String
     deref(&s)
 }
 
+/// The immediate of a two-operand instruction, if the second operand is one.
+fn imm_of(i: &Instruction) -> Option<u64> {
+    if i.op_count() < 2 {
+        return None;
+    }
+    match i.op1_kind() {
+        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => Some(i.immediate(1)),
+        _ => None,
+    }
+}
+
+/// All bits of the destination operand width set.
+fn ones_mask(i: &Instruction) -> u64 {
+    let bits = if i.op0_kind() == OpKind::Register {
+        i.op0_register().size() as u32 * 8
+    } else {
+        i.memory_size().size() as u32 * 8
+    };
+    match bits {
+        64 => u64::MAX,
+        n => (1u64 << n) - 1,
+    }
+}
+
+fn imm_all_ones(i: &Instruction) -> bool {
+    imm_of(i).map(|v| v & ones_mask(i) == ones_mask(i)).unwrap_or(false)
+}
+
 fn ty_of(size: u32) -> &'static str {
     match size {
         1 => "u8",
@@ -371,6 +399,15 @@ fn one(
             }
             format!("{} &= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
         }
+        // or x, -1 leaves every bit set whatever x was, so the old value does not take
+        // part: it is an assignment. A mask that is not all ones keeps the |= form.
+        Or if two && imm_all_ones(i) => {
+            let ones = format!("0x{:x}", ones_mask(i));
+            if is_reg0 {
+                env_set(ctx, reg0(), ones.clone());
+            }
+            format!("{} = {ones};", op(fm, i, 0, ctx))
+        }
         Or if two => {
             if is_reg0 {
                 env_kill(ctx, &reg0());
@@ -441,6 +478,13 @@ fn one(
             ctx.pushes.clear();
             clobber_caller_saved(ctx);
             format!("{ret} = {target}({args});")
+        }
+        Sete | Setne | Setl | Setle | Setg | Setge | Seta | Setae | Setb | Setbe | Sets | Setns | Seto | Setno | Setp | Setnp => {
+            let dst = op(fm, i, 0, ctx);
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{dst} = ({});", cond_text(i.condition_code(), cmp))
         }
         _ if i.flow_control() == FlowControl::ConditionalBranch => {
             format!("if ({}) goto loc_{:x};", cond_text(i.condition_code(), cmp), i.near_branch_target())
