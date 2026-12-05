@@ -198,9 +198,37 @@ fn watch_hits<'a>(log: &'a [(u64, u64, u64, u64)], want: u64, min: u64) -> Vec<&
         .collect()
 }
 
+fn watch_span() -> u64 {
+    std::env::var("DON_EMU_WATCH_LEN").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).max(1)
+}
+
+fn watch_span_line(report: &crate::emu::EmuReport, base: u64) -> Option<String> {
+    let span = watch_span();
+    if span <= 1 {
+        return None;
+    }
+    let end = base.saturating_add(span);
+    let hits: Vec<String> = report
+        .write_log
+        .iter()
+        .filter(|(_, a, _, len)| *a < end && base < a.saturating_add((*len).max(1)))
+        .map(|(rip, a, v, len)| format!("{rip:#x} -> {a:#x} = {v:#x} ({len})"))
+        .collect();
+    let keep = 200usize;
+    let tail: Vec<String> = hits.iter().skip(hits.len().saturating_sub(keep)).cloned().collect();
+    Some(format!(
+        "\nwatch {base:#x}..{end:#x}: {} write(s), newest last: {}",
+        hits.len(),
+        tail.join("; ")
+    ))
+}
+
 fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     let spec = std::env::var("DON_EMU_WATCH").ok()?;
     let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
+    if let Some(line) = watch_span_line(report, want) {
+        return Some(line);
+    }
     let min = watch_min();
     let hits: Vec<&(u64, u64, u64, u64)> = watch_hits(&report.write_log, want, min);
     if hits.is_empty() {
