@@ -118,6 +118,8 @@ pub struct ManifestInfo {
 pub struct TlsInfo {
     pub callbacks: Vec<u64>,
     pub callbacks_rva: Vec<u32>,
+    pub callbacks_va: u64,
+    pub callbacks_capped: bool,
     pub start_raw: u64,
     pub end_raw: u64,
     pub index_addr: u64,
@@ -440,6 +442,129 @@ impl PdbFact {
                     out.push("the PDB path matched none of the build-folder signals we look for".to_string());
                 } else {
                     out.push(format!("the PDB path names {}", self.local_build_signals.join(", ")));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// One TLS callback: an address, where it lands, and whether the file holds
+/// bytes there.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct TlsCallback {
+    pub va: u64,
+    pub rva: Option<u32>,
+    pub section: Option<String>,
+    pub maps_to_file_bytes: bool,
+    pub section_virtual_only: u32,
+    pub writable: bool,
+    pub executable: bool,
+    pub outside_image: bool,
+}
+
+impl TlsCallback {
+    pub fn line(&self) -> String {
+        let Some(rva) = self.rva else {
+            return format!("va 0x{:x} is below the image base", self.va);
+        };
+        let mut s = format!("rva 0x{rva:x}");
+        match &self.section {
+            Some(name) => s.push_str(&format!(" in section {name}")),
+            None => s.push_str(" outside every section"),
+        }
+        if self.maps_to_file_bytes {
+            s.push_str(", bytes on disk");
+        } else {
+            s.push_str(", no bytes on disk");
+        }
+        let mut flags = Vec::new();
+        if self.executable {
+            flags.push("executable");
+        }
+        if self.writable {
+            flags.push("writable");
+        }
+        if !flags.is_empty() {
+            s.push_str(&format!(" ({})", flags.join(", ")));
+        }
+        if self.section_virtual_only > 0 {
+            s.push_str(&format!(
+                ", and {} byte(s) of that section have nothing on disk",
+                self.section_virtual_only
+            ));
+        }
+        if self.outside_image {
+            s.push_str(", past SizeOfImage");
+        }
+        s
+    }
+}
+
+/// The TLS directory: absent, unreadable, or present with its callbacks.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct TlsFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub callbacks: Vec<TlsCallback>,
+    pub index: Option<u32>,
+    pub size_of_zero_fill: u32,
+    pub callbacks_va: u64,
+    pub callbacks_rva: Option<u32>,
+    pub array_maps_to_file_bytes: bool,
+    pub capped: bool,
+}
+
+impl TlsFacts {
+    fn empty_array_line(&self) -> String {
+        if self.callbacks_va == 0 {
+            return "the TLS directory is present and its callback array pointer is zero".to_string();
+        }
+        let Some(rva) = self.callbacks_rva else {
+            return format!(
+                "the TLS directory is present and its callback array va 0x{:x} is below the image base",
+                self.callbacks_va
+            );
+        };
+        if !self.array_maps_to_file_bytes {
+            return format!(
+                "the TLS directory is present and its callback array at rva 0x{rva:x} does not map to file bytes"
+            );
+        }
+        format!("the TLS directory is present and the callback array at rva 0x{rva:x} starts with a zero")
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!("no TLS directory: {}", self.reason.clone().unwrap_or_default())],
+            Presence::Unreadable => vec![format!(
+                "the TLS directory could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                if self.callbacks.is_empty() {
+                    return vec![self.empty_array_line()];
+                }
+                let mut out = vec![format!(
+                    "{} TLS callback(s) run before the entry point",
+                    self.callbacks.len()
+                )];
+                for (i, c) in self.callbacks.iter().enumerate() {
+                    out.push(format!("TLS callback {}: {}", i + 1, c.line()));
+                }
+                if self.capped {
+                    out.push(format!(
+                        "the callback array was read to the 64-entry cap without reaching a zero, so there may be more than {} callbacks",
+                        self.callbacks.len()
+                    ));
+                }
+                let outside = self.callbacks.iter().filter(|c| c.outside_image).count();
+                let no_bytes = self.callbacks.iter().filter(|c| !c.maps_to_file_bytes).count();
+                if outside > 0 || no_bytes > 0 {
+                    out.push(format!(
+                        "{outside} of {} TLS callback(s) point past SizeOfImage, {no_bytes} of them have no bytes on disk",
+                        self.callbacks.len()
+                    ));
                 }
                 out
             }
@@ -1819,6 +1944,59 @@ impl Parsed {
         DebugFacts { state: Presence::Present, reason: None, entries: self.debug_entries.len() }
     }
 
+    pub fn tls_facts(&self) -> TlsFacts {
+        let (rva, size) = self.dir(9);
+        if rva == 0 {
+            return TlsFacts {
+                state: Presence::Absent,
+                reason: Some("the TLS data directory entry is zero".to_string()),
+                ..Default::default()
+            };
+        }
+        let Some(t) = &self.tls else {
+            let need = if self.headers.bits == 64 { 40 } else { 24 };
+            let reason = if self.rva_to_offset(rva).is_none() {
+                format!("the TLS directory at rva 0x{rva:x} does not map to file bytes")
+            } else if (size as usize) < need {
+                format!("the TLS directory entry at rva 0x{rva:x} is {size} bytes, too short for a {need}-byte TLS directory")
+            } else {
+                format!("no TLS directory could be read at rva 0x{rva:x}")
+            };
+            return TlsFacts { state: Presence::Unreadable, reason: Some(reason), ..Default::default() };
+        };
+        let base = self.headers.image_base;
+        let mut callbacks = Vec::new();
+        for va in &t.callbacks {
+            let cb_rva = if *va >= base { Some((*va - base) as u32) } else { None };
+            let sec = cb_rva.and_then(|r| self.section_of_rva(r));
+            callbacks.push(TlsCallback {
+                va: *va,
+                rva: cb_rva,
+                section: sec.map(|s| s.name.clone()),
+                maps_to_file_bytes: cb_rva.map(|r| self.rva_to_offset(r).is_some()).unwrap_or(false),
+                section_virtual_only: sec.map(|s| s.virtual_size.saturating_sub(s.raw_size)).unwrap_or(0),
+                writable: sec.map(|s| s.writable).unwrap_or(false),
+                executable: sec.map(|s| s.executable).unwrap_or(false),
+                outside_image: match cb_rva {
+                    Some(r) => r >= self.headers.size_of_image,
+                    None => true,
+                },
+            });
+        }
+        let cb_rva = if t.callbacks_va >= base { Some((t.callbacks_va - base) as u32) } else { None };
+        TlsFacts {
+            state: Presence::Present,
+            reason: None,
+            callbacks,
+            index: t.index,
+            size_of_zero_fill: t.size_of_zero_fill,
+            callbacks_va: t.callbacks_va,
+            callbacks_rva: cb_rva,
+            array_maps_to_file_bytes: cb_rva.map(|r| self.rva_to_offset(r).is_some()).unwrap_or(false),
+            capped: t.callbacks_capped,
+        }
+    }
+
     pub fn delay_import_facts(&self) -> DelayImportFacts {
         let (rva, size) = self.dir(13);
         if rva == 0 {
@@ -2304,6 +2482,8 @@ impl Parsed {
         let mut info = TlsInfo {
             callbacks: Vec::new(),
             callbacks_rva: Vec::new(),
+            callbacks_va: cb_va,
+            callbacks_capped: false,
             start_raw,
             end_raw,
             index_addr,
@@ -2327,6 +2507,7 @@ impl Parsed {
                 }
             }
         }
+        info.callbacks_capped = info.callbacks.len() == 64;
         Some(info)
     }
 
@@ -3658,6 +3839,204 @@ mod depth_tests {
         for imp in &p.imports {
             assert!(!imp.name.is_empty(), "an import with no name: {imp:?}");
         }
+    }
+
+    fn tls_dir(b: &mut [u8], rva: u32, size: u32) {
+        with_dir(b, 9, rva, size);
+    }
+
+    #[test]
+    fn tls_absent_says_the_directory_entry_is_zero() {
+        let f = parse(sample()).expect("parse").tls_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no TLS directory: the TLS data directory entry is zero".to_string()]);
+    }
+
+    #[test]
+    fn tls_unreadable_says_why() {
+        let mut b = sample();
+        tls_dir(&mut b, 0x5000, 0x18);
+        let f = parse(b).expect("parse").tls_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the TLS directory could not be read: the TLS directory at rva 0x5000 does not map to file bytes"
+                    .to_string()
+            ]
+        );
+    }
+
+    fn sample_with_tls(callbacks: &[u32]) -> Vec<u8> {
+        let mut b = sample();
+        tls_dir(&mut b, 0x1100, 0x18);
+        put32(&mut b, 0x300 + 12, 0x40_0000 + 0x1140);
+        for (i, va) in callbacks.iter().enumerate() {
+            put32(&mut b, 0x340 + i * 4, *va);
+        }
+        put32(&mut b, 0x340 + callbacks.len() * 4, 0);
+        b
+    }
+
+    #[test]
+    fn tls_present_reports_each_callback_with_where_it_lives() {
+        let b = sample_with_tls(&[0x40_1000]);
+        let p = parse(b).expect("parse");
+        let f = p.tls_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.callbacks.len(), 1);
+        assert_eq!(f.callbacks[0].rva, Some(0x1000));
+        assert_eq!(f.callbacks[0].section.as_deref(), Some(".text"));
+        assert!(f.callbacks[0].maps_to_file_bytes);
+        assert!(f.callbacks[0].executable);
+        assert!(!f.callbacks[0].outside_image);
+        let lines = f.lines();
+        assert_eq!(lines[0], "1 TLS callback(s) run before the entry point");
+        assert_eq!(lines[1], "TLS callback 1: rva 0x1000 in section .text, bytes on disk (executable)");
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l == "entry point rva 0x1000 in section .text"), "{:?}", pr.structure);
+        assert!(pr.structure.iter().any(|l| l == &lines[1]), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn tls_present_with_no_callbacks_is_not_absent() {
+        let mut b = sample();
+        tls_dir(&mut b, 0x1100, 0x18);
+        let f = parse(b).expect("parse").tls_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert!(f.callbacks.is_empty());
+        assert_eq!(
+            f.lines(),
+            vec!["the TLS directory is present and its callback array pointer is zero".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_callback_array_at_the_cap_says_there_may_be_more() {
+        let mut b = sample();
+        tls_dir(&mut b, 0x1100, 0x18);
+        put32(&mut b, 0x300 + 12, 0x40_0000 + 0x1000);
+        for i in 0..64u32 {
+            put32(&mut b, 0x200 + i as usize * 4, 0x40_1000 + i);
+        }
+        let f = parse(b).expect("parse").tls_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.callbacks.len(), 64);
+        assert!(f.capped);
+        let lines = f.lines();
+        assert_eq!(lines.len(), 66, "{lines:?}");
+        assert_eq!(
+            lines[65],
+            "the callback array was read to the 64-entry cap without reaching a zero, so there may be more than 64 callbacks"
+        );
+    }
+
+    #[test]
+    fn a_callback_outside_the_image_is_reported_as_that() {
+        let b = sample_with_tls(&[0x40_1000, 0x40_5000]);
+        let f = parse(b).expect("parse").tls_facts();
+        assert_eq!(f.callbacks.len(), 2);
+        assert!(!f.callbacks[0].outside_image);
+        assert!(f.callbacks[1].outside_image);
+        assert_eq!(f.callbacks[1].rva, Some(0x5000));
+        assert_eq!(f.callbacks[1].section, None);
+        assert!(!f.callbacks[1].maps_to_file_bytes);
+        let lines = f.lines();
+        assert_eq!(
+            lines[2],
+            "TLS callback 2: rva 0x5000 outside every section, no bytes on disk, past SizeOfImage"
+        );
+        assert_eq!(lines[3], "1 of 2 TLS callback(s) point past SizeOfImage, 1 of them have no bytes on disk");
+    }
+
+    fn put64(b: &mut [u8], off: usize, v: u64) {
+        put32(b, off, v as u32);
+        put32(b, off + 4, (v >> 32) as u32);
+    }
+
+    /// The first zero run of `need` bytes inside .rdata that is also inside
+    /// the section's virtual size, so a structure placed there maps to file
+    /// bytes and lives in a section.
+    fn room_in_rdata(b: &[u8], need: usize) -> u32 {
+        let pe = rd32(b, 0x3c) as usize;
+        let n = u16::from_le_bytes([b[pe + 6], b[pe + 7]]) as usize;
+        let opt = pe + 24;
+        let sh = opt + u16::from_le_bytes([b[pe + 20], b[pe + 21]]) as usize;
+        for i in 0..n {
+            let o = sh + i * 40;
+            if !b[o..o + 8].starts_with(b".rdata") {
+                continue;
+            }
+            let vs = rd32(b, o + 8);
+            let va = rd32(b, o + 12);
+            let rs = rd32(b, o + 16);
+            let rp = rd32(b, o + 20) as usize;
+            let seg = &b[rp..rp + rs as usize];
+            let mut run = 0usize;
+            for (j, x) in seg.iter().enumerate() {
+                if *x == 0 {
+                    run += 1;
+                    if run == need {
+                        let start = j + 1 - need;
+                        let rva = va + start as u32;
+                        if (start as u32) + need as u32 <= vs {
+                            return rva;
+                        }
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        panic!("no zero room in .rdata");
+    }
+
+    #[test]
+    fn a_real_fixture_with_a_tls_directory_reports_callbacks_and_where_they_live() {
+        let src = fixture("t64-signed-real.exe");
+        let clean = parse(src.clone()).expect("parse");
+        let base = clean.headers.image_base;
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let dd = opt + if u16::from_le_bytes([src[opt], src[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let rva = room_in_rdata(&src, 0x60);
+        let off = clean.rva_to_offset(rva).expect("mapped") as usize;
+        let mut b = src.clone();
+        put32(&mut b, dd + 8 * 9, rva);
+        put32(&mut b, dd + 8 * 9 + 4, 40);
+        put64(&mut b, off, base + rva as u64);
+        put64(&mut b, off + 8, base + rva as u64);
+        put64(&mut b, off + 16, base + rva as u64);
+        put64(&mut b, off + 24, base + rva as u64 + 0x30);
+        put32(&mut b, off + 32, 0);
+        put32(&mut b, off + 36, 0);
+        put64(&mut b, off + 0x30, base + 0x1000);
+        put64(&mut b, off + 0x38, base + 0x40000);
+        put64(&mut b, off + 0x40, 0);
+
+        let p = parse(b.clone()).expect("a real file with a TLS directory must parse");
+        assert_eq!(p.sections.len(), clean.sections.len());
+        assert!(p.bytes == b, "the kept bytes are the file as it is");
+        let f = p.tls_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.callbacks.len(), 2);
+        assert_eq!(f.callbacks[0].rva, Some(0x1000));
+        assert_eq!(f.callbacks[0].section.as_deref(), Some(".text"));
+        assert!(f.callbacks[0].maps_to_file_bytes);
+        assert!(f.callbacks[0].executable);
+        assert!(!f.callbacks[0].outside_image);
+        assert_eq!(f.callbacks[1].rva, Some(0x40000));
+        assert_eq!(f.callbacks[1].section, None);
+        assert!(f.callbacks[1].outside_image);
+        let lines = f.lines();
+        assert_eq!(lines[0], "2 TLS callback(s) run before the entry point");
+        assert_eq!(
+            lines[2],
+            "TLS callback 2: rva 0x40000 outside every section, no bytes on disk, past SizeOfImage"
+        );
+        assert_eq!(lines[3], "1 of 2 TLS callback(s) point past SizeOfImage, 1 of them have no bytes on disk");
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l == &lines[1]), "{:?}", pr.structure);
     }
 
     #[test]
