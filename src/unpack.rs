@@ -1415,9 +1415,32 @@ pub fn unpack_emu_facts(
         let img_end = base + p.headers.size_of_image as u64;
         let from_handoff = oep.is_some_and(|va| va < base || va >= img_end)
             && report.handoff_return.is_some_and(|va| va >= base && va < img_end);
-        let entry = oep
+        let mut entry = oep
             .filter(|va| *va >= base && *va < img_end)
             .or_else(|| report.handoff_return.filter(|va| *va >= base && *va < img_end));
+        let mut entry_reason = String::new();
+        if let Some(v) = entry {
+            let rva = v - base;
+            let sec = p.sections.iter().find(|s| {
+                let lo = s.virtual_address as u64;
+                rva >= lo && rva < lo + s.virtual_size.max(s.raw_size) as u64
+            });
+            let in_file_bytes = sec.is_some_and(|s| s.raw_size > 0 && rva < s.virtual_address as u64 + s.raw_size as u64);
+            if in_file_bytes {
+                if let Some(w) = report.img_trace.iter().copied().find(|w| {
+                    let r = *w - base;
+                    sec.is_some_and(|s| {
+                        let lo = s.virtual_address as u64;
+                        s.raw_size > 0 && r >= lo + s.raw_size as u64 && r < lo + s.virtual_size.max(s.raw_size) as u64
+                    })
+                }) {
+                    entry = Some(w);
+                    entry_reason = format!(
+                        " - the first candidate ({v:#x}) sits in bytes the packed file already had, so the entry is the first address the run executed past those bytes, after the decode finished"
+                    );
+                }
+            }
+        }
         if from_handoff {
             if let Some(v) = entry {
                 out.push_str(&format!(
@@ -1477,7 +1500,7 @@ pub fn unpack_emu_facts(
                     };
                     match std::fs::write(&re_path, &rebuilt) {
                         Ok(_) => out.push_str(&format!(
-                            "\nrebuilt {re_path} from the memory image ({} bytes, entry set to RVA {:#x}{entry_note}{handoff_note}): {}",
+                            "\nrebuilt {re_path} from the memory image ({} bytes, entry set to RVA {:#x}{entry_note}{handoff_note}{entry_reason}): {}",
                             rebuilt.len(),
                             va - base,
                             if parsed_ok { "the headers parse - structurally valid and re-parsed, never run" } else { "the headers do not parse; the rebuild is incomplete" }
