@@ -1792,6 +1792,7 @@ fn rebuild_iat(
         return IatOutcome::NoRoom;
     }
     let magic = u16::from_le_bytes([out[opt], out[opt + 1]]);
+    let w: usize = if magic == 0x20b { 8 } else { 4 };
     let (dd_off, nrva_off) = if magic == 0x20b { (opt + 112, opt + 108) } else { (opt + 96, opt + 92) };
     if dd_off + 16 > out.len() {
         return IatOutcome::NoRoom;
@@ -1801,6 +1802,9 @@ fn rebuild_iat(
     // 1. which stubs does the unpacked code actually reference?
     let mut by_va: std::collections::HashMap<u64, (String, String)> = std::collections::HashMap::new();
     for (va, dll, name) in stubs {
+        if name.starts_with("0x") || dll.eq_ignore_ascii_case("dynamic") {
+            continue;
+        }
         by_va.insert(*va, (dll.clone(), name.clone()));
     }
     let mut used: Vec<(u64, String, String)> = Vec::new();
@@ -1819,16 +1823,16 @@ fn rebuild_iat(
         // stub table is not always 8-byte aligned, and a real IAT entry is too
         // distinctive to skip for the sake of alignment
         let mut off = rptr;
-        while off + 8 <= rptr + len {
+        while off + w <= rptr + len {
             let mut q = [0u8; 8];
-            q.copy_from_slice(&out[off..off + 8]);
+            q[..w].copy_from_slice(&out[off..off + w]);
             let v = u64::from_le_bytes(q);
             if let Some((dll, name)) = by_va.get(&v) {
                 slots.push((off, v));
                 if !used.iter().any(|(uv, _, _)| *uv == v) {
                     used.push((v, dll.clone(), name.clone()));
                 }
-                off += 8;
+                off += w;
                 continue;
             }
             off += 1;
@@ -1841,9 +1845,10 @@ fn rebuild_iat(
     // 2. group by module, stable order so two runs give the same file
     let mut mods: Vec<(String, Vec<(u64, String)>)> = Vec::new();
     for (sv, dll, name) in &used {
-        match mods.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(dll)) {
+        let short = dll.rsplit(['\\', '/']).next().unwrap_or(dll).to_string();
+        match mods.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(&short)) {
             Some((_, v)) => v.push((*sv, name.clone())),
-            None => mods.push((dll.clone(), vec![(*sv, name.clone())])),
+            None => mods.push((short, vec![(*sv, name.clone())])),
         }
     }
     mods.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
@@ -1859,9 +1864,9 @@ fn rebuild_iat(
     let mut iat_off = Vec::new();
     for (_, funcs) in &mods {
         int_off.push(cur);
-        cur += 8 * (funcs.len() + 1);
+        cur += w * (funcs.len() + 1);
         iat_off.push(cur);
-        cur += 8 * (funcs.len() + 1);
+        cur += w * (funcs.len() + 1);
     }
     let mut hn_off: Vec<Vec<usize>> = Vec::new(); // hint/name rva per module per function
     for (_, funcs) in &mods {
@@ -1904,7 +1909,7 @@ fn rebuild_iat(
 
     let mut blob = vec![0u8; blob_len];
     let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    let putw = |b: &mut [u8], o: usize, v: u64| b[o..o + w].copy_from_slice(&v.to_le_bytes()[..w]);
     for (m, (dll, funcs)) in mods.iter().enumerate() {
         let d = m * 20;
         put32(&mut blob, d, (idata_rva + int_off[m]) as u32); // OriginalFirstThunk
@@ -1912,8 +1917,8 @@ fn rebuild_iat(
         put32(&mut blob, d + 16, (idata_rva + iat_off[m]) as u32); // FirstThunk
         for (f, (_, fname)) in funcs.iter().enumerate() {
             let hn = (idata_rva + hn_off[m][f]) as u64;
-            put64(&mut blob, int_off[m] + 8 * f, hn);
-            put64(&mut blob, iat_off[m] + 8 * f, hn);
+            putw(&mut blob, int_off[m] + w * f, hn);
+            putw(&mut blob, iat_off[m] + w * f, hn);
             let h = hn_off[m][f];
             blob[h..h + 2].copy_from_slice(&0u16.to_le_bytes());
             blob[h + 2..h + 2 + fname.len()].copy_from_slice(fname.as_bytes());
@@ -1933,9 +1938,9 @@ fn rebuild_iat(
             Some(x) => x,
             None => return IatOutcome::NoRoom,
         };
-        let thunk = (base as usize + idata_rva + iat_off[m] + 8 * f) as u64;
-        if *off + 8 <= out.len() {
-            out[*off..*off + 8].copy_from_slice(&thunk.to_le_bytes());
+        let thunk = (base as usize + idata_rva + iat_off[m] + w * f) as u64;
+        if *off + w <= out.len() {
+            out[*off..*off + w].copy_from_slice(&thunk.to_le_bytes()[..w]);
         }
     }
 
@@ -1982,7 +1987,7 @@ fn rebuild_iat(
     // it at the first module's thunk array
     if let Some((_, funcs)) = mods.first() {
         put32(out, dd_off + 12 * 8, (idata_rva + iat_off[0]) as u32);
-        put32(out, dd_off + 12 * 8 + 4, (8 * (funcs.len() + 1)) as u32);
+        put32(out, dd_off + 12 * 8 + 4, (w * (funcs.len() + 1)) as u32);
         let nrva2 = rd32(out, nrva_off).unwrap_or(0);
         if nrva2 < 13 {
             put32(out, nrva_off, 16);
