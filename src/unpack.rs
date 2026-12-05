@@ -2824,7 +2824,17 @@ fn sec_label(name: &str, idx: usize) -> String {
 }
 
 fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
-    let mut o = format!("{name}: no PACKER_INFO table was found in this build, so the static path does not apply and Don does not claim one.\nwhat the file still shows:");
+    let virtualised = p.sections.iter().any(|s| {
+        s.name.to_ascii_lowercase().contains(".vmp") && s.raw_size > 0 && s.entropy >= 6.5
+    });
+    let opening = if name.contains("VMProtect") && virtualised {
+        format!("{name}: this build is virtualised, not compressed. The original code is not packed into sections with no raw data, it is translated into the virtual machine held in the .vmp section, and a static path cannot undo that translation. Don detects the mode and does not claim to unpack it.")
+    } else if name.contains("VMProtect") {
+        format!("{name}: no PACKER_INFO table was found in this build, so the static path does not apply and Don does not claim one.")
+    } else {
+        format!("{name}: the static path has no method for this protector, so nothing is claimed for it.")
+    };
+    let mut o = format!("{opening}\nwhat the file still shows:");
     let labels: Vec<String> = p.sections.iter().enumerate().map(|(i, s)| sec_label(&s.name, i + 1)).collect();
     let entry_idx = p
         .sections

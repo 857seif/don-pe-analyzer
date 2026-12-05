@@ -1792,7 +1792,14 @@ fn main() -> Result<()> {
                 match unpack::unpack(&cli.file, output.as_deref()) {
                     Ok(p) => {
                         println!("{p}");
-                        if let Some(line) = unpack::families_line_with(&cli.file, Some("statically extracted")) {
+                        let outcome = if p.contains("no static recovery possible") {
+                            "detected, not recovered"
+                        } else if p.contains("partially recovered") {
+                            "partially recovered, sections only"
+                        } else {
+                            "statically extracted"
+                        };
+                        if let Some(line) = unpack::families_line_with(&cli.file, Some(outcome)) {
                             println!("{line}");
                         }
                     }
