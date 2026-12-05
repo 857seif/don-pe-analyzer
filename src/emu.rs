@@ -401,6 +401,8 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("SetDefaultDllDirectories", 1),
     ("GetModuleHandleA", 1),
     ("GetModuleHandleW", 1),
+    ("GetModuleHandleExA", 3),
+    ("GetModuleHandleExW", 3),
     ("CreateFileA", 7),
     ("CreateFileW", 7),
     ("ReadFile", 5),
@@ -3087,15 +3089,24 @@ impl Emu {
                 let va = self.arg(idx);
                 let m = self.arg_str(idx, wide);
                 let known = self.handles.iter().find(|(_, v)| v.eq_ignore_ascii_case(&m)).map(|(&h, _)| h);
-                let h = match (va == 0, known) {
-                    (true, _) => self.img_base,
-                    (false, Some(h)) => h,
-                    (false, None) => {
-                        let h = self.handle();
-                        self.handles.insert(h, m.clone());
-                        h
-                    }
+                let (ntdll_base, k32_base) = fake_module_bases(self.bits != 32);
+                let lower = m.to_ascii_lowercase();
+                let h = if va == 0 {
+                    self.img_base
+                } else if lower == "kernel32.dll" || lower == "kernel32" {
+                    k32_base
+                } else if lower == "ntdll.dll" || lower == "ntdll" {
+                    ntdll_base
+                } else {
+                    known.unwrap_or(0)
                 };
+                if idx == 1 {
+                    let ph = self.arg(2);
+                    if ph != 0 {
+                        let w = (self.bits / 8) as usize;
+                        let _ = self.mem.write_int(ph, h, w);
+                    }
+                }
                 self.log_api(dll, n, m, format!("{h:#x}"));
                 self.ret(h);
             }
