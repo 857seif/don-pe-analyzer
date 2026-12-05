@@ -2202,9 +2202,9 @@ impl Parsed {
         }
     }
 
-    /// What the header fields say, in every state, so a reader can tell a check that passed from
-    /// a check that never ran. Each item prints exactly one sentence; the problem case is the same
-    /// sentence with the problem in it, never silence.
+    /// What the header fields and the linking tables say, in every state, so a reader can tell a
+    /// check that passed from a check that never ran. Each item prints exactly one sentence; the
+    /// problem case is the same sentence with the problem in it, never silence.
     pub fn header_facts(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
 
@@ -2291,6 +2291,66 @@ impl Parsed {
             format!(
                 "{pairs} overlapping pair(s) among the {} section(s) with bytes on disk",
                 on_disk.len()
+            )
+        });
+
+        let named = self.imports.iter().filter(|i| !i.name.is_empty()).count();
+        out.push(if self.import_dir == 0 {
+            "no import directory: the file imports nothing at all".to_string()
+        } else if self.imports.is_empty() {
+            format!(
+                "the import directory at rva 0x{:x} yields no imported function",
+                self.import_dir
+            )
+        } else {
+            let dlls: std::collections::BTreeSet<&str> =
+                self.imports.iter().map(|i| i.dll.as_str()).collect();
+            format!(
+                "imports {} function(s) from {} DLL(s), {named} of them by name and {} by ordinal",
+                self.imports.len(),
+                dlls.len(),
+                self.imports.len() - named
+            )
+        });
+
+        let unnamed = self.exports.iter().filter(|e| e.name.is_none()).count();
+        out.push(if self.export_dir == 0 && self.headers.is_dll {
+            "no export directory: this DLL exports nothing, so nothing can link against it by name".to_string()
+        } else if self.export_dir == 0 {
+            "no export directory: this exe exports nothing".to_string()
+        } else if self.exports.is_empty() {
+            format!(
+                "the export directory at rva 0x{:x} yields no exported name",
+                self.export_dir
+            )
+        } else if unnamed == 0 {
+            format!("exports {} function(s), all by name", self.exports.len())
+        } else {
+            format!(
+                "exports {} function(s): {} by name and {unnamed} by ordinal only",
+                self.exports.len(),
+                self.exports.len() - unnamed
+            )
+        });
+
+        let entries: u32 = self.import_bindings.iter().map(|b| b.entries).sum();
+        let differing: u32 = self.import_bindings.iter().map(|b| b.differing).sum();
+        out.push(if self.import_bindings.is_empty() {
+            "no import binding table, so the IAT was not compared with a lookup table".to_string()
+        } else if entries == 0 {
+            format!(
+                "the import binding table covers {} DLL(s) with no entries, so the IAT was not compared with a lookup table",
+                self.import_bindings.len()
+            )
+        } else if differing == 0 {
+            format!(
+                "the IAT matches its lookup table in all {entries} entries across {} DLL(s)",
+                self.import_bindings.len()
+            )
+        } else {
+            format!(
+                "the IAT differs from its lookup table in {differing} of {entries} entries across {} DLL(s)",
+                self.import_bindings.len()
             )
         });
 
@@ -3873,12 +3933,15 @@ mod image_tests {
     fn the_header_facts_speak_in_the_good_case_and_in_the_bad_one() {
         let p = parse(sample()).expect("parse");
         let f = p.header_facts();
-        assert_eq!(f.len(), 5, "{f:?}");
+        assert_eq!(f.len(), 8, "{f:?}");
         assert_eq!(f[0], "link timestamp 1600000000 (2020-09-13 12:26:40 UTC) is inside the range a real linker writes");
         assert_eq!(f[1], "the header declares 1 section(s) and the table parsed 1");
         assert_eq!(f[2], "FileAlignment 0x200 is a power of two");
         assert_eq!(f[3], "SizeOfImage 0x2000 covers the last section end 0x1200 with 0xe00 to spare");
         assert_eq!(f[4], "1 section(s) with bytes on disk, so no two of them can share file bytes");
+        assert_eq!(f[5], "no import directory: the file imports nothing at all");
+        assert_eq!(f[6], "no export directory: this exe exports nothing");
+        assert_eq!(f[7], "no import binding table, so the IAT was not compared with a lookup table");
 
         let mut b = sample();
         put32(&mut b, 0x88, 0);
@@ -3931,6 +3994,54 @@ mod image_tests {
         let f = p.header_facts();
         assert_eq!(f[4], "1 overlapping pair(s) among the 2 section(s) with bytes on disk");
         assert!(p.warnings.iter().any(|w| w.contains("share raw bytes")), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn the_linking_facts_speak_in_every_state() {
+        let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
+        let p = parse(read("t64.exe")).expect("parse");
+        let f = p.header_facts();
+        assert_eq!(f[5], "imports 86 function(s) from 2 DLL(s), 86 of them by name and 0 by ordinal");
+        assert_eq!(f[6], "no export directory: this exe exports nothing");
+        assert_eq!(f[7], "the IAT matches its lookup table in all 86 entries across 2 DLL(s)");
+
+        let p = parse(read("t64dll-upx-exports.exe")).expect("parse");
+        let f = p.header_facts();
+        assert_eq!(f[6], "exports 1 function(s), all by name");
+        assert_eq!(
+            f[7],
+            "the import binding table covers 2 DLL(s) with no entries, so the IAT was not compared with a lookup table"
+        );
+
+        let mut b = sample();
+        put16(&mut b, 0x96, 0x2102);
+        let f = parse(b).expect("parse").header_facts();
+        assert_eq!(
+            f[6],
+            "no export directory: this DLL exports nothing, so nothing can link against it by name"
+        );
+
+        let mut b = sample();
+        let dir = OH + 96 + 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x40);
+        let f = parse(b).expect("parse").header_facts();
+        assert_eq!(f[5], "the import directory at rva 0x1100 yields no imported function");
+
+        let src = read("t64.exe");
+        let p = parse(src.clone()).expect("parse");
+        let bind = p.import_bindings.first().expect("binding");
+        let at = p.rva_to_offset(bind.iat_rva).expect("iat offset");
+        let mut b = src.clone();
+        put32(&mut b, at, 0xdead_beef);
+        let p = parse(b).expect("parse");
+        let f = p.header_facts();
+        assert_eq!(f[7], "the IAT differs from its lookup table in 1 of 86 entries across 2 DLL(s)");
+        assert!(
+            p.warnings.iter().any(|w| w.contains("IAT differs from its lookup table")),
+            "{:?}",
+            p.warnings
+        );
     }
 
     #[test]
