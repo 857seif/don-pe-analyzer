@@ -632,9 +632,61 @@ fn stub_input_line(base: u64, report: &crate::emu::EmuReport) -> Option<String> 
     }
     let lo = reads.iter().min().copied()?;
     let hi = reads.iter().max().copied()?;
-    Some(format!(
-        "the input it was reading came from the image's own header area ({lo:#x}-{hi:#x}), which the program never wrote: the stub was reading the file's headers as a data stream instead of decoding a payload"
-    ))
+    let mut text = String::new();
+    if let Some((rip, a, v, _)) = report
+        .write_log
+        .iter()
+        .find(|(_, a, _, len)| *a == base && *len == 1)
+    {
+        text.push_str(&format!(
+            "the stub overwrote the MZ signature at {a:#x} with {v:#x} at {rip:#x}, so a plain memory dump of this stub is not a valid PE; "
+        ));
+    }
+    text.push_str(&format!(
+        "the input it was reading came from the image's own header area ({lo:#x}-{hi:#x}), which the program never wrote: the stub decodes its records in stages, earlier ones from bytes it had already produced inside the image and this last one from the packed file's own headers, so the run ended with nothing decoded to rebuild an image around"
+    ));
+    Some(text)
+}
+
+/// Choose the address to rebuild the image around. A stub can hand control to
+/// code it copied into the payload's own section, which looks like an entry
+/// point; when the first candidate sits in bytes the packed file already had,
+/// the first address the run executed past those bytes is the better answer,
+/// and the reason travels with the value.
+fn pick_entry(
+    oep: Option<u64>,
+    handoff: Option<u64>,
+    trace: &[u64],
+    sections: &[crate::pe_info::Section],
+    base: u64,
+    img_end: u64,
+) -> (Option<u64>, String) {
+    let inside = |va: u64| va >= base && va < img_end;
+    let mut entry = oep.filter(|va| inside(*va)).or_else(|| handoff.filter(|va| inside(*va)));
+    let mut reason = String::new();
+    if let Some(v) = entry {
+        let rva = v - base;
+        let sec = sections.iter().find(|s| {
+            let lo = s.virtual_address as u64;
+            rva >= lo && rva < lo + s.virtual_size.max(s.raw_size) as u64
+        });
+        let in_file_bytes = sec.is_some_and(|s| s.raw_size > 0 && rva < s.virtual_address as u64 + s.raw_size as u64);
+        if in_file_bytes {
+            if let Some(w) = trace.iter().copied().find(|w| {
+                let r = *w - base;
+                sec.is_some_and(|s| {
+                    let lo = s.virtual_address as u64;
+                    s.raw_size > 0 && r >= lo + s.raw_size as u64 && r < lo + s.virtual_size.max(s.raw_size) as u64
+                })
+            }) {
+                entry = Some(w);
+                reason = format!(
+                    " - the first candidate ({v:#x}) sits in bytes the packed file already had, so the entry is the first address the run executed past those bytes, after the decode finished"
+                );
+            }
+        }
+    }
+    (entry, reason)
 }
 
 fn zero_fill_note(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> Option<String> {
@@ -1415,32 +1467,7 @@ pub fn unpack_emu_facts(
         let img_end = base + p.headers.size_of_image as u64;
         let from_handoff = oep.is_some_and(|va| va < base || va >= img_end)
             && report.handoff_return.is_some_and(|va| va >= base && va < img_end);
-        let mut entry = oep
-            .filter(|va| *va >= base && *va < img_end)
-            .or_else(|| report.handoff_return.filter(|va| *va >= base && *va < img_end));
-        let mut entry_reason = String::new();
-        if let Some(v) = entry {
-            let rva = v - base;
-            let sec = p.sections.iter().find(|s| {
-                let lo = s.virtual_address as u64;
-                rva >= lo && rva < lo + s.virtual_size.max(s.raw_size) as u64
-            });
-            let in_file_bytes = sec.is_some_and(|s| s.raw_size > 0 && rva < s.virtual_address as u64 + s.raw_size as u64);
-            if in_file_bytes {
-                if let Some(w) = report.img_trace.iter().copied().find(|w| {
-                    let r = *w - base;
-                    sec.is_some_and(|s| {
-                        let lo = s.virtual_address as u64;
-                        s.raw_size > 0 && r >= lo + s.raw_size as u64 && r < lo + s.virtual_size.max(s.raw_size) as u64
-                    })
-                }) {
-                    entry = Some(w);
-                    entry_reason = format!(
-                        " - the first candidate ({v:#x}) sits in bytes the packed file already had, so the entry is the first address the run executed past those bytes, after the decode finished"
-                    );
-                }
-            }
-        }
+        let (entry, entry_reason) = pick_entry(oep, report.handoff_return, &report.img_trace, &p.sections, base, img_end);
         if from_handoff {
             if let Some(v) = entry {
                 out.push_str(&format!(
