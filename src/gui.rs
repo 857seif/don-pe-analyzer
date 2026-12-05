@@ -696,6 +696,8 @@ struct App {
     decode_msg: Option<String>,
     script: Option<(String, crate::script_scan::ScriptReport, Vec<rules::RuleMatch>, bool)>, // bool: report came from triage (non-PE container)
     diff_path: String,
+    cmp_a: Option<String>,
+    cmp_b: Option<String>,
     // sandbox tab
     emu_steps: String,
     emu_filter: String,
@@ -876,6 +878,8 @@ impl App {
             decode_msg: None,
             script: None,
             diff_path: String::new(),
+            cmp_a: None,
+            cmp_b: None,
             diff_out: None,
             hex_offset: 0,
             hex_input: String::new(),
@@ -1197,9 +1201,23 @@ impl eframe::App for App {
         if self.unpack_pending.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(400)); }
         // drag-and-drop: analyze a dropped file
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(f) = dropped.first() {
-            if let Some(p) = &f.path {
-                self.start_analysis(p.clone());
+        if !dropped.is_empty() {
+            if self.tab == Tab::Diff {
+                for f in &dropped {
+                    if let Some(p) = &f.path {
+                        let path = p.display().to_string();
+                        if self.cmp_a.is_none() {
+                            self.cmp_a = Some(path);
+                        } else {
+                            self.cmp_b = Some(path);
+                        }
+                    }
+                }
+                self.diff_out = None;
+            } else if let Some(f) = dropped.first() {
+                if let Some(p) = &f.path {
+                    self.start_analysis(p.clone());
+                }
             }
         }
         // hover hint while dragging a file over the window
@@ -1245,14 +1263,8 @@ impl eframe::App for App {
                         }
                         if self.tab == Tab::Diff && self.diff_out.is_none() {
                             if let Ok(p) = std::env::var("DON_DIFF") {
-                                self.diff_path = p;
-                                let res = (|| {
-                                    let a = self.analysis.as_ref().ok_or("no file")?;
-                                    let bytes = std::fs::read(&self.diff_path).map_err(|e| e.to_string())?;
-                                    let b = pe_info::parse(bytes).map_err(|e| e.to_string())?;
-                                    Ok(diff::diff(&a.file, &a.parsed, &self.diff_path, &b))
-                                })();
-                                self.diff_out = Some(res);
+                                self.cmp_a = self.analysis.as_ref().map(|a| a.file.clone());
+                                self.cmp_b = Some(p);
                             }
                         }
                     }
@@ -3867,69 +3879,111 @@ impl App {
 
     fn tab_diff(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            heading(ui, "Diff two files");
-            if ui.button("choose second file\u{2026}").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("PE", &["exe", "dll", "sys"])
-                    .pick_file()
-                {
-                    self.diff_path = p.display().to_string();
-                    self.diff_out = None;
-                }
+            heading(ui, "Compare two files");
+            if (self.cmp_a.is_some() || self.cmp_b.is_some()) && ui.button("clear both").clicked() {
+                self.cmp_a = None;
+                self.cmp_b = None;
+                self.diff_out = None;
             }
-            if !self.diff_path.is_empty() {
-                ui.label(RichText::new(&self.diff_path).size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88)));
-                if ui.button("\u{25b6}  compare").clicked() {
-                    let res = (|| {
-                        let a = self.analysis.as_ref().ok_or("open a file first")?;
-                        let bytes = std::fs::read(&self.diff_path).map_err(|e| e.to_string())?;
-                        let b = pe_info::parse(bytes).map_err(|e| e.to_string())?;
-                        Ok(diff::diff(&a.file, &a.parsed, &self.diff_path, &b))
-                    })();
-                    self.diff_out = Some(res);
+        });
+        ui.label(RichText::new("drop the packed file on one side and the unpacked file on the other, or choose them below").size(11.0).color(muted()));
+        ui.add_space(6.0);
+        let mut changed = false;
+        let loaded = self.analysis.as_ref().map(|a| a.file.clone());
+        ui.horizontal(|ui| {
+            for side in 0..2 {
+                let slot = if side == 0 { self.cmp_a.clone() } else { self.cmp_b.clone() };
+                let title = if side == 0 { "A" } else { "B" };
+                let w = ((ui.available_width() - 18.0) / 2.0).max(180.0);
+                let mut pick = false;
+                let mut clear = false;
+                let mut use_loaded = false;
+                egui::Frame::default()
+                    .fill(card_bg())
+                    .stroke(Stroke::new(1.0, if slot.is_some() { ACCENT2 } else { muted() }))
+                    .corner_radius(10u8)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        ui.label(RichText::new(format!("file {title}")).size(11.0).color(muted()));
+                        match &slot {
+                            Some(p) => {
+                                let name = std::path::Path::new(p)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| p.clone());
+                                ui.label(RichText::new(name).size(14.0).strong());
+                                ui.label(RichText::new(p.as_str()).size(9.5).color(muted()));
+                            }
+                            None => {
+                                ui.label(RichText::new("drop here").size(14.0).color(muted()));
+                                ui.label(RichText::new("or drag two files at once").size(9.5).color(muted()));
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("choose\u{2026}").clicked() {
+                                pick = true;
+                            }
+                            if slot.is_some() && ui.button("clear").clicked() {
+                                clear = true;
+                            }
+                            if slot.is_none() && loaded.is_some() && ui.button("use loaded").clicked() {
+                                use_loaded = true;
+                            }
+                        });
+                    });
+                if pick {
+                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                        let s = p.display().to_string();
+                        if side == 0 {
+                            self.cmp_a = Some(s);
+                        } else {
+                            self.cmp_b = Some(s);
+                        }
+                        changed = true;
+                    }
+                }
+                if clear {
+                    if side == 0 {
+                        self.cmp_a = None;
+                    } else {
+                        self.cmp_b = None;
+                    }
+                    changed = true;
+                }
+                if use_loaded {
+                    self.cmp_a = loaded.clone();
+                    changed = true;
                 }
             }
         });
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            card(ui, |ui| {
-            match &self.diff_out {
-                None => { ui.label("no comparison run yet"); }
-                Some(Err(e)) => { ui.label(RichText::new(format!("error: {e}")).color(BAD)); }
-                Some(Ok(d)) => {
-                    if d.same_file {
-                        ui.label(RichText::new("identical files (same SHA-256)").color(GOOD));
-                    }
-                    ui.label(RichText::new(format!("size: {} -> {}   machine: {:?}   toolchain: {} -> {}", d.size_a, d.size_b, d.machine_changed, d.toolchain.0, d.toolchain.1)).size(12.0));
-                    ui.label(RichText::new(format!("verdict: {} -> {}", d.verdict.0, d.verdict.1)).size(12.5).color(ACCENT));
-                    ui.add_space(6.0);
-                    let lists: [(&str, &Vec<String>, &Vec<String>); 6] = [
-                        ("sections", &d.sections_added, &d.sections_removed),
-                        ("imports", &d.imports_added, &d.imports_removed),
-                        ("exports", &d.exports_added, &d.exports_removed),
-                        ("urls", &d.urls_added, &d.urls_removed),
-                        ("domains", &d.domains_added, &d.domains_removed),
-                        ("ips", &d.ips_added, &d.ips_removed),
-                    ];
-                    for (name, added, removed) in lists {
-                        if added.is_empty() && removed.is_empty() { continue; }
-                        ui.label(RichText::new(name).color(ACCENT).size(13.5));
-                        for x in added.iter().take(20) {
-                            wrap_mono(ui, &format!("  + {x}"), 12.0, GOOD);
-                        }
-                        for x in removed.iter().take(20) {
-                            wrap_mono(ui, &format!("  - {x}"), 12.0, BAD);
-                        }
-                        ui.add_space(4.0);
-                    }
-                    if !d.sections_changed.is_empty() {
-                        ui.label(RichText::new("sections with changed bytes (same name, different SHA-256)").color(ACCENT).size(13.5));
-                        for x in d.sections_changed.iter().take(20) {
-                            wrap_mono(ui, &format!("  ~ {x}"), 12.0, WARN);
-                        }
-                    }
-                }
+        if changed {
+            self.diff_out = None;
+        }
+        let res = if self.diff_out.is_none() && self.cmp_a.is_some() && self.cmp_b.is_some() {
+            let pa = self.cmp_a.clone().unwrap_or_default();
+            let pb = self.cmp_b.clone().unwrap_or_default();
+            Some((|| {
+                let ba = std::fs::read(&pa).map_err(|e| e.to_string())?;
+                let bb = std::fs::read(&pb).map_err(|e| e.to_string())?;
+                let a = pe_info::parse(ba).map_err(|e| e.to_string())?;
+                let b = pe_info::parse(bb).map_err(|e| e.to_string())?;
+                Ok(diff::diff(&pa, &a, &pb, &b))
+            })())
+        } else {
+            None
+        };
+        if let Some(r) = res {
+            self.diff_out = Some(r);
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| match &self.diff_out {
+            None => {
+                ui.label("drop two files to compare them");
             }
-            });
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("error: {e}")).color(BAD));
+            }
+            Some(Ok(d)) => draw_compare(ui, d),
         });
     }
 
@@ -5693,5 +5747,109 @@ mod png_tests {
         assert!(png_to_rgba(&[]).is_none());
         // truncated png header
         assert!(png_to_rgba(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]).is_none());
+    }
+}
+
+fn draw_compare(ui: &mut egui::Ui, d: &diff::Diff) {
+    card(ui, |ui| {
+        ui.label(RichText::new(&d.verdict_line).size(14.5).strong().color(ACCENT));
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(format!(
+                "toolchain {} -> {}   verdict {} -> {}   shared 4 KiB blocks {:.0}%",
+                d.toolchain.0, d.toolchain.1, d.verdict.0, d.verdict.1, d.shared_blocks_pct
+            ))
+            .size(11.0)
+            .color(muted()),
+        );
+        if d.same_file {
+            ui.label(RichText::new("identical files (same SHA-256)").color(GOOD).size(12.0));
+        }
+    });
+    ui.add_space(8.0);
+    card_title(ui, "", "headers", None);
+    egui::Grid::new("cmp_headers").num_columns(3).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
+        for h in ["field", "A", "B"] {
+            ui.label(RichText::new(h).size(11.0).color(muted()));
+        }
+        ui.end_row();
+        for r in &d.header_rows {
+            let (ca, cb) = if r.same { (muted(), muted()) } else { (WARN, WARN) };
+            ui.label(RichText::new(&r.label).size(12.0).color(muted()));
+            ui.label(RichText::new(&r.a).size(12.0).monospace().color(ca));
+            ui.label(RichText::new(&r.b).size(12.0).monospace().color(cb));
+            ui.end_row();
+        }
+    });
+    ui.add_space(8.0);
+    card_title(ui, "", "sections", Some(d.section_rows.len()));
+    egui::Grid::new("cmp_sections").num_columns(10).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
+        for h in ["", "name", "A rva", "A vsize", "A raw", "A ent", "B rva", "B vsize", "B raw", "B ent"] {
+            ui.label(RichText::new(h).size(11.0).color(muted()));
+        }
+        ui.end_row();
+        for r in &d.section_rows {
+            let (mark, col) = match r.state {
+                diff::RowState::Same => ("=", muted()),
+                diff::RowState::Changed => ("~", WARN),
+                diff::RowState::Added => ("+", GOOD),
+                diff::RowState::Removed => ("-", BAD),
+            };
+            let dash = || "-".to_string();
+            let (a_rva, a_vs, a_raw, a_ent) = if r.state == diff::RowState::Added {
+                (dash(), dash(), dash(), dash())
+            } else {
+                (
+                    format!("{:#x}", r.virtual_address.0),
+                    r.virtual_size.0.to_string(),
+                    r.raw_size.0.to_string(),
+                    format!("{:.2}", r.entropy.0),
+                )
+            };
+            let (b_rva, b_vs, b_raw, b_ent) = if r.state == diff::RowState::Removed {
+                (dash(), dash(), dash(), dash())
+            } else {
+                (
+                    format!("{:#x}", r.virtual_address.1),
+                    r.virtual_size.1.to_string(),
+                    r.raw_size.1.to_string(),
+                    format!("{:.2}", r.entropy.1),
+                )
+            };
+            ui.label(RichText::new(mark).size(12.0).monospace().color(col));
+            ui.label(RichText::new(&r.name).size(12.0).monospace().color(col));
+            for v in [a_rva, a_vs, a_raw, a_ent, b_rva, b_vs, b_raw, b_ent] {
+                ui.label(RichText::new(v).size(12.0).monospace().color(col));
+            }
+            ui.end_row();
+        }
+    });
+    ui.add_space(8.0);
+    let lists: [(&str, &Vec<String>, &Vec<String>); 6] = [
+        ("imports", &d.imports_added, &d.imports_removed),
+        ("exports", &d.exports_added, &d.exports_removed),
+        ("urls", &d.urls_added, &d.urls_removed),
+        ("domains", &d.domains_added, &d.domains_removed),
+        ("ips", &d.ips_added, &d.ips_removed),
+        ("sections with changed bytes", &d.sections_changed, &Vec::new()),
+    ];
+    for (name, added, removed) in lists {
+        if added.is_empty() && removed.is_empty() {
+            continue;
+        }
+        ui.label(RichText::new(name).color(ACCENT).size(13.0));
+        for x in added.iter().take(20) {
+            wrap_mono(ui, &format!("  + {x}"), 12.0, GOOD);
+        }
+        for x in removed.iter().take(20) {
+            wrap_mono(ui, &format!("  - {x}"), 12.0, BAD);
+        }
+        ui.add_space(4.0);
+    }
+    if !d.section_detail.is_empty() {
+        ui.label(RichText::new("rewritten sections").color(ACCENT).size(13.0));
+        for x in d.section_detail.iter().take(20) {
+            wrap_mono(ui, &format!("  ~ {x}"), 12.0, WARN);
+        }
     }
 }
