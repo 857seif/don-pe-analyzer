@@ -677,6 +677,14 @@ fn handover_line(p: &crate::pe_info::Parsed, bytes: &[u8]) -> Option<String> {
     ))
 }
 
+fn run_is_unfinished(stop: &str) -> bool {
+    stop.contains("coverage limit")
+        || stop.contains("step limit")
+        || stop.contains("step budget")
+        || stop.contains("unsupported")
+        || stop.contains("direct syscall")
+}
+
 fn pick_entry(
     oep: Option<u64>,
     handoff: Option<u64>,
@@ -1278,13 +1286,10 @@ pub fn unpack_emu_facts(
             live.len()
         ));
     }
-    let partial = report.stop_reason.contains("coverage limit")
-        || report.stop_reason.contains("step limit")
-        || report.stop_reason.contains("unsupported")
-        || report.stop_reason.contains("direct syscall");
+    let partial = run_is_unfinished(&report.stop_reason);
     if partial {
         out.push_str(&format!(
-            "\nthe run stopped before the stub finished unpacking ({}), so what is written below is partial: it is what the stub had produced up to that point, not a complete image",
+            "\nthe run is unfinished, not a completed unpack: it stopped before the stub finished ({}). What is written below is what the stub had produced up to that point, not a complete image, and the entry point and imports are not claimed",
             report.stop_reason
         ));
         if let Some(line) = recent_line(&report) {
@@ -3250,6 +3255,97 @@ mod tests {
         let reads = header_stream_reads(&log, &writes, 0x400000);
         assert_eq!(reads, vec![0x400002, 0x400001], "the byte the stub wrote itself is not counted");
         assert!(header_stream_reads(&log[3..], &writes, 0x400000).is_empty(), "a read outside the header area is not a header stream");
+    }
+
+    fn sec(va: u32, vs: u32, raw: u32) -> crate::pe_info::Section {
+        crate::pe_info::Section {
+            name: ".text".to_string(),
+            virtual_address: va,
+            virtual_size: vs,
+            raw_offset: 0x400,
+            raw_size: raw,
+            characteristics: 0,
+            flags: String::new(),
+            entropy: 0.0,
+            readable: true,
+            writable: false,
+            executable: true,
+        }
+    }
+
+    #[test]
+    fn entry_keeps_a_candidate_that_sits_past_the_file_bytes() {
+        let sections = vec![sec(0x1000, 0x3000, 0x1000)];
+        let (e, why) = pick_entry(Some(0x402500), None, &[0x402500], &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x402500));
+        assert!(why.is_empty(), "a candidate past the packed bytes needs no explanation");
+    }
+
+    #[test]
+    fn entry_moves_past_the_file_bytes_when_the_candidate_sits_in_them() {
+        let sections = vec![sec(0x1000, 0x3000, 0x1000)];
+        let trace = [0x401500u64, 0x401800, 0x402800, 0x402900];
+        let (e, why) = pick_entry(Some(0x401500), None, &trace, &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x402800), "the first address run past the packed bytes wins, not a later one");
+        assert!(why.contains("0x401500"), "the reason names the candidate it replaced: {why}");
+    }
+
+    #[test]
+    fn entry_stays_put_when_the_run_never_leaves_the_packed_bytes() {
+        let sections = vec![sec(0x1000, 0x3000, 0x1000)];
+        let (e, why) = pick_entry(Some(0x401500), None, &[0x401500, 0x401600], &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x401500), "no better address is offered rather than a guess inside packed bytes");
+        assert!(why.is_empty());
+    }
+
+    #[test]
+    fn entry_falls_back_to_the_handoff_only_inside_the_image() {
+        let sections = vec![sec(0x1000, 0x2000, 0x2000)];
+        let (e, _) = pick_entry(Some(0x900000), Some(0x401200), &[], &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x401200), "an oep outside the image falls back to the handoff");
+        let (none, _) = pick_entry(Some(0x900000), Some(0x910000), &[], &sections, 0x400000, 0x500000);
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn a_call_to_a_pop_first_jmp_last_routine_hands_over_the_entry() {
+        let mut b = vec![0u8; 0x40];
+        b[0x10] = 0xE8;
+        let rel = (0x30i32 - (0x10 + 5)).to_le_bytes();
+        b[0x11..0x15].copy_from_slice(&rel);
+        b[0x30] = 0x58;
+        b[0x31] = 0x5B;
+        b[0x32] = 0xEB;
+        b[0x33] = 0x00;
+        let (target, after) = pop_handover(&b, 0x10).expect("the handover is recognised");
+        assert_eq!(target, 0x30);
+        assert_eq!(after, 0x34, "the address after the final jump is the entry");
+    }
+
+    #[test]
+    fn a_routine_that_does_not_start_with_a_pop_is_not_a_handover() {
+        let mut b = vec![0u8; 0x40];
+        b[0x10] = 0xE8;
+        let rel = (0x30i32 - (0x10 + 5)).to_le_bytes();
+        b[0x11..0x15].copy_from_slice(&rel);
+        b[0x30] = 0x31;
+        b[0x31] = 0xC0;
+        assert!(pop_handover(&b, 0x10).is_none());
+    }
+
+    #[test]
+    fn an_entry_that_is_not_a_call_is_not_a_handover() {
+        let b = vec![0u8; 0x40];
+        assert!(pop_handover(&b, 0x10).is_none());
+    }
+
+    #[test]
+    fn a_run_that_hit_its_step_cap_is_unfinished() {
+        assert!(run_is_unfinished("step limit reached (2000000 instructions)"));
+        assert!(run_is_unfinished("step budget raised from 100 to 200"));
+        assert!(run_is_unfinished("coverage limit reached at 0x401000"));
+        assert!(!run_is_unfinished("clean exit via the sentinel return address"));
+        assert!(!run_is_unfinished(""));
     }
 
     #[test]
