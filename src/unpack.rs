@@ -16,6 +16,29 @@ use anyhow::{bail, Result};
 
 /// DON_EMU_TRACE=1 turns the step trace on, DON_EMU_TRACE_FROM=0xADDR starts it
 /// at that address. Read here, not in the emulator: emu.rs must stay host-free.
+fn watch_reg_index() -> Option<usize> {
+    let v = std::env::var("DON_EMU_WATCH_REG").ok()?.trim().to_ascii_lowercase();
+    Some(match v.as_str() {
+        "rax" | "eax" | "ax" => 0,
+        "rbx" | "ebx" | "bx" => 1,
+        "rcx" | "ecx" | "cx" => 2,
+        "rdx" | "edx" | "dx" => 3,
+        "rsi" | "esi" | "si" => 4,
+        "rdi" | "edi" | "di" => 5,
+        "rbp" | "ebp" | "bp" => 6,
+        "rsp" | "esp" | "sp" => 7,
+        "r8" => 8,
+        "r9" => 9,
+        "r10" => 10,
+        "r11" => 11,
+        "r12" => 12,
+        "r13" => 13,
+        "r14" => 14,
+        "r15" => 15,
+        _ => return None,
+    })
+}
+
 fn emu_trace_on() -> bool {
     std::env::var_os("DON_EMU_TRACE").is_some()
 }
@@ -1012,6 +1035,7 @@ pub fn unpack_emu_facts(
         .map_err(|e| anyhow::anyhow!(e))?
         .with_trace(emu_trace_on(), emu_trace_from()).with_trace_max(emu_trace_max()).with_step_log(emu_audit_on())
         .with_trace_at(emu_trace_at())
+        .with_watch_reg(watch_reg_index())
         .with_asm(emu_asm_spec())
         .with_debug(emu_trace_step(), emu_dump_spec());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
