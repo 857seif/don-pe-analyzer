@@ -76,6 +76,27 @@ fn find_sequence(data: &[u8], want: &[u32]) -> Option<usize> {
     None
 }
 
+fn find_all_sequences(data: &[u8], want: &[u32]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let need = want.len() * 8;
+    if want.is_empty() || data.len() < need {
+        return hits;
+    }
+    'outer: for pos in 0..=data.len() - need {
+        for (i, va) in want.iter().enumerate() {
+            let at = pos + i * 8;
+            match u32_at(data, at + 4) {
+                Some(hi) if hi == *va => {}
+                _ => continue 'outer,
+            }
+        }
+        hits.push(pos);
+        if hits.len() >= 64 {
+            return hits;
+        }
+    }
+    hits
+}
 fn rva_to_offset(p: &Parsed, rva: u32) -> Option<usize> {
     let l = layout(p).ok()?;
     if (rva as usize) < l.size_of_headers {
@@ -118,22 +139,43 @@ pub fn applicable(p: &Parsed) -> bool {
 
 pub fn unpack(p: &Parsed) -> Result<StaticUnpack, String> {
     let data = &p.bytes;
-    let l = layout(p)?;
     let want = candidates(p);
     if want.is_empty() {
         return Err("no section has an empty raw pointer, an empty raw size and an initialized-data flag, so there is no PACKER_INFO signature to look for".into());
     }
-    let pos = find_sequence(data, &want).ok_or_else(|| {
-        format!(
+    let positions = find_all_sequences(data, &want);
+    if positions.is_empty() {
+        return Err(format!(
             "the {} section(s) with no raw data do not appear as a run of virtual addresses in the file, so the PACKER_INFO array was not found",
             want.len()
-        )
-    })?;
+        ));
+    }
+    let mut refused: Vec<(usize, String)> = Vec::new();
+    for pos in positions {
+        match unpack_at(data, p, want.len(), pos) {
+            Ok(r) => return Ok(r),
+            Err(e) => refused.push((pos, e)),
+        }
+    }
+    let shown: Vec<String> = refused
+        .iter()
+        .take(4)
+        .map(|(pos, why)| format!("match at {pos:#x}: {why}"))
+        .collect();
+    Err(format!(
+        "{} run(s) of the virtual addresses were found and none of them is a PACKER_INFO array: {}",
+        refused.len(),
+        shown.join("; ")
+    ))
+}
+
+fn unpack_at(data: &[u8], p: &Parsed, want_len: usize, pos: usize) -> Result<StaticUnpack, String> {
+    let l = layout(p)?;
+    let count = want_len + 1;
     if pos < 8 {
         return Err(format!("the signature matched at {pos:#x}, too early in the file to be preceded by PACKER_INFO[0]"));
     }
     let start = pos - 8;
-    let count = want.len() + 1;
     let end = start + count * 8;
     if end > data.len() {
         return Err(format!(
@@ -227,7 +269,12 @@ pub fn unpack(p: &Parsed) -> Result<StaticUnpack, String> {
             return Err(format!("block {idx} source offset {off:#x} is past the end of the file"));
         }
         let cap = l.size_of_image - target;
-        let out = lzma_raw(&data[off..], &props, cap)
+        let bound = entries
+            .get(idx + 1)
+            .and_then(|(next_src, _)| rva_to_offset(p, *next_src))
+            .filter(|n| *n > off)
+            .unwrap_or(data.len());
+        let out = lzma_raw(&data[off..bound], &props, cap)
             .map_err(|e| format!("block {idx} at RVA {src_rva:#x}: {e}"))?;
         if out.is_empty() {
             return Err(format!("block {idx} at RVA {src_rva:#x} decoded to nothing"));
@@ -317,6 +364,24 @@ mod tests {
         assert!(!applicable(&p));
         let err = unpack(&p).unwrap_err();
         assert!(err.contains("no section has an empty raw pointer"), "{err}");
+    }
+
+    #[test]
+    fn every_run_of_the_addresses_is_collected_not_just_the_first() {
+        let mut data = vec![0u8; 0x40];
+        data[0x08..0x0c].copy_from_slice(&0u32.to_le_bytes());
+        data[0x0c..0x10].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
+        data[0x24..0x28].copy_from_slice(&0x2000u32.to_le_bytes());
+        assert_eq!(find_all_sequences(&data, &[0x2000]), vec![0x08, 0x20]);
+    }
+
+    #[test]
+    fn a_run_that_is_not_a_packer_info_array_is_refused_with_its_reason() {
+        let f = pe(0x2000, 0x4000, false);
+        let p = crate::pe_info::parse(f).expect("parses");
+        let err = unpack_at(&p.bytes, &p, 1, 0x114).expect_err("the record in front of this run is not properties");
+        assert!(err.contains("PACKER_INFO[0].Dst"), "{err}");
     }
 
     #[test]
