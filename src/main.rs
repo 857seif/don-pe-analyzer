@@ -1804,7 +1804,7 @@ fn main() -> Result<()> {
                         } else {
                             "statically extracted"
                         };
-                        if let Some(line) = unpack::families_line_with(&cli.file, Some(outcome)) {
+                        if let Some(line) = unpack::families_line_with_known(&cli.file, Some(outcome), unpack::vmp_static_family(&p)) {
                             println!("{line}");
                         }
                     }
