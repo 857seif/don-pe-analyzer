@@ -117,6 +117,219 @@ fn reason_line(s: &Signal) -> String {
     out
 }
 
+/// What the scan actually looked at, so a quiet verdict can say what came back
+/// clean instead of staying silent about it.
+pub struct CheckInputs<'a> {
+    pub behaviors: &'a [crate::behavior::Behavior],
+    pub import_names: &'a [String],
+    pub strings: &'a [crate::strings::Found],
+    pub rule_points: u32,
+    pub structure_alerts: usize,
+    pub writable_executable_section: bool,
+    pub entry_in_code: bool,
+    pub max_section_entropy: f64,
+}
+
+/// One thing that was looked for and not found: the check, what was seen, and
+/// what its absence means.
+#[derive(Debug)]
+pub struct CleanCheck {
+    pub name: &'static str,
+    pub evidence: String,
+    pub confidence: &'static str,
+    pub why: &'static str,
+}
+
+const INJECTION_APIS: &[&str] = &[
+    "WriteProcessMemory", "NtWriteVirtualMemory", "VirtualAllocEx", "NtAllocateVirtualMemory",
+    "CreateRemoteThread", "NtCreateThreadEx", "RtlCreateUserThread", "QueueUserAPC",
+    "NtQueueApcThread", "SetThreadContext", "NtSetContextThread", "NtMapViewOfSection",
+    "NtUnmapViewOfSection",
+];
+
+const CREDENTIAL_APIS: &[&str] = &[
+    "ReadProcessMemory", "NtReadVirtualMemory", "MiniDumpWriteDump", "LsaOpenPolicy",
+    "LsaEnumerateLogonSessions", "CryptUnprotectData", "CredEnumerate",
+];
+
+const AUTOSTART_APIS: &[&str] = &["RegSetValueEx", "RegCreateKey", "CreateService", "ChangeServiceConfig", "StartService"];
+
+const DOWNLOAD_APIS: &[&str] = &[
+    "URLDownloadToFile", "InternetOpenUrl", "InternetReadFile", "WinHttpOpen", "WinHttpSendRequest",
+    "HttpOpenRequest", "HttpSendRequest", "ShellExecute",
+];
+
+const ENCRYPT_APIS: &[&str] = &[
+    "CryptEncrypt", "BCryptEncrypt", "CryptGenKey", "BCryptGenerateSymmetricKey",
+    "CryptAcquireContext", "BCryptOpenAlgorithmProvider",
+];
+
+fn none_imported(imports: &[String], apis: &[&str]) -> bool {
+    !apis.iter().any(|a| imports.iter().any(|n| n.starts_with(a)))
+}
+
+/// What was checked and came back clean. Only checks that actually passed get a
+/// line, so the list is evidence rather than a template. Capped because a wall
+/// of green lines stops being read.
+pub fn clean_evidence(c: &CheckInputs) -> Vec<CleanCheck> {
+    let mut out: Vec<CleanCheck> = Vec::new();
+    let n = c.import_names.len();
+    let heavy = [
+        "credential access",
+        "process injection",
+        "impact",
+        "keylogging",
+        "persistence",
+        "defense evasion",
+        "privilege escalation",
+        "exfiltration",
+    ];
+    let fired: Vec<&str> = heavy.iter().copied().filter(|cat| c.behaviors.iter().any(|b| b.category == *cat)).collect();
+    if fired.is_empty() {
+        out.push(CleanCheck {
+            name: "no behaviour detector fired for credential access, injection, persistence, evasion or impact",
+            evidence: format!("{} behaviour detector(s) fired, none of them in those categories", c.behaviors.len()),
+            confidence: "high",
+            why: "those are the categories that separate a tool from something that steals, hides or destroys",
+        });
+    }
+    if none_imported(c.import_names, INJECTION_APIS) {
+        out.push(CleanCheck {
+            name: "no cross-process write, remote thread or APC call is imported",
+            evidence: format!("0 of {} injection APIs across {n} imports", INJECTION_APIS.len()),
+            confidence: "high",
+            why: "running code inside another process needs these calls, and the import table has none of them",
+        });
+    }
+    if none_imported(c.import_names, CREDENTIAL_APIS) {
+        out.push(CleanCheck {
+            name: "nothing imports a credential read or a process-memory dump",
+            evidence: format!("0 of {} credential APIs across {n} imports", CREDENTIAL_APIS.len()),
+            confidence: "high",
+            why: "stealing logins or browser secrets needs one of these, and none is imported",
+        });
+    }
+    if none_imported(c.import_names, AUTOSTART_APIS) {
+        out.push(CleanCheck {
+            name: "no autostart, service-install or registry-write call is imported",
+            evidence: format!("0 of {} autostart APIs across {n} imports", AUTOSTART_APIS.len()),
+            confidence: "medium",
+            why: "surviving a reboot normally means writing one of those keys or installing a service",
+        });
+    }
+    if none_imported(c.import_names, DOWNLOAD_APIS) {
+        out.push(CleanCheck {
+            name: "nothing in the import table downloads or launches a second program",
+            evidence: format!("0 of {} download and shell APIs across {n} imports", DOWNLOAD_APIS.len()),
+            confidence: "high",
+            why: "a dropper or a loader needs a download call or a way to start another image",
+        });
+    }
+    if none_imported(c.import_names, ENCRYPT_APIS) {
+        out.push(CleanCheck {
+            name: "no file-encryption call is imported",
+            evidence: format!("0 of {} encryption APIs across {n} imports", ENCRYPT_APIS.len()),
+            confidence: "high",
+            why: "ransomware has to encrypt something, and the crypto calls it uses are absent",
+        });
+    }
+    let class = crate::classify::classify(c.strings);
+    if class.commands.is_empty() {
+        out.push(CleanCheck {
+            name: "no command line, script host or shell one-liner in the strings",
+            evidence: format!("{} string(s) read", c.strings.len()),
+            confidence: "high",
+            why: "most loaders hand their work to cmd, powershell, mshta or a similar host by name",
+        });
+    }
+    if class.exfil_endpoints.is_empty() && class.crypto_addresses.is_empty() {
+        out.push(CleanCheck {
+            name: "no upload endpoint, webhook or wallet address in the strings",
+            evidence: "0 exfiltration endpoints, 0 crypto addresses".to_string(),
+            confidence: "medium",
+            why: "stolen data and ransom payments need somewhere to go, and nothing here names a destination",
+        });
+    }
+    if c.max_section_entropy < 7.2 {
+        out.push(CleanCheck {
+            name: "no section is compressed or encrypted",
+            evidence: format!("highest section entropy {:.2}, below the 7.2 packed range", c.max_section_entropy),
+            confidence: "high",
+            why: "packed and encrypted payloads sit above 7.2, so the code here is readable as code",
+        });
+    }
+    if c.rule_points == 0 {
+        out.push(CleanCheck {
+            name: "the bundled signature rules matched nothing at warn or high severity",
+            evidence: "0 weighted rule points".to_string(),
+            confidence: "medium",
+            why: "the rule set covers the shapes seen in the wild, and this file matches none of the loud ones",
+        });
+    }
+    if c.structure_alerts == 0 {
+        out.push(CleanCheck {
+            name: "the section layout raised no structural anomaly",
+            evidence: "0 structural alerts (entropy, section flags, entry point, overlay)".to_string(),
+            confidence: "medium",
+            why: "packers and crypters usually leave a layout the anomaly pass notices",
+        });
+    }
+    if !c.writable_executable_section {
+        out.push(CleanCheck {
+            name: "no section is both writable and executable",
+            evidence: "no W+X section".to_string(),
+            confidence: "medium",
+            why: "self-modifying or unpacking code needs a section it can write to and run from",
+        });
+    }
+    if c.entry_in_code {
+        out.push(CleanCheck {
+            name: "the entry point sits in an executable section",
+            evidence: "entry RVA resolves into a section flagged executable".to_string(),
+            confidence: "medium",
+            why: "an entry point in data or outside every section is how a stub starts instead of the real code",
+        });
+    }
+    out.truncate(10);
+    out
+}
+
+/// Confidence is derived, never a constant: it weighs how specific the signals
+/// behind the score are, how many independent categories agree, and for a quiet
+/// file how much was actually checked and came back clean.
+pub fn confidence_for(positive: &[(i32, &'static str)], corroborated: bool, score: u32, clean_checks: usize, signed: bool) -> &'static str {
+    if positive.is_empty() || score < 10 {
+        return if clean_checks >= 3 {
+            "high"
+        } else if clean_checks >= 1 || signed {
+            "medium"
+        } else {
+            "low"
+        };
+    }
+    let (mut weighted, mut total) = (0f64, 0f64);
+    for (p, c) in positive {
+        let p = (*p).max(0) as f64;
+        weighted += p * conf_factor(c);
+        total += p;
+    }
+    let weighted = if total > 0.0 { weighted / total } else { 0.0 };
+    let out = if score >= 55 && corroborated {
+        "high"
+    } else if weighted >= 0.8 && corroborated {
+        "high"
+    } else if weighted >= 0.5 {
+        "medium"
+    } else {
+        "low"
+    };
+    if out == "low" && signed {
+        "medium"
+    } else {
+        out
+    }
+}
+
 /// Band for a score. Kept apart from the scoring maths so the thresholds can be
 /// reasoned about and tested without a file.
 pub fn band(score: u32, corroborated: bool) -> &'static str {
@@ -191,6 +404,7 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
         }
     }
     raw += rule_points as f64;
+    let mut structure_alerts = 0usize;
     for a in crate::anomaly::scan(p) {
         let pts = match a.severity {
             "alert" => 6i32,
@@ -200,6 +414,7 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
         if pts == 0 {
             continue;
         }
+        structure_alerts += 1;
         raw += pts as f64;
         signals.push(Signal {
             kind: "structure",
@@ -214,12 +429,14 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
     }
     let mut benign_signals = Vec::new();
     let mut credit = 0f64;
+    let mut signed = false;
     let sig = crate::authenticode::check(p);
     if sig.signed && sig.digest_matches == Some(true) {
         let self_signed = sig.flags.iter().any(|f| f.to_lowercase().contains("self-signed"));
         if self_signed {
             benign_signals.push("no credit taken: the signature is self-signed, so it does not say who built the file".to_string());
         } else {
+            signed = true;
             credit += 25.0;
             let why = "the Authenticode digest matches the file, so it was signed after it was built and has not been altered since".to_string();
             benign_signals.push(format!("-25  signed: {why}"));
@@ -298,13 +515,35 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
         caveats.push("the payload is packed or encrypted: behaviour detection only sees the outer stub, so a low score here is not a clean bill of health".to_string());
     }
     caveats.push("static analysis only: a capability present in the imports or strings is not proof that the code runs it".to_string());
-    let confidence = if (score >= 55 && corroborated) || (score <= 9 && !benign_signals.is_empty()) {
-        "high"
-    } else if score >= 10 && behaviors.iter().all(|b| b.confidence == "low") {
-        "low"
-    } else {
-        "medium"
-    };
+    let mut clean_checks: Vec<CleanCheck> = Vec::new();
+    if level == raw_level && (level == "benign-looking" || level == "low suspicion") {
+        let import_names: Vec<String> = p.imports.iter().chain(p.delay_imports.iter()).map(|i| i.name.clone()).collect();
+        let max_section_entropy = p.sections.iter().map(|s| s.entropy).fold(0.0f64, f64::max);
+        clean_checks = clean_evidence(&CheckInputs {
+            behaviors,
+            import_names: &import_names,
+            strings,
+            rule_points,
+            structure_alerts,
+            writable_executable_section: p.sections.iter().any(|s| s.writable && s.executable),
+            entry_in_code: p.section_of_rva(p.headers.entry_rva).map(|s| s.executable).unwrap_or(false),
+            max_section_entropy,
+        });
+        for chk in &clean_checks {
+            signals.push(Signal {
+                kind: "clean",
+                category: "checked clean".into(),
+                name: chk.name.to_string(),
+                points: 0,
+                confidence: chk.confidence,
+                technique: "",
+                evidence: vec![chk.evidence.clone()],
+                why: chk.why.to_string(),
+            });
+        }
+    }
+    let positive: Vec<(i32, &'static str)> = signals.iter().filter(|s| s.points > 0).map(|s| (s.points, s.confidence)).collect();
+    let confidence = confidence_for(&positive, corroborated, score, clean_checks.len(), signed);
     let mut techniques: Vec<String> = signals.iter().filter(|s| !s.technique.is_empty()).map(|s| s.technique.to_string()).collect();
     techniques.sort();
     techniques.dedup();

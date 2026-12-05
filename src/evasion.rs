@@ -139,16 +139,47 @@ fn b(category: &'static str, name: &'static str, evidence: Vec<String>, mitre: &
     Behavior { category, name, evidence, explanation: leak(format!("ATT&CK {mitre}: {why}")), confidence: conf }
 }
 
+/// Everything the detector tables need, split out of `Parsed` so the whole
+/// table can be driven from synthetic bytes in a test instead of a sample file.
+pub struct ScanInput<'a> {
+    pub bytes: &'a [u8],
+    pub ranges: &'a [(usize, usize)],
+    pub strings: &'a [crate::strings::Found],
+    /// import names, delay imports included
+    pub import_names: &'a [String],
+    /// imports in the import directory alone, before delay imports are added
+    pub plain_imports: usize,
+    pub dotnet: bool,
+    pub crypto_present: bool,
+}
+
 pub fn scan(p: &Parsed) -> Vec<Behavior> {
+    let names: Vec<String> = p.imports.iter().chain(p.delay_imports.iter()).map(|i| i.name.clone()).collect();
+    let found = crate::strings::extract(&p.bytes, 4);
+    let ranges = exec_ranges(p);
+    let crypto_present = crate::crypto::scan(p).iter().any(|h| h.kind == "constant" || h.kind == "import");
+    scan_parts(&ScanInput {
+        bytes: &p.bytes,
+        ranges: &ranges,
+        strings: &found,
+        import_names: &names,
+        plain_imports: p.imports.len(),
+        dotnet: p.headers.is_dotnet,
+        crypto_present,
+    })
+}
+
+pub fn scan_parts(i: &ScanInput) -> Vec<Behavior> {
     let mut out = Vec::new();
-    let rng = exec_ranges(p);
-    let all = [(0usize, p.bytes.len())];
+    let bytes = i.bytes;
+    let rng = i.ranges;
+    let all = [(0usize, bytes.len())];
     // opcode patterns
     for op in OPS {
-        if op.why.is_empty() || p.headers.is_dotnet { continue; }
+        if op.why.is_empty() || i.dotnet { continue; }
         let mut total = 0; let mut first = 0; let mut ev = Vec::new();
         for pat in op.pats {
-            let (n, at) = count_pattern(&p.bytes, &rng, pat);
+            let (n, at) = count_pattern(bytes, rng, pat);
             if n > 0 { if total == 0 { first = at; } total += n; if ev.len() < 3 { ev.push(format!("{pat} x{n}")); } }
         }
         if total >= op.min && total > 0 {
@@ -157,17 +188,17 @@ pub fn scan(p: &Parsed) -> Vec<Behavior> {
         }
     }
     // FNV: both constants anywhere
-    let fnv1 = count_pattern(&p.bytes, &all, "C5 9D 1C 81").0 > 0;
-    let fnv2 = count_pattern(&p.bytes, &all, "93 01 00 01").0 > 0;
+    let fnv1 = count_pattern(bytes, &all, "C5 9D 1C 81").0 > 0;
+    let fnv2 = count_pattern(bytes, &all, "93 01 00 01").0 > 0;
     if fnv1 && fnv2 { out.push(b("api hashing", "FNV-1a constants (string / API hashing)", vec!["0x811C9DC5".into(), "0x01000193".into()], "T1027.007", "FNV offset basis and prime: often used to hash API or string names; also common in ordinary hash tables", "low")); }
     // PEB walk (module list)
-    let peb_x86 = count_pattern(&p.bytes, &rng, "64 A1 30 00 00 00 8B ?? 0C").0 + count_pattern(&p.bytes, &rng, "64 8B ?? 30 8B ?? 0C").0 + count_pattern(&p.bytes, &rng, "64 8B ?? 30 00 00 00 8B ?? 0C").0;
-    let peb_x64 = count_pattern(&p.bytes, &rng, "65 48 8B 04 25 60 00 00 00 48 8B ?? 18").0 + count_pattern(&p.bytes, &rng, "65 48 8B ?? 25 60 00 00 00 48 8B ?? 18").0;
+    let peb_x86 = count_pattern(bytes, rng, "64 A1 30 00 00 00 8B ?? 0C").0 + count_pattern(bytes, rng, "64 8B ?? 30 8B ?? 0C").0 + count_pattern(bytes, rng, "64 8B ?? 30 00 00 00 8B ?? 0C").0;
+    let peb_x64 = count_pattern(bytes, rng, "65 48 8B 04 25 60 00 00 00 48 8B ?? 18").0 + count_pattern(bytes, rng, "65 48 8B ?? 25 60 00 00 00 48 8B ?? 18").0;
     if peb_x86 + peb_x64 > 0 {
         out.push(b("api hashing", "PEB loader-list walk", vec![format!("{} site(s)", peb_x86 + peb_x64)], "T1027.007", "reads the PEB module list directly to find kernel32/ntdll without imports: classic shellcode and hash-resolver front end", "high"));
     }
     // strings
-    let found = crate::strings::extract(&p.bytes, 4);
+    let found = i.strings;
     let lower: Vec<String> = found.iter().map(|f| f.text.to_ascii_lowercase()).collect();
     let hay = lower.join("\n");
     for g in GROUPS {
@@ -177,7 +208,7 @@ pub fn scan(p: &Parsed) -> Vec<Behavior> {
         }
     }
     // custom base64 / base32 / base58 alphabets
-    for f in &found {
+    for f in found {
         let t = f.text.trim_end_matches('=');
         if t.len() == 64 && t.chars().all(|c| c.is_ascii_graphic()) {
             let mut seen: Vec<char> = t.chars().collect(); seen.sort(); seen.dedup();
@@ -193,19 +224,19 @@ pub fn scan(p: &Parsed) -> Vec<Behavior> {
         if t == "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" { out.push(b("encoding", "base58 alphabet", vec![t.into()], "T1132.001", "base58 table: Bitcoin-style addresses (wallet or ransom payment address handling)", "medium")); break; }
     }
     // imports
-    let names: Vec<&str> = p.imports.iter().chain(p.delay_imports.iter()).map(|i| i.name.as_str()).collect();
+    let names: &[String] = i.import_names;
     for im in IMPS {
         let mut ev = Vec::new();
         let ok = im.all_of.iter().all(|grp| { match grp.iter().find(|g| names.iter().any(|n| n.starts_with(*g))) { Some(g) => { ev.push(g.to_string()); true } None => false } });
         if ok {
-            if im.name.starts_with("dynamic API resolution") && p.imports.len() > 25 { continue; }
+            if im.name.starts_with("dynamic API resolution") && i.plain_imports > 25 { continue; }
             out.push(b(im.category, im.name, ev, im.mitre, im.why, im.conf));
         }
     }
     // ransomware shape: combine signals
     let has = |n: &str| out.iter().any(|x| x.name == n);
     let signals = ["inhibit recovery (ransomware step)", "ransom note words", "targeted document extensions", "ransomware file loop shape", "kills backup / database services"].iter().filter(|n| has(n)).count();
-    let crypto_c = crate::crypto::scan(p).iter().any(|h| h.kind == "constant" || h.kind == "import");
+    let crypto_c = i.crypto_present;
     if signals >= 2 && crypto_c || signals >= 3 {
         out.push(b("impact", "ransomware shape (combined)", vec![format!("{signals} independent signals"), if crypto_c { "crypto present".into() } else { "no crypto constants".into() }], "T1486", "several independent ransomware traits together (file loop, ransom text, target extensions, recovery deletion, crypto). A shape, not proof of encryption", if signals >= 3 { "high" } else { "medium" }));
     }
@@ -275,3 +306,64 @@ pub fn categories() -> Vec<&'static str> {
 }
 
 const INLINE_CATEGORIES: &[&str] = &["api hashing", "encoding", "impact", "obfuscation"];
+
+/// Detectors written straight into scan_parts instead of a table row. Each one
+/// needs its own input shape, so the coverage test drives them from its own list.
+pub const INLINE_NAMES: &[&str] = &[
+    "FNV-1a constants (string / API hashing)",
+    "PEB loader-list walk",
+    "custom base64 alphabet",
+    "base32 alphabet",
+    "base58 alphabet",
+    "ransomware shape (combined)",
+];
+
+pub struct OpSpec {
+    pub name: &'static str,
+    pub category: &'static str,
+    pub patterns: &'static [&'static str],
+    pub min: usize,
+    pub confidence: &'static str,
+    /// empty for the row whose pattern is only a placeholder
+    pub why: &'static str,
+}
+
+pub struct GroupSpec {
+    pub name: &'static str,
+    pub category: &'static str,
+    pub needles: &'static [&'static str],
+    pub min: usize,
+    pub confidence: &'static str,
+}
+
+pub struct ImportSpec {
+    pub name: &'static str,
+    pub category: &'static str,
+    pub all_of: &'static [&'static [&'static str]],
+    pub confidence: &'static str,
+}
+
+pub struct Specs {
+    pub opcodes: Vec<OpSpec>,
+    pub strings: Vec<GroupSpec>,
+    pub imports: Vec<ImportSpec>,
+}
+
+/// Every row of every detector table, so a test can enumerate what exists
+/// instead of trusting a hand-kept list.
+pub fn specs() -> Specs {
+    Specs {
+        opcodes: OPS
+            .iter()
+            .map(|o| OpSpec { name: o.name, category: o.category, patterns: o.pats, min: o.min, confidence: o.conf, why: o.why })
+            .collect(),
+        strings: GROUPS
+            .iter()
+            .map(|g| GroupSpec { name: g.name, category: g.category, needles: g.needles, min: g.min, confidence: g.conf })
+            .collect(),
+        imports: IMPS
+            .iter()
+            .map(|i| ImportSpec { name: i.name, category: i.category, all_of: i.all_of, confidence: i.conf })
+            .collect(),
+    }
+}
