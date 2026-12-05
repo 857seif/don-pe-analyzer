@@ -799,7 +799,7 @@ pub fn print_human(pr: &Profile) {
         if pr.packing.is_some() && pr.structure_read {
             println!("  none found - the marker strings are not in this file either, and a file whose code is not in it cannot carry them: this is about what we could search, not about the family");
         } else {
-            println!("  none found - {} marker strings matched as whole words against {} extracted string(s)", FAMILY_MARKERS.len(), pr.strings_examined);
+            println!("  none found - {} marker strings searched as whole words against {} extracted string(s)", FAMILY_MARKERS.len(), pr.strings_examined);
         }
     }
     for g in &pr.family_guesses {
@@ -847,7 +847,7 @@ pub fn to_markdown(pr: &Profile) -> String {
         if pr.packing.is_some() && pr.structure_read {
             s.push_str("- none found - the marker strings are not in this file either, and a file whose code is not in it cannot carry them: this is about what we could search, not about the family\n");
         } else {
-            s.push_str(&format!("- none found - {} marker strings matched as whole words against {} extracted string(s)\n", FAMILY_MARKERS.len(), pr.strings_examined));
+            s.push_str(&format!("- none found - {} marker strings searched as whole words against {} extracted string(s)\n", FAMILY_MARKERS.len(), pr.strings_examined));
         }
     }
     for g in &pr.family_guesses {
