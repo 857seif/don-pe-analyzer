@@ -145,6 +145,10 @@ What he should produce with the Oreans demo (my advice, not tested): protect the
 
 Also needed to test anything else: no real ASPack, Petite, FSG, PECompact, NsPack, MEW, kkrunchy, MPRESS, UPX, Enigma, Obsidium, Armadillo or .NET-obfuscated samples exist in the corpus. XVolkolak and unipacker ship or reference samples for the older families; I did not pull them.
 
+### 5.1 Why this runs on Don's own emulator, not Unicorn
+
+Every tool above that gets anywhere with Themida uses Unicorn. Don will not, and the reason is what this path actually needs. The two ideas worth taking from them are cheap here: a stub that calls its own decompressor and returns into the payload hands over the entry point exactly, and taking execute rights away from a section so that the first fetch from it is the first unpacked instruction is one comparison per step in a single-step interpreter. Neither needs a second engine. A second engine would mean a second memory model, a second register file and two emulators to keep in sync, and on this path it would buy nothing. Unicorn becomes the right answer only if Don ever interprets VM bytecode, where millions of instructions per sample make its speed the deciding factor. Until then this stays a one-engine project.
+
 ## 6. Other families (survey only, nothing run)
 
 | Family | Open-source static/emulator recovery found | Notes |
