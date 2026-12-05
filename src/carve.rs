@@ -116,6 +116,18 @@ pub fn carve(data: &[u8]) -> Vec<Payload> {
             hit = Some(mk(w, i, e.unwrap_or(n - i), "PDF document", "plain", e.is_some(), ""));
         } else if w.starts_with(b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0F") && i != 0 {
             hit = Some(mk(w, i, n - i, "Windows shortcut (LNK)", "plain", false, "size unknown"));
+        } else if w.starts_with(b"dex\n") && i != 0 && w.get(7) == Some(&0) {
+            let sz = u32le(w, 0x20).unwrap_or(0);
+            let exact = sz >= 0x70 && i + sz <= n;
+            hit = Some(mk(w, i, if exact { sz } else { n - i }, "Android DEX", "plain", exact,
+                if exact { "" } else { "declared file_size unusable, shown to end of file" }));
+            if exact { skip = sz.max(4); }
+        } else if w.starts_with(b"\xca\xfe\xba\xbe") && i != 0 {
+            let maj = w.get(6..8).map(|x| u16::from_be_bytes([x[0], x[1]])).unwrap_or(0);
+            let cp = w.get(8..10).map(|x| u16::from_be_bytes([x[0], x[1]])).unwrap_or(0);
+            if (45..=70).contains(&maj) && cp >= 1 && w.get(4..6) == Some(&[0, 0]) {
+                hit = Some(mk(w, i, n - i, "Java class file", "plain", false, "size unknown (constant pool not walked)"));
+            }
         }
         if let Some(h) = hit {
             out.push(h);
@@ -123,6 +135,7 @@ pub fn carve(data: &[u8]) -> Vec<Payload> {
         i += skip;
     }
     out.extend(carve_xor(data));
+    out.extend(carve_b64(data));
     out.sort_by_key(|p| p.offset);
     out.truncate(200);
     out
@@ -186,4 +199,78 @@ pub fn extract(data: &[u8], list: &[Payload], dir: &std::path::Path) -> std::io:
         names.push(name);
     }
     Ok(names)
+}
+
+fn b64_val(c: u8) -> Option<u8> {
+    Some(match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' | b'-' => 62,
+        b'/' | b'_' => 63,
+        _ => return None,
+    })
+}
+
+fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for &c in s {
+        if c == b'=' { break; }
+        let v = b64_val(c)?;
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Base64-wrapped PE: "TVqQ" is base64 for the MZ header's first bytes, so the run
+/// around it is decoded and checked for a real PE. Hashes are of the decoded bytes.
+fn carve_b64(data: &[u8]) -> Vec<Payload> {
+    let mut out = Vec::new();
+    if data.len() > 128 << 20 || data.len() < 8 {
+        return out;
+    }
+    let is_b64 = |c: u8| b64_val(c).is_some() || c == b'=';
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        if !(data[i] == b'T' && data[i + 1] == b'V') {
+            i += 1;
+            continue;
+        }
+        if i > 0 && is_b64(data[i - 1]) {
+            i += 2;
+            continue;
+        }
+        let mut start = i;
+        while start > 0 && is_b64(data[start - 1]) && i - start < 64 {
+            start -= 1;
+        }
+        let mut end = i + 4;
+        while end < data.len() && is_b64(data[end]) && end - start < (64 << 20) {
+            end += 1;
+        }
+        let run = &data[start..end];
+        if run.len() >= 32 {
+            if let Some(dec) = b64_decode(run) {
+                if dec.starts_with(b"MZ") {
+                    if let Some(sz) = pe_size(&dec) {
+                        let cut = dec.len().min(sz.max(1));
+                        out.push(mk(&dec[..cut], start, cut, "PE image", "base64", sz <= dec.len(),
+                            "hashes are of the decoded bytes"));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    out.truncate(10);
+    out
 }
