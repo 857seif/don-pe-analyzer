@@ -313,6 +313,15 @@ pub struct IconGroup {
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct ResourceFact {
+    pub kind: String,
+    pub name: String,
+    pub language: String,
+    pub size: u32,
+    pub flags: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct DataDir {
     pub name: String,
     pub rva: u32,
@@ -1337,38 +1346,13 @@ impl Parsed {
         w
     }
 
-    pub fn resource_summary(&self) -> Vec<String> {
+    pub fn resource_facts(&self) -> Vec<ResourceFact> {
         let mut out = Vec::new();
-        if self.resources.is_empty() {
-            return out;
-        }
-        let mut langs: Vec<String> = Vec::new();
-        let mut odd_langs: Vec<String> = Vec::new();
-        let mut types: std::collections::BTreeMap<String, (usize, u32)> = std::collections::BTreeMap::new();
         let mut keys: Vec<String> = Vec::new();
-        let mut dups: Vec<String> = Vec::new();
         for r in &self.resources {
-            if !langs.contains(&r.lang_name) {
-                langs.push(r.lang_name.clone());
-            }
-            if r.lang_name.starts_with("lang 0x") && !odd_langs.contains(&r.lang_name) {
-                odd_langs.push(r.lang_name.clone());
-            }
-            let ty = r.type_label.clone().unwrap_or_else(|| r.type_name.clone());
-            let e = types.entry(ty.clone()).or_insert((0, 0));
-            e.0 += 1;
-            if r.size > e.1 {
-                e.1 = r.size;
-            }
+            let kind = r.type_label.clone().unwrap_or_else(|| r.type_name.clone());
             let name = r.name_label.clone().unwrap_or_else(|| r.id.to_string());
-            let key = format!("{ty}/{name}/{}", r.lang_name);
-            if keys.contains(&key) {
-                if !dups.contains(&key) {
-                    dups.push(key);
-                }
-            } else {
-                keys.push(key);
-            }
+            let mut flags: Vec<String> = Vec::new();
             let limit: u64 = match r.type_id {
                 1 | 3 | 12 | 14 => 4 << 20,
                 16 => 128 << 10,
@@ -1377,18 +1361,65 @@ impl Parsed {
                 _ => 64 << 20,
             };
             if r.size as u64 > limit {
-                out.push(format!(
-                    "{}/{} is {} bytes, far above the usual size for that resource type",
-                    ty, name, r.size
-                ));
+                flags.push("far above the usual size for that resource type".to_string());
             }
             if r.size == 0 {
-                out.push(format!("{}/{}/{} is an empty resource entry", ty, name, r.lang_name));
+                flags.push("empty resource entry".to_string());
+            }
+            if r.lang_name.starts_with("lang 0x") {
+                flags.push("language id no normal build ships".to_string());
+            }
+            let key = format!("{kind}/{name}/{}", r.lang_name);
+            if keys.contains(&key) {
+                flags.push("appears more than once with the same identity".to_string());
+            } else {
+                keys.push(key);
+            }
+            out.push(ResourceFact { kind, name, language: r.lang_name.clone(), size: r.size, flags });
+        }
+        out
+    }
+
+    pub fn resource_summary(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.resources.is_empty() {
+            return out;
+        }
+        let facts = self.resource_facts();
+        let mut langs: Vec<String> = Vec::new();
+        let mut types: std::collections::BTreeMap<String, (usize, u32)> = std::collections::BTreeMap::new();
+        let mut odd_langs: Vec<String> = Vec::new();
+        for f in &facts {
+            if !langs.contains(&f.language) {
+                langs.push(f.language.clone());
+            }
+            let e = types.entry(f.kind.clone()).or_insert((0, 0));
+            e.0 += 1;
+            if f.size > e.1 {
+                e.1 = f.size;
+            }
+            for flag in &f.flags {
+                match flag.as_str() {
+                    "far above the usual size for that resource type" => out.push(format!(
+                        "{}/{} is {} bytes, far above the usual size for that resource type",
+                        f.kind, f.name, f.size
+                    )),
+                    "empty resource entry" => out.push(format!("{}/{}/{} is an empty resource entry", f.kind, f.name, f.language)),
+                    "language id no normal build ships" => {
+                        if !odd_langs.contains(&f.language) {
+                            odd_langs.push(f.language.clone());
+                        }
+                    }
+                    "appears more than once with the same identity" => {
+                        out.push(format!("{}/{}/{} appears more than once with the same identity", f.kind, f.name, f.language));
+                    }
+                    _ => {}
+                }
             }
         }
         out.insert(
             0,
-            format!("{} resource entries in {} language(s): {}", self.resources.len(), langs.len(), langs.join(", ")),
+            format!("{} resource entries in {} language(s): {}", facts.len(), langs.len(), langs.join(", ")),
         );
         for (ty, (count, max)) in &types {
             out.push(format!("{ty}: {count} entr{}, largest {max} bytes", if *count == 1 { "y" } else { "ies" }));
@@ -1398,9 +1429,6 @@ impl Parsed {
                 "language ids no normal build ships: {} (either a custom locale or an edited file)",
                 odd_langs.join(", ")
             ));
-        }
-        for d in &dups {
-            out.push(format!("{d} appears more than once with the same identity"));
         }
         if !self.icon_groups.is_empty() {
             let images: usize = self.icon_groups.iter().map(|g| g.icons.len()).sum();
