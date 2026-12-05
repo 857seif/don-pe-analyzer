@@ -534,6 +534,16 @@ fn signature_overwritten_line(p: &crate::pe_info::Parsed, dump: &[u8], report: &
     ))
 }
 
+fn unwritten_fault_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if !report.fault_unwritten {
+        return None;
+    }
+    let rip = report.fault_rip?;
+    Some(format!(
+        "the instruction that faulted at {rip:#x} had never been written by the run before the fault: the stub jumped into bytes it had not unpacked yet, so this is an early handoff rather than a payload that is broken"
+    ))
+}
+
 fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
     let mut parts: Vec<(String, usize, usize)> = Vec::new();
     for s in &p.sections {
@@ -1128,6 +1138,9 @@ pub fn unpack_emu_facts(
                     v - base
                 ));
             }
+        }
+        if let Some(line) = unwritten_fault_line(&report) {
+            out.push_str(&format!("\n{line}"));
         }
         if let Some(va) = entry {
             let img_hi = base
