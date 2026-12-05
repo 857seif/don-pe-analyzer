@@ -49,6 +49,7 @@ pub mod disasm;
 pub mod hashes;
 pub mod mitre;
 pub mod netscan;
+pub mod ordname;
 pub mod ordinals;
 pub mod packers;
 pub mod ai;
