@@ -48,6 +48,10 @@ pub struct Headers {
     pub file_size: usize,
     pub file_entropy: f64,
     pub is_dotnet: bool,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub size_of_headers: u32,
+    pub dos_stub_len: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -262,6 +266,24 @@ pub struct DebugEntry {
     pub timestamp: String,
     pub size: u32,
     pub rva: u32,
+    pub raw_offset: u32,
+    pub pdb: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct DataDir {
+    pub name: String,
+    pub rva: u32,
+    pub size: u32,
+    pub in_file: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct BoundImport {
+    pub dll: String,
+    pub timestamp: u32,
+    pub timestamp_utc: String,
+    pub forwarders: u16,
 }
 
 #[derive(Serialize)]
@@ -302,6 +324,65 @@ pub struct Parsed {
     pub clr: Option<ClrHeader>,
     pub import_bindings: Vec<ImportBinding>,
     pub delay_dlls: Vec<DelayDll>,
+    pub directories: Vec<DataDir>,
+    pub bound_imports: Vec<BoundImport>,
+    pub checksum_computed: Option<u32>,
+    pub entry_section: Option<String>,
+    pub rich_marker: bool,
+    pub warnings: Vec<String>,
+}
+
+pub const DIR_NAMES: [&str; 16] = [
+    "export",
+    "import",
+    "resource",
+    "exception",
+    "security",
+    "base reloc",
+    "debug",
+    "architecture",
+    "global ptr",
+    "tls",
+    "load config",
+    "bound import",
+    "iat",
+    "delay import",
+    "clr runtime",
+    "reserved",
+];
+
+pub fn pe_checksum(bytes: &[u8], checksum_off: usize) -> Option<u32> {
+    if bytes.len() < 2 || checksum_off + 4 > bytes.len() {
+        return None;
+    }
+    let mut sum: u64 = 0;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if i == checksum_off {
+            i += 4;
+            continue;
+        }
+        sum += u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u64;
+        sum = (sum & 0xffff) + (sum >> 16);
+        i += 2;
+    }
+    if i < bytes.len() {
+        sum += bytes[i] as u64;
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    Some((sum as u32).wrapping_add(bytes.len() as u32))
+}
+
+fn rva_maps(sections: &[Section], len: usize, rva: u32) -> bool {
+    for s in sections {
+        let size = s.raw_size.max(s.virtual_size.min(s.raw_size));
+        if rva >= s.virtual_address && rva < s.virtual_address.saturating_add(size) {
+            return ((rva - s.virtual_address + s.raw_offset) as usize) < len;
+        }
+    }
+    let first = sections.iter().map(|s| s.virtual_address).min().unwrap_or(0);
+    rva < first && (rva as usize) < len
 }
 
 /// Per-DLL IAT vs ILT comparison (#10). `differing > 0` means the loader-
@@ -521,7 +602,7 @@ fn coff_long_name(bytes: &[u8], sym_ptr: u32, nsym: u32, raw: &str) -> Option<St
 }
 
 pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
-    let (headers, sections, imports, exports, export_dll_name, export_dir, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir) = {
+    let (headers, sections, imports, exports, export_dll_name, export_dir, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir, bound_dir, dir_entries) = {
         let pe = match PE::parse(&bytes) {
             Ok(pe) => pe,
             Err(strict) => {
@@ -605,6 +686,15 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
             file_size: bytes.len(),
             file_entropy: shannon_entropy(&bytes),
             is_dotnet: clr_rva != 0 && clr_size >= 72,
+            section_alignment: oh.windows_fields.section_alignment,
+            file_alignment: oh.windows_fields.file_alignment,
+            size_of_headers: oh.windows_fields.size_of_headers,
+            dos_stub_len: u32::from_le_bytes([
+                bytes.get(0x3c).copied().unwrap_or(0),
+                bytes.get(0x3d).copied().unwrap_or(0),
+                bytes.get(0x3e).copied().unwrap_or(0),
+                bytes.get(0x3f).copied().unwrap_or(0),
+            ]) as usize,
         };
         let imports = pe
             .imports
@@ -666,6 +756,11 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
             dir_rva(dd.get_load_config_table()),
             dir_rva(dd.get_exception_table()),
             dir_rva(dd.get_debug_table()),
+            dir_rva(dd.data_directories[11].as_ref().map(|(_, d)| d)),
+            dd.data_directories
+                .iter()
+                .map(|o| o.as_ref().map(|(_, d)| (d.virtual_address, d.size)).unwrap_or((0, 0)))
+                .collect::<Vec<(u32, u32)>>(),
         )
     };
     if sections.is_empty() {
@@ -697,7 +792,43 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         clr: None,
         import_bindings: Vec::new(),
         delay_dlls: Vec::new(),
+        directories: Vec::new(),
+        bound_imports: Vec::new(),
+        checksum_computed: None,
+        entry_section: None,
+        rich_marker: false,
+        warnings: Vec::new(),
     };
+    let file_len = p.bytes.len();
+    let mut dirs = Vec::with_capacity(16);
+    for (i, name) in DIR_NAMES.iter().enumerate() {
+        let (rva, size) = dir_entries.get(i).copied().unwrap_or((0, 0));
+        dirs.push(DataDir {
+            name: name.to_string(),
+            rva,
+            size,
+            in_file: rva != 0 && (if *name == "security" { (rva as usize) < file_len } else { rva_maps(&p.sections, file_len, rva) }),
+        });
+    }
+    p.directories = dirs;
+    p.entry_section = p.section_of_rva(p.headers.entry_rva).map(|s| s.name.clone());
+    let pe_off = p.headers.dos_stub_len.min(p.bytes.len());
+    p.checksum_computed = pe_checksum(&p.bytes, pe_off.saturating_add(88));
+    p.rich_marker = {
+        let mut i = 0x80.min(pe_off);
+        let mut found = false;
+        while i + 4 <= pe_off {
+            if &p.bytes[i..i + 4] == b"Rich" {
+                found = true;
+                break;
+            }
+            i += 4;
+        }
+        found
+    };
+    if bound_dir.0 != 0 {
+        p.bound_imports = p.parse_bound_imports(bound_dir.0);
+    }
     if import_dir != 0 {
         let own = p.parse_imports(import_dir);
         if !own.is_empty() {
@@ -736,6 +867,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     if clr_dir.0 != 0 {
         p.clr = p.parse_clr(clr_dir.0);
     }
+    p.warnings = p.integrity();
     Ok(p)
 }
 
@@ -798,6 +930,169 @@ fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_si
 }
 
 impl Parsed {
+    fn parse_bound_imports(&self, dir: u32) -> Vec<BoundImport> {
+        let mut out = Vec::new();
+        let Some(base) = self.rva_to_offset(dir) else { return out };
+        for i in 0..256usize {
+            let e = base + i * 8;
+            let (Some(tds), Some(name_off), Some(fwd)) = (self.u32_off(e), self.u16_off(e + 4), self.u16_off(e + 6)) else { break };
+            if tds == 0 && name_off == 0 {
+                break;
+            }
+            let name_at = base + name_off as usize;
+            let dll = if name_at < self.bytes.len() {
+                let tail = &self.bytes[name_at..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len()).min(256);
+                String::from_utf8_lossy(&tail[..end]).to_string()
+            } else {
+                String::new()
+            };
+            out.push(BoundImport { dll, timestamp: tds, timestamp_utc: utc_string(tds), forwarders: fwd });
+        }
+        out
+    }
+
+    fn integrity(&self) -> Vec<String> {
+        let mut w: Vec<String> = Vec::new();
+        let file_len = self.bytes.len() as u64;
+        if self.headers.num_sections as usize != self.sections.len() {
+            w.push(format!(
+                "header declares {} sections, {} parsed",
+                self.headers.num_sections,
+                self.sections.len()
+            ));
+        }
+        if self.headers.file_alignment == 0 || !self.headers.file_alignment.is_power_of_two() {
+            w.push(format!("FileAlignment 0x{:x} is not a power of two", self.headers.file_alignment));
+        }
+        for s in &self.sections {
+            if s.raw_size == 0 {
+                continue;
+            }
+            let end = s.raw_offset as u64 + s.raw_size as u64;
+            if end > file_len {
+                w.push(format!(
+                    "section {} raw data ends at 0x{:x}, {} bytes past the end of the file",
+                    s.name,
+                    end,
+                    end - file_len
+                ));
+            }
+        }
+        for i in 0..self.sections.len() {
+            for j in i + 1..self.sections.len() {
+                let a = &self.sections[i];
+                let b = &self.sections[j];
+                if a.raw_size == 0 || b.raw_size == 0 {
+                    continue;
+                }
+                let a0 = a.raw_offset as u64;
+                let a1 = a0 + a.raw_size as u64;
+                let b0 = b.raw_offset as u64;
+                let b1 = b0 + b.raw_size as u64;
+                if a0 < b1 && b0 < a1 {
+                    w.push(format!(
+                        "sections {} and {} share raw bytes 0x{:x}-0x{:x}",
+                        a.name,
+                        b.name,
+                        a0.max(b0),
+                        a1.min(b1)
+                    ));
+                }
+            }
+        }
+        let last = self
+            .sections
+            .iter()
+            .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+            .max()
+            .unwrap_or(0);
+        if self.headers.size_of_image as u64 + 0x1000 < last {
+            w.push(format!(
+                "SizeOfImage 0x{:x} is smaller than the last section end 0x{:x}",
+                self.headers.size_of_image, last
+            ));
+        }
+        let entry = self.headers.entry_rva as u64;
+        if entry == 0 {
+            if !self.headers.is_dll {
+                w.push("entry point is 0".to_string());
+            }
+        } else if entry >= self.headers.size_of_image as u64 {
+            w.push(format!(
+                "entry point 0x{:x} lies outside SizeOfImage 0x{:x}",
+                entry, self.headers.size_of_image
+            ));
+        } else if self.section_of_rva(self.headers.entry_rva).is_none() {
+            w.push(format!("entry point 0x{:x} is not inside any section", entry));
+        }
+        if self.headers.timestamp == 0 {
+            w.push("link timestamp is 0".to_string());
+        } else if self.headers.timestamp > 4_102_444_800 {
+            w.push(format!("link timestamp {} is past 2100", self.headers.timestamp));
+        }
+        if let Some(c) = self.checksum_computed {
+            if self.headers.checksum != 0 && c != self.headers.checksum {
+                w.push(format!(
+                    "PE checksum stored 0x{:08x}, computed 0x{:08x}",
+                    self.headers.checksum, c
+                ));
+            }
+        }
+        for d in &self.directories {
+            if d.rva == 0 || d.name == "security" {
+                continue;
+            }
+            if !d.in_file {
+                w.push(format!("{} directory RVA 0x{:x} does not map to file bytes", d.name, d.rva));
+            }
+        }
+        for d in &self.directories {
+            if d.name == "security" && d.rva != 0 && d.rva as u64 + d.size as u64 > file_len {
+                w.push(format!(
+                    "security directory 0x{:x}+0x{:x} runs past the end of the file",
+                    d.rva, d.size
+                ));
+            }
+        }
+        if self.relocs.as_ref().map(|r| r.relocs_stripped).unwrap_or(false)
+            && self.directories.iter().any(|d| d.name == "base reloc" && d.rva != 0)
+        {
+            w.push("RELOCS_STRIPPED is set but a base relocation directory is present".to_string());
+        }
+        if self.import_dir != 0 && self.imports.is_empty() {
+            w.push("import directory present but no imports parsed".to_string());
+        }
+        if self.export_dir != 0 && self.exports.is_empty() {
+            w.push("export directory present but no names parsed".to_string());
+        }
+        if let Some(t) = &self.tls {
+            if let Some(va) = t.callbacks.iter().find(|va| {
+                **va < self.headers.image_base
+                    || **va >= self.headers.image_base.saturating_add(self.headers.size_of_image as u64)
+            }) {
+                w.push(format!("TLS callback 0x{:x} is outside the image", va));
+            }
+        }
+        if self.rich_marker && self.rich.is_empty() {
+            w.push("Rich marker present but no Rich entries decoded".to_string());
+        }
+        if !self.rich.is_empty() && !self.rich_marker {
+            w.push("Rich entries decoded without a Rich marker".to_string());
+        }
+        if let (Some(o), Some(c)) = (&self.overlay, self.certs.first()) {
+            if (c.file_offset as usize) < o.offset + o.size && (c.file_offset as usize) >= o.offset {
+                w.push("overlay overlaps the certificate table".to_string());
+            }
+        }
+        w.truncate(40);
+        w
+    }
+
+    pub fn rva_valid(&self, rva: u32) -> bool {
+        rva_maps(&self.sections, self.bytes.len(), rva)
+    }
+
     fn cstr(&self, rva: u32) -> Option<String> {
         let off = self.rva_to_offset(rva)?;
         let end = self.bytes[off..].iter().position(|&b| b == 0)?;
@@ -1257,7 +1552,27 @@ impl Parsed {
                 _ => "?",
             }
             .to_string();
-            out.push(DebugEntry { type_name, timestamp: utc_string(ts), size: sz, rva: ad });
+            let pdb = if ty == 2 && ad as usize + 24 <= self.bytes.len() && &self.bytes[ad as usize..ad as usize + 4] == b"RSDS" {
+                let mut sig = [0u8; 16];
+                sig.copy_from_slice(&self.bytes[ad as usize + 4..ad as usize + 20]);
+                let age = u32::from_le_bytes([
+                    self.bytes[ad as usize + 20],
+                    self.bytes[ad as usize + 21],
+                    self.bytes[ad as usize + 22],
+                    self.bytes[ad as usize + 23],
+                ]);
+                let tail = &self.bytes[ad as usize + 24..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len()).min(260);
+                Some(format!(
+                    "{} age {} guid {}",
+                    String::from_utf8_lossy(&tail[..end]),
+                    age,
+                    guid_string(&sig)
+                ))
+            } else {
+                None
+            };
+            out.push(DebugEntry { type_name, timestamp: utc_string(ts), size: sz, rva: ad, raw_offset: ad, pdb });
         }
         out
     }
@@ -1707,5 +2022,177 @@ mod coff_name_tests {
         let bytes = vec![0u8; 0x40];
         assert_eq!(coff_long_name(&bytes, 0x20, 0, ".text"), None);
         assert_eq!(coff_long_name(&bytes, 0x20, 0, "/abc"), None);
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    fn put16(b: &mut [u8], off: usize, v: u16) {
+        b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    const OH: usize = 0x98;
+    const SH: usize = 0x178;
+    const CKSUM: usize = 0xd8;
+
+    fn sample() -> Vec<u8> {
+        let mut b = vec![0u8; 0x400];
+        b[0] = b'M';
+        b[1] = b'Z';
+        put32(&mut b, 0x3c, 0x80);
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut b, 0x84, 0x14c);
+        put16(&mut b, 0x86, 1);
+        put32(&mut b, 0x88, 1_600_000_000);
+        put16(&mut b, 0x94, 0xe0);
+        put16(&mut b, 0x96, 0x0102);
+        put16(&mut b, OH, 0x10b);
+        b[OH + 2] = 14;
+        put32(&mut b, OH + 4, 0x200);
+        put32(&mut b, OH + 8, 0x200);
+        put32(&mut b, OH + 16, 0x1000);
+        put32(&mut b, OH + 20, 0x1000);
+        put32(&mut b, OH + 28, 0x40_0000);
+        put32(&mut b, OH + 32, 0x1000);
+        put32(&mut b, OH + 36, 0x200);
+        put16(&mut b, OH + 40, 6);
+        put16(&mut b, OH + 48, 6);
+        put32(&mut b, OH + 56, 0x2000);
+        put32(&mut b, OH + 60, 0x200);
+        put16(&mut b, OH + 68, 3);
+        put32(&mut b, OH + 92, 16);
+        b[SH..SH + 5].copy_from_slice(b".text");
+        put32(&mut b, SH + 8, 0x100);
+        put32(&mut b, SH + 12, 0x1000);
+        put32(&mut b, SH + 16, 0x200);
+        put32(&mut b, SH + 20, 0x200);
+        put32(&mut b, SH + 36, 0x6000_0020);
+        b
+    }
+
+    #[test]
+    fn a_minimal_image_parses_without_complaint() {
+        let p = parse(sample()).expect("minimal image must parse");
+        assert_eq!(p.sections.len(), 1);
+        assert_eq!(p.headers.entry_rva, 0x1000);
+        assert_eq!(p.entry_section.as_deref(), Some(".text"));
+        assert_eq!(p.headers.section_alignment, 0x1000);
+        assert_eq!(p.headers.file_alignment, 0x200);
+        assert_eq!(p.headers.dos_stub_len, 0x80);
+        assert_eq!(p.directories.len(), 16);
+        assert_eq!(p.directories[1].name, "import");
+        assert!(p.warnings.is_empty(), "clean image should not warn: {:?}", p.warnings);
+    }
+
+    #[test]
+    fn the_checksum_round_trips_and_a_stale_one_is_caught() {
+        let mut b = sample();
+        let c = pe_checksum(&b, CKSUM).expect("checksum");
+        put32(&mut b, CKSUM, c);
+        let p = parse(b).expect("parse");
+        assert_eq!(p.checksum_computed, Some(c));
+        assert_eq!(p.headers.checksum, c);
+        assert!(!p.warnings.iter().any(|w| w.contains("checksum")), "{:?}", p.warnings);
+        let mut stale = p.bytes.clone();
+        stale[CKSUM] ^= 0xff;
+        let q = parse(stale).expect("parse");
+        assert!(q.warnings.iter().any(|w| w.contains("checksum")), "{:?}", q.warnings);
+    }
+
+    #[test]
+    fn a_section_running_past_the_file_is_reported() {
+        let mut b = sample();
+        put32(&mut b, SH + 16, 0x100000);
+        let p = parse(b).expect("parse");
+        assert!(
+            p.warnings.iter().any(|w| w.contains("past the end of the file")),
+            "{:?}",
+            p.warnings
+        );
+    }
+
+    #[test]
+    fn an_entry_point_outside_the_image_is_reported() {
+        let mut b = sample();
+        put32(&mut b, OH + 16, 0x9000);
+        let p = parse(b).expect("parse");
+        assert!(p.warnings.iter().any(|w| w.contains("entry point")), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn two_sections_sharing_raw_bytes_are_reported() {
+        let mut b = sample();
+        put16(&mut b, 0x86, 2);
+        let sh2 = SH + 40;
+        b[sh2..sh2 + 5].copy_from_slice(b".data");
+        put32(&mut b, sh2 + 8, 0x100);
+        put32(&mut b, sh2 + 12, 0x2000);
+        put32(&mut b, sh2 + 16, 0x200);
+        put32(&mut b, sh2 + 20, 0x200);
+        put32(&mut b, sh2 + 36, 0xc000_0040);
+        let p = parse(b).expect("parse");
+        assert!(p.warnings.iter().any(|w| w.contains("share raw bytes")), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn bound_imports_resolve_their_names() {
+        let mut b = sample();
+        let dir = OH + 96 + 11 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x40);
+        let t = 0x300usize;
+        put32(&mut b, t, 1_600_000_000);
+        put16(&mut b, t + 4, 0x20);
+        put16(&mut b, t + 6, 1);
+        b[t + 0x20..t + 0x20 + 13].copy_from_slice(b"KERNEL32.dll\0");
+        let p = parse(b).expect("parse");
+        assert_eq!(p.bound_imports.len(), 1, "{:?}", p.bound_imports);
+        assert_eq!(p.bound_imports[0].dll, "KERNEL32.dll");
+        assert_eq!(p.bound_imports[0].forwarders, 1);
+        assert_eq!(p.bound_imports[0].timestamp, 1_600_000_000);
+    }
+
+    #[test]
+    fn a_debug_directory_carries_the_pdb_it_points_at() {
+        let mut b = sample();
+        let dir = OH + 96 + 6 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 28);
+        let t = 0x300usize;
+        put32(&mut b, t + 12, 2);
+        put32(&mut b, t + 16, 0x30);
+        put32(&mut b, t + 20, 0x320);
+        let d = 0x320usize;
+        b[d..d + 4].copy_from_slice(b"RSDS");
+        b[d + 24..d + 24 + 8].copy_from_slice(b"a.pdb\0\0\0");
+        let p = parse(b).expect("parse");
+        assert_eq!(p.debug_entries.len(), 1, "{:?}", p.debug_entries.len());
+        let pdb = p.debug_entries[0].pdb.clone().unwrap_or_default();
+        assert!(pdb.starts_with("a.pdb age 0"), "{pdb}");
+    }
+
+    #[test]
+    fn short_and_corrupted_inputs_never_panic() {
+        assert!(parse(Vec::new()).is_err());
+        assert!(parse(b"MZ".to_vec()).is_err());
+        let base = sample();
+        for cut in (0..base.len()).step_by(7) {
+            let v = base[..cut].to_vec();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse(v)));
+            assert!(r.is_ok(), "parse panicked on a {cut}-byte prefix");
+        }
+        for off in (0..base.len()).step_by(11) {
+            for mask in [0xffu8, 0x80, 0x01] {
+                let mut v = base.clone();
+                v[off] ^= mask;
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse(v)));
+                assert!(r.is_ok(), "parse panicked with byte 0x{off:x} flipped by 0x{mask:02x}");
+            }
+        }
     }
 }
