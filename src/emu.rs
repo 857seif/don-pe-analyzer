@@ -3601,7 +3601,29 @@ impl Emu {
                 self.ret(1);
             }
             (_, "GetVersion") => { self.ret(0x0A00_0604); } // win10-ish, build 10240
-            (_, "GetVersionExA") | (_, "GetVersionExW") => { self.ret(0); }
+            (_, "GetVersionExA") | (_, "GetVersionExW") => {
+                let base = self.arg(0);
+                let size = self.mem.read_int(base, 4).unwrap_or(0);
+                if base == 0 || size < 0x94 {
+                    self.log_api(dll, n, format!("size {size:#x}"), "0".into());
+                    self.ret(0);
+                } else {
+                    let _ = self.mem.write_int(base + 4, 10, 4);
+                    let _ = self.mem.write_int(base + 8, 0, 4);
+                    let _ = self.mem.write_int(base + 12, 10240, 4);
+                    let _ = self.mem.write_int(base + 16, 2, 4);
+                    let _ = self.mem.write(base + 20, &[0u8; 128]);
+                    if size >= 0x9C {
+                        let _ = self.mem.write_int(base + 0x94, 0, 2);
+                        let _ = self.mem.write_int(base + 0x96, 0, 2);
+                        let _ = self.mem.write_int(base + 0x98, 0, 2);
+                        let _ = self.mem.write_int(base + 0x9A, 1, 1);
+                        let _ = self.mem.write_int(base + 0x9B, 0, 1);
+                    }
+                    self.log_api(dll, n, format!("size {size:#x}"), "10.0.10240".into());
+                    self.ret(1);
+                }
+            }
             (_, "EncodePointer") | (_, "DecodePointer") => { let p = self.arg(0); self.ret(p.rotate_left(13) ^ 0x5A5A_0000_0000); }
             (_, "InitializeCriticalSection") | (_, "InitializeCriticalSectionAndSpinCount") | (_, "InitializeCriticalSectionEx")
             | (_, "DeleteCriticalSection") | (_, "SetEvent") | (_, "ResetEvent") | (_, "CreateEventA") | (_, "CreateEventW") => {
