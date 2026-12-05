@@ -3197,6 +3197,29 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
             }
         }
     }
+    // ASPack 2.1x (the LZX object layout): full static unpack - object table,
+    // per-object LZX decode, E8/E9 call restore, image rebuild, then the
+    // containment gate. Falls back to structural recovery when the stub is not
+    // this shape (encrypted stub, another version).
+    if engine == "ASPack" {
+        match crate::aspack_unpack::unpack_pe(bytes) {
+            Ok(r) => {
+                std::fs::write(&out_path, &r.pe)?;
+                let parse_note = match crate::pe_info::parse(r.pe.clone()) {
+                    Ok(_) => "unpacked PE parses cleanly".to_string(),
+                    Err(e) => format!("warning: unpacked file does not fully parse as PE ({e})"),
+                };
+                let (ok, total) = r.containment;
+                return Ok(format!(
+                    "{out_path}: ASPack statically unpacked ({} object(s) decoded, {} E8/E9 call operand(s) restored, {ok} of {total} call targets resolve inside the image, OEP restored to {:#x}). {}. {parse_note}",
+                    r.objects, r.fixed_calls, r.oep_rva, r.notes.join("; ")
+                ));
+            }
+            Err(e) => {
+                eprintln!("note: full ASPack unpack unavailable ({e}); falling back to structural recovery");
+            }
+        }
+    }
     match crate::packrec::recover(bytes, engine, version, 256 * 1024 * 1024) {
         Ok((out, notes, decoded)) => {
             std::fs::write(&out_path, &out)?;
