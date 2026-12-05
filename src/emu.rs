@@ -166,6 +166,11 @@ pub struct Memory {
     watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     watch_count: u64,
     cur_step: u64,
+    /// address the last data read came from, so a write can name the slot its
+    /// value was loaded from: the one level of provenance a copy chain needs
+    last_read: std::cell::Cell<Option<u64>>,
+    /// recent writes with their provenance: (step, rip, address, value, source)
+    prov: std::collections::VecDeque<(u64, u64, u64, u64, u64)>,
 }
 
 impl Default for Memory {
@@ -173,7 +178,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0 }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), prov: std::collections::VecDeque::new() }
     }
 }
 
@@ -225,6 +230,31 @@ impl Memory {
         }
     }
 
+    /// Walk back from the last write to the watched address through the slots
+    /// its value came from: each link names the step, the instruction, the
+    /// address written, the value and the slot that value was loaded from.
+    pub fn chase(&self) -> Vec<(u64, u64, u64, u64, u64)> {
+        let Some(w) = self.watch else { return Vec::new() };
+        let mut out: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+        let mut want = w;
+        let mut before = u64::MAX;
+        for _ in 0..12 {
+            let hit = self
+                .prov
+                .iter()
+                .rev()
+                .find(|(step, _, addr, _, _)| *addr == want && *step < before);
+            let Some(&(step, rip, addr, value, src)) = hit else { break };
+            out.push((step, rip, addr, value, src));
+            before = step;
+            if src == 0 || src == addr {
+                break;
+            }
+            want = src;
+        }
+        out
+    }
+
     pub fn is_mapped(&self, va: u64) -> bool {
         self.pages.contains_key(&(va / PAGE))
     }
@@ -238,6 +268,17 @@ impl Memory {
                 v |= (*b as u64) << (8 * i);
             }
             self.write_log.push((self.cur_rip, va, v, data.len() as u64));
+        }
+        if self.watch.is_some() {
+            let mut pv = 0u64;
+            for (i, b) in data.iter().take(8).enumerate() {
+                pv |= (*b as u64) << (8 * i);
+            }
+            let src = self.last_read.get().unwrap_or(0);
+            self.prov.push_back((self.cur_step, self.cur_rip, va, pv, src));
+            if self.prov.len() > 8192 {
+                self.prov.pop_front();
+            }
         }
         if let Some(w) = self.watch {
             let end = va + data.len() as u64;
@@ -362,6 +403,7 @@ impl Memory {
         Ok(out)
     }
     pub fn read_int(&self, va: u64, n: usize) -> Result<u64, String> {
+        self.last_read.set(Some(va));
         let b = self.read(va, n)?;
         let mut v = 0u64;
         for (i, x) in b.iter().enumerate() {
@@ -839,6 +881,7 @@ pub struct EmuReport {
     pub watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     pub watch_reads: Vec<(u64, u64, u64)>,
     pub reg_watch: Vec<(u64, u64, u64, u64)>,
+    pub prov_chain: Vec<(u64, u64, u64, u64, u64)>,
     pub probe_hits: Vec<(u64, u64, u64)>,
     pub watch_count: u64,
     pub stop_reason: String,
@@ -982,6 +1025,7 @@ pub struct Emu {
     ring: Vec<(u64, [u64; 16], u8, String)>,
     shape: crate::packer_tail::Window,
     watch_reg: Option<usize>,
+    reg_src: [Option<u64>; 16],
     watch_log: Vec<(u64, u64, u64, u64)>,
     /// the entry point's own section, as (lo, hi) virtual addresses
     entry_span: Option<(u64, u64)>,
@@ -1245,6 +1289,7 @@ impl Emu {
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
                 reg_watch: Vec::new(),
+                prov_chain: Vec::new(),
                 probe_hits: Vec::new(),
                 watch_count: 0,
                 stop_reason: String::new(),
@@ -1321,6 +1366,7 @@ impl Emu {
             ring: Vec::new(),
             shape: Default::default(),
             watch_reg: None,
+            reg_src: [None; 16],
             watch_log: Vec::new(),
             entry_span,
             oep_outside_entry: false,
@@ -1702,6 +1748,7 @@ impl Emu {
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
         r.reg_watch = self.watch_log.clone();
+        r.prov_chain = self.mem.chase();
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
@@ -1939,6 +1986,7 @@ impl Emu {
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
         r.reg_watch = self.watch_log.clone();
+        r.prov_chain = self.mem.chase();
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
@@ -1968,6 +2016,7 @@ impl Emu {
     }
 
     fn step(&mut self) {
+        self.mem.last_read.set(None);
         let rip = self.cpu.rip;
         if let Some(c) = self.exec_counts.get_mut(&rip) {
             *c += 1;
@@ -2385,13 +2434,32 @@ impl Emu {
     }
 
     fn set_op(&mut self, ins: &Instruction, n: u32, v: u64) -> Result<(), String> {
+        let src = self.value_src(ins);
         match ins.op_kind(n) {
-            OpKind::Register => self.cpu.write_reg(ins.op_register(n), v),
+            OpKind::Register => {
+                let r = ins.op_register(n);
+                self.cpu.write_reg(r, v)?;
+                if let Some((i, _, _)) = reg_part(r) {
+                    self.reg_src[i] = src;
+                }
+                Ok(())
+            }
             OpKind::Memory => {
                 let (addr, size) = self.mem_op(ins)?;
+                if src.is_some() {
+                    self.mem.last_read.set(src);
+                }
                 self.mem.write_int(addr, v, size)
             }
             k => Err(format!("unsupported destination kind {k:?}")),
+        }
+    }
+
+    fn value_src(&self, ins: &Instruction) -> Option<u64> {
+        match ins.op_kind(1) {
+            OpKind::Memory => self.mem_op(ins).ok().map(|(a, _)| a),
+            OpKind::Register => reg_part(ins.op_register(1)).and_then(|(i, _, _)| self.reg_src[i]),
+            _ => None,
         }
     }
 
@@ -5581,6 +5649,7 @@ mod tests {
             watchdog: crate::watchdog::Watchdog::new(),
             shape: Default::default(),
             watch_reg: None,
+            reg_src: [None; 16],
             watch_log: Vec::new(),
             steps: 0,
             max_steps: 100_000,

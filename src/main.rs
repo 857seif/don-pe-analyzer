@@ -433,6 +433,12 @@ fn print_watch(r: &emu::EmuReport, want: u64) {
     for (step, rip, va, v, len) in &r.watch_hits {
         println!("  step {step} {rip:#x} wrote {v:#x} at {va:#x} ({len} byte(s))");
     }
+    if !r.prov_chain.is_empty() {
+        println!("  where the value came from, newest first:");
+        for (step, rip, addr, value, src) in &r.prov_chain {
+            println!("  step {step} {rip:#x} wrote {value:#x} at {addr:#x} from {src:#x}");
+        }
+    }
     if !r.watch_reads.is_empty() {
         println!("  reads of {want:#x}:");
         for (step, rip, va) in &r.watch_reads {
