@@ -3201,6 +3201,11 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
     // per-object LZX decode, E8/E9 call restore, image rebuild, then the
     // containment gate. Falls back to structural recovery when the stub is not
     // this shape (encrypted stub, another version).
+    // Set when the ASPack codec refused. The structural recovery below then
+    // reports what it did, not a second and louder failure: a reader who has
+    // just been told the decode was refused should not have to work out why a
+    // later line says "recovery failed" about the same file.
+    let mut aspack_refusal: Option<String> = None;
     if engine == "ASPack" {
         match crate::aspack_unpack::unpack_pe(bytes) {
             Ok(r) => {
@@ -3224,6 +3229,7 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
                 eprintln!(
                     "note: {path}: ASPack static unpack attempted and refused - {e}. No unpacked image was written from it; the structural recovery below restores the entry point and imports only, and is reported as a structural recovery, not an unpack"
                 );
+                aspack_refusal = Some(e);
             }
         }
     }
@@ -3242,6 +3248,13 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
             Ok(format!("{out_path}: {level}. {}. {parse_note}", notes.join("; ")))
         }
         Err(e) => {
+            // Only the ASPack path, and only after a refusal. Every other
+            // packer keeps the line it always printed.
+            if let Some(refusal) = aspack_refusal {
+                bail!(
+                    "{path}: no unpacked image. The ASPack static unpack refused ({refusal}), and the structural recovery had nothing to restore either - {e}. What matched above is the family, not a recovered payload. Try `unpack --emu` for generic sandbox unpacking"
+                )
+            }
             bail!("{engine} recovery failed ({e}). Try `unpack --emu` for generic sandbox unpacking")
         }
     }
