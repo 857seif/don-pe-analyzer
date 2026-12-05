@@ -32,6 +32,13 @@ pub struct Diff {
     pub domains_removed: Vec<String>,
     pub ips_added: Vec<String>,
     pub ips_removed: Vec<String>,
+    pub resources_added: Vec<String>,
+    pub resources_removed: Vec<String>,
+    pub resources_changed: Vec<String>,
+    pub tls: (String, String),
+    pub pdb: (String, String),
+    pub certificates: (String, String),
+    pub rich: (String, String),
     pub entry: (String, String),
     pub packer: (String, String),
     pub shared_blocks_pct: f64,
@@ -203,6 +210,62 @@ fn delta(a: &BTreeSet<String>, b: &BTreeSet<String>) -> (Vec<String>, Vec<String
     )
 }
 
+fn res_map(p: &Parsed) -> std::collections::BTreeMap<String, (usize, String)> {
+    let mut m = std::collections::BTreeMap::new();
+    for r in &p.resources {
+        let ty = r.type_label.clone().unwrap_or_else(|| r.type_name.clone());
+        let name = r.name_label.clone().unwrap_or_else(|| r.id.to_string());
+        let key = format!("{ty}/{name}/{}", r.lang_name);
+        let digest = p
+            .bytes_at_rva(r.rva)
+            .map(|b| {
+                let n = (r.size as usize).min(b.len());
+                hashes::hex(&hashes::md5(&b[..n]))
+            })
+            .unwrap_or_default();
+        m.insert(key, (r.size as usize, digest));
+    }
+    m
+}
+
+fn tls_line(p: &Parsed) -> String {
+    match &p.tls {
+        None => "no TLS directory".to_string(),
+        Some(t) if t.callbacks.is_empty() => "TLS directory without callbacks".to_string(),
+        Some(t) => format!(
+            "{} TLS callback(s): {}",
+            t.callbacks.len(),
+            t.callbacks.iter().map(|v| format!("0x{v:x}")).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+fn pdb_line(p: &Parsed) -> String {
+    p.pdb.as_ref().map(|d| format!("{} (age {})", d.path, d.age)).unwrap_or_else(|| "no PDB record".to_string())
+}
+
+fn cert_line(p: &Parsed) -> String {
+    if p.certs.is_empty() {
+        return "no embedded certificate".to_string();
+    }
+    let c = &p.certs[0];
+    format!("{} certificate(s), first: {}", p.certs.len(), c.cns.first().cloned().unwrap_or_else(|| "no CN".to_string()))
+}
+
+fn rich_line(p: &Parsed) -> String {
+    if p.rich.is_empty() {
+        return "no Rich header".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for e in &p.rich {
+        let t = format!("{} build {}", e.tool, e.build);
+        if !parts.contains(&t) {
+            parts.push(t);
+        }
+    }
+    format!("{} entries: {}", p.rich.len(), parts.join("; "))
+}
+
 pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
     let ha = hashes::compute(&a.bytes, &a.imports, &a.sections);
     let hb = hashes::compute(&b.bytes, &b.imports, &b.sections);
@@ -263,6 +326,17 @@ pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
             ));
         }
     }
+    let ra = res_map(a);
+    let rb = res_map(b);
+    let (resources_added, resources_removed) = delta(&set(ra.keys().cloned().collect()), &set(rb.keys().cloned().collect()));
+    let mut resources_changed: Vec<String> = Vec::new();
+    for (key, (sa, ha)) in &ra {
+        if let Some((sb, hb)) = rb.get(key) {
+            if ha != hb {
+                resources_changed.push(format!("{key}: {sa} -> {sb} bytes"));
+            }
+        }
+    }
     let (urls_added, urls_removed) = delta(&set(ia.urls), &set(ib.urls));
     let (domains_added, domains_removed) = delta(&set(ia.domains), &set(ib.domains));
     let (ips_added, ips_removed) = delta(&set(ia.ips), &set(ib.ips));
@@ -284,6 +358,36 @@ pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
     }
     if !urls_added.is_empty() || !urls_removed.is_empty() {
         summary.push(format!("{} URL(s) added, {} removed: the hosts changed", urls_added.len(), urls_removed.len()));
+    }
+    if !resources_added.is_empty() || !resources_removed.is_empty() {
+        summary.push(format!(
+            "resource tree changed: {} entry(s) added, {} removed",
+            resources_added.len(),
+            resources_removed.len()
+        ));
+    }
+    if !resources_changed.is_empty() {
+        summary.push(format!("{} resource(s) kept their name and language but changed bytes", resources_changed.len()));
+    }
+    let tls_a = tls_line(a);
+    let tls_b = tls_line(b);
+    if tls_a != tls_b {
+        summary.push(format!("TLS callbacks changed: {tls_a} -> {tls_b}; these run before the entry point"));
+    }
+    let pdb_a = pdb_line(a);
+    let pdb_b = pdb_line(b);
+    if pdb_a != pdb_b {
+        summary.push(format!("debug path changed: {pdb_a} -> {pdb_b} (different build machine, or faked)"));
+    }
+    let cert_a = cert_line(a);
+    let cert_b = cert_line(b);
+    if cert_a != cert_b {
+        summary.push(format!("signing material changed: {cert_a} -> {cert_b}"));
+    }
+    let rich_a = rich_line(a);
+    let rich_b = rich_line(b);
+    if rich_a != rich_b {
+        summary.push(format!("Rich header changed: {rich_a} -> {rich_b}"));
     }
     if !sections_changed.is_empty() && sections_added.is_empty() && sections_removed.is_empty() {
         summary.push(format!("section layout is the same; {} section(s) carry different bytes", sections_changed.len()));
@@ -318,6 +422,13 @@ pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
         domains_removed,
         ips_added,
         ips_removed,
+        resources_added,
+        resources_removed,
+        resources_changed,
+        tls: (tls_a, tls_b),
+        pdb: (pdb_a, pdb_b),
+        certificates: (cert_a, cert_b),
+        rich: (rich_a, rich_b),
         entry: (entry_of(a), entry_of(b)),
         packer: (pa, pb),
         shared_blocks_pct,
@@ -381,6 +492,25 @@ pub fn print_human(d: &Diff) {
     list_changes("URLs", &d.urls_added, &d.urls_removed);
     list_changes("domains", &d.domains_added, &d.domains_removed);
     list_changes("IPs", &d.ips_added, &d.ips_removed);
+    list_changes("resources", &d.resources_added, &d.resources_removed);
+    if !d.resources_changed.is_empty() {
+        println!("resources with changed bytes (same type, name and language):");
+        for r in &d.resources_changed {
+            println!("  ~ {r}");
+        }
+    }
+    if d.tls.0 != d.tls.1 {
+        println!("TLS: {} -> {}", d.tls.0, d.tls.1);
+    }
+    if d.pdb.0 != d.pdb.1 {
+        println!("debug path: {} -> {}", d.pdb.0, d.pdb.1);
+    }
+    if d.certificates.0 != d.certificates.1 {
+        println!("certificates: {} -> {}", d.certificates.0, d.certificates.1);
+    }
+    if d.rich.0 != d.rich.1 {
+        println!("Rich header: {} -> {}", d.rich.0, d.rich.1);
+    }
     if d.sections_added.is_empty() && d.sections_removed.is_empty() && d.imports_added.is_empty()
         && d.imports_removed.is_empty() && d.exports_added.is_empty() && d.exports_removed.is_empty()
         && d.urls_added.is_empty() && d.urls_removed.is_empty() && d.domains_added.is_empty()
@@ -439,6 +569,51 @@ mod tests {
         assert!(d.verdict_line.contains("entry RVA"));
         assert!(d.header_rows.iter().any(|r| r.label == "entry RVA" && r.same));
         assert!(d.header_rows.iter().any(|r| r.label == "machine"));
+    }
+
+    #[test]
+    fn a_changed_resource_is_named_with_its_before_and_after_size() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mpress-real.exe");
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let original = std::fs::read(path).unwrap();
+        let pa = crate::pe_info::parse(original.clone()).unwrap();
+        let Some(r) = pa.resources.iter().find(|r| r.size > 4) else { return };
+        let Some(off) = pa.rva_to_offset(r.rva) else { return };
+        let key_before = format!(
+            "{}/{}/{}",
+            r.type_label.clone().unwrap_or_else(|| r.type_name.clone()),
+            r.name_label.clone().unwrap_or_else(|| r.id.to_string()),
+            r.lang_name
+        );
+        let mut changed = original;
+        changed[off] ^= 0xff;
+        let pb = crate::pe_info::parse(changed).unwrap();
+        let d = diff("a", &pa, "b", &pb);
+        assert!(d.resources_changed.iter().any(|c| c.starts_with(&key_before)), "{:?}", d.resources_changed);
+        assert!(d.summary.iter().any(|s| s.contains("changed bytes")), "{:?}", d.summary);
+    }
+
+    #[test]
+    fn a_tls_directory_that_gains_a_callback_is_called_out() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mpress-real.exe");
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let original = std::fs::read(path).unwrap();
+        let pa = crate::pe_info::parse(original.clone()).unwrap();
+        if pa.tls.is_none() {
+            return;
+        }
+        let mut pb = crate::pe_info::parse(original).unwrap();
+        if let Some(mut t) = pb.tls.clone() {
+            t.callbacks.push(0x40_1234);
+            pb.tls = Some(t);
+        }
+        let d = diff("a", &pa, "b", &pb);
+        assert_ne!(d.tls.0, d.tls.1);
+        assert!(d.summary.iter().any(|s| s.contains("TLS callbacks changed")), "{:?}", d.summary);
     }
 
     #[test]
