@@ -288,6 +288,11 @@ pub fn families_line(path: &str) -> Option<String> {
     families_line_with(path, None)
 }
 
+pub fn is_refusal(err: &str) -> bool {
+    err.starts_with("no known packer detected")
+        || err.contains("has no public static unpack method")
+}
+
 pub fn families_line_with(path: &str, outcome: Option<&str>) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let p = crate::pe_info::parse(bytes).ok()?;
