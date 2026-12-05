@@ -3419,7 +3419,14 @@ impl Emu {
         frames.retain(|(_, h)| !self.seh_tried.contains(h));
         if frames.is_empty() {
             self.stop = Some(format!(
-                "every handler in the chain ({walked} frame(s)) was tried for the fault at {fault:#x} and none of them continued execution - the emulated 32-bit dispatch stops here"
+                "every handler in the chain ({walked} frame(s)) was tried for the fault at {fault:#x} and none of them continued execution - the emulated 32-bit dispatch stops here{}",
+                if self.in_handler || self.handler_faults > 0 {
+                    format!(
+                        "; it faulted inside the program's own exception handler, at an address that handler computed - the usual way that happens is a handler walking the exception chain to recover saved registers, and the chain's head is modelled here while the thread start-up frames below it are not, so state a handler recovers from there is not there to find"
+                    )
+                } else {
+                    String::new()
+                }
             ));
             return true;
         }
