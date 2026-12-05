@@ -61,3 +61,44 @@ fn the_real_apk_still_scans_and_reports_a_scheme_line() {
     let kinds: Vec<&str> = r.findings.iter().map(|f| f.kind.as_str()).collect();
     assert!(kinds.contains(&"signature scheme") || kinds.contains(&"v1 signing cert") || kinds.contains(&"unsigned APK"), "{kinds:?}");
 }
+
+fn v2_block_with_cert(cert: &[u8]) -> Vec<u8> {
+    let mut signed = Vec::new();
+    signed.extend_from_slice(&0u32.to_le_bytes());
+    let mut certs = Vec::new();
+    certs.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+    certs.extend_from_slice(cert);
+    signed.extend_from_slice(&(certs.len() as u32).to_le_bytes());
+    signed.extend_from_slice(&certs);
+    signed.extend_from_slice(&0u32.to_le_bytes());
+    let mut signer = Vec::new();
+    signer.extend_from_slice(&(signed.len() as u32).to_le_bytes());
+    signer.extend_from_slice(&signed);
+    signer.extend_from_slice(&0u32.to_le_bytes());
+    signer.extend_from_slice(&0u32.to_le_bytes());
+    let mut signers = Vec::new();
+    signers.extend_from_slice(&(signer.len() as u32).to_le_bytes());
+    signers.extend_from_slice(&signer);
+    let mut value = Vec::new();
+    value.extend_from_slice(&(signers.len() as u32).to_le_bytes());
+    value.extend_from_slice(&signers);
+    signing_block(&[pair(0x7109871a, &value)])
+}
+
+#[test]
+fn the_v2_signer_fingerprint_is_the_certificate_hash() {
+    let cert = vec![0x30u8; 96];
+    let mut apk = b"PK\x03\x04zip".to_vec();
+    apk.extend_from_slice(&v2_block_with_cert(&cert));
+    let fps = don::apk_scan::signer_fingerprints(&apk);
+    assert_eq!(fps.len(), 1, "{fps:?}");
+    assert_eq!(fps[0], don::hashes::hex(&don::hashes::sha256(&cert)));
+    assert_eq!(don::apk_scan::signing_schemes(&apk), vec!["v2"]);
+}
+
+#[test]
+fn a_block_without_certificates_yields_nothing() {
+    let mut apk = b"PK\x03\x04zip".to_vec();
+    apk.extend_from_slice(&signing_block(&[pair(0x7109871a, &0u32.to_le_bytes())]));
+    assert!(don::apk_scan::signer_fingerprints(&apk).is_empty());
+}
