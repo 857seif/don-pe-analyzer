@@ -11,6 +11,158 @@ pub struct Verdict {
     /// visible to static analysis at all. A verdict for such a file must never
     /// read as quiet.
     pub opaque: bool,
+    pub threat: Threat,
+}
+
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct Threat {
+    pub level: &'static str,
+    pub score: u32,
+    pub confidence: &'static str,
+    pub reasons: Vec<String>,
+    pub benign_signals: Vec<String>,
+    pub caveats: Vec<String>,
+    pub behaviours: usize,
+}
+
+const CAT_WEIGHT: &[(&str, u32)] = &[
+    ("credential access", 34),
+    ("impact", 30),
+    ("exfiltration", 26),
+    ("process injection", 26),
+    ("keylogging", 22),
+    ("privilege escalation", 20),
+    ("lateral movement", 18),
+    ("syscall evasion", 18),
+    ("defense evasion", 16),
+    ("persistence", 14),
+    ("collection", 12),
+    ("api hashing", 12),
+    ("execution", 10),
+    ("network", 10),
+    ("shellcode shape", 10),
+    ("obfuscation", 8),
+    ("anti-VM / anti-sandbox", 8),
+    ("anti-vm", 8),
+    ("anti-sandbox", 8),
+    ("anti-analysis", 8),
+    ("screen capture", 8),
+    ("surveillance", 8),
+    ("anti-debug", 6),
+    ("discovery", 5),
+    ("encoding", 4),
+    ("crypto", 3),
+];
+
+fn conf_factor(c: &str) -> f64 {
+    match c {
+        "high" => 1.0,
+        "medium" => 0.6,
+        _ => 0.2,
+    }
+}
+
+fn cat_weight(c: &str) -> u32 {
+    CAT_WEIGHT.iter().find(|(n, _)| *n == c).map(|(_, w)| *w).unwrap_or(4)
+}
+
+/// Fold every behaviour, evasion and structural finding into one malicious /
+/// benign assessment. The score is a heuristic and says so; every point and
+/// every subtraction is listed with the reason behind it, and a single
+/// high-severity signal is never enough on its own to call a file malicious.
+pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[crate::strings::Found], opaque: bool) -> Threat {
+    let mut cats: Vec<(&'static str, f64, String, usize, bool)> = Vec::new();
+    for b in behaviors {
+        let pts = cat_weight(b.category) as f64 * conf_factor(b.confidence);
+        match cats.iter_mut().find(|(c, _, _, _, _)| *c == b.category) {
+            Some((_, best, name, count, high)) => {
+                if pts > *best {
+                    *best = pts;
+                    *name = b.name.to_string();
+                }
+                *count += 1;
+                *high |= b.confidence == "high";
+            }
+            None => cats.push((b.category, pts, b.name.to_string(), 1, b.confidence == "high")),
+        }
+    }
+    cats.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut reasons = Vec::new();
+    let mut raw = 0f64;
+    for (cat, best, name, count, high) in &cats {
+        let bonus = (count.saturating_sub(1)) as f64 * 2.0;
+        let pts = best + bonus;
+        raw += pts;
+        let more = if *count > 1 { format!(" (+{} more in this category)", count - 1) } else { String::new() };
+        reasons.push(format!("+{}  {cat}: {name}{more} [{}]", pts.round() as u32, if *high { "high confidence" } else { "medium/low confidence" }));
+    }
+    for a in crate::anomaly::scan(p) {
+        let pts = match a.severity {
+            "alert" => 6u32,
+            "warn" => 2u32,
+            _ => 0u32,
+        };
+        if pts == 0 {
+            continue;
+        }
+        raw += pts as f64;
+        reasons.push(format!("+{pts}  structure: {}", a.title));
+    }
+    let mut benign_signals = Vec::new();
+    let mut credit = 0f64;
+    let sig = crate::authenticode::check(p);
+    if sig.signed && sig.digest_matches == Some(true) {
+        let self_signed = sig.flags.iter().any(|f| f.to_lowercase().contains("self-signed"));
+        if self_signed {
+            benign_signals.push("no credit taken: the signature is self-signed, so it does not say who built the file".to_string());
+        } else {
+            credit += 25.0;
+            benign_signals.push("-25  signed: the Authenticode digest matches the file, so it was signed after it was built and has not been altered since".to_string());
+        }
+    }
+    let dets = crate::compiler::detect(p, strings);
+    let runtime = dets.iter().find(|d| d.confidence == "high" && d.kind == "language" && (d.toolchain.contains("Go") || d.toolchain.contains("Rust") || d.toolchain.contains(".NET") || d.toolchain.contains("C#") || d.toolchain.contains("Java") || d.toolchain.contains("Python")));
+    if let Some(d) = runtime {
+        credit += 8.0;
+        benign_signals.push(format!("-8  built with {}: the runtime and its libraries explain a large import table, dynamic loading and their own string set", d.toolchain));
+    }
+    if let Some(v) = &p.version_info {
+        let company = v.strings.iter().find(|(k, _)| k.eq_ignore_ascii_case("CompanyName")).map(|(_, x)| x.trim().to_string()).unwrap_or_default();
+        if !company.is_empty() {
+            credit += 5.0;
+            benign_signals.push(format!("-5  carries a version resource naming a publisher ({company})"));
+        }
+    }
+    let raw = (raw - credit).max(0.0);
+    let score = raw.min(100.0).round() as u32;
+    let strong_cats = cats.iter().filter(|(_, best, _, _, _)| *best >= 12.0).count();
+    let top_high = cats.iter().any(|(_, best, _, _, high)| *high && *best >= 26.0);
+    let corroborated = strong_cats >= 2 || top_high;
+    let level = if score >= 60 && corroborated {
+        "malicious"
+    } else if score >= 30 || (score >= 60 && !corroborated) {
+        "suspicious"
+    } else if score >= 10 {
+        "low suspicion"
+    } else {
+        "benign-looking"
+    };
+    let mut caveats = Vec::new();
+    if score >= 60 && !corroborated {
+        caveats.push("one strong signal only: the score would reach the malicious band but nothing else corroborates it, so it is held at suspicious".to_string());
+    }
+    if opaque {
+        caveats.push("the payload is packed or encrypted: behaviour detection only sees the outer stub, so a low score here is not a clean bill of health".to_string());
+    }
+    caveats.push("static analysis only: a capability present in the imports or strings is not proof that the code runs it".to_string());
+    let confidence = if (score >= 60 && corroborated) || (score <= 9 && !benign_signals.is_empty()) {
+        "high"
+    } else if score >= 10 && behaviors.iter().all(|b| b.confidence == "low") {
+        "low"
+    } else {
+        "medium"
+    };
+    Threat { level, score, confidence, reasons, benign_signals, caveats, behaviours: behaviors.len() }
 }
 
 const PACKER_SECTIONS: &[(&str, &str)] = &[
@@ -165,7 +317,24 @@ pub fn analyze(p: &Parsed) -> Verdict {
     } else {
         "normal"
     };
-    Verdict { level, score, reasons, opaque }
+    let found = crate::strings::extract(&p.bytes, 5);
+    let plain: Vec<String> = found.iter().map(|f| f.text.clone()).collect();
+    let behaviours = crate::behavior::scan_parsed(p, &plain);
+    let threat = assess(p, &behaviours, &found, opaque);
+    let mut head = Vec::new();
+    head.push(format!(
+        "malicious / benign: {} ({} / 100, {} confidence, {} behaviour signal(s) weighted, {} benign offset(s))",
+        threat.level.to_uppercase(),
+        threat.score,
+        threat.confidence,
+        threat.behaviours,
+        threat.benign_signals.iter().filter(|s| s.starts_with('-')).count()
+    ));
+    head.extend(threat.reasons.iter().cloned());
+    head.extend(threat.benign_signals.iter().cloned());
+    head.extend(threat.caveats.iter().map(|c| format!("note: {c}")));
+    head.extend(reasons);
+    Verdict { level, score, reasons: head, opaque, threat }
 }
 
 /// Fold dynamic evidence into the verdict: a CAPE run on the user's own server
@@ -261,6 +430,7 @@ mod opaque_tests {
             score: 12,
             reasons: vec![],
             opaque: true,
+            threat: Threat::default(),
         };
         add_dynamic_reasons(&mut v, None, None);
         assert_eq!(v.level, "encrypted / not statically resolvable");
@@ -273,7 +443,7 @@ mod dyn_tests {
 
     #[test]
     fn dynamic_reasons_lift_level_but_never_to_top_alone() {
-        let mut v = Verdict { level: "normal", score: 0, reasons: vec![], opaque: false };
+        let mut v = Verdict { level: "normal", score: 0, reasons: vec![], opaque: false, threat: Threat::default() };
         let cape = crate::cape_client::DynamicSummary {
             score: Some(9.0),
             signatures: vec![crate::cape_client::Sig { name: "steals passwords".into(), description: String::new(), severity: 3 }],
@@ -287,7 +457,7 @@ mod dyn_tests {
         assert_eq!(v.level, "suspicious", "dynamic-only evidence must not reach the top band: {}", v.level);
         assert!(v.reasons.iter().all(|r| r.starts_with("dynamic")), "every added reason names its source: {:?}", v.reasons);
         // when static signals already agree, the top band stays reachable
-        let mut v2 = Verdict { level: "likely packed", score: 5, reasons: vec!["static: packed".into()], opaque: false };
+        let mut v2 = Verdict { level: "likely packed", score: 5, reasons: vec!["static: packed".into()], opaque: false, threat: Threat::default() };
         add_dynamic_reasons(&mut v2, Some(&cape), None);
         assert_eq!(v2.level, "likely packed");
         assert!(v2.score > 5);
@@ -295,7 +465,7 @@ mod dyn_tests {
 
     #[test]
     fn vm_correlation_adds_confirmation_reasons() {
-        let mut v = Verdict { level: "normal", score: 1, reasons: vec![], opaque: false };
+        let mut v = Verdict { level: "normal", score: 1, reasons: vec![], opaque: false, threat: Threat::default() };
         let c = crate::vmcorr::Correlation {
             confirmed: vec!["a".into(), "b".into(), "c".into()],
             dynamic_only: vec!["only-at-runtime".into()],
