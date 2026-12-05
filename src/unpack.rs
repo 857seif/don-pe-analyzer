@@ -1294,6 +1294,14 @@ pub fn unpack_emu_facts(
         facts.oep_shape = heuristic.clone();
         facts.write_then_execute_events = report.unpack_events.len();
         out.push_str(&format!("\nOEP heuristic: {heuristic}"));
+        if let Some((ava, live)) = &report.alloc_dump {
+            let apath = format!("{out_path}.alloc.bin");
+            std::fs::write(&apath, live)?;
+            out.push_str(&format!(
+                "\nthe entry point is in memory the stub allocated, not in the file's own image, so the {}-byte block at {ava:#x} the stub wrote was saved to {apath} - read as data, never run",
+                live.len()
+            ));
+        }
         out.push_str(&format!("\n  write-then-execute events: {}", report.unpack_events.len()));
         if let Some(line) = sec_exec_line(&report) {
             out.push_str(&line);
@@ -1563,8 +1571,32 @@ pub fn unpack_emu_facts(
             // the rebuilt image above is the answer; do not contradict it
         } else if packed.is_empty() {
             let found = crate::carve::carve(&dump);
-            if found.is_empty() {
-                out.push_str("\nno complete PE image was recovered from the dump: the stub decrypted data the emulator cannot rebuild (partial decryption, or the payload is not a PE). The encrypted verdict stands.");
+            let carved_alloc = report.alloc_dump.as_ref().map(|(ava, live)| (*ava, crate::carve::carve(live)));
+            if found.is_empty() && carved_alloc.as_ref().is_some_and(|(_, f)| !f.is_empty()) {
+                let (ava, afound) = carved_alloc.unwrap();
+                out.push_str(&format!(
+                    "\nthe stub's output is not one PE image, but the block it wrote into memory it allocated at {ava:#x} holds {} embedded PE image(s), carved with nothing executed:",
+                    afound.len()
+                ));
+                for (i, pl) in afound.iter().take(6).enumerate() {
+                    out.push_str(&format!(
+                        "\n  {}. {} at {:#x}, {} bytes, {} encoding, md5 {}",
+                        i + 1,
+                        pl.kind,
+                        ava + pl.offset as u64,
+                        pl.size,
+                        pl.encoding,
+                        pl.md5
+                    ));
+                }
+            } else if found.is_empty() {
+                match report.alloc_dump.as_ref() {
+                    Some((ava, live)) => out.push_str(&format!(
+                        "\nno complete PE image was recovered from the dump, and none from the {}-byte block the stub wrote into memory it allocated at {ava:#x}: the stub decrypted code and data into its own block instead of a whole image, so there is no image to rebuild. The encrypted verdict stands.",
+                        live.len()
+                    )),
+                    None => out.push_str("\nno complete PE image was recovered from the dump: the stub decrypted data the emulator cannot rebuild (partial decryption, or the payload is not a PE). The encrypted verdict stands."),
+                }
             } else {
                 out.push_str(&format!(
                     "\nthe stub's output is not one PE image, but the dump holds {} embedded PE image(s), carved from memory with nothing executed:",
@@ -1597,7 +1629,10 @@ pub fn unpack_emu_facts(
     // The recovered bytes go through the rest of the engine: decoder, rules, capa.
     let first_inner: Option<Vec<u8>> = first_pe_bytes(&dump, 0x400)
         .or_else(|| extra.iter().find_map(|(_, b)| first_pe_bytes(b, 0)));
-    let deep = deep_report(first_inner.as_deref(), &dump);
+    let deep_subject = first_inner
+        .as_deref()
+        .or_else(|| report.alloc_dump.as_ref().map(|(_, b)| b.as_slice()));
+    let deep = deep_report(deep_subject, &dump);
     if !deep.is_empty() {
         out.push('\n');
         out.push_str("re-analysis of what the stub produced (static, nothing executed):\n  ");
