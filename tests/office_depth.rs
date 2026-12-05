@@ -41,3 +41,11 @@ fn an_encrypted_workbook_says_it_could_not_be_read() {
     assert!(kinds.contains(&"encrypted document"), "{kinds:?}");
     assert!(!kinds.contains(&"no macros, no embedded objects"), "an unreadable file must not be called quiet: {kinds:?}");
 }
+
+#[test]
+fn a_clean_document_scores_zero_and_still_says_it_is_clean() {
+    let r = scan("office-clean.docx");
+    assert_eq!(r.score, 0, "saying \"nothing here\" must cost nothing: {:?}", r.findings);
+    assert!(r.findings.iter().any(|f| f.kind == "no macros, no embedded objects"), "{:?}", r.findings.iter().map(|f| &f.kind).collect::<Vec<_>>());
+    assert!(!r.findings.iter().any(|f| f.kind == "unclassified finding"), "{:?}", r.findings.iter().map(|f| &f.kind).collect::<Vec<_>>());
+}

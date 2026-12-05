@@ -174,7 +174,25 @@ pub fn scan(b: &[u8]) -> ScriptReport {
         findings.push(f("info", "no macros, no embedded objects", file_kind.to_string(), "nothing in this file runs code on open: no VBA project, no XLM macro sheet, no ActiveX and no embedded object"));
     }
     let mut score = 0u32;
-    for x in &findings { score += match x.severity.as_str() { "high" => 25, "warn" => 10, _ => 1 }; }
+    let mut unclassified: Vec<String> = Vec::new();
+    for x in &findings {
+        score += match (x.severity.as_str(), x.kind.as_str()) {
+            ("high", _) => 25,
+            ("warn", _) => 10,
+            ("info", "no macros, no embedded objects") => 0,
+            ("info", "ActiveX control" | "object class set" | "large hex blob" | "hyperlink" | "CreateObject" | "Environ" | "VBA source recovered" | "VBA source not recovered") => 1,
+            ("info", other) => {
+                unclassified.push(other.to_string());
+                0
+            }
+            _ => 0,
+        };
+    }
+    if !unclassified.is_empty() {
+        unclassified.sort();
+        unclassified.dedup();
+        findings.push(f("info", "unclassified finding", unclassified.join(", "), "these kinds have no decided weight and score zero: give them one in the scoring match"));
+    }
     findings.sort_by_key(|x| match x.severity.as_str() { "high" => 0, "warn" => 1, _ => 2 });
     ScriptReport { file_kind: file_kind.into(), layers: 0, score: score.min(100), findings }
 }
