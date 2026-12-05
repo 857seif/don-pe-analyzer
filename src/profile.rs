@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::{DebugFacts, DelayImportFacts, DllImportStats, ExceptionFacts, LoadConfigFacts, Parsed, PdbFact, ResourceFact, RichFacts, SectionFact, TlsFacts};
+use crate::pe_info::{DebugFacts, DelayImportFacts, DllImportStats, ExceptionFacts, LoadConfigFacts, Parsed, PdbFact, RelocFacts, ResourceFact, RichFacts, SectionFact, TlsFacts};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -67,6 +67,7 @@ pub struct Profile {
     pub tls: TlsFacts,
     pub exceptions: ExceptionFacts,
     pub load_config: LoadConfigFacts,
+    pub relocations: RelocFacts,
     pub sections: Vec<SectionFact>,
     pub overlay: Option<OverlayFact>,
     pub signing: Option<SigningFacts>,
@@ -347,6 +348,9 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             });
         }
     }
+    if let Some(line) = p.checksum_line() {
+        pr.structure.push(line);
+    }
     for w in &p.warnings {
         push_unique(&mut pr.structure, w.clone());
     }
@@ -373,6 +377,8 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     pr.structure.extend(pr.exceptions.lines());
     pr.load_config = p.load_config_facts();
     pr.structure.extend(pr.load_config.lines());
+    pr.relocations = p.reloc_facts();
+    pr.structure.extend(pr.relocations.lines());
     if let Some(o) = &p.overlay {
         pr.structure.push(format!("{} bytes of overlay after the last section (entropy {:.2})", o.size, o.entropy));
     }
@@ -384,31 +390,44 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     }
     pr.sections = p.section_facts();
     for s in &pr.sections {
-        pr.structure.push(format!(
-            "section {}: {:.2} bits/byte over {} bytes on disk (virtual size {})",
-            s.name, s.entropy, s.raw_size, s.virtual_size
-        ));
+        let label = if s.blank_name {
+            format!("with a blank name ({})", s.blank_name_kind)
+        } else {
+            s.name.clone()
+        };
+        if s.no_bytes_on_disk {
+            pr.structure.push(format!(
+                "section {label}: no bytes on disk to measure (virtual size {})",
+                s.virtual_size
+            ));
+        } else {
+            pr.structure.push(format!(
+                "section {label}: {:.2} bits/byte over {} bytes on disk (virtual size {})",
+                s.entropy, s.raw_size, s.virtual_size
+            ));
+        }
         if s.disk_beyond_virtual > 0 {
             pr.structure.push(format!(
-                "section {}: {} bytes on disk beyond its virtual size",
-                s.name, s.disk_beyond_virtual
+                "section {label}: {} bytes on disk beyond its virtual size",
+                s.disk_beyond_virtual
             ));
         }
         if s.virtual_not_on_disk > 0 {
             pr.structure.push(format!(
-                "section {}: {} bytes of virtual space with nothing on disk",
-                s.name, s.virtual_not_on_disk
+                "section {label}: {} bytes of virtual space with nothing on disk",
+                s.virtual_not_on_disk
             ));
         }
         for u in &s.flag_words {
-            pr.structure.push(format!("section {} is {}", s.name, u));
+            pr.structure.push(format!("section {label} is {u}"));
         }
     }
-    let hot = pr.sections.iter().filter(|s| s.high_entropy).count();
+    let measurable: Vec<&SectionFact> = pr.sections.iter().filter(|s| !s.no_bytes_on_disk).collect();
+    let hot = measurable.iter().filter(|s| s.high_entropy).count();
     pr.structure.push(format!(
-        "{} of {} section(s) sit at or above 7.0 bits per byte",
+        "{} of {} section(s) with bytes on disk sit at or above 7.0 bits per byte",
         hot,
-        pr.sections.len()
+        measurable.len()
     ));
     pr.structure.push(p.overlay_line());
     if let Some(o) = &pr.overlay {
@@ -705,7 +724,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("the PDB path names a user profile folder, a project folder"), "{text}");
-        assert!(text.contains("Rich header: 9 build tool entries at file offset 0x80"), "{text}");
+        assert!(text.contains("Rich header starts at file offset 0x80 and holds 9 build tool entries"), "{text}");
         assert!(text.contains("Rich header checksum matches the stored key"), "{text}");
         assert!(
             text.contains("no delay-loaded imports: the delay-load import data directory entry is zero"),
