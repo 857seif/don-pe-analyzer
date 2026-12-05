@@ -2312,22 +2312,41 @@ impl Emu {
                 let bits = 8 * size as u32;
                 let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
                 let a = self.op_value(ins, 0)? & mask;
-                let n = (self.op_value(ins, 1)? & 63) as u32 % (bits + 1);
+                // The count is masked to five bits (8/16/32-bit operands) or six
+                // (64-bit), and only then reduced mod (width + 1), because the
+                // rotate runs through CF and so spans width + 1 positions. Doing
+                // it the other way round makes a count of 32 rotate a 32-bit
+                // operand by 32 instead of by 0.
+                let n = (self.op_value(ins, 1)? & if size >= 8 { 63 } else { 31 }) as u32 % (bits + 1);
                 if n != 0 {
                     let total = bits + 1;
-                    let wide = a | ((if self.cpu.cf { 1u64 } else { 0 }) << bits);
+                    // width + 1 is 65 for a 64-bit operand and does not fit a u64,
+                    // so the window is held in u128 with CF at bit `bits`. In u64
+                    // every shift here overflows for that size.
+                    let wide = (a as u128) | ((if self.cpu.cf { 1u128 } else { 0 }) << bits);
+                    let win = (1u128 << total) - 1;
                     let r = if m == Mnemonic::Rcl {
-                        ((wide << n) | (wide >> (total - n))) & ((1u64 << total) - 1)
+                        ((wide << n) | (wide >> (total - n))) & win
                     } else {
-                        ((wide >> n) | (wide << (total - n))) & ((1u64 << total) - 1)
+                        ((wide >> n) | (wide << (total - n))) & win
                     };
                     self.cpu.cf = if m == Mnemonic::Rcl {
                         (wide >> (bits - n)) & 1 == 1
                     } else {
                         (wide >> (n - 1)) & 1 == 1
                     };
-                    let out = r & mask;
-                    self.set_szp(out, size);
+                    let out = r as u64 & mask;
+                    // RCL/RCR set CF always and OF only for a count of one; SF,
+                    // ZF, PF and AF are left exactly as they were. Calling
+                    // set_szp here invented flags the instruction never writes.
+                    if n == 1 {
+                        let msb = (out >> (bits - 1)) & 1 == 1;
+                        self.cpu.of = if m == Mnemonic::Rcl {
+                            msb ^ self.cpu.cf
+                        } else {
+                            msb ^ ((out >> (bits - 2)) & 1 == 1)
+                        };
+                    }
                     self.set_op(ins, 0, out)?;
                 }
             }
@@ -5111,6 +5130,61 @@ mod tests {
         assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0xFFFF, "sar ax by 20 fills with the sign");
         let e = run32(&[0xB0, 0x81, 0xC0, 0xC0, 0x09, 0xC3], 2);
         assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x03, "rol al by 9 rotates by one bit");
+    }
+
+    #[test]
+    fn a_64_bit_rotate_through_carry_does_not_overflow_and_takes_the_top_bit_into_cf() {
+        // rcl rax,1 with CF clear. A 64-bit operand spans 65 positions through CF,
+        // which does not fit a u64: this used to panic in debug and would have
+        // produced a wrong value in release.
+        let mut e = blob_emu(&[0x48, 0xD1, 0xD0]);
+        e.cpu.regs[RAX] = 0x8000_0000_0000_0001;
+        e.cpu.cf = false;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x0000_0000_0000_0002, "the carry must come in at the bottom");
+        assert!(e.cpu.cf, "the bit rotated out of the top must land in CF");
+    }
+
+    #[test]
+    fn a_64_bit_rotate_right_through_carry_puts_cf_in_the_top_bit() {
+        // rcr rax,1 with CF set: CF becomes bit 63 and bit 0 leaves into CF.
+        let mut e = blob_emu(&[0x48, 0xD1, 0xD8]);
+        e.cpu.regs[RAX] = 1;
+        e.cpu.cf = true;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x8000_0000_0000_0000, "CF must come in at the top");
+        assert!(e.cpu.cf, "bit 0 must rotate out into CF");
+    }
+
+    #[test]
+    fn a_rotate_count_is_masked_before_it_is_reduced_mod_width_plus_one() {
+        // rcl eax,32 is a count of zero on a 32-bit operand, because the count is
+        // masked to five bits first; reducing before masking made it rotate by 32.
+        let mut e = blob_emu(&[0xC1, 0xD0, 0x20]);
+        e.cpu.regs[RAX] = 0x1234_5678;
+        e.cpu.cf = false;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x1234_5678, "a count of 32 must be a count of 0 here");
+        // rcl eax,33 is a count of one.
+        let mut e = blob_emu(&[0xC1, 0xD0, 0x21]);
+        e.cpu.regs[RAX] = 0x8000_0001;
+        e.cpu.cf = false;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x0000_0002, "a count of 33 must rotate by one: the top bit goes into CF and the rest shifts up");
+        assert!(e.cpu.cf, "the top bit must rotate into CF");
+    }
+
+    #[test]
+    fn a_rotate_through_carry_leaves_szp_alone() {
+        let mut e = blob_emu(&[0x48, 0xD1, 0xD0]);
+        e.cpu.regs[RAX] = 0x8000_0000_0000_0000;
+        e.cpu.cf = false;
+        e.cpu.zf = true;
+        e.cpu.sf = true;
+        e.cpu.pf = true;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0, "the top bit rotates into CF and leaves zero behind");
+        assert!(e.cpu.zf && e.cpu.sf && e.cpu.pf, "RCL writes CF and OF only; SF, ZF and PF keep their values");
     }
 
     #[test]
