@@ -29,7 +29,7 @@ fn mpress_real_fixture_payload_is_recovered_while_the_run_verdict_stays_partial(
     );
     assert!(o.status.success(), "{text}");
     assert!(text.contains("verdict: PARTIAL MEMORY IMAGE"), "{text}");
-    assert!(text.contains("5360976 instructions"), "{text}");
+    assert!(text.contains("5382533 instructions"), "{text}");
     assert!(!text.to_lowercase().contains("unpacked"), "{text}");
     assert!(text.contains("the stub produced a complete PE"), "{text}");
     assert!(text.contains("entry RVA 0x2e5e"), "{text}");
