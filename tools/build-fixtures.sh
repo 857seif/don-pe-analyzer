@@ -66,7 +66,10 @@ for name, names, patch in edits:
     if patch:
         out[patch[0]:patch[0] + len(patch[1])] = patch[1]
     open(name, 'wb').write(bytes(out))
-    print('  %s %s' % (name, hashlib.sha256(out).hexdigest()))
+    what = 'section names only'
+    if patch:
+        what = 'section names plus six bytes at 0x%x in the entry-point stub' % patch[0]
+    print('  %s %s (%s)' % (name, hashlib.sha256(out).hexdigest(), what))
 PYGEN
 else
     echo "  skip: t64.exe is missing"
@@ -136,13 +139,22 @@ published = {
     'vmprotect-x64-test-real.exe': '45bb002770f0b29f6f31608d63174587421ea6fd1df00f08a290a4d23a0ba78b',
     'petite-7z-real.exe': 'b2179e39f4a9201a0cf56d8695da19226cab1c433b8fd2bfe40b5a58295a75a2',
 }
+# Per-file provenance for the fixtures this script builds by patching t64.exe. Each one is named for
+# the claim its section names make, and only obsidium carries a change outside the name fields.
+notes = {
+    't64-renamed-sections-themida.exe': 'synthetic: t64.exe with the section names patched, nothing else',
+    't64-renamed-sections-vmprotect.exe': 'synthetic: t64.exe with the section names patched, nothing else',
+    't64-renamed-sections-enigma.exe': 'synthetic: t64.exe with the section names patched, nothing else',
+    't64-renamed-sections-aspack.exe': 'synthetic: t64.exe with the section names patched, nothing else',
+    't64-renamed-sections-obsidium.exe': 'synthetic: t64.exe with the section names patched and six bytes at 0x367c in the entry-point stub, the only one of the five that is not names-only',
+}
 skip = ('.py', '.s', '.txt', '.md', '.json', '.sh')
 for name in sorted(os.listdir('.')):
     if not os.path.isfile(name) or name.endswith(skip):
         continue
     want = published.get(name)
     if want is None:
-        print('  %s: synthetic' % name)
+        print('  %s: %s' % (name, notes.get(name, 'synthetic')))
         continue
     got = hashlib.sha256(open(name, 'rb').read()).hexdigest()
     if got == want:
