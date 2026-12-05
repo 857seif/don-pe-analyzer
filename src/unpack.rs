@@ -1406,7 +1406,8 @@ pub fn unpack_emu_facts(
             if (base..img_hi).contains(&va) {
                 if let Some((rebuilt, iat)) = rebuild_from_dump(&dump, &p, base, va, &report.api_stubs) {
                     let re_path = format!("{path}.rebuilt.exe");
-                    let parsed_ok = crate::pe_info::parse(rebuilt.clone()).is_ok();
+                    let rebuilt_parsed = crate::pe_info::parse(rebuilt.clone()).ok();
+                    let parsed_ok = rebuilt_parsed.is_some();
                     facts.rebuilt = Some((re_path.clone(), rebuilt.len(), va - base, parsed_ok));
                     let entry_section = p.sections.iter().find(|s| {
                         let lo = s.virtual_address as u64;
@@ -1443,6 +1444,15 @@ pub fn unpack_emu_facts(
                         )),
                         Err(e) => out.push_str(&format!("\nrebuilt image could not be written: {e}")),
                     }
+                    let entry_is_packer_section = entry_sec_packed;
+                    out.push_str(&gates_block(
+                        &rebuilt,
+                        rebuilt_parsed.as_ref(),
+                        &iat,
+                        va - base,
+                        &p.headers.machine,
+                        entry_is_packer_section,
+                    ));
                     match iat {
                         IatOutcome::Built(dlls, funcs) => {
                             facts.imports = Some((dlls, funcs));
@@ -1985,6 +1995,110 @@ enum IatOutcome {
     /// there was no room for one more section header, or the image layout made
     /// the new section impossible to place
     NoRoom,
+}
+
+fn gates_block(
+    rebuilt: &[u8],
+    parsed: Option<&crate::pe_info::Parsed>,
+    iat: &IatOutcome,
+    entry_rva: u64,
+    machine: &str,
+    entry_is_packer_section: bool,
+) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    let mut push = |ok: bool, name: &str, detail: String| {
+        rows.push(format!("  {} {name}: {detail}", if ok { "pass" } else { "fail" }));
+    };
+    let exec_bytes = parsed.map(|q| {
+        q.sections
+            .iter()
+            .filter(|sec| sec.executable)
+            .map(|sec| {
+                let lo = sec.raw_offset as usize;
+                let n = (sec.raw_size as usize).min(rebuilt.len().saturating_sub(lo));
+                rebuilt[lo..lo + n].iter().filter(|b| **b != 0).count()
+            })
+            .sum::<usize>()
+    });
+    match exec_bytes {
+        Some(n) if n > 0 => push(true, "executable bytes", format!("{n} non-zero byte(s) in executable sections")),
+        Some(_) => push(false, "executable bytes", "no non-zero bytes in any executable section - the rebuilt file has nothing to run".into()),
+        None => push(false, "executable bytes", "the rebuilt headers do not parse, so no executable byte count exists - the rebuilt file will not load".into()),
+    }
+    let size_of_image = parsed.map(|q| q.headers.size_of_image as u64).unwrap_or(0);
+    if entry_rva != 0 && entry_rva < size_of_image {
+        push(true, "entry RVA", format!("{entry_rva:#x} inside an image of {size_of_image:#x} byte(s)"));
+    } else {
+        push(false, "entry RVA", format!("{entry_rva:#x} is outside the image of {size_of_image:#x} byte(s) - the loader rejects it and the rebuilt file will not load"));
+    }
+    let entry_sec = parsed.and_then(|q| {
+        q.sections.iter().find(|sec| {
+            let lo = sec.virtual_address as u64;
+            entry_rva >= lo && entry_rva < lo + sec.virtual_size.max(sec.raw_size) as u64
+        })
+    });
+    match entry_sec {
+        Some(sec) if sec.executable && entry_is_packer_section => push(
+            false,
+            "entry mapping",
+            format!(
+                "entry sits in {}, whose bytes are unchanged from the packed file - the rebuilt file would run the stub again rather than the payload, so no payload entry was recovered",
+                sec.name
+            ),
+        ),
+        Some(sec) if sec.executable => push(true, "entry mapping", format!("entry sits in {} which is mapped executable", sec.name)),
+        Some(sec) => push(false, "entry mapping", format!("entry sits in {} which is not executable - the loader refuses the image and the rebuilt file will not load", sec.name)),
+        None => push(false, "entry mapping", "no section maps the entry RVA - the loader refuses the image and the rebuilt file will not load".into()),
+    }
+    let modules: Vec<String> = parsed
+        .map(|q| q.imports.iter().map(|i| i.dll.to_ascii_lowercase()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let distinct: Vec<&String> = {
+        let mut v: Vec<&String> = Vec::new();
+        for m in &modules {
+            if !v.contains(&m) {
+                v.push(m);
+            }
+        }
+        v
+    };
+    match iat {
+        IatOutcome::Built(dlls, funcs) => {
+            push(true, "imports", format!("{funcs} function(s) in {dlls} module(s) written into a new import directory"));
+            push(true, "loader-ready IAT", "every slot the stub resolved points at a real import entry".into());
+            if distinct.len() == *dlls {
+                push(true, "import descriptors", format!("{dlls} descriptor(s), one per module"));
+            } else {
+                push(false, "import descriptors", format!("{} descriptor(s) for {dlls} module(s) - the loader stops at the first descriptor it cannot match and the rebuilt file will not load", distinct.len()));
+            }
+        }
+        IatOutcome::NoStubs => {
+            push(true, "imports", "the unpacked code calls no API the stub resolved, so no import directory is needed".into());
+            push(true, "loader-ready IAT", "no slot is left holding an interpreter address".into());
+            push(true, "import descriptors", "none needed".into());
+        }
+        IatOutcome::NoRoom => {
+            push(false, "imports", "the header block had no room for one more section header - the rebuilt file keeps the original import table".into());
+            push(false, "loader-ready IAT", "the IAT slots still hold the interpreter's fake addresses - the payload faults on its first API call".into());
+            push(false, "import descriptors", "the original descriptors are unchanged, so none of the stub's modules are listed".into());
+        }
+    }
+    let rebuilt_machine = parsed.map(|q| q.headers.machine.clone()).unwrap_or_default();
+    if rebuilt_machine.eq_ignore_ascii_case(machine) {
+        push(true, "machine type", format!("{rebuilt_machine}"));
+    } else {
+        push(false, "machine type", format!("{rebuilt_machine} in the rebuilt image, {machine} in the original - the loader rejects the image"));
+    }
+    let failed = rows.iter().filter(|r| r.starts_with("  fail")).count();
+    let mut out = format!(
+        "\nacceptance gates on the rebuilt image ({failed} of {} failing; each is a finite comparison, not proof the payload runs):",
+        rows.len()
+    );
+    for r in rows {
+        out.push_str("\n");
+        out.push_str(&r);
+    }
+    out
 }
 
 fn rebuild_from_dump(
