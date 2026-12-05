@@ -1,6 +1,6 @@
 //! Phases 1b + 2: function discovery, x86/x64 disassembly, basic blocks, control-flow graph.
 use crate::pe_info::Parsed;
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -173,6 +173,9 @@ impl<'a> Disassembler<'a> {
         while let Some(mut a) = work.pop() {
             let Some(code) = self.p.bytes_at_rva((a - self.base) as u32) else { continue };
             let mut dec = Decoder::with_ip(self.bits, code, a, DecoderOptions::NONE);
+            // a data label loaded with `lea` in this run of instructions; a jump-table
+            // dispatch reads its table through it
+            let mut data_lea: Option<u64> = None;
             while dec.can_decode() {
                 if insns.contains_key(&a) || budget == 0 {
                     break;
@@ -188,6 +191,36 @@ impl<'a> Disassembler<'a> {
                     let t = ins.near_branch_target();
                     if self.is_exec(t) { Some(t) } else { None }
                 };
+                if ins.mnemonic() == Mnemonic::Lea && ins.op1_kind() == OpKind::Memory && ins.is_ip_rel_memory_operand() {
+                    let t = ins.ip_rel_memory_address();
+                    let in_data = t >= self.base
+                        && t - self.base <= u32::MAX as u64
+                        && self.p.section_of_rva((t - self.base) as u32).map(|s| s.readable && !s.executable).unwrap_or(false);
+                    if in_data {
+                        data_lea = Some(t);
+                    }
+                }
+                // a switch table names code the recursive descent cannot reach any other
+                // way: its cases are real blocks, so seed them here
+                if ins.flow_control() == FlowControl::IndirectBranch && ins.mnemonic() == Mnemonic::Jmp {
+                    let table = if ins.is_ip_rel_memory_operand() {
+                        Some(ins.ip_rel_memory_address())
+                    } else if ins.memory_base() == Register::None && ins.memory_index() != Register::None {
+                        Some(ins.memory_displacement64())
+                    } else {
+                        data_lea
+                    };
+                    if let Some(t) = table {
+                        if let Some(jt) = crate::switch::table_at(self.p, t) {
+                            for target in jt.targets {
+                                if self.is_exec(target) && !insns.contains_key(&target) {
+                                    leaders.insert(target);
+                                    work.push(target);
+                                }
+                            }
+                        }
+                    }
+                }
                 match ins.flow_control() {
                     FlowControl::Next => {}
                     FlowControl::Call => {

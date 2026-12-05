@@ -61,5 +61,7 @@ fn jump_table_is_recognized_and_shown_in_pseudo_c() {
     let f = funcs.iter().find(|f| f.start == 0x140001000).expect("entry function");
     let c = pseudo::render(&d, f);
     assert!(c.contains("jump table @ 0x140002000: 4 cases"), "{c}");
-    assert!(c.contains("case 3: goto loc_140001013"), "{c}");
+    assert!(c.contains("case 3:"), "{c}");
+    assert!(c.contains("return rax;"), "{c}");
+    assert!(!c.contains("goto loc_140001013"), "{c}");
 }
