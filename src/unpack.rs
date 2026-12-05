@@ -1177,8 +1177,18 @@ pub fn unpack_emu_facts(
                     } else {
                         ""
                     };
+                    let entry_sec_packed = entry_section.is_some_and(|s| {
+                        s.raw_size > 0 && {
+                            let lo = s.virtual_address as usize;
+                            let off = s.raw_offset as usize;
+                            let n = (s.raw_size as usize)
+                                .min(p.bytes.len().saturating_sub(off))
+                                .min(dump.len().saturating_sub(lo));
+                            n == 0 || p.bytes[off..off + n] == dump[lo..lo + n]
+                        }
+                    });
                     let entry_note = match entry_section {
-                        Some(s) if crate::packrec::PACKED_SECTIONS.contains(&s.name.as_str()) => format!(
+                        Some(s) if entry_sec_packed && crate::packrec::PACKED_SECTIONS.contains(&s.name.as_str()) => format!(
                             ", and that entry sits in the packer's own section {}: it is the stub's code, not the original program entry",
                             s.name
                         ),
