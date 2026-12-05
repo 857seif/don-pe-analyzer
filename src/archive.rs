@@ -1,19 +1,20 @@
-//! Archive scanning: open a whole ZIP (and ZIP-family containers), extract
-//! safely IN MEMORY, and statically scan every file inside. Nothing is ever
-//! executed and nothing is written to disk.
+//! Archive scanning: open a whole container (ZIP and its family, TAR, gzip, and
+//! gzip-compressed TAR), extract safely IN MEMORY, and statically scan every file
+//! inside. Nothing is ever executed and nothing is written to disk.
 //!
 //! Safety limits (zip bombs, slip, nesting):
 //!   - at most MAX_ENTRIES entries per archive, MAX_TOTAL bytes uncompressed
 //!     across the whole scan, MAX_DEPTH levels of nested archives;
 //!   - per-entry inflate caps live in java_scan::read_zip (64 MB);
 //!   - entries with ../ or absolute paths are flagged, never written anywhere;
-//!   - a compressed->uncompressed ratio over 100:1 on a big file is flagged.
+//!   - a compressed->uncompressed ratio over 100:1 on a big entry is flagged.
 use serde::Serialize;
 
 const MAX_ENTRIES: usize = 2000;
 const MAX_TOTAL: u64 = 256 << 20;
 const MAX_DEPTH: usize = 3;
 const MAX_TRIAGED: usize = 100;
+const MAX_INFLATE: usize = 64 << 20;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ArchiveEntry {
@@ -28,6 +29,7 @@ pub struct ArchiveEntry {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ArchiveReport {
+    pub container: String,
     pub entries_scanned: usize,
     pub entries_total: usize,
     pub truncated: bool,
@@ -35,6 +37,14 @@ pub struct ArchiveReport {
     pub entries: Vec<ArchiveEntry>,
     /// worst verdict across everything inside
     pub worst: String,
+}
+
+struct Item {
+    name: String,
+    data: Vec<u8>,
+    declared: usize,
+    compressed: usize,
+    encrypted: bool,
 }
 
 struct Budget {
@@ -68,18 +78,102 @@ fn verdict_of(bytes: &[u8], name: &str, budget: &mut Budget) -> (String, Vec<Str
 
 fn is_archive_type(tt: &str) -> bool {
     tt.starts_with("ZIP") || tt.starts_with("Android APK") || tt.starts_with("Java JAR") || tt.starts_with("Office document")
+        || tt.starts_with("TAR") || tt.starts_with("gzip") || tt.starts_with("bzip2") || tt.starts_with("xz")
 }
 
-fn scan_zip(bytes: &[u8], prefix: &str, depth: usize, budget: &mut Budget, findings: &mut Vec<String>) -> Vec<ArchiveEntry> {
-    let mut out = Vec::new();
-    let Some(entries) = crate::java_scan::read_zip(bytes) else {
-        findings.push(format!("{prefix}: unreadable or truncated ZIP central directory"));
-        return out;
-    };
-    if entries.len() > MAX_ENTRIES {
-        findings.push(format!("{prefix}: {} entries, only the first {MAX_ENTRIES} scanned", entries.len()));
+fn le16(b: &[u8], o: usize) -> usize { b.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as usize).unwrap_or(0) }
+
+/// gzip member: header flags, optional fields, then one raw deflate stream.
+fn gunzip(b: &[u8]) -> Option<(Vec<u8>, Option<String>)> {
+    if b.len() < 18 || b[..2] != [0x1f, 0x8b] || b[2] != 8 { return None; }
+    let flg = b[3];
+    let mut p = 10usize;
+    if flg & 4 != 0 { p = p.checked_add(2 + le16(b, p))?; }
+    let mut name = None;
+    if flg & 8 != 0 {
+        let end = b.get(p..)?.iter().position(|&c| c == 0)? + p;
+        name = Some(String::from_utf8_lossy(&b[p..end]).into_owned());
+        p = end + 1;
     }
-    for e in entries.iter().take(MAX_ENTRIES) {
+    if flg & 16 != 0 { p = b.get(p..)?.iter().position(|&c| c == 0)? + p + 1; }
+    if flg & 2 != 0 { p = p.checked_add(2)?; }
+    let body = b.get(p..)?;
+    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INFLATE).ok()?;
+    Some((out, name))
+}
+
+fn is_tar(b: &[u8]) -> bool {
+    b.len() >= 512 && (&b[257..262] == b"ustar" || tar_checksum_ok(&b[..512]))
+}
+
+fn tar_checksum_ok(h: &[u8]) -> bool {
+    if h.len() < 512 { return false; }
+    let want = std::str::from_utf8(&h[148..156]).ok().and_then(|s| usize::from_str_radix(s.trim_matches(|c: char| c == '\0' || c == ' '), 8).ok());
+    let Some(want) = want else { return false };
+    let sum: usize = h.iter().enumerate().map(|(i, &c)| if (148..156).contains(&i) { 32 } else { c as usize }).sum();
+    sum == want
+}
+
+fn octal(b: &[u8]) -> usize {
+    let s: String = b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+    usize::from_str_radix(s.trim(), 8).unwrap_or(0)
+}
+
+fn untar(b: &[u8]) -> Option<Vec<Item>> {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    let mut longname: Option<String> = None;
+    while p + 512 <= b.len() {
+        let h = &b[p..p + 512];
+        if h.iter().all(|&c| c == 0) { break; }
+        if !tar_checksum_ok(h) { return if out.is_empty() { None } else { Some(out) }; }
+        let size = octal(&h[124..136]);
+        let ty = h[156];
+        let name = String::from_utf8_lossy(&h[0..100]).trim_end_matches('\0').to_string();
+        let prefix = String::from_utf8_lossy(&h[345..500]).trim_end_matches('\0').to_string();
+        let full = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let start = p + 512;
+        let end = start.saturating_add(size).min(b.len());
+        let body = &b[start..end];
+        p = start.saturating_add(size).saturating_add(511) & !511usize;
+        match ty {
+            b'L' => { longname = Some(String::from_utf8_lossy(body).trim_end_matches('\0').to_string()); continue; }
+            b'0' | 0 | b'7' => {}
+            _ => { continue; }
+        }
+        let name = longname.take().unwrap_or(full);
+        out.push(Item { name, data: body.to_vec(), declared: size, compressed: 0, encrypted: false });
+    }
+    Some(out)
+}
+
+fn items_of(b: &[u8]) -> Option<(&'static str, Vec<Item>)> {
+    if b.starts_with(b"PK\x03\x04") {
+        let z = crate::java_scan::read_zip(b)?;
+        let items = z.into_iter().map(|e| Item { declared: e.data.len(), compressed: 0, name: e.name, data: e.data, encrypted: e.encrypted }).collect();
+        return Some(("ZIP", items));
+    }
+    if b.len() > 2 && b[..2] == [0x1f, 0x8b] {
+        let (out, name) = gunzip(b)?;
+        if is_tar(&out) {
+            return Some(("gzip-compressed TAR", untar(&out)?));
+        }
+        let n = name.unwrap_or_else(|| "gunzip.bin".into());
+        let declared = out.len();
+        return Some(("gzip stream", vec![Item { name: n, data: out, declared, compressed: b.len(), encrypted: false }]));
+    }
+    if is_tar(b) {
+        return Some(("TAR", untar(b)?));
+    }
+    None
+}
+
+fn scan_items(items: &[Item], prefix: &str, depth: usize, budget: &mut Budget, findings: &mut Vec<String>) -> Vec<ArchiveEntry> {
+    let mut out = Vec::new();
+    if items.len() > MAX_ENTRIES {
+        findings.push(format!("{}{} entries, only the first {MAX_ENTRIES} scanned", if prefix.is_empty() { String::new() } else { format!("{prefix}: ") }, items.len()));
+    }
+    for e in items.iter().take(MAX_ENTRIES) {
         let path = if prefix.is_empty() { e.name.clone() } else { format!("{prefix}!{}", e.name) };
         let mut flags = Vec::new();
         if e.name.contains("..") || e.name.starts_with('/') || e.name.contains(':') {
@@ -90,13 +184,15 @@ fn scan_zip(bytes: &[u8], prefix: &str, depth: usize, budget: &mut Budget, findi
             out.push(ArchiveEntry { path, size: 0, true_type: "encrypted entry".into(), verdict: "cannot scan (encrypted)".into(), flags: vec!["encrypted (password protected)".into()], children: None });
             continue;
         }
+        if e.compressed > 0 && e.declared > (1 << 20) && e.declared / e.compressed.max(1) > 100 {
+            let ratio = e.declared / e.compressed.max(1);
+            flags.push(format!("compression ratio {ratio}:1 (possible decompression bomb)"));
+            findings.push(format!("{path}: compression ratio {ratio}:1"));
+        }
         budget.total_bytes += e.data.len() as u64;
         if budget.total_bytes > MAX_TOTAL {
             findings.push("uncompressed size limit reached: remaining entries listed but not extracted".into());
             break;
-        }
-        if e.data.len() > (1 << 20) && !e.data.is_empty() {
-            // bomb ratio: data already inflated here; compare with nothing cheap -> skip ratio, cap covers it
         }
         let tt = crate::filetype::true_type(&e.data);
         let (verdict, vf) = verdict_of(&e.data, &e.name, budget);
@@ -105,21 +201,24 @@ fn scan_zip(bytes: &[u8], prefix: &str, depth: usize, budget: &mut Budget, findi
             findings.push(format!("{path}: {m}"));
         }
         let children = if depth < MAX_DEPTH && is_archive_type(&tt) && !e.data.is_empty() {
-            let mut cf = Vec::new();
-            let kids = scan_zip(&e.data, &path, depth + 1, budget, &mut cf);
-            if kids.is_empty() && cf.is_empty() {
-                None
-            } else {
-                findings.extend(cf);
-                let worst = kids.iter().map(|k| k.worst_child()).fold("unknown".to_string(), |a, b| if verdict_rank(&b) > verdict_rank(&a) { b } else { a });
-                Some(ArchiveReport {
-                    entries_scanned: kids.len(),
-                    entries_total: kids.len(),
-                    truncated: false,
-                    findings: Vec::new(),
-                    worst,
-                    entries: kids,
-                })
+            match items_of(&e.data) {
+                Some((inner_kind, kids)) if !kids.is_empty() => {
+                    let mut cf = Vec::new();
+                    let scanned = scan_items(&kids, &path, depth + 1, budget, &mut cf);
+                    findings.extend(cf);
+                    let worst = scanned.iter().map(|k| k.worst_child()).fold("unknown".to_string(), |a, b| if verdict_rank(&b) > verdict_rank(&a) { b } else { a });
+                    flags.push(format!("opened as {inner_kind}"));
+                    Some(ArchiveReport {
+                        container: inner_kind.to_string(),
+                        entries_scanned: scanned.len(),
+                        entries_total: kids.len(),
+                        truncated: false,
+                        findings: Vec::new(),
+                        worst,
+                        entries: scanned,
+                    })
+                }
+                _ => None,
             }
         } else if is_archive_type(&tt) && depth >= MAX_DEPTH {
             flags.push(format!("nested archive not opened (depth limit {MAX_DEPTH})"));
@@ -142,18 +241,17 @@ impl ArchiveEntry {
     }
 }
 
-/// Scan a whole archive in memory. Returns None when the file is not a ZIP.
+/// Scan a whole archive in memory. Returns None when the file is not a container
+/// this scanner opens (ZIP and its family, TAR, gzip, gzip-compressed TAR).
 pub fn scan_archive(bytes: &[u8], _name: &str) -> Option<ArchiveReport> {
-    if !bytes.starts_with(b"PK\x03\x04") {
-        return None;
-    }
+    let (kind, items) = items_of(bytes)?;
     let mut budget = Budget { total_bytes: 0, triaged: 0 };
     let mut findings = Vec::new();
-    let entries = scan_zip(bytes, "", 0, &mut budget, &mut findings);
+    let entries = scan_items(&items, "", 0, &mut budget, &mut findings);
     let truncated = budget.total_bytes > MAX_TOTAL || entries.len() >= MAX_ENTRIES;
     let worst = entries.iter().map(|e| e.worst_child()).fold("CLEAN-LOOKING".to_string(), |a, b| if verdict_rank(&b) > verdict_rank(&a) { b } else { a });
     let total = entries.len();
-    Some(ArchiveReport { entries_scanned: total, entries_total: total, truncated, findings, entries, worst })
+    Some(ArchiveReport { container: kind.to_string(), entries_scanned: total, entries_total: items.len(), truncated, findings, entries, worst })
 }
 
 fn print_entries(entries: &[ArchiveEntry], indent: usize, out: &mut String) {
@@ -169,7 +267,7 @@ fn print_entries(entries: &[ArchiveEntry], indent: usize, out: &mut String) {
 }
 
 pub fn print_human(r: &ArchiveReport, name: &str) {
-    println!("ARCHIVE SCAN: {name} (extracted and scanned in memory only - nothing executed, nothing written to disk)");
+    println!("ARCHIVE SCAN: {name} ({}, extracted and scanned in memory only - nothing executed, nothing written to disk)", r.container);
     println!("entries   : {} scanned{}", r.entries_scanned, if r.truncated { " (limits reached, listing truncated)" } else { "" });
     println!("overall   : {} (worst verdict found inside)", r.worst);
     if !r.findings.is_empty() {
@@ -189,8 +287,8 @@ pub fn entry_bytes(archive: &[u8], path: &str) -> Option<Vec<u8>> {
     let mut cur = archive.to_vec();
     let mut parts = path.split('!').peekable();
     while let Some(seg) = parts.next() {
-        let entries = crate::java_scan::read_zip(&cur)?;
-        let e = entries.into_iter().find(|e| e.name == seg)?;
+        let (_, items) = items_of(&cur)?;
+        let e = items.into_iter().find(|e| e.name == seg)?;
         if parts.peek().is_none() {
             return Some(e.data);
         }
