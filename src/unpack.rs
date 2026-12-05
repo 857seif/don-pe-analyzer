@@ -261,6 +261,20 @@ fn watch_span_line(report: &crate::emu::EmuReport, base: u64) -> Option<String> 
     ))
 }
 
+fn probe_line(report: &crate::emu::EmuReport) -> Option<String> {
+    let spec = std::env::var("DON_EMU_PROBE").ok()?;
+    let rip = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
+    if report.probe_hits.is_empty() {
+        return Some(format!("\nprobe {rip:#x}: never executed with a memory operand"));
+    }
+    let mut s = format!("\nprobe {rip:#x}: {} execution(s) with a memory operand, oldest first:", report.probe_hits.len());
+    for (step, addr, value) in &report.probe_hits {
+        let shown = if *value == u64::MAX { "unreadable".to_string() } else { format!("{value:#x}") };
+        s.push_str(&format!("\n  step {step} reads {addr:#x} = {shown}"));
+    }
+    Some(s)
+}
+
 fn packer_line(r: &crate::emu::EmuReport) -> Option<String> {
     if r.packer_shapes.is_empty() {
         return None;
@@ -277,21 +291,46 @@ fn watch_addr() -> Option<u64> {
     u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()
 }
 
+fn watch_timeline(report: &crate::emu::EmuReport, want: u64) -> String {
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    for (step, rip, a, v, len) in &report.watch_hits {
+        if *a <= want && want < a.saturating_add(*len) {
+            rows.push((*step, format!("  step {step} {rip:#x} write {v:#x} ({len} byte(s)) at {a:#x}")));
+        }
+    }
+    for (step, rip, addr) in &report.watch_reads {
+        let _ = addr;
+        rows.push((*step, format!("  step {step} {rip:#x} read of {want:#x}")));
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    rows.sort_by_key(|(step, _)| *step);
+    let mut s = String::from("\n  timeline for the watched address, in step order:");
+    for (_, line) in rows {
+        s.push_str(&line);
+    }
+    s
+}
+
 fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     let want = watch_addr()?;
+    let timeline = watch_timeline(report, want);
     if report.watch_count > 0 {
         let recent: Vec<String> = report
             .watch_hits
             .iter()
             .rev()
             .take(4)
-            .map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))"))
+            .map(|(step, rip, a, v, len)| {
+                format!("step {step} {rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))")
+            })
             .collect();
         return Some(format!(
             "\nwatch {want:#x}: {} write(s) landed on it, counted for the whole run; most recent first: {}",
             report.watch_count,
             recent.join("; ")
-        ));
+        ) + &timeline);
     }
     if let Some(line) = watch_span_line(report, want) {
         return Some(line);
@@ -790,6 +829,9 @@ fn recovered_without_oep(
     if let Some(line) = audit_line(report) {
         out.push_str(&line);
     }
+    if let Some(line) = probe_line(report) {
+        out.push_str(&line);
+    }
     if let Some(line) = watch_line(report) {
         out.push_str(&line);
     }
@@ -1132,6 +1174,9 @@ pub fn unpack_emu_facts(
         if let Some(line) = audit_line(&report) {
             out.push_str(&line);
         }
+        if let Some(line) = probe_line(&report) {
+            out.push_str(&line);
+        }
         if let Some(line) = watch_line(&report) {
             out.push_str(&line);
         }
@@ -1222,6 +1267,9 @@ pub fn unpack_emu_facts(
         out.push_str(&line);
     }
     if let Some(line) = watch_line(&report) {
+        out.push_str(&line);
+    }
+    if let Some(line) = probe_line(&report) {
         out.push_str(&line);
     }
     if !report.disasm.is_empty() {
