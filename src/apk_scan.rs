@@ -271,6 +271,9 @@ pub fn scan(bytes: &[u8]) -> ScriptReport {
         for sch in &schemes { push(&mut f, "info", "signature scheme", format!("APK signature scheme {sch}"), "modern signing block present".into()); }
         if schemes.is_empty() && !cert_findings.is_empty() { push(&mut f, "info", "signature scheme", "v1 only (JAR signing)".into(), "no v2/v3 block: the older, weaker scheme is the only one".into()); }
         if schemes.is_empty() && cert_findings.is_empty() { push(&mut f, "high", "unsigned APK", "no signing block and no v1 certificate".into(), "nothing ties this file to a publisher: typical of a repackaged build".into()); }
+        for fp in signer_fingerprints(bytes) {
+            push(&mut f, "info", "signer certificate", fp, "SHA-256 of the first certificate in the signing block: compare it with the publisher's known fingerprint".into());
+        }
     }
     f.extend(cert_findings);
     for p in &payloads { push(&mut f, "warn", "embedded payload", p.clone(), "executable/archive hidden in assets: possible second stage. ATT&CK Mobile T1407".into()); }
@@ -319,6 +322,63 @@ pub fn signing_schemes(b: &[u8]) -> Vec<&'static str> {
         };
         if let Some(n) = name { if !out.contains(&n) { out.push(n); } }
         p += 8 + len as usize;
+    }
+    out
+}
+
+fn lp<'a>(b: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+    let len = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?) as usize;
+    let start = *p + 4;
+    let out = b.get(start..start + len)?;
+    *p = start + len;
+    Some(out)
+}
+
+fn scheme_value(b: &[u8], want: u32) -> Option<&[u8]> {
+    const MAGIC: &[u8] = b"APK Sig Block 42";
+    let idx = b.windows(MAGIC.len()).rposition(|w| w == MAGIC)?;
+    if idx < 8 { return None; }
+    let total = u64::from_le_bytes(b.get(idx - 8..idx)?.try_into().ok()?) as usize;
+    if total < 24 { return None; }
+    let start = (idx + 8).checked_sub(total)?;
+    let mut p = start + 8;
+    let end = idx - 8;
+    while p + 12 <= end {
+        let len = u64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?) as usize;
+        if len < 4 || len > end - p { break; }
+        let id = u32::from_le_bytes([b[p + 8], b[p + 9], b[p + 10], b[p + 11]]);
+        if id == want { return b.get(p + 12..p + 8 + len); }
+        p += 8 + len;
+    }
+    None
+}
+
+/// SHA-256 fingerprints of the certificates a v2 or v3 signing block carries, so
+/// a reader has something to compare against a known publisher even when the APK
+/// has no v1 certificate to parse.
+pub fn signer_fingerprints(b: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for id in [0x7109_871au32, 0xf053_68c0] {
+        let Some(v) = scheme_value(b, id) else { continue };
+        let mut p = 0usize;
+        let Some(signers) = lp(v, &mut p) else { continue };
+        let mut q = 0usize;
+        let mut guard = 0;
+        while q + 4 <= signers.len() && guard < 8 {
+            guard += 1;
+            let Some(signer) = lp(signers, &mut q) else { break };
+            let mut r = 0usize;
+            let Some(signed) = lp(signer, &mut r) else { continue };
+            let mut t = 0usize;
+            let Some(_digests) = lp(signed, &mut t) else { continue };
+            let Some(certs) = lp(signed, &mut t) else { continue };
+            let mut c = 0usize;
+            let Some(first) = lp(certs, &mut c) else { continue };
+            if first.len() > 64 {
+                let h = crate::hashes::hex(&crate::hashes::sha256(first));
+                if !out.contains(&h) { out.push(h); }
+            }
+        }
     }
     out
 }

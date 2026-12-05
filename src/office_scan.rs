@@ -76,6 +76,7 @@ pub fn scan(b: &[u8]) -> ScriptReport {
     let mut vba_blobs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut saw_macro = false;
     let mut saw_embed = false;
+    let mut encrypted = false;
     let file_kind;
     if b.starts_with(b"PK") {
         file_kind = "Office Open XML document";
@@ -132,6 +133,12 @@ pub fn scan(b: &[u8]) -> ScriptReport {
             vba_blobs.push(("ole".into(), b.to_vec()));
             saw_macro = true;
         }
+        let enc_pkg: Vec<u8> = "EncryptedPackage".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        let enc_info: Vec<u8> = "EncryptionInfo".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        if b.windows(enc_pkg.len()).any(|w| w == &enc_pkg[..]) || b.windows(enc_info.len()).any(|w| w == &enc_info[..]) {
+            findings.push(f("warn", "encrypted document", "EncryptionInfo / EncryptedPackage".into(), "the file is password-protected: its contents, including any macros, cannot be inspected statically"));
+            encrypted = true;
+        }
         let eq: Vec<u8> = "Equation Native".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         if b.windows(eq.len()).any(|w| w == &eq[..]) {
             findings.push(f("high", "Equation Editor object", "Equation Native".into(), "classic exploit target (CVE-2017-11882 family)"));
@@ -163,11 +170,29 @@ pub fn scan(b: &[u8]) -> ScriptReport {
         for x in inner.findings { if x.kind == "url" && !findings.iter().any(|y| y.value == x.value) { findings.push(x); } }
         findings.push(f("info", "VBA source recovered", format!("{} chars", src.len()), "decompressed with MS-OVBA and scanned as text"));
     }
-    if !saw_macro && !saw_embed {
+    if !saw_macro && !saw_embed && !encrypted {
         findings.push(f("info", "no macros, no embedded objects", file_kind.to_string(), "nothing in this file runs code on open: no VBA project, no XLM macro sheet, no ActiveX and no embedded object"));
     }
     let mut score = 0u32;
-    for x in &findings { score += match x.severity.as_str() { "high" => 25, "warn" => 10, _ => 1 }; }
+    let mut unclassified: Vec<String> = Vec::new();
+    for x in &findings {
+        score += match (x.severity.as_str(), x.kind.as_str()) {
+            ("high", _) => 25,
+            ("warn", _) => 10,
+            ("info", "no macros, no embedded objects") => 0,
+            ("info", "ActiveX control" | "object class set" | "large hex blob" | "hyperlink" | "CreateObject" | "Environ" | "VBA source recovered" | "VBA source not recovered") => 1,
+            ("info", other) => {
+                unclassified.push(other.to_string());
+                0
+            }
+            _ => 0,
+        };
+    }
+    if !unclassified.is_empty() {
+        unclassified.sort();
+        unclassified.dedup();
+        findings.push(f("info", "unclassified finding", unclassified.join(", "), "these kinds have no decided weight and score zero: give them one in the scoring match"));
+    }
     findings.sort_by_key(|x| match x.severity.as_str() { "high" => 0, "warn" => 1, _ => 2 });
     ScriptReport { file_kind: file_kind.into(), layers: 0, score: score.min(100), findings }
 }
