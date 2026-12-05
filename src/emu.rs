@@ -1736,6 +1736,22 @@ impl Emu {
         }
     }
 
+    fn mem_target(&self, ins: &Instruction) -> Result<Option<(u64, usize)>, String> {
+        let has_mem = matches!(ins.op_kind(0), OpKind::Memory) || matches!(ins.op_kind(1), OpKind::Memory);
+        if has_mem {
+            Ok(Some(self.mem_op(ins)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn op_write_at(&mut self, ins: &Instruction, n: u32, v: u64, tgt: Option<(u64, usize)>) -> Result<(), String> {
+        match (ins.op_kind(n), tgt) {
+            (OpKind::Memory, Some((addr, size))) => self.mem.write_int(addr, v, size),
+            _ => self.set_op(ins, n, v),
+        }
+    }
+
     fn op_size(&self, ins: &Instruction, n: u32) -> usize {
         match ins.op_kind(n) {
             OpKind::Register => reg_part(ins.op_register(n)).map(|(_, _, s)| s as usize).unwrap_or(8),
@@ -1909,10 +1925,11 @@ impl Emu {
                 self.cpu.of = x & 0x800 != 0;
             }
             Mnemonic::Xchg => {
+                let tgt = self.mem_target(ins)?;
                 let a = self.op_value(ins, 0)?;
                 let b = self.op_value(ins, 1)?;
-                self.set_op(ins, 0, b)?;
-                self.set_op(ins, 1, a)?;
+                self.op_write_at(ins, 0, b, tgt)?;
+                self.op_write_at(ins, 1, a, tgt)?;
             }
             Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test | Mnemonic::Adc | Mnemonic::Sbb => {
                 let size = self.op_size(ins, 0);
@@ -2508,6 +2525,7 @@ impl Emu {
                 let size = self.op_size(ins, 0);
                 let bits = (size * 8) as u32;
                 let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let tgt = self.mem_target(ins)?;
                 let dst = self.op_value(ins, 0)?;
                 let src = self.op_value(ins, 1)? & mask;
                 let (r, c) = dst.overflowing_add(src);
@@ -2515,8 +2533,8 @@ impl Emu {
                 self.cpu.cf = c && bits >= 64 || (dst & mask) + src > mask;
                 self.cpu.of = ((dst ^ r) & (src ^ r)) >> (bits - 1) & 1 == 1;
                 self.set_szp(r, size);
-                self.set_op(ins, 1, dst & mask)?;
-                self.set_op(ins, 0, r)?;
+                self.op_write_at(ins, 1, dst & mask, tgt)?;
+                self.op_write_at(ins, 0, r, tgt)?;
             }
             Mnemonic::Cmpxchg => {
                 let size = self.op_size(ins, 0);
@@ -4880,6 +4898,32 @@ mod tests {
         }
         assert_eq!(e.cpu.regs[RCX] & 0xFFFF_FFFF, 1, "cmpxchg stored src into dst on equal");
         assert_eq!(e.cpu.regs[RDX] & 0xFFFF_FFFF, 1, "xadd put old dst into src");
+    }
+
+    #[test]
+    fn xadd_takes_the_memory_address_before_it_writes_the_source_byte() {
+        let mut code = vec![0x48, 0xB9];
+        code.extend_from_slice(&0x140003000u64.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0xC0, 0x29, 0xC3]);
+        let mut e = blob_emu(&code);
+        e.mem.write_int(0x140003000, 0x01, 1).unwrap();
+        e.step();
+        e.step();
+        assert_eq!(e.mem.read_int(0x140003000, 1).unwrap(), 0x31, "the sum landed at the address the original rcx gave");
+        assert_eq!(e.cpu.regs[RCX], 0x140000100, "ch holds the old destination byte, so rcx moved by one byte");
+    }
+
+    #[test]
+    fn xchg_takes_the_memory_address_before_it_writes_the_register() {
+        let mut code = vec![0x48, 0xB9];
+        code.extend_from_slice(&0x140003000u64.to_le_bytes());
+        code.extend_from_slice(&[0x87, 0x09, 0xC3]);
+        let mut e = blob_emu(&code);
+        e.mem.write_int(0x140003000, 0x11223344, 4).unwrap();
+        e.step();
+        e.step();
+        assert_eq!(e.mem.read_int(0x140003000, 4).unwrap(), 0x40003000, "the register went to the address the original rcx gave");
+        assert_eq!(e.cpu.regs[RCX] & 0xFFFF_FFFF, 0x11223344, "the memory value came back in ecx");
     }
 
     #[test]
