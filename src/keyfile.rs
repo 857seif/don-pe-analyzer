@@ -71,3 +71,129 @@ pub fn storage_description() -> &'static str {
 pub fn looks_protected(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_err() || bytes.contains(&0)
 }
+
+fn store_dir() -> std::path::PathBuf {
+    crate::config::config_path().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Where a named secret lives: next to don.conf, as `<name>.key`.
+pub fn secret_path(name: &str) -> Option<std::path::PathBuf> {
+    if !name_ok(name) {
+        return None;
+    }
+    Some(store_dir().join(format!("{name}.key")))
+}
+
+fn set_owner_only(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Write a secret to `path` through a temporary file, so a crash mid-write cannot
+/// leave a half-written key behind, and restrict the file to the owner on unix.
+pub fn store_at(path: &std::path::Path, secret: &str) -> Result<std::path::PathBuf, String> {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err("the secret is empty".into());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let blob = protect(secret.as_bytes())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &blob).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    set_owner_only(&tmp);
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    Ok(path.to_path_buf())
+}
+
+/// Read a secret back. `None` means no file, or a file this account cannot decrypt.
+pub fn load_at(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read(path).ok()?;
+    let plain = if looks_protected(&raw) { unprotect(&raw).ok()? } else { raw };
+    let text = String::from_utf8(plain).ok()?;
+    let t = text.trim().to_string();
+    if t.is_empty() { None } else { Some(t) }
+}
+
+pub fn store(name: &str, secret: &str) -> Result<std::path::PathBuf, String> {
+    let path = secret_path(name).ok_or("a secret name may hold only letters, digits, '_', '-' and '.'")?;
+    store_at(&path, secret)
+}
+
+pub fn load(name: &str) -> Option<String> {
+    load_at(&secret_path(name)?)
+}
+
+pub fn exists(name: &str) -> bool {
+    secret_path(name).map(|p| p.is_file()).unwrap_or(false)
+}
+
+pub fn remove(name: &str) -> bool {
+    match secret_path(name) {
+        Some(p) if p.is_file() => std::fs::remove_file(p).is_ok(),
+        _ => false,
+    }
+}
+
+/// Names of the stored secrets, sorted. Contents are never read here.
+pub fn list() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(store_dir()) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(stem) = name.strip_suffix(".key") {
+                if name_ok(stem) {
+                    out.push(stem.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_survives_a_round_trip() {
+        let dir = std::env::temp_dir().join(format!("don_keyfile_{}", std::process::id()));
+        let path = dir.join("cape_token.key");
+        store_at(&path, "  token-value-123  ").unwrap();
+        assert_eq!(load_at(&path).as_deref(), Some("token-value-123"));
+        store_at(&path, "second-value").unwrap();
+        assert_eq!(load_at(&path).as_deref(), Some("second-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_at(&path).is_none());
+    }
+
+    #[test]
+    fn empty_secrets_and_odd_names_are_refused() {
+        let dir = std::env::temp_dir().join(format!("don_keyfile_b_{}", std::process::id()));
+        assert!(store_at(&dir.join("x.key"), "   ").is_err());
+        assert!(secret_path("../escape").is_none());
+        assert!(secret_path("a/b").is_none());
+        assert!(secret_path("cape_token").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_text_is_recognised_as_not_protected() {
+        assert!(!looks_protected(b"plain token"));
+        assert!(looks_protected(&[0xff, 0x00, 0x12]));
+        assert_eq!(storage_is_encrypted(), cfg!(windows));
+    }
+}
