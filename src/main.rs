@@ -1796,16 +1796,26 @@ fn main() -> Result<()> {
             } else {
                 match unpack::unpack(&cli.file, output.as_deref()) {
                     Ok(p) => {
-                        println!("{p}");
-                        let outcome = if p.contains("no static recovery possible") {
-                            "detected, not recovered"
-                        } else if p.contains("partially recovered") {
-                            "partially recovered, sections only"
+                        let known = unpack::vmp_static_family(&p);
+                        if cli.json {
+                            let mut obj = unpack::static_unpack_json(&cli.file, output.as_deref())
+                                .unwrap_or_else(|| serde_json::json!({"report": p.clone()}));
+                            if let Some((name, reason)) = known {
+                                obj["family"] = serde_json::json!({"name": name, "reason": reason});
+                            }
+                            println!("{}", serde_json::to_string_pretty(&obj)?);
                         } else {
-                            "statically extracted"
-                        };
-                        if let Some(line) = unpack::families_line_with_known(&cli.file, Some(outcome), unpack::vmp_static_family(&p)) {
-                            println!("{line}");
+                            println!("{p}");
+                            let outcome = if p.contains("no static recovery possible") {
+                                "detected, not recovered"
+                            } else if p.contains("partially recovered") {
+                                "partially recovered, sections only"
+                            } else {
+                                "statically extracted"
+                            };
+                            if let Some(line) = unpack::families_line_with_known(&cli.file, Some(outcome), known) {
+                                println!("{line}");
+                            }
                         }
                     }
                     Err(e) => {
