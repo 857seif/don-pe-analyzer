@@ -376,7 +376,7 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     if let Some(line) = p.checksum_line() {
         pr.structure.push(line);
     }
-    pr.structure.extend(p.header_facts());
+    pr.structure.extend(p.parse_facts());
     for w in &p.warnings {
         push_unique(&mut pr.structure, w.clone());
     }
