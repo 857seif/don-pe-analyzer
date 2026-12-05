@@ -120,9 +120,9 @@ fn reason_line(s: &Signal) -> String {
 /// Band for a score. Kept apart from the scoring maths so the thresholds can be
 /// reasoned about and tested without a file.
 pub fn band(score: u32, corroborated: bool) -> &'static str {
-    if score >= 60 && corroborated {
+    if score >= 55 && corroborated {
         "malicious"
-    } else if score >= 30 || score >= 60 {
+    } else if score >= 30 || score >= 55 {
         "suspicious"
     } else if score >= 10 {
         "low suspicion"
@@ -135,7 +135,7 @@ pub fn band(score: u32, corroborated: bool) -> &'static str {
 /// malicious / benign assessment. The score is a heuristic and says so; every
 /// point and every subtraction is a Signal carrying the detector that fired,
 /// the evidence it saw and a one-line reason.
-pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[crate::strings::Found], opaque: bool) -> Threat {
+pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[crate::strings::Found], opaque: bool, packing: u32) -> Threat {
     let mut signals: Vec<Signal> = Vec::new();
     let mut cats: Vec<(&'static str, f64, usize, bool, Vec<&crate::behavior::Behavior>)> = Vec::new();
     for b in behaviors {
@@ -276,16 +276,29 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
     let strong_cats = cats.iter().filter(|(_, best, _, _, _)| *best >= 12.0).count();
     let top_high = cats.iter().any(|(_, best, _, high, _)| *high && *best >= 26.0);
     let corroborated = strong_cats >= 2 || top_high;
-    let level = band(score, corroborated);
     let mut caveats = Vec::new();
-    if score >= 60 && !corroborated {
+    let raw_level = band(score, corroborated);
+    let level = if opaque {
+        "suspicious"
+    } else if packing >= 5 && raw_level == "benign-looking" {
+        "low suspicion"
+    } else {
+        raw_level
+    };
+    if level != raw_level {
+        caveats.push(format!(
+            "the score alone reads {raw_level}, and the level is held at {level}: {}",
+            if opaque { "the payload is packed or encrypted, so nothing here can call it quiet" } else { "the file is packed, and a packed file is never reported as benign-looking" }
+        ));
+    }
+    if score >= 55 && !corroborated {
         caveats.push("one strong signal only: the score would reach the malicious band but nothing else corroborates it, so it is held at suspicious".to_string());
     }
     if opaque {
         caveats.push("the payload is packed or encrypted: behaviour detection only sees the outer stub, so a low score here is not a clean bill of health".to_string());
     }
     caveats.push("static analysis only: a capability present in the imports or strings is not proof that the code runs it".to_string());
-    let confidence = if (score >= 60 && corroborated) || (score <= 9 && !benign_signals.is_empty()) {
+    let confidence = if (score >= 55 && corroborated) || (score <= 9 && !benign_signals.is_empty()) {
         "high"
     } else if score >= 10 && behaviors.iter().all(|b| b.confidence == "low") {
         "low"
@@ -454,7 +467,7 @@ pub fn analyze(p: &Parsed) -> Verdict {
     let found = crate::strings::extract(&p.bytes, 5);
     let plain: Vec<String> = found.iter().map(|f| f.text.clone()).collect();
     let behaviours = crate::behavior::scan_parsed(p, &plain);
-    let threat = assess(p, &behaviours, &found, opaque);
+    let threat = assess(p, &behaviours, &found, opaque, score);
     let mut head = Vec::new();
     head.push(format!(
         "malicious / benign: {} ({} / 100, {} confidence, {} behaviour signal(s) weighted, {} benign offset(s))",
