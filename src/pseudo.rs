@@ -1471,6 +1471,7 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
             }
         }
         Region::If { addr, cond, then, els, .. } => {
+            record_emitted(*addr);
             if labels.contains(addr) {
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
@@ -1483,6 +1484,7 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
             out.push_str(&format!("{pad}}}\n"));
         }
         Region::While { addr, cond, forever, body, .. } => {
+            record_emitted(*addr);
             if labels.contains(addr) {
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
@@ -1495,6 +1497,7 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
             out.push_str(&format!("{pad}}}\n"));
         }
         Region::DoWhile { addr, cond, body } => {
+            record_emitted(*addr);
             if labels.contains(addr) {
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
@@ -1509,6 +1512,7 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
     if skip.contains(&b.start) {
         return;
     }
+    record_emitted(b.start);
     let pad = "    ".repeat(ind);
     if labels.contains(&b.start) {
         out.push_str(&format!("{pad}loc_{:x}:\n", b.start));
@@ -1622,6 +1626,29 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64, frame: &Frame) 
 
 /// Render the whole function as pseudo-C.
 
+thread_local! {
+    static EMITTED: std::cell::RefCell<Option<BTreeSet<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_emitted(a: u64) {
+    EMITTED.with(|e| {
+        if let Some(s) = e.borrow_mut().as_mut() {
+            s.insert(a);
+        }
+    });
+}
+
+/// The same text `render` returns, plus the addresses of the blocks whose statements or
+/// tail reached it. The set is what the renderer did, not what it should have done: a
+/// test compares it against reachability computed from the CFG.
+#[doc(hidden)]
+pub fn render_coverage(d: &Disassembler, f: &Function) -> (String, BTreeSet<u64>) {
+    EMITTED.with(|e| *e.borrow_mut() = Some(BTreeSet::new()));
+    let text = render(d, f);
+    let set = EMITTED.with(|e| e.borrow_mut().take().unwrap_or_default());
+    (text, set)
+}
+
 pub fn render(d: &Disassembler, f: &Function) -> String {
     let frame = detect_frame(f, d.bits);
     let mut pblocks = build_pblocks(d, f, &frame);
@@ -1701,6 +1728,7 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
                     }
                 }
             }
+            record_emitted(t);
             inline_skip.insert(t);
         }
     }
