@@ -149,3 +149,22 @@ fn switch_cases_that_return_are_inlined_under_their_case() {
     assert!(c.contains("default:"), "{c}");
     assert!(c.contains("eax = 0xff;"), "{c}");
 }
+
+#[test]
+fn a_stack_slot_is_read_and_written_by_name() {
+    let code: &[u8] = &[
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp,rsp
+        0x48, 0x83, 0xec, 0x20, // sub rsp,0x20
+        0x89, 0x45, 0xf8, // mov [rbp-8],eax
+        0x8b, 0x4d, 0xf8, // mov ecx,[rbp-8]
+        0x48, 0x83, 0xc4, 0x20, // add rsp,0x20
+        0x5d, // pop rbp
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("u32 var_8;"), "{c}");
+    assert!(c.contains("var_8 = eax;"), "{c}");
+    assert!(c.contains("ecx = var_8;"), "{c}");
+    assert!(!c.contains("*(u32*)var_8"), "{c}");
+}
