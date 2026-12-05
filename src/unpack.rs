@@ -1156,6 +1156,13 @@ pub fn unpack_emu_facts(
         if let Some(line) = unwritten_fault_line(&p, &report) {
             out.push_str(&format!("\n{line}"));
         }
+        if report.stop_reason.contains("jumped to unmapped memory") {
+            if let Some((from, slot)) = report.stop_slot.filter(|(_, s)| *s != 0) {
+                out.push_str(&format!(
+                    "\nexecution left the image from the instruction at {from:#x}; the last memory operand the run read before that was [{slot:#x}]"
+                ));
+            }
+        }
         if let Some(va) = entry {
             let img_hi = base
                 + p.sections
