@@ -26,6 +26,34 @@ pub struct KeyCandidate {
     /// register was loaded from a nearby `lea reg, [rip+disp]` or `mov reg, imm`.
     /// Heuristic: loop counters mutate the register, so this is the region START.
     pub target_va: Option<u64>,
+    /// bytes available from target_va to the end of its section, when resolved
+    pub target_len: Option<usize>,
+    /// ranking score: higher means more of the decode-loop shape is present
+    pub score: u8,
+}
+
+/// True when `ip` sits inside a backward branch's span, which is the shape of a loop body.
+fn in_any_loop(loops: &[(u64, u64)], ip: u64) -> bool {
+    loops.iter().any(|&(target, branch)| target <= ip && ip <= branch)
+}
+
+/// Rank a candidate. A constant applied to memory inside a loop, with the region
+/// resolved, is the strongest static shape; a register-only constant is weakest.
+fn score_of(in_loop: bool, mem_dst: bool, has_target: bool, width: u8) -> u8 {
+    let mut s = 0u8;
+    if mem_dst {
+        s += 2;
+    }
+    if in_loop {
+        s += 2;
+    }
+    if has_target {
+        s += 1;
+    }
+    if width == 1 {
+        s += 1;
+    }
+    s
 }
 
 pub fn scan(p: &Parsed) -> Vec<KeyCandidate> {
@@ -38,15 +66,17 @@ pub fn scan(p: &Parsed) -> Vec<KeyCandidate> {
     let entry_va = p.headers.image_base + p.headers.entry_rva as u64;
     let funcs = d.discover(64);
     for f in &funcs {
-        // collect backward branch targets across the function
-        let mut backward: Vec<u64> = Vec::new();
+        // collect backward branch spans: (target, branch address). A candidate is
+        // inside a loop only when it sits between a branch and its target, which
+        // is what makes the constant part of a repeated operation.
+        let mut loops: Vec<(u64, u64)> = Vec::new();
         for b in &f.blocks {
             for ins in &b.insns {
                 match ins.flow_control() {
                     FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
                         let t = ins.near_branch_target();
                         if t < ins.ip() {
-                            backward.push(t);
+                            loops.push((t, ins.ip()));
                         }
                     }
                     _ => {}
@@ -124,7 +154,7 @@ pub fn scan(p: &Parsed) -> Vec<KeyCandidate> {
                     OpKind::Memory | OpKind::MemorySegSI | OpKind::MemorySegESI
                     | OpKind::MemorySegRSI | OpKind::MemorySegDI | OpKind::MemorySegEDI
                     | OpKind::MemoryESDI | OpKind::MemoryESEDI);
-                let in_loop = backward.iter().any(|&t| t <= ins.ip());
+                let in_loop = in_any_loop(&loops, ins.ip());
                 let imm_width: u8 = match ins.op_kind(1) {
                     OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 => 1,
                     _ => 4,
@@ -142,6 +172,13 @@ pub fn scan(p: &Parsed) -> Vec<KeyCandidate> {
                 } else {
                     None
                 };
+                let target_len = target_va.and_then(|va| {
+                    let rva = va.checked_sub(p.headers.image_base)?;
+                    if rva > u32::MAX as u64 {
+                        return None;
+                    }
+                    p.bytes_at_rva(rva as u32).map(|b| b.len())
+                });
                 // add/sub on a register with a small positive or small negative immediate is pointer
                 // and counter arithmetic (`add rax, 4`, `sub rsi, -4`), not a key.
                 if !mem_dst && matches!(m, Mnemonic::Add | Mnemonic::Sub) && matches!(ins.op0_register(), Register::RSP | Register::ESP) {
@@ -177,6 +214,8 @@ pub fn scan(p: &Parsed) -> Vec<KeyCandidate> {
                     imm,
                     imm_width,
                     target_va,
+                    target_len,
+                    score: score_of(in_loop, mem_dst, target_va.is_some(), imm_width),
                 });
             }
         }
@@ -185,9 +224,15 @@ pub fn scan(p: &Parsed) -> Vec<KeyCandidate> {
             break;
         }
     }
-    out.sort_by_key(|c| if c.confidence == "high" { 0 } else { 1 });
+    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.va.cmp(&b.va)));
     out.truncate(64);
     out
+}
+
+/// The candidate worth showing first, if any: the highest score with a resolved
+/// decode target, which is the one an analyst can test against the bytes.
+pub fn best(cands: &[KeyCandidate]) -> Option<&KeyCandidate> {
+    cands.iter().filter(|c| c.target_va.is_some()).max_by_key(|c| c.score).or_else(|| cands.first())
 }
 
 pub fn print_human(cands: &[KeyCandidate]) {
@@ -197,8 +242,48 @@ pub fn print_human(cands: &[KeyCandidate]) {
     }
     println!("(heuristic hints for triage - NOT verified keys)");
     for c in cands {
-        println!("{} {} [{} confidence]{}", c.va, c.instruction, c.confidence,
+        println!("{} {} [{} confidence, score {}]{}", c.va, c.instruction, c.confidence, c.score,
             if c.in_loop { " in-loop" } else { "" });
+        if let Some(va) = c.target_va {
+            match c.target_len {
+                Some(n) => println!("    target {va:#x}, {n} bytes left in its section"),
+                None => println!("    target {va:#x}"),
+            }
+        }
         println!("    key {} - {}", c.key, c.note);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_membership_needs_the_span() {
+        let loops = [(0x1000u64, 0x1010u64)];
+        assert!(in_any_loop(&loops, 0x1004));
+        assert!(in_any_loop(&loops, 0x1010));
+        assert!(!in_any_loop(&loops, 0x0fff));
+        assert!(!in_any_loop(&loops, 0x1011));
+    }
+
+    #[test]
+    fn score_prefers_memory_inside_a_loop_with_a_target() {
+        assert_eq!(score_of(true, true, true, 1), 6);
+        assert_eq!(score_of(true, true, false, 4), 4);
+        assert_eq!(score_of(false, true, true, 1), 4);
+        assert!(score_of(true, true, true, 1) > score_of(false, false, false, 4));
+    }
+
+    #[test]
+    fn best_prefers_a_resolved_target() {
+        let mk = |va: &str, score: u8, target: Option<u64>| KeyCandidate {
+            va: va.into(), section: ".text".into(), instruction: String::new(), key: "0x11".into(), in_loop: true,
+            confidence: "high".into(), note: String::new(), op: "xor".into(), imm: 0x11, imm_width: 1,
+            target_va: target, target_len: target.map(|_| 100), score,
+        };
+        let v = vec![mk("0x1", 6, None), mk("0x2", 5, Some(0x4000))];
+        assert_eq!(best(&v).map(|c| c.va.as_str()), Some("0x2"));
+        assert!(best(&[]).is_none());
     }
 }

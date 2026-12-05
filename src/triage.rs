@@ -49,6 +49,9 @@ fn recommended_actions(core: &str, net: usize, packed: bool) -> Vec<String> {
     }
     if packed {
         out.push("it is packed or encrypted: unpack first - (don FILE unpack --emu) follows the stub in the interpreter and recovers what it decrypts, nothing runs on your machine; plain (don FILE unpack) handles the known packers".into());
+        if high || susp {
+            out.push("for the behaviour behind the stub, detonate it on your own CAPE server with (don FILE dynamic --server URL --yes): the sample runs in that server's guest VM, never here".into());
+        }
     }
     if core.starts_with("Office") || core.contains("Office document") || core.contains("RTF document") {
         out.push("do not enable macros or editing; the extracted macro text is shown above".into());
@@ -277,6 +280,10 @@ fn triage_core(bytes: &[u8]) -> String {
     }
     let carved = crate::carve::carve(&p.bytes).into_iter().filter(|c| c.offset > 0).count();
     if carved > 0 { o.push_str(&format!("embedded  : {carved} possible embedded file(s), see: carve\n")); }
+    let (rq, rwhy) = crate::ransom::quick_signals(&strs);
+    if rq > 0 {
+        o.push_str(&format!("ransom    : {rq} locker signal(s) - {} (see: ransom)\n", rwhy.first().cloned().unwrap_or_default()));
+    }
     o.push_str("top reasons:\n");
     let mut n = 0;
     for r in v.reasons.iter().take(2) { o.push_str(&format!("  [structure] {r}\n")); n += 1; }
@@ -293,6 +300,7 @@ fn triage_core(bytes: &[u8]) -> String {
     if n == 0 { o.push_str("  none found\n"); }
     let mut nx = vec!["behavior", "packers", "mitre", "net", "case --out DIR"];
     if p.clr.is_some() { nx.insert(0, "il"); }
+    if rq > 0 { nx.insert(0, "ransom"); }
     next_steps(&mut o, &nx);
     o
 }
