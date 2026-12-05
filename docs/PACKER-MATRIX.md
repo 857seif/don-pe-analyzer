@@ -20,9 +20,15 @@ Anyone reading this list should assume the reverse of what the two names suggest
 
 | family | what is done | function |
 |---|---|---|
-| FSG, Petite, PECompact, NsPack, WinUpack, MEW, kkrunchy | OEP candidate and import table located and repaired, no codec | `packrec::recover` with `decoded=false`, `src/packrec.rs:334`, through `find_oep` `:192` and `repair_imports` `:219` |
+| FSG, Petite, PECompact, NsPack, WinUpack, MEW, kkrunchy | OEP candidate and import table located and repaired, no codec, when the file allows it | `packrec::recover` with `decoded=false`, `src/packrec.rs:334`, through `find_oep` `:192` and `repair_imports` `:219` |
 
-The output says so in those words: entry point and import table restored, code sections still packed, no public static codec ported for this packer yet.
+That row is a route, not a result, and the difference matters. Every one of those families enters the same function, which starts by reading the code at the header's `AddressOfEntryPoint`. When a packer writes a bogus entry point, that read fails before anything looks at a stub: the ASPack sample the packer work turned up carries `AddressOfEntryPoint` 0x9010b with the sections ending at 0x57000. On such a file the family is named and the recovery errors out.
+
+Where the header entry point is real, the stub is read and `find_oep` looks for exactly two shapes in it: `push imm32; ret`, or a relative `jmp` whose target lands in a section that is executable, is not a known packed-storage section, and is not the stub's own section. A stub that transfers control any other way cannot be recovered by this layer at all.
+
+Measured on the Petite sample in hand: its entry point 0x1810b is inside `.petite`, so the stub is read; the stub holds 39 relative jumps and none of them lands anywhere `valid_oep` accepts, and there is no `push imm32; ret` in the file whose target is inside a section. Petite therefore fails for a reason that relocating the stub cannot fix.
+
+The output, when it succeeds, says so in those words: entry point and import table restored, code sections still packed, no public static codec ported for this packer yet.
 
 ## Detection only: a name and a verdict, nothing decoded
 
@@ -39,7 +45,7 @@ The output says so in those words: entry point and import table restored, code s
 
 ## The shape of the problem
 
-Detection covers 25 section-name signatures, 17 body markers and 3 entry-point stubs, about 32 distinct families. Four of them have a decoder, one of those four (VMProtect) decodes only in compression mode, and one of them (MPRESS) has not been shown to decode a real file at all. Seven get an entry point and an import table and nothing more. Everything else is a name and a verdict.
+Detection covers 25 section-name signatures, 17 body markers and 3 entry-point stubs, about 32 distinct families. Four of them have a decoder, one of those four (VMProtect) decodes only in compression mode, and one of them (MPRESS) has not been shown to decode a real file at all. Seven are routed to entry-point-and-imports recovery, which succeeds only on a file whose header entry point is real and whose stub ends in one of two known transfer shapes - a route, not a result. Everything else is a name and a verdict.
 
 ## Two gaps
 
