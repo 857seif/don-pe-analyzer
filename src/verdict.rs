@@ -25,6 +25,9 @@ pub struct Threat {
     pub behaviours: usize,
     pub signals: Vec<Signal>,
     pub techniques: Vec<String>,
+    /// Why the verdict landed on its band, in the words of the signals that
+    /// moved it, biggest mover first.
+    pub band_reason: Vec<String>,
 }
 
 const CAT_WEIGHT: &[(&str, u32)] = &[
@@ -113,6 +116,47 @@ fn reason_line(s: &Signal) -> String {
     }
     if !s.evidence.is_empty() {
         out.push_str(&format!("; seen: {}", clip(&s.evidence.join(", "), 180)));
+    }
+    out
+}
+
+/// Why the verdict landed on its band, in the words of the signals that moved
+/// it, biggest mover first, so a reader who disagrees can name the line to argue
+/// with instead of the score.
+pub fn band_reason_lines(signals: &[Signal], band: &str, score: u32, corroborated: bool, clean: &[CleanCheck]) -> Vec<String> {
+    let mut out = vec![match band {
+        "malicious" => format!("band malicious at {score}/100: past the 55-point line, with a second category or one high-confidence category backing it"),
+        "suspicious" if score >= 55 => format!("band suspicious at {score}/100: past 55 points, but only one category carries it, so it stops one band short of malicious"),
+        "suspicious" => format!("band suspicious at {score}/100: past the 30-point line"),
+        "low suspicion" => format!("band low suspicion at {score}/100: past 10 points, under 30"),
+        _ => format!("band benign-looking at {score}/100: nothing reached the 10-point line"),
+    }];
+    let mut ranked: Vec<&Signal> = signals.iter().filter(|s| s.points > 0).collect();
+    ranked.sort_by(|a, b| b.points.cmp(&a.points));
+    for s in ranked.iter().take(3) {
+        out.push(format!(
+            "moved it +{} {} - {} [{}{}]{}",
+            s.points,
+            s.category,
+            s.name,
+            s.confidence,
+            if s.technique.is_empty() { String::new() } else { format!(", {}", s.technique) },
+            if s.evidence.is_empty() { String::new() } else { format!(", seen {}", clip(&s.evidence.join(", "), 120)) }
+        ));
+    }
+    if ranked.is_empty() {
+        out.push("nothing moved it: no signal added a point".to_string());
+        for c in clean.iter().take(2) {
+            out.push(format!("checked clean: {} ({})", c.name, c.evidence));
+        }
+    }
+    let mut credits: Vec<&Signal> = signals.iter().filter(|s| s.points < 0).collect();
+    credits.sort_by(|a, b| a.points.cmp(&b.points));
+    if let Some(s) = credits.first() {
+        out.push(format!("held it down {} {}", s.points, s.name));
+    }
+    if !corroborated && !ranked.is_empty() && score >= 10 {
+        out.push("no second category corroborates the top one".to_string());
     }
     out
 }
@@ -390,9 +434,10 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
         }
     }
     let mut rule_points = 0u32;
-    let mut rules_ran = false;
-    if let Ok(matches) = crate::rules::match_rules(&p.bytes, crate::rules::BUNDLED, Some(p)) {
-        rules_ran = true;
+    let bundled = crate::rules::bundled_parsed();
+    let rules_ran = !bundled.is_empty();
+    {
+        let matches = crate::rules::match_parsed(bundled, &p.bytes, Some(p));
         let mut ranked: Vec<&crate::rules::RuleMatch> = matches.iter().collect();
         ranked.sort_by(|a, b| b.severity_rank().cmp(&a.severity_rank()).then(b.weight.cmp(&a.weight)));
         for m in ranked {
@@ -564,7 +609,8 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
     techniques.sort();
     techniques.dedup();
     let reasons: Vec<String> = signals.iter().map(reason_line).collect();
-    Threat { level, score, confidence, reasons, benign_signals, caveats, behaviours: behaviors.len(), signals, techniques }
+    let band_reason = band_reason_lines(&signals, raw_level, score, corroborated, &clean_checks);
+    Threat { level, score, confidence, reasons, benign_signals, caveats, behaviours: behaviors.len(), signals, techniques, band_reason }
 }
 
 const PACKER_SECTIONS: &[(&str, &str)] = &[
@@ -732,6 +778,7 @@ pub fn analyze(p: &Parsed) -> Verdict {
         threat.behaviours,
         threat.benign_signals.iter().filter(|s| s.starts_with('-')).count()
     ));
+    head.extend(threat.band_reason.iter().cloned());
     head.extend(threat.reasons.iter().cloned());
     head.extend(threat.benign_signals.iter().cloned());
     head.extend(threat.caveats.iter().map(|c| format!("note: {c}")));
