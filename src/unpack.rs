@@ -284,6 +284,91 @@ fn probe_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(s)
 }
 
+pub fn static_unpack_json(path: &str, output: Option<&str>) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(path).ok()?;
+    let p = crate::pe_info::parse(bytes).ok()?;
+    if !crate::vmp_static::applicable(&p) {
+        return None;
+    }
+    let out_path = match output {
+        Some(o) => o.to_string(),
+        None => format!("{path}.unpacked.bin"),
+    };
+    match crate::vmp_static::unpack(&p) {
+        Ok(st) => {
+            let _ = std::fs::write(&out_path, &st.image);
+            Some(serde_json::json!({
+                "path": path,
+                "output_path": out_path,
+                "output_bytes": st.image.len(),
+                "blocks": st.blocks,
+                "lzma_properties": format!(
+                    "{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4]
+                ),
+                "dictionary": st.dict_size,
+                "clipped": st
+                    .clipped
+                    .iter()
+                    .map(|(rva, was, kept)| serde_json::json!({"rva": rva, "decoded_bytes": was, "kept_bytes": kept}))
+                    .collect::<Vec<_>>(),
+                "report": vmp_static_report(&st, &out_path),
+            }))
+        }
+        Err(e) => Some(serde_json::json!({"path": path, "error": e.to_string()})),
+    }
+}
+
+fn vmp_entry_note(image: &[u8]) -> String {
+    let Ok(q) = crate::pe_info::parse(image.to_vec()) else {
+        return String::new();
+    };
+    let ep = q.headers.entry_rva;
+    let where_ = q
+        .sections
+        .iter()
+        .find(|s| ep >= s.virtual_address && ep < s.virtual_address + s.virtual_size.max(s.raw_size).max(1))
+        .map(|s| crate::stub::section_label(&s.name))
+        .unwrap_or_else(|| "no section".to_string());
+    let mut out = format!(
+        "\nthe image's entry point was not rewritten: it still points at RVA {ep:#x} inside {where_}, which is the protector's own section, not the code the blocks carried"
+    );
+    match q.clr.as_ref() {
+        Some(c) if c.entry_point != 0 => out.push_str(&format!(
+            ". This is a managed image: the entry the runtime uses is the CLI header's token {:#x}, and the metadata and the recovered code are both in the image",
+            c.entry_point
+        )),
+        _ => out.push_str(". For a native image the real entry point is not known statically and Don does not invent one"),
+    }
+    out
+}
+
+pub fn vmp_static_report(st: &crate::vmp_static::StaticUnpack, out_path: &str) -> String {
+    let mut out = format!(
+        "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})",
+        st.image.len(),
+        st.blocks,
+        st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
+        st.dict_size
+    );
+    out.push_str("\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run");
+    out.push_str("\nsection headers in the new image point their raw data at the section's own virtual address, which is what a memory image looks like, not what a file on disk looks like");
+    out.push_str(&vmp_entry_note(&st.image));
+    if !st.clipped.is_empty() {
+        let list: Vec<String> = st
+            .clipped
+            .iter()
+            .map(|(rva, was, kept)| format!("{rva:#x} decoded {was} bytes, kept {kept}"))
+            .collect();
+        out.push_str(&format!(
+            "\n{} block(s) decoded longer than the space the destination section declares and were clipped: {}. Block lengths are rounded up to a page by the format, not by Don, and the section's virtual size is the true end: the bytes past it are not written into the image",
+            st.clipped.len(),
+            list.join("; ")
+        ));
+    }
+    out
+}
+
 pub fn families_line(path: &str) -> Option<String> {
     families_line_with(path, None)
 }
@@ -294,19 +379,45 @@ pub fn is_refusal(err: &str) -> bool {
 }
 
 pub fn families_line_with(path: &str, outcome: Option<&str>) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let p = crate::pe_info::parse(bytes).ok()?;
-    sigrules_line(&p, outcome)
+    families_line_with_known(path, outcome, None)
 }
 
-fn sigrules_line(p: &crate::pe_info::Parsed, outcome: Option<&str>) -> Option<String> {
+pub fn vmp_static_family(report: &str) -> Option<(&'static str, &'static str)> {
+    if report.contains("rebuilt by the static VMProtect unpacker") {
+        Some(("VMProtect", "PACKER_INFO table"))
+    } else {
+        None
+    }
+}
+
+pub fn families_line_with_known(
+    path: &str,
+    outcome: Option<&str>,
+    known: Option<(&str, &str)>,
+) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let p = crate::pe_info::parse(bytes).ok()?;
+    sigrules_line(&p, outcome, known)
+}
+
+fn sigrules_line(p: &crate::pe_info::Parsed, outcome: Option<&str>, known: Option<(&str, &str)>) -> Option<String> {
     let text = match std::env::var("DON_SIGRULES") {
         Ok(path) => std::fs::read_to_string(&path).ok()?,
         Err(_) => include_str!("../data/sigrules.json").to_string(),
     };
     let set = crate::sigrules::RuleSet::load(&text).ok()?;
     let names: Vec<String> = p.sections.iter().map(|s| s.name.clone()).collect();
-    let hits = set.match_pe(&p.bytes, &names);
+    let mut hits = set.match_pe(&p.bytes, &names);
+    if let Some((kname, kreason)) = known {
+        match hits.iter_mut().find(|h| h.name.eq_ignore_ascii_case(kname)) {
+            Some(h) => h.reason = format!("{} + {kreason}", h.reason),
+            None => hits.push(crate::sigrules::Hit {
+                name: kname.to_string(),
+                kind: "packer".to_string(),
+                reason: kreason.to_string(),
+            }),
+        }
+    }
     if hits.is_empty() {
         return Some("\nfamilies recognised in this file: none of the loaded signature rules matched".to_string());
     }
@@ -1223,17 +1334,7 @@ pub fn unpack_emu_facts(
                 facts.file = path.to_string();
                 facts.output_path = out_path.clone();
                 facts.output_bytes = st.image.len();
-                let mut out = String::new();
-                out.push_str(&format!(
-                    "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})",
-                    st.image.len(),
-                    st.blocks,
-                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
-                    st.dict_size
-                ));
-                out.push_str("\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run");
-                out.push_str("\nsection headers in the new image point their raw data at the section's own virtual address, which is what a memory image looks like, not what a file on disk looks like");
-                return Ok(out);
+                return Ok(vmp_static_report(&st, &out_path));
             }
             Err(e) => {
                 bail!("the static VMProtect path recognised this file's section layout but stopped: {e}. It did not produce an image, and it will not guess at one or hand the file to the emulator after a partial decode");
@@ -1599,7 +1700,7 @@ pub fn unpack_emu_facts(
                         Some(_) if entry_sec_packed => "unchanged",
                         Some(_) => "changed",
                     };
-                    if let Some(line) = sigrules_line(&p, None) {
+                    if let Some(line) = sigrules_line(&p, None, None) {
                         out.push_str(&line);
                     }
                     out.push_str(&gates_block(
@@ -2768,13 +2869,7 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
         match crate::vmp_static::unpack(&p) {
             Ok(st) => {
                 std::fs::write(&out_path, &st.image)?;
-                return Ok(format!(
-                    "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run",
-                    st.image.len(),
-                    st.blocks,
-                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
-                    st.dict_size
-                ));
+                return Ok(vmp_static_report(&st, &out_path));
             }
             Err(e) => return Err(anyhow::anyhow!("the static VMProtect path recognised this file's section layout but stopped: {e}. It did not produce an image, and it will not guess at one")),
         }
