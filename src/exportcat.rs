@@ -850,6 +850,36 @@ fn read_export_module(bytes: &[u8]) -> Option<RawModule> {
 mod tests {
     use super::*;
 
+    fn bindings_source() -> Option<PathBuf> {
+        if let Some(d) = api_bindings_dir() {
+            return Some(d);
+        }
+        if std::env::var_os("DON_OFFLINE").is_some() {
+            return None;
+        }
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut child = std::process::Command::new(cargo)
+            .args(["fetch", "--target", "x86_64-pc-windows-msvc"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            match child.try_wait().ok()? {
+                Some(status) if status.success() => break,
+                Some(_) => return None,
+                None if std::time::Instant::now() > deadline => {
+                    let _ = child.kill();
+                    return None;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
+        }
+        api_bindings_dir()
+    }
+
     fn catalogue() -> Catalogue {
         Catalogue::load().expect("the committed catalogue loads")
     }
@@ -944,8 +974,8 @@ mod tests {
 
     #[test]
     fn the_committed_catalogue_is_byte_identical_to_a_fresh_build() {
-        let Some(dir) = api_bindings_dir() else {
-            eprintln!("not run: no API bindings source on this machine, so the committed catalogue cannot be rebuilt here");
+        let Some(dir) = bindings_source() else {
+            eprintln!("not run: the API bindings source is absent and could not be fetched (offline or DON_OFFLINE set), so the committed catalogue is not re-verified here");
             return;
         };
         assert!(dir.is_dir());
