@@ -1635,6 +1635,9 @@ pub fn unpack_emu_facts(
                             );
                         }
                     }
+                    if let Some(line) = attribution_line(&rebuilt, base, &report.api_stubs) {
+                        out.push_str(&format!("\n{line}"));
+                    }
                     if parsed_ok {
                         rebuilt_ok = true;
                         let deep = deep_report(Some(&rebuilt), &dump);
@@ -2381,6 +2384,89 @@ fn rebuild_from_dump(
 /// repointed at its new thunk.
 ///
 /// Returns (modules, functions) when something was rebuilt.
+fn attribution_line(out: &[u8], base: u64, stubs: &[(u64, String, String)]) -> Option<String> {
+    if stubs.is_empty() {
+        return None;
+    }
+    let mut known: std::collections::HashMap<u64, (&str, &str)> = std::collections::HashMap::new();
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    for (va, dll, name) in stubs {
+        lo = lo.min(*va);
+        hi = hi.max(*va);
+        if name.starts_with("0x") || dll.eq_ignore_ascii_case("dynamic") {
+            continue;
+        }
+        known.insert(*va, (dll.as_str(), name.as_str()));
+    }
+    let e_lfanew = u32::from_le_bytes(out.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let opt = e_lfanew + 24;
+    let magic = u16::from_le_bytes([*out.get(opt)?, *out.get(opt + 1)?]);
+    let w: usize = if magic == 0x20b { 8 } else { 4 };
+    let sect_count = u16::from_le_bytes(out.get(e_lfanew + 6..e_lfanew + 8)?.try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(out.get(e_lfanew + 20..e_lfanew + 22)?.try_into().ok()?) as usize;
+    let sect_tab = e_lfanew + 24 + opt_size;
+    let rd32 = |o: usize| -> Option<u32> { out.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])) };
+    let mut attributed = 0usize;
+    let mut unattributed: Vec<(u64, u64)> = Vec::new();
+    let mut modules: Vec<&str> = Vec::new();
+    for i in 0..sect_count {
+        let e = sect_tab + i * 40;
+        let (vsize, rsize, rptr) = match (rd32(e + 8), rd32(e + 16), rd32(e + 20)) {
+            (Some(a), Some(b), Some(c)) => (a as usize, b as usize, c as usize),
+            _ => return None,
+        };
+        let len = vsize.min(rsize);
+        if rptr + len > out.len() {
+            continue;
+        }
+        let mut off = rptr;
+        while off + w <= rptr + len {
+            let mut q = [0u8; 8];
+            q[..w].copy_from_slice(&out[off..off + w]);
+            let v = u64::from_le_bytes(q);
+            if let Some((dll, _)) = known.get(&v) {
+                attributed += 1;
+                if !modules.contains(dll) {
+                    modules.push(dll);
+                }
+                off += w;
+                continue;
+            }
+            if v >= lo && v <= hi && !known.is_empty() {
+                let rva = base.wrapping_neg().wrapping_add(v);
+                unattributed.push((v, rva));
+                off += w;
+                continue;
+            }
+            off += 1;
+        }
+    }
+    let total = attributed + unattributed.len();
+    if total == 0 {
+        return None;
+    }
+    let mut line = format!(
+        "import attribution: {attributed} of {total} slots point at a stub the interpreter resolved ({} module(s))",
+        modules.len()
+    );
+    if unattributed.is_empty() {
+        line.push_str("; every slot that points into the stub range is accounted for");
+    } else {
+        let sample: Vec<String> = unattributed
+            .iter()
+            .take(4)
+            .map(|(v, rva)| format!("{v:#x} at RVA {rva:#x}"))
+            .collect();
+        line.push_str(&format!(
+            "; {} slot(s) point inside the stub range but match no import the interpreter resolved, so they are reported unattributed rather than guessed: {}",
+            unattributed.len(),
+            sample.join(", ")
+        ));
+    }
+    Some(line)
+}
+
 fn rebuild_iat(
     out: &mut Vec<u8>,
     e_lfanew: usize,
