@@ -621,3 +621,34 @@ fn a_hand_made_section_header_is_stated_at_every_reader() {
         a.iter().map(|x| x.title.clone()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn a_user_supplied_ruleset_never_comes_out_of_the_cached_sets() {
+    let custom = "rule zz_user_only {\n  meta:\n    description = \"a rule that exists only in the caller's own ruleset\"\n    severity = \"high\"\n    weight = \"40\"\n  strings:\n    $a = \"ZZTOP_MARKER\"\n  condition:\n    $a\n}\n";
+    let sample = b"nothing to see here ZZTOP_MARKER and then nothing\n";
+
+    let before = rules::match_bundled(sample, None);
+    assert!(
+        before.iter().all(|m| m.rule != "zz_user_only"),
+        "the bundled set must not know a rule nobody gave it: {before:?}"
+    );
+
+    let user = rules::match_rules(sample, custom, None).expect("a caller's ruleset parses");
+    assert!(
+        user.iter().any(|m| m.rule == "zz_user_only"),
+        "the caller's own ruleset must match its own rule: {user:?}"
+    );
+
+    let after = rules::match_bundled(sample, None);
+    assert!(
+        after.iter().all(|m| m.rule != "zz_user_only"),
+        "the caller's rule leaked into the parsed-once bundled set: {after:?}"
+    );
+    assert_eq!(before.len(), after.len(), "the cached bundled set changed after a caller's ruleset was matched");
+
+    let dflt = rules::match_default(sample, None);
+    assert!(
+        dflt.iter().all(|m| m.rule != "zz_user_only"),
+        "the caller's rule leaked into the parsed-once default set: {dflt:?}"
+    );
+}
