@@ -1904,16 +1904,6 @@ impl Parsed {
     fn integrity(&self) -> Vec<String> {
         let mut w: Vec<String> = Vec::new();
         let file_len = self.bytes.len() as u64;
-        if self.headers.num_sections as usize != self.sections.len() {
-            w.push(format!(
-                "header declares {} sections, {} parsed",
-                self.headers.num_sections,
-                self.sections.len()
-            ));
-        }
-        if self.headers.file_alignment == 0 || !self.headers.file_alignment.is_power_of_two() {
-            w.push(format!("FileAlignment 0x{:x} is not a power of two", self.headers.file_alignment));
-        }
         for s in &self.sections {
             if s.raw_size == 0 {
                 continue;
@@ -1950,18 +1940,6 @@ impl Parsed {
                 }
             }
         }
-        let last = self
-            .sections
-            .iter()
-            .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
-            .max()
-            .unwrap_or(0);
-        if self.headers.size_of_image as u64 + 0x1000 < last {
-            w.push(format!(
-                "SizeOfImage 0x{:x} is smaller than the last section end 0x{:x}",
-                self.headers.size_of_image, last
-            ));
-        }
         let entry = self.headers.entry_rva as u64;
         if entry == 0 {
             if !self.headers.is_dll {
@@ -1974,11 +1952,6 @@ impl Parsed {
             ));
         } else if self.section_of_rva(self.headers.entry_rva).is_none() {
             w.push(format!("entry point 0x{:x} is not inside any section", entry));
-        }
-        if self.headers.timestamp == 0 {
-            w.push("link timestamp is 0".to_string());
-        } else if self.headers.timestamp > 4_102_444_800 {
-            w.push(format!("link timestamp {} is past 2100", self.headers.timestamp));
         }
         for d in &self.directories {
             if d.rva == 0 || d.name == "security" {
@@ -2227,6 +2200,101 @@ impl Parsed {
             array_maps_to_file_bytes: cb_rva.map(|r| self.rva_to_offset(r).is_some()).unwrap_or(false),
             capped: t.callbacks_capped,
         }
+    }
+
+    /// What the header fields say, in every state, so a reader can tell a check that passed from
+    /// a check that never ran. Each item prints exactly one sentence; the problem case is the same
+    /// sentence with the problem in it, never silence.
+    pub fn header_facts(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+
+        let ts = self.headers.timestamp;
+        out.push(if ts == 0 {
+            "link timestamp is 0, so the linker recorded no build time".to_string()
+        } else if ts > 4_102_444_800 {
+            format!("link timestamp {ts} ({}) is past 2100, so it is not a real build time", utc_string(ts))
+        } else if ts < 315_532_800 {
+            format!("link timestamp {ts} ({}) is before 1980, so it is not a real build time", utc_string(ts))
+        } else {
+            format!("link timestamp {ts} ({}) is inside the range a real linker writes", utc_string(ts))
+        });
+
+        let declared = section_count_problem(&self.bytes)
+            .map(|(_, _, d, _)| d)
+            .unwrap_or(self.headers.num_sections as usize);
+        out.push(format!(
+            "the header declares {declared} section(s) and the table parsed {}",
+            self.sections.len()
+        ));
+
+        let al = self.headers.file_alignment;
+        out.push(if al == 0 {
+            "FileAlignment is 0, which no loader accepts".to_string()
+        } else if al.is_power_of_two() {
+            format!("FileAlignment 0x{al:x} is a power of two")
+        } else {
+            format!("FileAlignment 0x{al:x} is not a power of two")
+        });
+
+        let last = self
+            .sections
+            .iter()
+            .map(|s| s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
+            .max()
+            .unwrap_or(0);
+        let image = self.headers.size_of_image as u64;
+        out.push(if image == last {
+            format!("SizeOfImage 0x{image:x} ends exactly at the last section end")
+        } else if image > last {
+            format!(
+                "SizeOfImage 0x{image:x} covers the last section end 0x{last:x} with 0x{:x} to spare",
+                image - last
+            )
+        } else if last - image <= 0x1000 {
+            format!(
+                "SizeOfImage 0x{image:x} ends 0x{:x} before the last section end 0x{last:x}, inside the 0x1000 slack a loader tolerates",
+                last - image
+            )
+        } else {
+            format!(
+                "SizeOfImage 0x{image:x} is 0x{:x} short of the last section end 0x{last:x}",
+                last - image
+            )
+        });
+
+        let on_disk: Vec<&Section> = self.sections.iter().filter(|s| s.raw_size != 0).collect();
+        let mut pairs = 0usize;
+        for i in 0..on_disk.len() {
+            for j in i + 1..on_disk.len() {
+                let a = on_disk[i];
+                let b = on_disk[j];
+                let a0 = a.raw_offset as u64;
+                let a1 = a0 + a.raw_size as u64;
+                let b0 = b.raw_offset as u64;
+                let b1 = b0 + b.raw_size as u64;
+                if a0 < b1 && b0 < a1 {
+                    pairs += 1;
+                }
+            }
+        }
+        out.push(if on_disk.len() < 2 {
+            format!(
+                "{} section(s) with bytes on disk, so no two of them can share file bytes",
+                on_disk.len()
+            )
+        } else if pairs == 0 {
+            format!(
+                "none of the {} section(s) with bytes on disk share file bytes with another",
+                on_disk.len()
+            )
+        } else {
+            format!(
+                "{pairs} overlapping pair(s) among the {} section(s) with bytes on disk",
+                on_disk.len()
+            )
+        });
+
+        out
     }
 
     /// What the checksum field says, including when it says nothing.
@@ -3802,6 +3870,80 @@ mod image_tests {
     }
 
     #[test]
+    fn the_header_facts_speak_in_the_good_case_and_in_the_bad_one() {
+        let p = parse(sample()).expect("parse");
+        let f = p.header_facts();
+        assert_eq!(f.len(), 5, "{f:?}");
+        assert_eq!(f[0], "link timestamp 1600000000 (2020-09-13 12:26:40 UTC) is inside the range a real linker writes");
+        assert_eq!(f[1], "the header declares 1 section(s) and the table parsed 1");
+        assert_eq!(f[2], "FileAlignment 0x200 is a power of two");
+        assert_eq!(f[3], "SizeOfImage 0x2000 covers the last section end 0x1200 with 0xe00 to spare");
+        assert_eq!(f[4], "1 section(s) with bytes on disk, so no two of them can share file bytes");
+
+        let mut b = sample();
+        put32(&mut b, 0x88, 0);
+        let f = parse(b).expect("parse").header_facts();
+        assert_eq!(f[0], "link timestamp is 0, so the linker recorded no build time");
+
+        let mut b = sample();
+        put32(&mut b, 0x88, 4_200_000_000);
+        let f = parse(b).expect("parse").header_facts();
+        assert!(f[0].starts_with("link timestamp 4200000000 (") && f[0].ends_with("is past 2100, so it is not a real build time"), "{:?}", f[0]);
+
+        let mut b = sample();
+        put32(&mut b, 0x88, 315_532_799);
+        let f = parse(b).expect("parse").header_facts();
+        assert!(f[0].ends_with("is before 1980, so it is not a real build time"), "{:?}", f[0]);
+
+        let mut b = sample();
+        put32(&mut b, OH + 36, 3);
+        let f = parse(b).expect("parse").header_facts();
+        assert_eq!(f[2], "FileAlignment 0x3 is not a power of two");
+
+        let mut b = sample();
+        put32(&mut b, OH + 36, 0);
+        let f = parse(b).expect("parse").header_facts();
+        assert_eq!(f[2], "FileAlignment is 0, which no loader accepts");
+
+        let mut b = sample();
+        put32(&mut b, OH + 56, 0x100);
+        let f = parse(b).expect("parse").header_facts();
+        assert_eq!(f[3], "SizeOfImage 0x100 is 0x1100 short of the last section end 0x1200");
+
+        let mut b = sample();
+        put32(&mut b, OH + 56, 0x1100);
+        let f = parse(b).expect("parse").header_facts();
+        assert_eq!(
+            f[3],
+            "SizeOfImage 0x1100 ends 0x100 before the last section end 0x1200, inside the 0x1000 slack a loader tolerates"
+        );
+
+        let mut b = sample();
+        put16(&mut b, 0x86, 2);
+        let sh2 = SH + 40;
+        b[sh2..sh2 + 5].copy_from_slice(b".data");
+        put32(&mut b, sh2 + 8, 0x100);
+        put32(&mut b, sh2 + 12, 0x2000);
+        put32(&mut b, sh2 + 16, 0x200);
+        put32(&mut b, sh2 + 20, 0x200);
+        put32(&mut b, sh2 + 36, 0xc000_0040);
+        let p = parse(b).expect("parse");
+        let f = p.header_facts();
+        assert_eq!(f[4], "1 overlapping pair(s) among the 2 section(s) with bytes on disk");
+        assert!(p.warnings.iter().any(|w| w.contains("share raw bytes")), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn the_section_count_fact_reports_what_the_file_declared_not_what_we_patched() {
+        let mut b = sample();
+        put16(&mut b, 0x86, 65535);
+        let p = parse(b).expect("parse");
+        assert_eq!(p.sections.len(), 1);
+        let f = p.header_facts();
+        assert_eq!(f[1], "the header declares 65535 section(s) and the table parsed 1");
+    }
+
+    #[test]
     fn two_sections_sharing_raw_bytes_are_reported() {
         let mut b = sample();
         put16(&mut b, 0x86, 2);
@@ -4559,6 +4701,7 @@ mod depth_tests {
             ("t64-renamed-sections-vmprotect.exe", None),
             ("t64-renamed-sections-obsidium.exe", Some((0x367cusize, 0x3682usize))),
             ("t64-renamed-sections-enigma.exe", None),
+            ("t64-renamed-sections-aspack.exe", None),
         ] {
             let f = fixture(name);
             assert_eq!(f.len(), base.len(), "{name}");
