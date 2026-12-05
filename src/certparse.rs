@@ -36,6 +36,7 @@ pub struct CertReport {
     pub flags: Vec<String>,
     pub signer_count: usize,
     pub signer_digest: String,
+    pub signing_time: Option<String>,
     pub chain: Vec<String>,
     pub chain_complete: bool,
 }
@@ -174,6 +175,22 @@ fn alg_name(oid: &str) -> String {
         other => return other.to_string(),
     }
     .to_string()
+}
+
+fn signing_time(blob: &[u8]) -> Option<String> {
+    const OID_SIGNING_TIME: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05];
+    let at = blob.windows(OID_SIGNING_TIME.len()).position(|w| w == OID_SIGNING_TIME)?;
+    let rest = &blob[at + OID_SIGNING_TIME.len()..];
+    for off in 0..rest.len().min(48) {
+        if rest[off] == 0x17 || rest[off] == 0x18 {
+            if let Some(t) = tlv(rest, off) {
+                if let Some((text, _)) = time_str(rest, &t) {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn digest_name(oid: &str) -> String {
@@ -328,6 +345,9 @@ pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
     let has = |n: &[u8]| blob.windows(n.len()).any(|w| w == n);
     r.timestamp_countersignature = has(OID_COUNTERSIG) || has(OID_RFC3161);
     r.signing_time_attr = has(OID_SIGNING_TIME);
+    if r.signing_time_attr {
+        r.signing_time = signing_time(blob);
+    }
     // ContentInfo -> [0] -> SignedData SEQUENCE
     let Some(top) = tlv(blob, 0) else { return r; };
     if top.tag != 0x30 { return r; }
