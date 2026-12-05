@@ -103,6 +103,15 @@ fn utf16_text(bytes: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// UTF-16 runs end with one or more 00 00 words: trim whole words, not bytes.
+fn utf16_candidate(run: &[u8]) -> Option<String> {
+    let mut end = run.len();
+    while end >= 2 && run[end - 1] == 0 && run[end - 2] == 0 {
+        end -= 2;
+    }
+    utf16_text(&run[..end])
+}
+
 fn trim_zeros(run: &[u8]) -> &[u8] {
     let mut tlen = run.len();
     while tlen > 0 && run[tlen - 1] == 0 {
@@ -182,7 +191,7 @@ pub fn scan(p: &Parsed) -> Vec<StackString> {
             let found = if looks_like_text(text_bytes) {
                 Some((String::from_utf8_lossy(text_bytes).into_owned(), ""))
             } else {
-                utf16_text(text_bytes).map(|t| (t, " (UTF-16)"))
+                utf16_candidate(&run).map(|t| (t, " (UTF-16)"))
             };
             if let Some((text, enc)) = found {
                 if seen_texts.insert(text.clone()) {

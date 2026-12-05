@@ -81,7 +81,7 @@ fn abs32_table_len(p: &Parsed, rva: u32, base: u64, max: usize) -> (usize, Vec<u
     let mut targets = Vec::new();
     while n < max {
         let Some(v) = read_u32(p, rva + (n as u32) * 4) else { break };
-        let va = base + v as u64;
+        let va = v as u64;
         if !is_exec_va(p, base, va) {
             break;
         }
@@ -123,6 +123,9 @@ fn rel_table_len(p: &Parsed, rva: u32, rel_base: u64, max: usize) -> (usize, Vec
     while n < max {
         let Some(off) = read_i32(p, rva + (n as u32) * 4) else { break };
         if off == 0 {
+            if zero_seen {
+                break;
+            }
             zero_seen = true;
         }
         let va = rel_base.wrapping_add_signed(off);
