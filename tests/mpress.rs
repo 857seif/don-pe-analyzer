@@ -146,3 +146,33 @@ fn real_mpress_sample_unpacks_under_the_emulator() {
     assert!(text.contains("recovered layer 1"), "the embedded stub images must be recovered:\n{text}");
     assert!(!text.contains("unsupported instruction"), "the stub prologue must run:\n{text}");
 }
+
+// ---------------------------------------------------------------------------
+// The real fixture, through the static path. Before build 107 every one of
+// these assertions failed: the import-hints word is a negative 32-bit delta
+// (0xFFFFF923 on this file) and the old usize arithmetic pushed the hints
+// offset past the end of the decoded blob, so `unpack_pe` returned
+// "MPRESS import hints outside unpacked content" on every real MPRESS file and
+// the CLI fell back to structural recovery, which then failed too.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mpress_real_fixture_decodes_statically() {
+    let data = std::fs::read("tests/fixtures/mpress-real.exe").expect("fixture");
+    let r = don::mpress::unpack_pe(&data).expect("static unpack of the real MPRESS fixture");
+    assert_eq!(r.version, "MPRESS 2.12-2.19 (LZMAT)");
+    assert_eq!(r.compression, "LZMAT");
+    assert_eq!(r.oep_rva, 0x1306e);
+    assert_eq!(r.imports.len(), 2, "modules: {:?}", r.imports.iter().map(|(m, _)| m).collect::<Vec<_>>());
+    let imps: usize = r.imports.iter().map(|(_, f)| f.len()).sum();
+    assert_eq!(imps, 92);
+
+    // The rebuilt image must re-parse, and its entry point must land inside a
+    // section that is actually mapped and executable.
+    let p = don::pe_info::parse(r.pe.clone()).expect("unpacked image re-parses");
+    assert_eq!(p.headers.entry_rva, 0x1306e);
+    let ep_sec = p.section_of_rva(p.headers.entry_rva).expect("entry point inside a section");
+    assert!(ep_sec.executable, "entry section {:?} must be executable", ep_sec.name);
+    assert!(!ep_sec.name.is_empty());
+    assert_eq!(p.sections.len(), 4);
+}
