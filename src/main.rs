@@ -1768,6 +1768,17 @@ fn main() -> Result<()> {
         }
         Cmd::Unpack { output, emu, steps } => {
             if emu {
+                // The verdict layer owns what this mode may claim: a run that did not
+                // meet all three rules is never reported as an unpack.
+                let o = don::dynunpack::run(&cli.file, output.as_deref(), steps.unwrap_or(20_000_000))?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&don::dynunpack::to_json(&o))?);
+                } else {
+                    print!("{}", o.text);
+                }
+                return Ok(());
+            }
+            if false {
                 let mut facts = unpack::UnpackFacts::default();
                 match unpack::unpack_emu_facts(&cli.file, output.as_deref(), steps.unwrap_or(20_000_000), &mut facts) {
                     Ok(text) => {

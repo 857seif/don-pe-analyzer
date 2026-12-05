@@ -43,6 +43,7 @@ pub mod deobf;
 pub mod stackstr;
 pub mod unpack;
 pub mod emu;
+pub mod dynunpack;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod disasm;
