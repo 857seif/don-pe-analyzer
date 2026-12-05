@@ -3219,16 +3219,29 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
                 let complete = total > 0 && ok == total;
                 let parse_note = match crate::pe_info::parse(r.pe.clone()) {
                     Ok(_) if complete => "the unpacked image parses cleanly".to_string(),
-                    Ok(_) => format!(
-                        "the unpacked image parses, but {} of {total} call targets resolve outside the image, so the decode is not complete",
-                        total.saturating_sub(ok)
-                    ),
+                    Ok(_) => "the recovered image re-parses as a PE".to_string(),
                     Err(e) => format!("warning: unpacked file does not fully parse as PE ({e})"),
                 };
-                return Ok(format!(
-                    "{out_path}: ASPack statically unpacked ({} object(s) decoded, {} E8/E9 call operand(s) restored, {ok} of {total} call targets resolve inside the image, OEP restored to {:#x}). {}. {parse_note}",
-                    r.objects, r.fixed_calls, r.oep_rva, r.notes.join("; ")
-                ));
+                // "Unpacked" is earned only when the containment gate is
+                // complete. ASPack is the one packer here whose gate has a
+                // floor rather than being all-or-nothing - UPX and MPRESS
+                // return an error on any block that does not decode to its
+                // declared size - so this is the one success line that can
+                // describe an image with call targets pointing at nothing.
+                // At that point the count and the shortfall lead the line and
+                // the word is not used at all.
+                let lead = if complete {
+                    format!(
+                        "{out_path}: ASPack statically unpacked ({} object(s) decoded, {} E8/E9 call operand(s) restored, {ok} of {total} call targets resolve inside the image, OEP restored to {:#x})",
+                        r.objects, r.fixed_calls, r.oep_rva
+                    )
+                } else {
+                    format!(
+                        "{out_path}: ASPack static unpack recovered {ok} of {total} call targets ({} unresolved) - {} object(s) decoded, {} E8/E9 call operand(s) restored, OEP restored to {:#x}",
+                        total.saturating_sub(ok), r.objects, r.fixed_calls, r.oep_rva
+                    )
+                };
+                return Ok(format!("{lead}. {}. {parse_note}", r.notes.join("; ")));
             }
             Err(e) => {
                 // A refusal is a result, not a crash: say which file, that the
