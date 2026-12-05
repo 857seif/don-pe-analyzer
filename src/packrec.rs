@@ -66,6 +66,7 @@ pub const PACKED_SECTIONS: &[&str] = &[
     ".petite", "petite", "PETITE", ".pespin", "pespin", ".pec", ".PEC", ".pec2",
     ".nsp0", ".nsp1", ".upx0", ".upx1", "UPX0", "UPX1", ".themida", ".vmp0",
     ".vmp1", ".enigma1", ".enigma2", "MEW", ".yP", ".yC", ".pelock", "PELOCKnt",
+    ".armadil", ".EPACK", "EPACK", ".pebundl",
 ];
 
 impl RecPe {
