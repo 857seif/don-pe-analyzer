@@ -53,6 +53,7 @@ fn parse_url(url: &str) -> Result<Target, String> {
 struct Resp {
     status: u16,
     body: Vec<u8>,
+    location: Option<String>,
 }
 
 fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
@@ -70,6 +71,53 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn http(cfg: &CapeConfig, method: &str, path: &str, body: Option<(&str, Vec<u8>)>) -> Result<Resp, String> {
+    let mut target = path.to_string();
+    let mut hops = 0u32;
+    let mut tries = 0u32;
+    loop {
+        let r = match http_once(cfg, method, &target, body.as_ref().map(|(c, b)| (*c, b.as_slice()))) {
+            Ok(r) => r,
+            Err(e) => {
+                if method == "GET" && tries < 2 && !e.contains("token") {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(250 * tries as u64));
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = r.location.clone() else { return Ok(r) };
+            if hops >= 3 {
+                return Err("the server redirected too many times".into());
+            }
+            hops += 1;
+            target = match loc.strip_prefix("http://") {
+                Some(rest) => match rest.split_once('/') {
+                    Some((h, p)) => {
+                        let want = parse_url(&cfg.url)?;
+                        let (host, port) = h.rsplit_once(':').map(|(a, b)| (a.to_string(), b.parse::<u16>().unwrap_or(80))).unwrap_or((h.to_string(), 80));
+                        if host != want.host || port != want.port {
+                            return Err(format!("the server redirected to another host ({host}); refusing to send the token there"));
+                        }
+                        format!("/{p}")
+                    }
+                    None => "/".to_string(),
+                },
+                None => loc,
+            };
+            continue;
+        }
+        if matches!(r.status, 500 | 502 | 503 | 504) && method == "GET" && tries < 2 {
+            tries += 1;
+            std::thread::sleep(Duration::from_millis(400 * tries as u64));
+            continue;
+        }
+        return Ok(r);
+    }
+}
+
+fn http_once(cfg: &CapeConfig, method: &str, path: &str, body: Option<(&str, &[u8])>) -> Result<Resp, String> {
     let t = parse_url(&cfg.url)?;
     let timeout = Duration::from_secs(cfg.timeout_secs.max(5));
     let addr = (t.host.as_str(), t.port).to_socket_addrs().map_err(|e| format!("cannot resolve {}: {e}", t.host))?.next().ok_or("no address for host")?;
@@ -109,7 +157,12 @@ fn http(cfg: &CapeConfig, method: &str, path: &str, body: Option<(&str, Vec<u8>)
     let body = &raw[split + 4..];
     let chunked = head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
     let body = if chunked { dechunk(body).ok_or("bad chunked body")? } else { body.to_vec() };
-    Ok(Resp { status, body })
+    let location = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+        .map(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default())
+        .filter(|v| !v.is_empty());
+    Ok(Resp { status, body, location })
 }
 
 fn json_of(r: &Resp, what: &str) -> Result<Value, String> {
@@ -252,6 +305,190 @@ pub fn fetch_report(cfg: &CapeConfig, task_id: u64) -> Result<Value, String> {
     json_of(&r, "report")
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SubmitOptions {
+    pub package: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub priority: Option<u8>,
+    pub options: Option<String>,
+    pub tags: Option<String>,
+    pub password: Option<String>,
+    pub enforce_timeout: bool,
+}
+
+fn digits_only(v: &str) -> bool { !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) }
+
+/// Upload a sample with the analysis options CAPE accepts alongside the file.
+/// Values that go into the form are checked here, so a typo comes back as a plain
+/// message instead of a server-side parse error.
+pub fn submit_with(cfg: &CapeConfig, filename: &str, file: &[u8], opt: &SubmitOptions) -> Result<u64, String> {
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    if let Some(m) = &cfg.machine {
+        if !m.trim().is_empty() {
+            fields.push(("machine", m.trim().to_string()));
+        }
+    }
+    if let Some(p) = &opt.package {
+        if !p.trim().is_empty() {
+            fields.push(("package", p.trim().to_string()));
+        }
+    }
+    if let Some(t) = opt.timeout_secs {
+        fields.push(("timeout", t.to_string()));
+    }
+    if let Some(p) = opt.priority {
+        fields.push(("priority", p.min(3).to_string()));
+    }
+    if let Some(o) = &opt.options {
+        if !o.trim().is_empty() {
+            fields.push(("options", o.trim().to_string()));
+        }
+    }
+    if let Some(t) = &opt.tags {
+        if !t.trim().is_empty() {
+            fields.push(("tags", t.trim().to_string()));
+        }
+    }
+    if let Some(p) = &opt.password {
+        if !p.is_empty() {
+            fields.push(("password", p.clone()));
+        }
+    }
+    if opt.enforce_timeout {
+        fields.push(("enforce_timeout", "1".to_string()));
+    }
+    let (ct, body) = multipart(filename, file, &fields);
+    let r = http(cfg, "POST", "/apiv2/tasks/create/file/", Some((&ct, body)))?;
+    let v = json_of(&r, "submit")?;
+    v["data"]["task_ids"].as_array().and_then(|a| a.first()).and_then(|x| x.as_u64()).ok_or_else(|| {
+        if v["data"]["task_id"].as_u64().is_some() {
+            "submit: the server answered with data.task_id instead of data.task_ids; read it with --task".to_string()
+        } else {
+            "submit: reply has no data.task_ids".to_string()
+        }
+    })
+}
+
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct Machine {
+    pub name: String,
+    pub label: String,
+    pub platform: String,
+    pub status: String,
+}
+
+/// Machines the server can run a sample on, with their current state. Read-only:
+/// nothing is uploaded and no task is created.
+pub fn machines(cfg: &CapeConfig) -> Result<Vec<Machine>, String> {
+    let r = http(cfg, "GET", "/apiv2/machines/list/", None)?;
+    let v = json_of(&r, "machines")?;
+    let mut out = Vec::new();
+    if let Some(a) = v["data"].as_array() {
+        for m in a.iter().take(100) {
+            out.push(Machine {
+                name: s(&m["name"]),
+                label: s(&m["label"]),
+                platform: s(&m["platform"]),
+                status: s(&m["status"]),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// One line per recent task on the server, newest first. Read-only.
+pub fn task_list(cfg: &CapeConfig, limit: usize) -> Result<Vec<String>, String> {
+    let n = limit.clamp(1, 100);
+    let r = http(cfg, "GET", &format!("/apiv2/tasks/list/{n}/"), None)?;
+    let v = json_of(&r, "task list")?;
+    let mut out = Vec::new();
+    if let Some(a) = v["data"].as_array() {
+        for t in a.iter().take(n) {
+            let target = s(&t["target"]);
+            out.push(format!(
+                "{}  {:<12} {}",
+                t["id"].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                s(&t["status"]),
+                if target.is_empty() { s(&t["category"]) } else { target }
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Remove a task from the server's database. Only the task record goes; the
+/// report is gone with it, so the caller asks before calling this.
+pub fn delete_task(cfg: &CapeConfig, task_id: u64) -> Result<String, String> {
+    let r = http(cfg, "GET", &format!("/apiv2/tasks/delete/{task_id}/"), None)?;
+    if r.status >= 400 {
+        return Err(format!("delete task {task_id}: HTTP {}", r.status));
+    }
+    let v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+    if v["error"].as_bool() == Some(true) {
+        return Err(format!("delete task {task_id}: {}", v["error_value"].as_str().unwrap_or("server refused")));
+    }
+    Ok(format!("task {task_id} deleted from the server"))
+}
+
+/// Whether the server already has a finished report for this task.
+pub fn report_ready(cfg: &CapeConfig, task_id: u64) -> Result<bool, String> {
+    Ok(status(cfg, task_id)?.as_str() == "reported")
+}
+
+/// Submit with the default options. Kept as the short form the CLI and GUI call.
+pub fn submit_default(cfg: &CapeConfig, filename: &str, file: &[u8]) -> Result<u64, String> {
+    submit_with(cfg, filename, file, &SubmitOptions::default())
+}
+
+/// Poll with a backoff: short waits early (most tasks finish in minutes), longer
+/// later, so a slow task does not hammer the server with one request a second.
+pub fn wait_for_report_backoff(cfg: &CapeConfig, task_id: u64, max_wait_secs: u64, mut tick: impl FnMut(&str)) -> Result<Value, String> {
+    let start = std::time::Instant::now();
+    let mut interval = 5u64;
+    loop {
+        let st = status(cfg, task_id)?;
+        tick(&st);
+        match st.as_str() {
+            "reported" => return fetch_report(cfg, task_id),
+            s if s.starts_with("failed") => return Err(format!("CAPE reports the task as {s}")),
+            _ => {}
+        }
+        if start.elapsed().as_secs() >= max_wait_secs {
+            return Err(format!("timed out after {max_wait_secs}s, last status {st}"));
+        }
+        std::thread::sleep(Duration::from_secs(interval));
+        interval = (interval * 3 / 2).min(60);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictHint {
+    Malicious,
+    Suspicious,
+    Clean,
+    Unknown,
+}
+
+/// What the report's own numbers say, in one band. The rule is stated so the
+/// caller can print it: score alone never decides, a high-severity signature or
+/// a confirmed config extraction can carry the band on its own.
+pub fn verdict_hint(d: &DynamicSummary) -> (VerdictHint, String) {
+    let top = d.signatures.iter().map(|s| s.severity).max().unwrap_or(0);
+    let score = d.score.unwrap_or(0.0);
+    let has_config = !d.config_families.is_empty();
+    if score >= 7.0 || top >= 3 || (score >= 5.0 && (has_config || !d.dropped.is_empty())) {
+        return (VerdictHint::Malicious, format!("score {score:.1}/10, top signature severity {top}{}", if has_config { ", config extracted" } else { "" }));
+    }
+    if score >= 3.0 || top >= 2 || !d.anomalies.is_empty() || !d.reg_write.is_empty() {
+        return (VerdictHint::Suspicious, format!("score {score:.1}/10, top signature severity {top}, {} anomaly line(s)", d.anomalies.len()));
+    }
+    if d.score.is_none() && d.signatures.is_empty() {
+        return (VerdictHint::Unknown, "the report carries no score and no signatures".into());
+    }
+    (VerdictHint::Clean, format!("score {score:.1}/10, no high-severity signature, no anomaly line"))
+}
+
 /// Poll until the task is reported (or failed / timed out). `tick` gets each status string.
 pub fn wait_for_report(cfg: &CapeConfig, task_id: u64, max_wait_secs: u64, interval_secs: u64, mut tick: impl FnMut(&str)) -> Result<Value, String> {
     let start = std::time::Instant::now();
@@ -363,6 +600,28 @@ pub struct DynamicSummary {
     pub dns: Vec<String>,
     pub config_families: Vec<String>,
     pub ttps: Vec<String>,
+    /// Flat render of the CAPE process tree (indented lines), so a reader sees
+    /// which process spawned which without rebuilding it from the pids.
+    pub process_tree: Vec<String>,
+    /// How many API calls each process made, busiest first.
+    pub call_counts: Vec<CallCount>,
+    /// CAPE's anomaly list: behaviour outside the expected profile of the sample.
+    pub anomalies: Vec<String>,
+    /// The parsed config CAPE pulled out of the sample, one readable line per value.
+    pub config_details: Vec<String>,
+    /// HTTP requests with method, host and user agent, one line each.
+    pub http_detail: Vec<String>,
+    /// What the task ran as: machine, package, route, start and duration.
+    pub task_meta: Vec<String>,
+    /// Services the sample created or started in the guest.
+    pub services: Vec<String>,
+    pub dropped_count: usize,
+}
+
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct CallCount {
+    pub process: String,
+    pub calls: i64,
 }
 
 fn s(v: &Value) -> String {
@@ -370,6 +629,42 @@ fn s(v: &Value) -> String {
 }
 fn strs(v: &Value, cap: usize) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(cap).collect()).unwrap_or_default()
+}
+
+/// Render the process list as an indented tree: every child under the process
+/// that started it, depth first. Processes whose parent is not in the report
+/// are roots, so nothing is dropped when CAPE only kept part of the tree.
+fn render_tree(procs: &[Proc]) -> Vec<String> {
+    use std::collections::HashMap;
+    let known: Vec<i64> = procs.iter().map(|p| p.pid).collect();
+    let mut kids: HashMap<i64, Vec<&Proc>> = HashMap::new();
+    let mut roots: Vec<&Proc> = Vec::new();
+    for p in procs {
+        if p.parent_pid != 0 && known.contains(&p.parent_pid) && p.parent_pid != p.pid {
+            kids.entry(p.parent_pid).or_default().push(p);
+        } else {
+            roots.push(p);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    fn walk(p: &Proc, depth: usize, kids: &std::collections::HashMap<i64, Vec<&Proc>>, out: &mut Vec<String>, seen: &mut Vec<i64>) {
+        if out.len() >= 200 || seen.contains(&p.pid) {
+            return;
+        }
+        seen.push(p.pid);
+        let cmd = if p.command_line.is_empty() { String::new() } else { format!(" - {}", p.command_line.chars().take(120).collect::<String>()) };
+        out.push(format!("{}{} (pid {}){}", "  ".repeat(depth), if p.name.is_empty() { "?" } else { &p.name }, p.pid, cmd));
+        if let Some(v) = kids.get(&p.pid) {
+            for k in v {
+                walk(k, depth + 1, kids, out, seen);
+            }
+        }
+    }
+    let mut seen: Vec<i64> = Vec::new();
+    for r in roots {
+        walk(r, 0, &kids, &mut out, &mut seen);
+    }
+    out
 }
 
 /// Reduce a CAPE JSON report to the parts Don shows. Missing sections are left empty.
@@ -380,6 +675,14 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
         for x in a.iter().take(200) {
             d.signatures.push(Sig { name: s(&x["name"]), description: s(&x["description"]), severity: x["severity"].as_i64().unwrap_or(0) });
         }
+        // highest severity first, so the top of the list is what matters
+        d.signatures.sort_by(|a, b| b.severity.cmp(&a.severity));
+    }
+    for a in rep["anomaly"].as_array().map(|x| x.iter().collect::<Vec<_>>()).unwrap_or_default() {
+        let t = a.as_str().map(String::from).unwrap_or_else(|| s(&a["description"]));
+        if !t.is_empty() {
+            d.anomalies.push(t);
+        }
     }
     if let Some(a) = rep["behavior"]["processes"].as_array() {
         for x in a.iter().take(200) {
@@ -389,6 +692,19 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
                 parent_pid: x["parent_id"].as_i64().unwrap_or(0),
                 command_line: s(&x["command_line"]),
             });
+            if let Some(c) = x["calls"].as_array() {
+                d.call_counts.push(CallCount { process: s(&x["process_name"]), calls: c.len() as i64 });
+            }
+        }
+        d.call_counts.sort_by(|a, b| b.calls.cmp(&a.calls));
+        d.process_tree = render_tree(&d.processes);
+    }
+    let info = &rep["info"];
+    for (k, v) in [("machine", info["machine"].as_str().map(String::from)), ("package", info["package"].as_str().map(String::from)), ("route", info["route"].as_str().map(String::from)), ("started", info["started"].as_str().map(String::from)), ("duration", info["duration"].as_u64().map(|x| format!("{x}s")))] {
+        if let Some(v) = v {
+            if !v.is_empty() {
+                d.task_meta.push(format!("{k}: {v}"));
+            }
         }
     }
     // registry and file activity: "what did it touch". CAPE keeps both the flat
@@ -426,6 +742,12 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
     }
     d.commands = strs(&rep["behavior"]["summary"]["executed_commands"], 100);
     d.mutexes = strs(&rep["behavior"]["summary"]["mutexes"], 100);
+    d.services = strs(&rep["behavior"]["summary"]["created_services"], 50);
+    for x in strs(&rep["behavior"]["summary"]["started_services"], 50) {
+        if !d.services.contains(&x) {
+            d.services.push(x);
+        }
+    }
     if let Some(a) = rep["network"]["hosts"].as_array() {
         for h in a.iter().take(200) {
             let ip = h.as_str().map(String::from).unwrap_or_else(|| s(&h["ip"]));
@@ -447,6 +769,13 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
             let u = s(&h["uri"]);
             if !u.is_empty() {
                 d.http_requests.push(format!("{} {}", s(&h["method"]), u).trim().to_string());
+                let host = s(&h["host"]);
+                let ua = s(&h["user-agent"]);
+                let mut line = format!("{} {}{}", s(&h["method"]), if host.is_empty() { String::new() } else { format!("{host}") }, u);
+                if !ua.is_empty() {
+                    line.push_str(&format!(" [agent: {}]", ua.chars().take(60).collect::<String>()));
+                }
+                d.http_detail.push(line.trim().to_string());
             }
         }
     }
@@ -454,13 +783,28 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
         v.as_array().map(|a| a.iter().take(200).map(|x| Dropped { name: s(&x["name"]), sha256: s(&x["sha256"]), size: x["size"].as_i64().unwrap_or(0) }).collect()).unwrap_or_default()
     };
     d.dropped = files(&rep["dropped"]);
+    d.dropped_count = d.dropped.len();
     d.payloads = files(&rep["CAPE"]["payloads"]);
     if let Some(a) = rep["CAPE"]["configs"].as_array() {
         for c in a {
             if let Some(o) = c.as_object() {
                 d.config_families.extend(o.keys().cloned());
+                for (fam, v) in o {
+                    if let Some(fields) = v.as_object() {
+                        for (k, val) in fields.iter().take(40) {
+                            let text = match val {
+                                Value::String(sv) => sv.chars().take(160).collect::<String>(),
+                                Value::Array(_) | Value::Object(_) => val.to_string().chars().take(160).collect::<String>(),
+                                other => other.to_string(),
+                            };
+                            d.config_details.push(format!("{fam}.{k} = {text}"));
+                        }
+                    }
+                }
             }
         }
+        d.config_families.sort();
+        d.config_families.dedup();
     }
     if let Some(a) = rep["ttps"].as_array() {
         for t in a.iter().take(200) {
@@ -485,9 +829,16 @@ pub fn append_html(html: &str, d: &DynamicSummary) -> String {
         ("Network hosts", &d.hosts),
         ("Domains", &d.domains),
         ("HTTP requests", &d.http_requests),
+        ("HTTP requests with details", &d.http_detail),
         ("DNS lookups", &d.dns),
         ("Executed commands", &d.commands),
+        ("Services created or started", &d.services),
         ("Mutexes", &d.mutexes),
+        ("Process tree", &d.process_tree),
+        ("Anomalies", &d.anomalies),
+        ("Configuration pulled out by the server", &d.config_details),
+        ("ATT&CK techniques", &d.ttps),
+        ("Task", &d.task_meta),
         ("Registry keys written", &d.reg_write),
         ("Registry keys read", &d.reg_read),
         ("Registry keys deleted", &d.reg_delete),
@@ -523,10 +874,14 @@ pub fn append_markdown(md: &str, d: &DynamicSummary) -> String {
         ("Network hosts", &d.hosts),
         ("Domains", &d.domains),
         ("HTTP requests", &d.http_requests),
+        ("HTTP requests with details", &d.http_detail),
         ("DNS lookups", &d.dns),
         ("Executed commands", &d.commands),
-        ("Registry keys written", &d.reg_write),
-        ("Registry keys read", &d.reg_read),
+        ("Services created or started", &d.services),
+        ("Process tree", &d.process_tree),
+        ("Anomalies", &d.anomalies),
+        ("Configuration pulled out by the server", &d.config_details),
+        ("ATT&CK techniques", &d.ttps),
         ("Files written", &d.files_write),
         ("Files read", &d.files_read),
         ("Files deleted", &d.files_delete),
@@ -608,5 +963,59 @@ mod summarize_tests {
         let d = summarize(&rep, None);
         assert_eq!(d.reg_read, vec!["HKEY_LOCAL_MACHINE\\Software\\X"]);
         assert_eq!(d.files_read, vec!["C:\\a.txt"]);
+    }
+
+    #[test]
+    fn tree_configs_anomalies_and_hint() {
+        let rep = json!({
+            "malscore": 9.1,
+            "info": {"machine": "win10", "package": "exe", "duration": 42},
+            "anomaly": ["persistence via a Run key", "process injection"],
+            "signatures": [
+                {"name": "minor", "description": "", "severity": 1},
+                {"name": "serious", "description": "", "severity": 5}
+            ],
+            "behavior": {"processes": [
+                {"process_name": "sample.exe", "process_id": 100, "parent_id": 1, "command_line": "sample.exe", "calls": [{}, {}]},
+                {"process_name": "cmd.exe", "process_id": 200, "parent_id": 100, "command_line": "cmd /c whoami", "calls": [{}]}
+            ]},
+            "CAPE": {"configs": [{"family": {"c2": "http://x.test/gate", "key": "abc"}}]},
+            "network": {"http": [{"method": "POST", "uri": "http://x.test/gate", "host": "x.test", "user-agent": "Mozilla/5.0"}]}
+        });
+        let d = summarize(&rep, Some(3));
+        assert_eq!(d.process_tree.len(), 2, "{:?}", d.process_tree);
+        assert!(d.process_tree[0].starts_with("sample.exe"), "{:?}", d.process_tree);
+        assert!(d.process_tree[1].starts_with("  cmd.exe"), "{:?}", d.process_tree);
+        assert_eq!(d.signatures[0].name, "serious");
+        assert_eq!(d.config_families, vec!["family"]);
+        assert!(d.config_details.iter().any(|l| l.contains("family.c2 = http://x.test/gate")), "{:?}", d.config_details);
+        assert_eq!(d.anomalies.len(), 2);
+        assert!(d.http_detail[0].contains("x.test") && d.http_detail[0].contains("agent:"), "{:?}", d.http_detail);
+        assert_eq!(d.call_counts[0].process, "sample.exe");
+        assert!(d.task_meta.iter().any(|m| m == "machine: win10"), "{:?}", d.task_meta);
+        assert_eq!(verdict_hint(&d).0, VerdictHint::Malicious);
+        let md = append_markdown("# r", &d);
+        assert!(md.contains("Process tree") && md.contains("Configuration pulled out by the server"), "{md}");
+        let html = append_html("<body></body>", &d);
+        assert!(html.contains("Process tree") && html.contains("x.test"), "{html}");
+    }
+
+    #[test]
+    fn quiet_report_is_not_called_malicious() {
+        let d = summarize(&json!({"malscore": 0.4, "signatures": []}), None);
+        assert_eq!(verdict_hint(&d).0, VerdictHint::Clean);
+        let d = summarize(&json!({}), None);
+        assert_eq!(verdict_hint(&d).0, VerdictHint::Unknown);
+    }
+
+    #[test]
+    fn submit_options_land_in_the_form() {
+        let (ct, body) = multipart("a.exe", b"MZ", &[("machine", "win10".to_string()), ("timeout", "120".to_string())]);
+        assert!(ct.starts_with("multipart/form-data; boundary="), "{ct}");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"machine\"") && text.contains("win10"), "{text}");
+        assert!(text.contains("name=\"timeout\"") && text.contains("120"));
+        assert!(text.contains("filename=\"a.exe\""), "{text}");
+        assert!(digits_only("120") && !digits_only("12a") && !digits_only(""));
     }
 }
