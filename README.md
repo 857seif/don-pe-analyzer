@@ -279,7 +279,7 @@ To rebuild it, or to replace it with a real table read:
 cargo run --no-default-features --example exportcat -- data/export-catalogue.bin <paths>
 ```
 
-A path may be a PE file or a directory, and directories are walked. Pointing it at `C:\Windows\System32` produces the authoritative version with real ordinals and forwarders, reading export directories only; nothing is executed. The output is deterministic, so the same inputs give a byte-identical file, and a test rebuilds the committed one and compares.
+A path may be a PE file or a directory, and directories are walked. Pointing it at `C:\Windows\System32` produces the authoritative version with real ordinals and forwarders, reading export directories only; nothing is executed. The output is deterministic, so the same inputs give a byte-identical file, and a test rebuilds the committed one and compares. When the bindings source is not on the machine, that test fetches it first (`cargo fetch --target x86_64-pc-windows-msvc`), so a clean clone enforces the check instead of skipping it; set `DON_OFFLINE` to keep a run off the network, and the test then says it did not run rather than passing quietly.
 
 ### 6.3 Resources
 
