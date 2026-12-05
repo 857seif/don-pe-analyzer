@@ -5988,7 +5988,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
 pub fn run(preload: Option<String>, batch: Option<String>) -> eframe::Result<()> {
     let preload = preload.or_else(|| std::env::var("DON_PRELOAD").ok());
     let mut native = eframe::NativeOptions::default();
-    native.viewport = native.viewport.with_inner_size(Vec2::new(1360.0, 840.0)).with_min_inner_size(Vec2::new(1180.0, 700.0)).with_title("don — static PE analyzer");
+    native.viewport = native.viewport.with_inner_size(Vec2::new(1500.0, 940.0)).with_min_inner_size(Vec2::new(1180.0, 700.0)).with_title("don — static PE analyzer");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         native.viewport = native.viewport.with_icon(std::sync::Arc::new(icon));
     }
