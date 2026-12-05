@@ -1575,10 +1575,15 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
 
 const CALLEE_SAVED: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
 
+/// rbp is a saved register too unless the function actually uses it as the frame.
+fn is_saved(r: &str, frame: &Frame) -> bool {
+    CALLEE_SAVED.contains(&r) || (r == "rbp" && !matches!(frame, Frame::Rbp))
+}
+
 /// `push rbx` ... `pop rbx` is a saved register, not a stack value: name it.
 /// Only registers that are both saved and restored are renamed, and only inside
 /// the function that does it.
-fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64) -> Vec<String> {
+fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64, frame: &Frame) -> Vec<String> {
     let mut saved = Vec::new();
     let pushed: Vec<String> = pblocks
         .get(&entry)
@@ -1586,7 +1591,7 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64) -> Vec<String> 
             b.stmts
                 .iter()
                 .filter_map(|s| s.strip_prefix("push(").and_then(|r| r.strip_suffix(");")).map(|r| r.to_string()))
-                .filter(|r| CALLEE_SAVED.contains(&r.as_str()))
+                .filter(|r| is_saved(r, frame))
                 .collect()
         })
         .unwrap_or_default();
@@ -1620,7 +1625,7 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64) -> Vec<String> 
 pub fn render(d: &Disassembler, f: &Function) -> String {
     let frame = detect_frame(f, d.bits);
     let mut pblocks = build_pblocks(d, f, &frame);
-    let saved = rewrite_saved(&mut pblocks, f.start);
+    let saved = rewrite_saved(&mut pblocks, f.start, &frame);
     // a case target that only the switch reaches and that ends by returning is the
     // case body: print it under its `case N:` instead of a goto to a label below
     let mut inline_skip: BTreeSet<u64> = BTreeSet::new();
