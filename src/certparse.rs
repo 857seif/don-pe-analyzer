@@ -37,6 +37,7 @@ pub struct CertReport {
     pub signer_count: usize,
     pub signer_digest: String,
     pub signing_time: Option<String>,
+    pub signing_time_ts: i64,
     pub chain: Vec<String>,
     pub chain_complete: bool,
 }
@@ -177,15 +178,15 @@ fn alg_name(oid: &str) -> String {
     .to_string()
 }
 
-fn signing_time(blob: &[u8]) -> Option<String> {
+fn signing_time(blob: &[u8]) -> Option<(String, i64)> {
     const OID_SIGNING_TIME: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05];
     let at = blob.windows(OID_SIGNING_TIME.len()).position(|w| w == OID_SIGNING_TIME)?;
     let rest = &blob[at + OID_SIGNING_TIME.len()..];
     for off in 0..rest.len().min(48) {
         if rest[off] == 0x17 || rest[off] == 0x18 {
             if let Some(t) = tlv(rest, off) {
-                if let Some((text, _)) = time_str(rest, &t) {
-                    return Some(text);
+                if let Some((text, ts)) = time_str(rest, &t) {
+                    return Some((text, ts));
                 }
             }
         }
@@ -346,7 +347,10 @@ pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
     r.timestamp_countersignature = has(OID_COUNTERSIG) || has(OID_RFC3161);
     r.signing_time_attr = has(OID_SIGNING_TIME);
     if r.signing_time_attr {
-        r.signing_time = signing_time(blob);
+        if let Some((text, ts)) = signing_time(blob) {
+            r.signing_time = Some(text);
+            r.signing_time_ts = ts;
+        }
     }
     // ContentInfo -> [0] -> SignedData SEQUENCE
     let Some(top) = tlv(blob, 0) else { return r; };
@@ -365,14 +369,29 @@ pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
             }
         }
     }
-    for i in 0..r.certs.len().saturating_sub(1) {
-        let linked = !r.certs[i].issuer.is_empty() && r.certs[i].issuer == r.certs[i + 1].subject;
-        r.chain.push(format!(
-            "{} -> {}: {}",
-            i,
-            i + 1,
-            if linked { "issuer matches the next subject" } else { "issuer does not match the next subject" }
-        ));
+    for i in 0..r.certs.len() {
+        let c = &r.certs[i];
+        let coverage = match (r.signing_time.as_deref(), c.not_before.as_str(), c.not_after.as_str()) {
+            (Some(signed), before, after) if r.signing_time_ts != 0 && before != "?" && after != "?" => {
+                if before <= signed && signed <= after {
+                    ", covers the signing time"
+                } else {
+                    ", does not cover the signing time"
+                }
+            }
+            _ => "",
+        };
+        let link = match r.certs.get(i + 1) {
+            Some(next) => {
+                if !c.issuer.is_empty() && c.issuer == next.subject {
+                    " -> issuer matches the next subject"
+                } else {
+                    " -> issuer does not match the next subject"
+                }
+            }
+            None => " -> last certificate in the blob",
+        };
+        r.chain.push(format!("{i}: {} valid {} .. {}{}{}", c.subject, c.not_before, c.not_after, coverage, link));
     }
     let linked_pairs = (0..r.certs.len().saturating_sub(1))
         .all(|i| !r.certs[i].issuer.is_empty() && r.certs[i].issuer == r.certs[i + 1].subject);
@@ -411,6 +430,18 @@ mod tests {
         assert_eq!(eku_name("1.3.6.1.5.5.7.3.3"), "codeSigning");
         assert_eq!(eku_name("1.3.6.1.5.5.7.3.8"), "timeStamping");
         assert_eq!(eku_name("1.2.3"), "1.2.3");
+    }
+
+    #[test]
+    fn the_signing_time_is_read_from_its_attribute() {
+        let mut blob = vec![0x30, 0x20];
+        blob.extend_from_slice(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05]);
+        blob.extend_from_slice(&[0x31, 0x11, 0x17, 0x0d]);
+        blob.extend_from_slice(b"240101000000Z");
+        let got = signing_time(&blob).expect("signing time");
+        assert_eq!(got.0, "2024-01-01 00:00:00 UTC");
+        assert_eq!(got.1, 1_704_067_200);
+        assert!(signing_time(&[0x30, 0x00]).is_none());
     }
 
     #[test]
