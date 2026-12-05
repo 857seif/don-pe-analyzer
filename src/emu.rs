@@ -3592,7 +3592,17 @@ impl Emu {
                 let _ = self.mem.write_int(base, size as u64, 4);
                 self.log_api(dll, n, "".into(), "(zeroed fake STARTUPINFO)".into());
             }
-            (_, "GetStdHandle") => { let h = self.handle(); self.ret(h); }
+            (_, "GetStdHandle") => {
+                let which = self.arg(0) as u32;
+                let h = match which {
+                    0xFFFF_FFF6 => 0x7,
+                    0xFFFF_FFF5 => 0xB,
+                    0xFFFF_FFF4 => 0xF,
+                    _ => self.handle(),
+                };
+                self.log_api(dll, n, format!("{which:#x}"), format!("{h:#x}"));
+                self.ret(h);
+            }
             (_, "WriteConsoleA") | (_, "WriteConsoleW") => {
                 let s = self.arg_str(1, wide);
                 self.log_api(dll, n, format!("\"{}\"", &s.chars().take(80).collect::<String>()), "1".into());
