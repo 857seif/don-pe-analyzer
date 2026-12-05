@@ -5,9 +5,8 @@
 - Report: the verdict row carries the threat band as a second row (level, score out of 100, confidence, behaviour count), the JSON export gains a `threat` object with the reasons, benign offsets, caveats and the technique list, and the ATT&CK section gains a behaviour-derived block next to the import-derived one.
 - Window: the Overview verdict card is titled "Why this verdict" and shows the threat band, confidence and behaviour count as chips, with the benign offsets in green and the caveats in amber under the reasons.
 - Window: the ATT&CK page lists the behaviours with their technique ids, so the page shows what the file asks for and not only what its imports suggest.
-- Window: the two wrapped rows of navigation pills are gone. A single left rail names every section and fills the open one with the accent, the pages of that section sit in one row under the top bar, and every page carries a one-line purpose on hover, so the navigation cannot reflow at a narrow width.
+- Window: the two wrapped rows of navigation pills are gone. The left rail has two fixed columns: the nine sections by name (tile, label, accent bar and accent label on the open one) and, beside it, every page of the open section, which keeps the page list where the window always had it. Every page carries a one-line purpose on hover. Nothing is icon-only and nothing reflows at a narrow width.
 - Window: cards take more padding, a 12 px corner, an icon tile beside the title, the count as a quiet chip and a hairline under the header.
-- Window: Home replaces the blank window, with the drop actions, the recent files and the keys that reach everything.
 - Window: Ctrl+K also reaches actions (open a file, triage the loaded file, settings), not only pages.
 - Static VMProtect unpacker: finds the PACKER_INFO table, decodes its raw LZMA1 blocks into a SizeOfImage-sized image, and names the path that produced every image.
 - Emulator: xadd and xchg resolve their memory operand before they write a register, so a base register the instruction changes no longer moves the write.
