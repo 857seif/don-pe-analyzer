@@ -121,6 +121,13 @@ mod tests {
     ]"#;
 
     #[test]
+    fn the_shipped_rule_file_loads() {
+        let text = include_str!("../data/sigrules.json");
+        let rs = RuleSet::load(text).expect("shipped rules load");
+        assert!(rs.rules.len() >= 15, "{} rules", rs.rules.len());
+    }
+
+    #[test]
     fn a_section_name_rule_matches_case_insensitively() {
         let rs = RuleSet::load(RULES).unwrap();
         let hits = rs.match_pe(b"MZ", &["demo0".to_string(), ".text".to_string()]);

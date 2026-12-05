@@ -284,6 +284,31 @@ fn probe_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(s)
 }
 
+pub fn families_line(path: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let p = crate::pe_info::parse(bytes).ok()?;
+    sigrules_line(&p)
+}
+
+fn sigrules_line(p: &crate::pe_info::Parsed) -> Option<String> {
+    let text = match std::env::var("DON_SIGRULES") {
+        Ok(path) => std::fs::read_to_string(&path).ok()?,
+        Err(_) => include_str!("../data/sigrules.json").to_string(),
+    };
+    let set = crate::sigrules::RuleSet::load(&text).ok()?;
+    let names: Vec<String> = p.sections.iter().map(|s| s.name.clone()).collect();
+    let hits = set.match_pe(&p.bytes, &names);
+    if hits.is_empty() {
+        return Some("\nfamilies recognised in this file: none of the loaded signature rules matched".to_string());
+    }
+    let mut s = String::from("\nfamilies recognised in this file (detection only, not a claim that the payload was recovered):");
+    for h in &hits {
+        let what = if h.kind == "compression" { "container" } else { "packer" };
+        s.push_str(&format!("\n  {:<12} {:<10} {}", h.name, what, h.reason));
+    }
+    Some(s)
+}
+
 fn packer_line(r: &crate::emu::EmuReport) -> Option<String> {
     if r.packer_shapes.is_empty() {
         return None;
@@ -1469,6 +1494,9 @@ pub fn unpack_emu_facts(
                         Some(_) if entry_sec_packed => "unchanged",
                         Some(_) => "changed",
                     };
+                    if let Some(line) = sigrules_line(&p) {
+                        out.push_str(&line);
+                    }
                     out.push_str(&gates_block(
                         &rebuilt,
                         rebuilt_parsed.as_ref(),
