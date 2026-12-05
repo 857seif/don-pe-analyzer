@@ -245,3 +245,209 @@ fn every_hand_written_detector_is_reachable_and_carries_evidence() {
     missing.sort();
     assert!(missing.is_empty(), "hand-written detectors with no test case: {missing:?}");
 }
+
+fn found(texts: &[&str]) -> Vec<strings::Found> {
+    texts
+        .iter()
+        .map(|t| strings::Found { offset: 0, encoding: "ascii", text: t.to_string() })
+        .collect()
+}
+
+fn scan_bytes(bytes: &[u8], strs: &[&str], imports: &[&str]) -> Vec<behavior::Behavior> {
+    let ranges = [(0usize, bytes.len())];
+    let names_: Vec<String> = imports.iter().map(|s| s.to_string()).collect();
+    let f = found(strs);
+    evasion::scan_parts(&evasion::ScanInput {
+        bytes,
+        ranges: &ranges,
+        strings: &f,
+        import_names: &names_,
+        plain_imports: names_.len(),
+        dotnet: false,
+        crypto_present: false,
+    })
+}
+
+fn assert_evasion_hit(bs: &[behavior::Behavior], name: &str, category: &str, confidence: &str) {
+    let b = bs.iter().find(|b| b.name == name).unwrap_or_else(|| {
+        panic!(
+            "evasion detector '{name}' did not fire; got {:?}",
+            bs.iter().map(|b| b.name).collect::<Vec<_>>()
+        )
+    });
+    assert_eq!(b.category, category, "{name}");
+    assert_eq!(b.confidence, confidence, "{name}");
+    assert!(!b.evidence.is_empty(), "'{name}' produced no evidence");
+    assert!(!b.explanation.is_empty(), "'{name}' has no reason");
+    assert!(
+        mitre::category_technique(b.category).is_some() || mitre::NO_TECHNIQUE.contains(&b.category),
+        "category '{}' has neither a technique nor an explicit none",
+        b.category
+    );
+}
+
+#[test]
+fn every_evasion_opcode_row_is_reachable_and_carries_evidence() {
+    let specs = evasion::specs();
+    let mut tested = 0usize;
+    for op in &specs.opcodes {
+        if op.why.is_empty() {
+            continue;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        for _ in 0..op.min.max(1) {
+            for t in op.patterns[0].split_whitespace() {
+                bytes.push(if t == "??" { 0x00 } else { u8::from_str_radix(t, 16).expect("pattern byte") });
+            }
+            bytes.push(0xcc);
+        }
+        let bs = scan_bytes(&bytes, &[], &[]);
+        assert_evasion_hit(&bs, op.name, op.category, op.confidence);
+        tested += 1;
+    }
+    assert!(tested >= 14, "the opcode table looks truncated: {tested}");
+}
+
+#[test]
+fn every_evasion_string_group_is_reachable_and_carries_evidence() {
+    let specs = evasion::specs();
+    let mut tested = 0usize;
+    for g in &specs.strings {
+        let take = g.min.max(1).min(g.needles.len());
+        let strs: Vec<&str> = g.needles.iter().take(take).copied().collect();
+        let bs = scan_bytes(&[], &strs, &[]);
+        assert_evasion_hit(&bs, g.name, g.category, g.confidence);
+        tested += 1;
+    }
+    assert!(tested >= 25, "the string group table looks truncated: {tested}");
+}
+
+#[test]
+fn every_evasion_import_group_is_reachable_and_carries_evidence() {
+    let specs = evasion::specs();
+    let mut tested = 0usize;
+    for im in &specs.imports {
+        let names_: Vec<&str> = im.all_of.iter().map(|g| g[0]).collect();
+        let bs = scan_bytes(&[], &[], &names_);
+        assert_evasion_hit(&bs, im.name, im.category, im.confidence);
+        tested += 1;
+    }
+    assert!(tested >= 14, "the import group table looks truncated: {tested}");
+}
+
+#[test]
+fn every_inline_evasion_detector_is_reachable_and_carries_evidence() {
+    let mut produced: Vec<&str> = Vec::new();
+
+    let fnv = scan_bytes(&[0xc5, 0x9d, 0x1c, 0x81, 0x00, 0x93, 0x01, 0x00, 0x01], &[], &[]);
+    assert_evasion_hit(&fnv, "FNV-1a constants (string / API hashing)", "api hashing", "low");
+    produced.push("FNV-1a constants (string / API hashing)");
+
+    let peb = scan_bytes(&[0x64, 0xa1, 0x30, 0x00, 0x00, 0x00, 0x8b, 0x08, 0x0c], &[], &[]);
+    assert_evasion_hit(&peb, "PEB loader-list walk", "api hashing", "high");
+    produced.push("PEB loader-list walk");
+
+    let custom = scan_bytes(&[], &["ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210+/"], &[]);
+    assert_evasion_hit(&custom, "custom base64 alphabet", "encoding", "high");
+    produced.push("custom base64 alphabet");
+
+    let b32 = scan_bytes(&[], &["ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"], &[]);
+    assert_evasion_hit(&b32, "base32 alphabet", "encoding", "low");
+    produced.push("base32 alphabet");
+
+    let b58 = scan_bytes(&[], &["123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"], &[]);
+    assert_evasion_hit(&b58, "base58 alphabet", "encoding", "medium");
+    produced.push("base58 alphabet");
+
+    let ransom = scan_bytes(
+        &[],
+        &["your files", "bitcoin", "vssadmin", ".docx", ".xlsx", ".pptx", ".pdf", ".jpg"],
+        &[],
+    );
+    assert_evasion_hit(&ransom, "ransomware shape (combined)", "impact", "high");
+    produced.push("ransomware shape (combined)");
+
+    let missing: Vec<&&str> = evasion::INLINE_NAMES.iter().filter(|n| !produced.contains(*n)).collect();
+    assert!(missing.is_empty(), "inline detectors with no test case: {missing:?}");
+}
+
+#[test]
+fn a_quiet_verdict_says_what_came_back_clean() {
+    let quiet = verdict::CheckInputs {
+        behaviors: &[],
+        import_names: &names(&["GetProcAddress", "CreateFileW", "RegOpenKeyExW"]),
+        strings: &found(&["hello world", "an ordinary updater"]),
+        rule_points: 0,
+        structure_alerts: 0,
+        writable_executable_section: false,
+        entry_in_code: true,
+        max_section_entropy: 6.1,
+    };
+    let checks = verdict::clean_evidence(&quiet);
+    assert!(checks.len() >= 5, "a quiet file must say what was checked: {}", checks.len());
+    for c in &checks {
+        assert!(!c.name.is_empty() && !c.evidence.is_empty() && !c.why.is_empty(), "{c:?}");
+        assert!(c.confidence == "high" || c.confidence == "medium", "{c:?}");
+    }
+    let seen: Vec<&str> = checks.iter().map(|c| c.name).collect();
+    assert!(seen.iter().any(|n| n.contains("injection")), "{seen:?}");
+    assert!(seen.iter().any(|n| n.contains("encryption")), "{seen:?}");
+
+    let dirty = verdict::CheckInputs {
+        behaviors: &[b("credential access", "LSASS memory read", "high")],
+        import_names: &names(&["WriteProcessMemory", "ReadProcessMemory", "CryptEncrypt", "CreateService"]),
+        strings: &found(&["powershell -enc SQBFAFgA"]),
+        rule_points: 8,
+        structure_alerts: 2,
+        writable_executable_section: true,
+        entry_in_code: false,
+        max_section_entropy: 7.6,
+    };
+    let loud = verdict::clean_evidence(&dirty);
+    assert!(loud.len() < checks.len(), "a dirty file must not read as checked clean: {}", loud.len());
+    let loud_names: Vec<&str> = loud.iter().map(|c| c.name).collect();
+    for bad in ["injection", "encryption", "structural anomaly", "signature rules", "compressed"] {
+        assert!(!loud_names.iter().any(|n| n.contains(bad)), "{bad} claimed clean: {loud_names:?}");
+    }
+}
+
+#[test]
+fn confidence_follows_the_strength_of_the_signals() {
+    // two weak signals must not carry the confidence of one specific detector
+    assert_eq!(verdict::confidence_for(&[(4, "low"), (3, "low")], false, 7, 0, false), "low");
+    assert_eq!(verdict::confidence_for(&[(34, "high"), (26, "high")], true, 60, 0, false), "high");
+    assert_eq!(verdict::confidence_for(&[(26, "medium"), (18, "medium")], true, 44, 0, false), "medium");
+    // one specific detector diluted by a stack of weak ones lands at medium, not high
+    assert_eq!(
+        verdict::confidence_for(&[(26, "high"), (4, "low"), (4, "low"), (4, "low")], false, 38, 0, false),
+        "medium"
+    );
+    // a quiet file is only as confident as the number of checks behind it
+    assert_eq!(verdict::confidence_for(&[], false, 0, 6, false), "high");
+    assert_eq!(verdict::confidence_for(&[], false, 0, 1, false), "medium");
+    assert_eq!(verdict::confidence_for(&[], false, 0, 0, false), "low");
+    assert_eq!(verdict::confidence_for(&[], false, 0, 0, true), "medium");
+    // a file that stays in the low band is as confident as the checks behind it,
+    // not as the handful of weak signals that nudged the score off zero
+    assert_eq!(verdict::confidence_for(&[(4, "medium")], false, 2, 10, false), "high");
+}
+
+#[test]
+fn a_clean_fixture_reads_as_checked_clean() {
+    let p = fixture("t64.exe");
+    let v = verdict::analyze(&p);
+    let t = &v.threat;
+    assert!(t.score < 10, "the clean fixture should stay in the low band: {} {}", t.level, t.score);
+    let clean: Vec<&str> = t.signals.iter().filter(|s| s.kind == "clean").map(|s| s.name.as_str()).collect();
+    assert!(clean.len() >= 5, "a quiet verdict must say what was checked: {clean:?}");
+    assert!(
+        t.reasons.iter().any(|r| r.contains("checked clean")),
+        "the reason lines must carry the clean checks: {:?}",
+        t.reasons
+    );
+    for s in t.signals.iter().filter(|s| s.kind == "clean") {
+        assert_eq!(s.points, 0, "a clean check must not move the score: {}", s.name);
+        assert!(!s.evidence.is_empty() && !s.why.is_empty(), "{}", s.name);
+    }
+    assert_eq!(t.confidence, "high", "ten passing checks is a confident benign call");
+}
