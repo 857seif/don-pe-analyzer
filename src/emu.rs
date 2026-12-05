@@ -1345,6 +1345,7 @@ impl Emu {
             let slot = if p.headers.bits == 32 { (va as u32).to_le_bytes().to_vec() } else { va.to_le_bytes().to_vec() };
             emu.mem.write_at_load(base + imp.iat_rva, &slot)?;
         }
+
         // entry: push sentinel so a top-level ret exits cleanly
         emu.cpu.regs[RSP] = INITIAL_SP;
         let ret_to = entry_return(p.headers.bits != 32);
@@ -3532,7 +3533,96 @@ impl Emu {
         }
         self.mem.map(base, FAKE_MODULE_SIZE);
         let _ = write_fake_pe_header(&mut self.mem, base, self.bits != 32);
+        self.publish_module_exports(base, name);
         base
+    }
+
+    /// Give a module image a real export directory: the names the offline
+    /// catalogue lists for that module, each pointing at the emulator's stub for
+    /// it, sorted the way a loader's binary search expects. A program that walks
+    /// the export table by name now finds the name instead of an empty table, and
+    /// a call through it lands on a stub that is logged. The names are the
+    /// catalogue's, which for most modules are API-metadata names and not a read
+    /// of the real export table, and the ordinals are sequential, not the real
+    /// ones. Returns (published, skipped); a name whose stub cannot be reached by
+    /// a 32-bit RVA or that does not fit in the image is skipped and counted,
+    /// never written wrong.
+    fn publish_module_exports(&mut self, base: u64, dll: &str) -> (usize, usize) {
+        static CATALOGUE: std::sync::OnceLock<Option<crate::exportcat::Catalogue>> = std::sync::OnceLock::new();
+        let cat = match CATALOGUE.get_or_init(|| crate::exportcat::Catalogue::load().ok()) {
+            Some(c) => c,
+            None => return (0, 0),
+        };
+        let stem = Self::module_stem(dll);
+        let norm = format!("{stem}.dll");
+        let dll = norm.as_str();
+        let mut names: Vec<String> = Vec::new();
+        for m in cat.modules() {
+            if Self::module_stem(&m.name) == stem && (m.bits == 0 || m.bits == self.bits) {
+                for e in &m.exports {
+                    if let (Some(n), None) = (&e.name, &e.forwarder) {
+                        names.push(n.clone());
+                    }
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            return (0, 0);
+        }
+        let dir = base + EXPORT_RVA;
+        let room = FAKE_MODULE_SIZE - EXPORT_RVA;
+        let mut skipped = 0usize;
+        let mut kept: Vec<(String, u32)> = Vec::new();
+        let mut used = 40u64 + (dll.len() as u64 + 1);
+        for n in names {
+            let va = self.stub_for(dll, &n);
+            let rva = va.wrapping_sub(base);
+            let cost = 4 + 4 + 2 + n.len() as u64 + 1;
+            if va <= base || rva > 0x7FFF_FFFF || used + cost > room {
+                skipped += 1;
+                continue;
+            }
+            used += cost;
+            kept.push((n, rva as u32));
+        }
+        let count = kept.len() as u64;
+        let functions = dir + 40;
+        let name_ptrs = functions + count * 4;
+        let ordinals = name_ptrs + count * 4;
+        let dll_name = ordinals + count * 2;
+        let mut strings = dll_name + dll.len() as u64 + 1;
+        let rva_of = |va: u64| (va - base) as u32;
+        let mut ok = true;
+        let mut put = |mem: &mut Memory, at: u64, b: &[u8]| {
+            if mem.write_at_load(at, b).is_err() {
+                ok = false;
+            }
+        };
+        put(&mut self.mem, dll_name, dll.as_bytes());
+        for (i, (n, rva)) in kept.iter().enumerate() {
+            let i = i as u64;
+            put(&mut self.mem, functions + i * 4, &rva.to_le_bytes());
+            put(&mut self.mem, name_ptrs + i * 4, &rva_of(strings).to_le_bytes());
+            put(&mut self.mem, ordinals + i * 2, &(i as u16).to_le_bytes());
+            put(&mut self.mem, strings, n.as_bytes());
+            strings += n.len() as u64 + 1;
+        }
+        put(&mut self.mem, dir + 12, &rva_of(dll_name).to_le_bytes());
+        put(&mut self.mem, dir + 16, &1u32.to_le_bytes());
+        put(&mut self.mem, dir + 20, &(count as u32).to_le_bytes());
+        put(&mut self.mem, dir + 24, &(count as u32).to_le_bytes());
+        put(&mut self.mem, dir + 28, &rva_of(functions).to_le_bytes());
+        put(&mut self.mem, dir + 32, &rva_of(name_ptrs).to_le_bytes());
+        put(&mut self.mem, dir + 36, &rva_of(ordinals).to_le_bytes());
+        let nt = base + self.mem.read_int(base + 0x3c, 4).unwrap_or(0x80);
+        let dir_off = if self.bits == 32 { 0x60 } else { 0x70 };
+        put(&mut self.mem, nt + 24 + dir_off + 4, &((strings - dir) as u32).to_le_bytes());
+        if !ok {
+            return (0, kept.len() + skipped);
+        }
+        (kept.len(), skipped)
     }
 
     fn handle(&mut self) -> u64 {
@@ -4014,11 +4104,18 @@ impl Emu {
                     self.ret(v);
                     return;
                 }
-                let lib = self
-                    .handles
-                    .get(&self.arg(0))
-                    .cloned()
-                    .unwrap_or_else(|| "dynamic".into());
+                let (ntdll_base, k32_base) = fake_module_bases(self.bits != 32);
+                let module = self.arg(0);
+                let lib = if module == k32_base {
+                    "kernel32.dll".to_string()
+                } else if module == ntdll_base {
+                    "ntdll.dll".to_string()
+                } else {
+                    match self.handles.get(&module) {
+                        Some(name) => format!("{}.dll", Self::module_stem(name)),
+                        None => "dynamic".to_string(),
+                    }
+                };
                 let va = self.stub_for(&lib, &fname);
                 self.log_api(dll, n, format!("module {:#x}, \"{fname}\"", self.arg(0)), format!("{va:#x} (fake stub)"));
                 self.ret(va);
@@ -5282,6 +5379,39 @@ mod tests {
         assert_eq!(e.mem.read(a, 2).unwrap(), b"MZ", "the handle points at a DOS header");
         let nt = a + e.mem.read_int(a + 0x3c, 4).unwrap();
         assert_eq!(e.mem.read(nt, 4).unwrap(), b"PE\0\0", "and the header leads to an NT header");
+    }
+
+    #[test]
+    fn a_module_image_publishes_a_walkable_export_table() {
+        let mut e = blob_emu(&[0x90]);
+        let base = e.module_base_for("gdi32.dll");
+        assert!(base != 0, "the module has a base");
+        let nt = base + e.mem.read_int(base + 0x3c, 4).unwrap();
+        assert_eq!(e.mem.read(nt, 4).unwrap(), b"PE\0\0", "the handle leads to an NT header");
+        let opt = nt + 24;
+        assert_eq!(e.mem.read_int(opt + 0x70, 4).unwrap(), EXPORT_RVA, "the export data directory points at the table");
+        assert!(e.mem.read_int(opt + 0x74, 4).unwrap() > 40, "and carries a size");
+        let dir = base + EXPORT_RVA;
+        let funcs = e.mem.read_int(dir + 20, 4).unwrap();
+        let names = e.mem.read_int(dir + 24, 4).unwrap();
+        assert!(names > 0, "a module the catalogue knows publishes its exports");
+        assert_eq!(names, funcs, "every published name has its own function slot");
+        let addr_rva = e.mem.read_int(dir + 28, 4).unwrap();
+        let name_rva = e.mem.read_int(dir + 32, 4).unwrap();
+        let ord_rva = e.mem.read_int(dir + 36, 4).unwrap();
+        let dll_name = e.mem.read_cstr(base + e.mem.read_int(dir + 12, 4).unwrap(), false, 64);
+        assert_eq!(dll_name, "gdi32.dll", "the directory names its own module");
+        let mut prev = String::new();
+        for i in 0..names {
+            let n = e.mem.read_cstr(base + e.mem.read_int(base + name_rva + i * 4, 4).unwrap(), false, 256);
+            assert!(prev < n, "the name table is sorted for a loader's binary search: {prev:?} then {n:?}");
+            let ord = e.mem.read_int(base + ord_rva + i * 2, 2).unwrap();
+            assert!(ord < funcs, "the ordinal index stays inside the function table");
+            let va = base + e.mem.read_int(base + addr_rva + ord * 4, 4).unwrap();
+            assert_eq!(va, e.stub_for("gdi32.dll", &n), "the address the table gives is the stub GetProcAddress returns for {n}");
+            assert_eq!(e.apis.get(&va), Some(&("gdi32.dll".to_string(), n.clone())), "and that stub is logged under the module and the name");
+            prev = n;
+        }
     }
 
     fn blob_emu(code: &[u8]) -> Emu {
