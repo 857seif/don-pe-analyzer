@@ -136,6 +136,12 @@ pub struct RelocInfo {
     pub relocs_stripped: bool,
     /// per-block detail: page RVA + individual fixup RVAs (capped, #14)
     pub block_detail: Vec<RelocBlock>,
+    /// rva just past the last block the walk read
+    pub end_rva: u32,
+    /// why the walk stopped before reaching a terminator block
+    pub stop: Option<String>,
+    /// fixups whose target rva is at or past SizeOfImage
+    pub targets_outside_image: u32,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -670,6 +676,62 @@ impl LoadConfigPointer {
     }
 }
 
+/// The base relocation table: absent, unreadable, or present with its blocks.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct RelocFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub blocks: u32,
+    pub entries: u32,
+    pub by_type: Vec<(String, u32)>,
+    pub targets_outside_image: u32,
+    pub declared_size: u32,
+    pub past_declared_size: u32,
+    pub stop: Option<String>,
+    pub stripped: bool,
+}
+
+impl RelocFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![
+                format!("no base relocation directory: {}", self.reason.clone().unwrap_or_default()),
+                "with no relocation table the loader cannot move the image, so it only runs at the base it declares"
+                    .to_string(),
+            ],
+            Presence::Unreadable => vec![format!(
+                "the base relocation table could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let noun = if self.blocks == 1 { "block" } else { "blocks" };
+                let types: Vec<String> = self.by_type.iter().map(|(t, c)| format!("{t} {c}")).collect();
+                let mut head = format!("{} relocation {noun}, {} fixups", self.blocks, self.entries);
+                if !types.is_empty() {
+                    head.push_str(&format!(" (by type: {})", types.join(", ")));
+                }
+                let mut out = vec![head];
+                if self.targets_outside_image > 0 {
+                    out.push(format!(
+                        "{} of {} relocation targets are past SizeOfImage, so applying them would write outside the image",
+                        self.targets_outside_image, self.entries
+                    ));
+                }
+                if self.past_declared_size > 0 {
+                    out.push(format!(
+                        "the blocks run {} bytes past the directory's declared size of {}",
+                        self.past_declared_size, self.declared_size
+                    ));
+                }
+                if let Some(stop) = &self.stop {
+                    out.push(format!("the relocation walk stopped: {stop}"));
+                }
+                out
+            }
+        }
+    }
+}
+
 /// The load configuration directory: absent, unreadable, or present with the
 /// two fields that decide whether a handler can run.
 #[derive(Serialize, Clone, Debug, Default)]
@@ -930,7 +992,8 @@ fn rva_maps(sections: &[Section], len: usize, rva: u32) -> bool {
     for s in sections {
         let size = s.raw_size.max(s.virtual_size.min(s.raw_size));
         if rva >= s.virtual_address && rva < s.virtual_address.saturating_add(size) {
-            return ((rva - s.virtual_address + s.raw_offset) as usize) < len;
+            let off = (rva - s.virtual_address) as usize + s.raw_offset as usize;
+            return off < len;
         }
     }
     let first = sections.iter().map(|s| s.virtual_address).min().unwrap_or(0);
@@ -1651,7 +1714,7 @@ fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_si
         for s in sections {
             let size = s.raw_size.max(s.virtual_size.min(s.raw_size));
             if rva >= s.virtual_address && rva < s.virtual_address.saturating_add(size) {
-                let off = (rva - s.virtual_address + s.raw_offset) as usize;
+                let off = (rva - s.virtual_address) as usize + s.raw_offset as usize;
                 return if off < bytes.len() { Some(off) } else { None };
             }
         }
@@ -2154,6 +2217,52 @@ impl Parsed {
             array_maps_to_file_bytes: cb_rva.map(|r| self.rva_to_offset(r).is_some()).unwrap_or(false),
             capped: t.callbacks_capped,
         }
+    }
+
+    pub fn reloc_facts(&self) -> RelocFacts {
+        let (rva, size) = self.dir(5);
+        let stripped = self.headers.characteristics.iter().any(|c| c == "RELOCS_STRIPPED");
+        if rva == 0 {
+            let reason = if stripped {
+                "the base relocation data directory entry is zero, and the file sets RELOCS_STRIPPED".to_string()
+            } else {
+                "the base relocation data directory entry is zero".to_string()
+            };
+            return RelocFacts {
+                state: Presence::Absent,
+                reason: Some(reason),
+                stripped,
+                ..Default::default()
+            };
+        }
+        let reason = if self.rva_to_offset(rva).is_none() {
+            Some(format!("the base relocation directory at rva 0x{rva:x} does not map to file bytes"))
+        } else if size < 8 {
+            Some(format!(
+                "the base relocation directory entry at rva 0x{rva:x} is {size} bytes, too short for one block header"
+            ))
+        } else if self.relocs.as_ref().map(|r| r.blocks == 0).unwrap_or(true) {
+            Some(format!("no base relocation block could be read at rva 0x{rva:x}"))
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
+            let r = self.relocs.as_ref().expect("relocation blocks were read");
+            let declared_end = rva.saturating_add(size);
+            return RelocFacts {
+                state: Presence::Present,
+                reason: None,
+                blocks: r.blocks,
+                entries: r.entries,
+                by_type: r.by_type.clone(),
+                targets_outside_image: r.targets_outside_image,
+                declared_size: size,
+                past_declared_size: r.end_rva.saturating_sub(declared_end),
+                stop: r.stop.clone(),
+                stripped: r.relocs_stripped,
+            };
+        };
+        RelocFacts { state: Presence::Unreadable, reason: Some(reason), stripped, ..Default::default() }
     }
 
     pub fn load_config_facts(&self) -> LoadConfigFacts {
@@ -2790,24 +2899,43 @@ impl Parsed {
         let mut entries = 0u32;
         let mut counts: std::collections::BTreeMap<u16, u32> = std::collections::BTreeMap::new();
         let mut detail: Vec<RelocBlock> = Vec::new();
+        let mut end_rva = dir;
+        let mut stop: Option<String> = None;
+        let mut outside = 0u32;
+        let image_end = self.headers.size_of_image;
         let mut rva = dir;
         while rva != 0 && blocks < 100_000 {
-            let (Some(page_va), Some(size)) = (self.u32_at(rva), self.u32_at(rva + 4)) else { break };
+            let (Some(page_va), Some(size)) =
+                (self.u32_at(rva), self.u32_at(rva.saturating_add(4)))
+            else {
+                stop = Some(format!("the block header at rva 0x{rva:x} could not be read"));
+                break;
+            };
+            if size == 0 {
+                break;
+            }
             if size < 8 || size > 0x100000 {
+                stop = Some(format!(
+                    "the block at rva 0x{rva:x} declares {size} bytes, which is not a block size this walk accepts"
+                ));
                 break;
             }
             let n = (size - 8) / 2;
             let mut blk_entries = 0u32;
             let mut sample: Vec<u32> = Vec::new();
             for i in 0..n {
-                if let Some(e) = self.u16_at(rva + 8 + i * 2) {
+                if let Some(e) = self.u16_at(rva.saturating_add(8).saturating_add(i * 2)) {
                     let ty = (e >> 12) & 0xf;
                     if ty != 0 {
+                        let target = page_va.saturating_add((e & 0x0fff) as u32);
                         *counts.entry(ty).or_default() += 1;
                         entries += 1;
                         blk_entries += 1;
+                        if target >= image_end {
+                            outside += 1;
+                        }
                         if sample.len() < 6 {
-                            sample.push(page_va + (e & 0x0fff) as u32);
+                            sample.push(target);
                         }
                     }
                 }
@@ -2816,7 +2944,11 @@ impl Parsed {
                 detail.push(RelocBlock { page_rva: page_va, entries: blk_entries, sample_rvas: sample });
             }
             blocks += 1;
-            rva += size;
+            end_rva = rva.saturating_add(size);
+            rva = end_rva;
+        }
+        if blocks >= 100_000 && stop.is_none() {
+            stop = Some("the 100000-block cap was reached".to_string());
         }
         let name = |t: u16| match t {
             1 => "HIGH".to_string(),
@@ -2833,6 +2965,9 @@ impl Parsed {
             by_type: counts.into_iter().map(|(t, c)| (name(t), c)).collect(),
             relocs_stripped: stripped,
             block_detail: detail,
+            end_rva,
+            stop,
+            targets_outside_image: outside,
         }
     }
 
@@ -3138,8 +3273,8 @@ impl Parsed {
     pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
         for s in &self.sections {
             let size = s.raw_size.max(s.virtual_size.min(s.raw_size));
-            if rva >= s.virtual_address && rva < s.virtual_address + size {
-                let off = (rva - s.virtual_address + s.raw_offset) as usize;
+            if rva >= s.virtual_address && rva < s.virtual_address.saturating_add(size) {
+                let off = (rva - s.virtual_address) as usize + s.raw_offset as usize;
                 return if off < self.bytes.len() { Some(off) } else { None };
             }
         }
@@ -3152,14 +3287,15 @@ impl Parsed {
     }
     pub fn section_of_rva(&self, rva: u32) -> Option<&Section> {
         self.sections.iter().find(|s| {
-            rva >= s.virtual_address && rva < s.virtual_address + s.virtual_size.max(s.raw_size)
+            rva >= s.virtual_address
+                && rva < s.virtual_address.saturating_add(s.virtual_size.max(s.raw_size))
         })
     }
     /// Bytes from `rva` to the end of its section's raw data.
     pub fn bytes_at_rva(&self, rva: u32) -> Option<&[u8]> {
         let s = self.section_of_rva(rva)?;
         let off = self.rva_to_offset(rva)?;
-        let end = ((s.raw_offset + s.raw_size) as usize).min(self.bytes.len());
+        let end = (s.raw_offset as usize + s.raw_size as usize).min(self.bytes.len());
         if off < end { Some(&self.bytes[off..end]) } else { None }
     }
 }
@@ -4275,6 +4411,127 @@ mod depth_tests {
         assert!(p.bytes == b, "the kept bytes are the file as it is");
         let pr = crate::profile::build(&p, &[], None);
         assert!(pr.structure.iter().any(|l| l.starts_with("load configuration: 120 bytes declared")), "{:?}", pr.structure);
+    }
+
+    fn reloc_block(b: &mut [u8], off: usize, page_va: u32, size: u32, entries: &[u16]) {
+        put32(b, off, page_va);
+        put32(b, off + 4, size);
+        for (i, e) in entries.iter().enumerate() {
+            put16(b, off + 8 + i * 2, *e);
+        }
+    }
+
+    #[test]
+    fn relocations_absent_say_the_image_cannot_move() {
+        let f = parse(sample()).expect("parse").reloc_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "no base relocation directory: the base relocation data directory entry is zero".to_string(),
+                "with no relocation table the loader cannot move the image, so it only runs at the base it declares"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn relocations_unreadable_say_why() {
+        let mut b = sample();
+        with_dir(&mut b, 5, 0x5000, 0x10);
+        let f = parse(b).expect("parse").reloc_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the base relocation table could not be read: the base relocation directory at rva 0x5000 does not map to file bytes"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn relocations_report_their_blocks_and_fixups() {
+        let mut b = sample();
+        with_dir(&mut b, 5, 0x1100, 0x10);
+        reloc_block(&mut b, 0x300, 0x1000, 0x10, &[0x3004, 0x3008, 0, 0]);
+        let f = parse(b).expect("parse").reloc_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.blocks, 1);
+        assert_eq!(f.entries, 2);
+        assert_eq!(f.targets_outside_image, 0);
+        assert_eq!(f.past_declared_size, 0);
+        assert!(f.stop.is_none(), "{:?}", f.stop);
+        assert_eq!(f.lines(), vec!["1 relocation block, 2 fixups (by type: HIGHLOW (32-bit) 2)".to_string()]);
+    }
+
+    #[test]
+    fn relocations_that_point_past_the_image_say_how_many() {
+        let mut b = sample();
+        with_dir(&mut b, 5, 0x1100, 0x10);
+        reloc_block(&mut b, 0x300, 0x4000, 0x10, &[0x3004, 0x3008, 0, 0]);
+        let f = parse(b).expect("parse").reloc_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.targets_outside_image, 2);
+        assert_eq!(
+            f.lines()[1],
+            "2 of 2 relocation targets are past SizeOfImage, so applying them would write outside the image"
+        );
+    }
+
+    #[test]
+    fn relocations_that_run_past_the_declared_size_say_so() {
+        let mut b = sample();
+        with_dir(&mut b, 5, 0x1100, 8);
+        reloc_block(&mut b, 0x300, 0x1000, 0x10, &[0x3004, 0, 0, 0]);
+        let f = parse(b).expect("parse").reloc_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.declared_size, 8);
+        assert_eq!(f.past_declared_size, 8);
+        assert_eq!(
+            f.lines()[1],
+            "the blocks run 8 bytes past the directory's declared size of 8"
+        );
+    }
+
+    #[test]
+    fn a_section_header_that_wraps_does_not_panic_the_mapper() {
+        let mut b = sample();
+        put32(&mut b, 0x178 + 12, 0xffff_ff00);
+        put32(&mut b, 0x178 + 8, 0xffff_fff0);
+        let p = parse(b).expect("parse");
+        for rva in [0xffff_ff10u32, 0xffff_ffff, 0x8000_0000, 0] {
+            if let Some(off) = p.rva_to_offset(rva) {
+                assert!(off < p.bytes.len(), "rva {rva:#x} mapped to {off:#x}, past the file");
+            }
+            let _ = p.section_of_rva(rva);
+        }
+    }
+
+    #[test]
+    fn a_relocation_target_that_wraps_is_counted_past_the_image() {
+        let mut b = sample();
+        with_dir(&mut b, 5, 0x1100, 0x10);
+        reloc_block(&mut b, 0x300, 0xffff_ffff, 0x10, &[0x3ff4, 0x3008, 0, 0]);
+        let f = parse(b).expect("parse").reloc_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.entries, 2);
+        assert_eq!(f.targets_outside_image, 2);
+    }
+
+    #[test]
+    fn a_real_relocation_table_reports_blocks_and_fixups() {
+        let src = fixture("t64-signed-real.exe");
+        let p = parse(src).expect("parse");
+        let f = p.reloc_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert!(f.blocks > 0);
+        assert!(f.entries > 0);
+        assert_eq!(f.targets_outside_image, 0);
+        assert_eq!(f.past_declared_size, 0);
+        assert!(f.stop.is_none(), "{:?}", f.stop);
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.contains("relocation block")), "{:?}", pr.structure);
     }
 
     #[test]
