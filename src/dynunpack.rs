@@ -57,7 +57,7 @@ pub struct Outcome {
 
 /// Emulator strings are quoted as evidence; none of them may say the file was unpacked.
 fn plain(s: &str) -> String {
-    s.replace("unpacked", "decoded-by-stub").replace("Unpacked", "Decoded-by-stub")
+    s.replace("an unpacked", "a decoded").replace("unpacked", "decoded").replace("Unpacked", "Decoded")
 }
 
 /// Rule 1. Strict: only a clean return from the entry point or a normal exit.

@@ -9,7 +9,7 @@
 use std::process::Command;
 
 #[test]
-fn mpress_real_fixture_recovery_is_stable() {
+fn mpress_real_fixture_payload_is_recovered_while_the_run_verdict_stays_partial() {
     let tmp = std::env::temp_dir().join(format!("don-mp-oracle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -28,6 +28,9 @@ fn mpress_real_fixture_recovery_is_stable() {
         String::from_utf8_lossy(&o.stderr)
     );
     assert!(o.status.success(), "{text}");
+    assert!(text.contains("verdict: PARTIAL MEMORY IMAGE"), "{text}");
+    assert!(text.contains("5360976 instructions"), "{text}");
+    assert!(!text.to_lowercase().contains("unpacked"), "{text}");
     assert!(text.contains("the stub produced a complete PE"), "{text}");
     assert!(text.contains("entry RVA 0x2e5e"), "{text}");
     assert!(text.contains("structurally valid and re-parsed"), "{text}");
