@@ -79,6 +79,7 @@ pub mod sys;
 pub mod triage;
 pub mod verdict;
 pub mod vmprotect;
+pub mod vmp_static;
 pub mod xrefs;
 pub mod xstrings;
 

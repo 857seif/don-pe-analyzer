@@ -5962,3 +5962,17 @@ ok.ps1                             script / text                      CLEAN-LOOK
 static analysis only: no file was run.
 ```
 
+
+## Appendix C. Static VMProtect unpacking
+
+Some VMProtect builds keep a table in the file that says where the compressed data is and where it belongs in memory. Don looks for that table before it starts the emulator and, when it finds one, rebuilds the image from it without running a single instruction.
+
+How the table is found: the sections that carry no raw data, no raw pointer and are not marked uninitialized form a run of virtual addresses in the file. That run is the signature. The table starts eight bytes before it and holds (Src RVA, Dst RVA) pairs. The first pair is not a block: its Src is the RVA of five bytes of LZMA properties and its Dst is the property size. Every later pair is one compressed block at Src whose output goes to Dst.
+
+What Don does with it: it copies the headers and the section data into a buffer the size of SizeOfImage, rewrites each section header so its raw data points at its own virtual address and its raw size is its virtual size (that is what a memory image looks like, not a file on disk), then decodes every block with raw LZMA1 using those properties and writes the output at its target.
+
+The report's first line always names the path that produced the image, "rebuilt by the static VMProtect unpacker" or the emulator, so the two are never confused. When the section layout matches but a later check fails, the command fails and names the check: properties that are not five bytes, a target past SizeOfImage, a block that overruns the image, or a stream the decoder will not take. It does not fall back to the emulator after a partial decode.
+
+Limits. This handles the layout above and nothing else. The output is a memory image: the original program's sections are back, the VM sections stay, the import directory is whatever the file had, and Don does not repair it. The image is structurally valid and re-parsed, never run.
+
+The technique was ported from a script the user supplied for this feature.
