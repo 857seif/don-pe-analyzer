@@ -1,16 +1,3 @@
-//! Dynamic unpacking verdict: runs the stub in Don's own emulator (through the
-//! existing `unpack::unpack_emu_facts` path, which never executes the sample on
-//! the host) and then decides, from facts only, whether the result may be called
-//! an unpack. Nothing here touches the emulator or the unpacker.
-//!
-//! Three rules, none of them softened to let a sample pass. RECOVERED needs all:
-//!   1. the run finished cleanly (not a step limit, coverage limit, unsupported
-//!      instruction, crash or failed integrity check);
-//!   2. the entry point is outside every protector section;
-//!   3. the bytes of the entry's section in the dumped image differ from the
-//!      bytes of that section in the packed file.
-//! Otherwise the verdict is PARTIAL MEMORY IMAGE (run unfinished, an image
-//! exists) or NOT RECOVERED, and the word "unpacked" is not used about the file.
 use crate::pe_info::Parsed;
 use anyhow::Result;
 use serde_json::json;
@@ -55,29 +42,17 @@ pub struct Outcome {
     pub stages: Vec<(String, usize, bool)>,
 }
 
-/// Emulator strings are quoted as evidence; none of them may say the file was unpacked.
 fn plain(s: &str) -> String {
     s.replace("an unpacked", "a decoded").replace("unpacked", "decoded").replace("Unpacked", "Decoded")
 }
 
-/// Rule 1. Strict: only a clean return from the entry point or a normal exit.
 pub fn finished_cleanly(stop: &str) -> bool {
     stop.contains("clean exit") || stop.contains("(code 0)") || stop == "sample called exit()"
 }
 
-/// Rule 3 threshold. A stub that only patches a section (relocations, a few fixups,
-/// an import slot) changes well under 1% of it; observed on real samples, a section
-/// that really received decoded code differs from the packed file in 72% (Themida
-/// .themida, partial) to 95% (MPRESS .MPRESS1). 10% sits ten times above patching
-/// noise and well below real decoding, so a section that merely got touched cannot
-/// satisfy the rule (the PECompact cmd sample changed 28 of 40,960 bytes, 0.07%).
-/// The changed share must also reach MIN_CHANGED_BYTES so a tiny section cannot pass
-/// on a handful of bytes.
-pub const MIN_CHANGED_PERCENT: usize = 10;
-pub const MIN_CHANGED_BYTES: usize = 64;
+pub const TUNED_MIN_CHANGED_PERCENT: usize = 10;
+pub const TUNED_MIN_CHANGED_BYTES: usize = 64;
 
-/// Rule 2 also rejects sections that cannot hold the entry of a program: resources,
-/// relocations and import/export/exception data, whatever flags the packer gave them.
 const DATA_ONLY_SECTIONS: &[&str] = &[".rsrc", ".reloc", ".idata", ".edata", ".pdata", ".tls", ".data", ".rdata", ".bss"];
 
 fn data_only_section(name: &str) -> bool {
@@ -86,7 +61,7 @@ fn data_only_section(name: &str) -> bool {
 }
 
 pub fn change_is_meaningful(changed: usize, len: usize) -> bool {
-    len > 0 && changed >= MIN_CHANGED_BYTES && changed * 100 >= len * MIN_CHANGED_PERCENT
+    len > 0 && changed >= TUNED_MIN_CHANGED_BYTES && changed * 100 >= len * TUNED_MIN_CHANGED_PERCENT
 }
 
 fn protector_section(name: &str) -> bool {
@@ -94,9 +69,6 @@ fn protector_section(name: &str) -> bool {
     PROTECTOR_SECTIONS.iter().any(|p| *p == n)
 }
 
-/// Rule 3 helper: how many bytes of the entry section differ between the packed
-/// file and the memory image. A section with no file data is compared with zeros.
-/// `image` is laid out by RVA (header at offset 0).
 fn section_diff(p: &Parsed, image: &[u8], rva: u64) -> Option<(String, usize, usize)> {
     let s = p.sections.iter().find(|s| {
         let lo = s.virtual_address as u64;
@@ -121,8 +93,6 @@ fn section_diff(p: &Parsed, image: &[u8], rva: u64) -> Option<(String, usize, us
 pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
     let bytes = std::fs::read(path)?;
     let p = crate::pe_info::parse(bytes)?;
-    // The emulator path writes its files under whatever name it is given. Give it a
-    // name that does not say "unpacked"; the verdict renames afterwards.
     let work = format!("{path}.memimage.bin");
     let mut facts = crate::unpack::UnpackFacts::default();
     let res = crate::unpack::unpack_emu_facts(path, Some(&work), steps, &mut facts);
@@ -149,7 +119,6 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         return Ok(finish(path, o));
     }
 
-    // Rule 1
     if finished_cleanly(&facts.stop_reason) {
         passed.push(format!("rule 1: the run finished cleanly ({})", plain(&facts.stop_reason)));
     } else {
@@ -160,7 +129,6 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         ));
     }
 
-    // Rules 2 and 3 need an entry RVA and the memory image.
     let image = std::fs::read(&work).ok();
     let mut entry_section = None;
     match (facts.oep_rva, &image) {
@@ -180,7 +148,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
                 }
                 if !change_is_meaningful(differ, len) {
                     failed.push(format!(
-                        "rule 3: only {differ} of {len} bytes of the entry section {name} differ from the packed file; at least {MIN_CHANGED_PERCENT}% and {MIN_CHANGED_BYTES} bytes are needed before this counts as original code written there"
+                        "rule 3: only {differ} of {len} bytes of the entry section {name} differ from the packed file; at least {TUNED_MIN_CHANGED_PERCENT}% and {TUNED_MIN_CHANGED_BYTES} bytes are needed before this counts as original code written there"
                     ));
                 } else {
                     passed.push(format!("rule 3: {differ} of {len} bytes of the entry section {name} differ from the packed file"));
@@ -202,7 +170,6 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         Verdict::NotRecovered
     };
 
-    // Files: rename by verdict so the file name never overclaims.
     let rebuilt = facts.rebuilt.clone();
     let mut verdict = verdict_pre;
     let mem_dst = |ext: &str| format!("{path}.memimage.{ext}");
@@ -228,9 +195,6 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
     }
     if verdict != Verdict::Recovered {
         if let Some(img) = &image {
-            // An explicit --output names the file the user will look for: put the
-            // memory image there, whatever the verdict says it is. The verdict text
-            // still states what it is. Only the default name is chosen to not overclaim.
             match output {
                 Some(dst) if std::fs::write(dst, img).is_ok() => {
                     let _ = std::fs::remove_file(&work);
@@ -361,11 +325,11 @@ mod tests {
 
     #[test]
     fn a_touched_section_is_not_a_decoded_section() {
-        assert!(!change_is_meaningful(28, 40_960)); // PECompact cmd .rsrc
-        assert!(!change_is_meaningful(0, 27_648)); // VMProtect .vmp0
-        assert!(!change_is_meaningful(63, 100)); // too few bytes
-        assert!(change_is_meaningful(2_438, 2_560)); // MPRESS .MPRESS1
-        assert!(change_is_meaningful(3_123_184, 4_300_800)); // Themida .themida
+        assert!(!change_is_meaningful(28, 40_960));
+        assert!(!change_is_meaningful(0, 27_648));
+        assert!(!change_is_meaningful(63, 100));
+        assert!(change_is_meaningful(2_438, 2_560));
+        assert!(change_is_meaningful(3_123_184, 4_300_800));
         assert!(data_only_section(".rsrc") && data_only_section(".RELOC") && !data_only_section(".text"));
     }
 
