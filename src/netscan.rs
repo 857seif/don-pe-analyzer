@@ -1,5 +1,6 @@
 //! Phase 4b: static network analysis from imports + strings. The file is never executed.
-use crate::pe_info::Import;
+use crate::pe_info::{Import, Parsed};
+use crate::strings::Found;
 use serde::Serialize;
 
 #[derive(Serialize, Debug)]
@@ -111,4 +112,162 @@ mod tests {
         let v = net_imports(&[imp("KERNEL32.dll", "CreateFileW"), imp("WININET.dll", "InternetOpenA"), imp("urlmon.dll", "URLDownloadToFileW"), imp("KERNEL32.dll", "sendfile_x_long_name")]);
         assert_eq!(v.len(), 2);
     }
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Endpoint {
+    pub value: String,
+    pub family: &'static str,
+    /// every place the value was found, with the kind of bytes it sat in
+    pub regions: String,
+    pub note: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct EndpointScan {
+    pub endpoints: Vec<Endpoint>,
+    /// what was actually read: (name, bytes, executable)
+    pub regions: Vec<(String, usize, bool)>,
+    pub families: Vec<String>,
+}
+
+/// What kind of endpoint a value is. The family is what a reader acts on: a
+/// Telegram bot API endpoint and a bare domain are different problems.
+pub fn family_of(v: &str) -> &'static str {
+    let l = v.to_ascii_lowercase();
+    if l.contains("api.telegram.org/bot") { return "telegram bot API"; }
+    if l.contains("discord.com/api/webhooks/") || l.contains("discordapp.com/api/webhooks/") { return "discord webhook"; }
+    if l.contains(".onion") { return "tor hidden service"; }
+    if l.starts_with("\\\\") { return "UNC path (SMB)"; }
+    if l.starts_with("http://") || l.starts_with("https://") { return "URL"; }
+    if l.starts_with("ftp://") { return "FTP URL"; }
+    if l.starts_with("ws://") || l.starts_with("wss://") { return "websocket URL"; }
+    if l.starts_with("mailto:") || (l.contains('@') && !l.contains('/')) { return "email address"; }
+    let host_port = l.rsplit_once(':').map(|(h, p)| !h.is_empty() && p.chars().all(|c| c.is_ascii_digit())).unwrap_or(false);
+    if host_port && crate::strings::parse_ipv4(&l[..l.rfind(':').unwrap_or(0)]).is_some() { return "ip:port"; }
+    if crate::strings::parse_ipv4(&l).is_some() { return "ip address"; }
+    "domain"
+}
+
+fn region_name(name: &str, exec: bool) -> String {
+    if name.is_empty() { return "<unnamed>".into(); }
+    if exec { format!("{name} (code)") } else { format!("{name} (data)") }
+}
+
+/// Endpoints from strings, each attributed to the regions that carry it. The
+/// region matters: a host:port in .rdata is a configuration value, the same pair
+/// inside .text is written into the code path. Nothing is executed.
+pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize, usize), found: &[Found]) -> EndpointScan {
+    let io = crate::strings::find_iocs(found);
+    let mut values: Vec<String> = vec![];
+    for v in io.urls.iter().chain(io.ips.iter()).chain(io.domains.iter()).chain(io.emails.iter()) {
+        values.push(v.clone());
+    }
+    let bare = |v: &str| -> String {
+        for suffix in [" (ascii, utf16le)", " (utf16le)"] {
+            if let Some(b) = v.strip_suffix(suffix) { return b.to_string(); }
+        }
+        v.to_string()
+    };
+    let mut out: Vec<Endpoint> = vec![];
+    let mut families: Vec<String> = vec![];
+    let url_values: Vec<String> = values.iter().map(|v| bare(v)).filter(|v| v.starts_with("http")).collect();
+    for raw in &values {
+        let value = bare(raw);
+        if !value.starts_with("http") && url_values.iter().any(|u| u.contains(&value)) { continue; }
+        let needle = value.to_ascii_lowercase();
+        let mut where_: Vec<String> = vec![];
+        let mut in_code = false;
+        for f in found {
+            if !f.text.to_ascii_lowercase().contains(&needle) { continue; }
+            let off = f.offset;
+            let mut placed = false;
+            for (name, start, size, exec) in sections {
+                if off >= *start && off < start.saturating_add(*size) {
+                    let r = region_name(name, *exec);
+                    if *exec { in_code = true; }
+                    if !where_.contains(&r) { where_.push(r); }
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed && overlay.1 > 0 && off >= overlay.0 && off < overlay.0.saturating_add(overlay.1) {
+                let r = "overlay (appended data)".to_string();
+                if !where_.contains(&r) { where_.push(r); }
+            }
+        }
+        if where_.is_empty() { where_.push("outside every section".into()); }
+        let family = family_of(&value);
+        if !families.iter().any(|x| x == family) { families.push(family.to_string()); }
+        let note = if in_code {
+            format!("{family} written into an executable section: the code path carries it, not a config blob")
+        } else {
+            format!("{family} found in file data only")
+        };
+        out.push(Endpoint { value: value.clone(), family, regions: where_.join(", "), note });
+        if out.len() >= 120 { break; }
+    }
+    let mut regions: Vec<(String, usize, bool)> = sections.iter().filter(|s| s.2 > 0).map(|s| (s.0.clone(), s.2, s.3)).collect();
+    if overlay.1 > 0 { regions.push(("overlay".into(), overlay.1, false)); }
+    EndpointScan { endpoints: out, regions, families }
+}
+
+pub fn endpoints(p: &Parsed, found: &[Found]) -> EndpointScan {
+    let sections: Vec<(String, usize, usize, bool)> = p.sections.iter()
+        .map(|s| (s.name.clone(), s.raw_offset as usize, s.raw_size as usize, s.executable))
+        .collect();
+    let overlay = p.overlay.as_ref().map(|o| (o.offset as usize, o.size as usize)).unwrap_or((0, 0));
+    endpoint_scan(&sections, overlay, found)
+}
+
+fn find_sub(h: &[u8], n: &[u8]) -> Option<usize> {
+    if n.is_empty() || h.len() < n.len() { return None; }
+    (0..=h.len() - n.len()).find(|&i| &h[i..i + n.len()] == n)
+}
+
+/// Same scan, located from the file bytes when only the indicator lists are at
+/// hand: each value is found where it actually sits, so the region attribution
+/// still works from an Iocs. One call site needs no new plumbing.
+pub fn endpoints_from_file(p: &Parsed, io: &crate::strings::Iocs) -> EndpointScan {
+    let mut found: Vec<Found> = vec![];
+    let all: Vec<&String> = io.urls.iter().chain(io.ips.iter()).chain(io.domains.iter()).chain(io.emails.iter()).take(200).collect();
+    for raw in all {
+        let mut value = raw.as_str();
+        for suffix in [" (ascii, utf16le)", " (utf16le)"] {
+            if let Some(b) = value.strip_suffix(suffix) { value = b; }
+        }
+        if let Some(off) = find_sub(&p.bytes, value.as_bytes()) {
+            found.push(Found { offset: off, encoding: "ascii", text: value.to_string() });
+        }
+        let u16b: Vec<u8> = value.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        if let Some(off) = find_sub(&p.bytes, &u16b) {
+            found.push(Found { offset: off, encoding: "utf16le", text: value.to_string() });
+        }
+    }
+    endpoints(p, &found)
+}
+
+/// The lines a reader needs, including the "nothing there" case: it names the
+/// regions that were read, so an empty result is not mistaken for a clean file.
+pub fn report_text(s: &EndpointScan, max: usize) -> String {
+    let mut o = String::new();
+    if s.endpoints.is_empty() {
+        o.push_str("Endpoints: none found in the bytes that were read.\n");
+    } else {
+        o.push_str(&format!("Endpoints ({} of {} families):\n", s.endpoints.len(), s.families.len()));
+        for e in s.endpoints.iter().take(max) {
+            o.push_str(&format!("  {:<20} {:<48} [{}]\n", e.family, e.value.chars().take(48).collect::<String>(), e.regions));
+        }
+        if s.endpoints.len() > max { o.push_str(&format!("  ... {} more\n", s.endpoints.len() - max)); }
+    }
+    o.push_str("regions read: ");
+    if s.regions.is_empty() {
+        o.push_str("none (no section table)\n");
+    } else {
+        let parts: Vec<String> = s.regions.iter().map(|(n, sz, ex)| format!("{n} {sz} bytes{}", if *ex { " (code)" } else { "" })).collect();
+        o.push_str(&parts.join(", "));
+        o.push('\n');
+    }
+    o.push_str("static only: strings built or decrypted at runtime are invisible here.\n");
+    o
 }
