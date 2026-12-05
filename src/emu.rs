@@ -4553,6 +4553,32 @@ mod tests {
 
 
     #[test]
+    fn pop_esp_loads_the_value_and_loses_the_increment() {
+        let code = [0x5C];
+        let mut e = blob_emu(&code);
+        e.cpu.regs[RSP] = STACK_BASE + 0x100;
+        e.mem.write(STACK_BASE + 0x100, &0x2000_0000u64.to_le_bytes()).unwrap();
+        e.step();
+        assert_eq!(e.cpu.regs[RSP], 0x2000_0000, "pop esp takes the loaded value, not the incremented pointer");
+    }
+
+    #[test]
+    fn xchg_with_the_stack_slot_swaps_and_leaves_one_value() {
+        // xchg [esp],eax ; then mov ebx,[esp]
+        let code = [0x87, 0x04, 0x24, 0x8B, 0x1C, 0x24];
+        let mut e = blob_emu32(&code);
+        e.cpu.regs[RSP] = STACK_BASE + 0x200;
+        e.cpu.regs[RAX] = 0x1111_2222;
+        e.mem.write(STACK_BASE + 0x200, &0x3333_4444u32.to_le_bytes()).unwrap();
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x3333_4444, "eax takes the old memory value");
+        assert_eq!(e.mem.read_int(STACK_BASE + 0x200, 4).unwrap(), 0x1111_2222, "the slot holds the register value");
+        assert_eq!(e.cpu.regs[RSP], STACK_BASE + 0x200, "xchg does not move the stack pointer");
+        e.step();
+        assert_eq!(e.cpu.regs[RBX], 0x1111_2222, "the next read of the slot sees what was stored");
+    }
+
+    #[test]
     fn ring_snapshot_keeps_the_register_file_order() {
         let mut r = [0u64; 16];
         for (i, v) in r.iter_mut().enumerate() {
