@@ -686,6 +686,16 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("HeapReAlloc", 4),
     ("InitializeSListHead", 1),
     ("InterlockedFlushSList", 1),
+    ("InterlockedIncrement", 1),
+    ("InterlockedDecrement", 1),
+    ("InterlockedExchange", 2),
+    ("InterlockedExchangeAdd", 2),
+    ("InterlockedCompareExchange", 3),
+    ("InterlockedIncrement64", 1),
+    ("InterlockedDecrement64", 1),
+    ("InterlockedExchange64", 2),
+    ("InterlockedExchangeAdd64", 2),
+    ("InterlockedCompareExchange64", 3),
     ("GetSystemMetrics", 1),
     ("GetVersionExA", 1),
     ("GetVersionExW", 1),
@@ -4518,6 +4528,39 @@ impl Emu {
             }
             (_, "FreeEnvironmentStringsA") | (_, "FreeEnvironmentStringsW") => { self.ret(1); }
             (_, "InitializeSListHead") | (_, "InterlockedFlushSList") => { self.ret(0); }
+            (_, "InterlockedIncrement") | (_, "InterlockedDecrement") | (_, "InterlockedExchange") | (_, "InterlockedExchangeAdd") | (_, "InterlockedCompareExchange")
+            | (_, "InterlockedIncrement64") | (_, "InterlockedDecrement64") | (_, "InterlockedExchange64") | (_, "InterlockedExchangeAdd64") | (_, "InterlockedCompareExchange64") => {
+                // The atomic family on one location. Increment/Decrement return the NEW
+                // value; Exchange, ExchangeAdd and CompareExchange return the OLD one.
+                // A program that gets 0 from a counter it just incremented takes its
+                // error path, so these must hand back the real value, not a failure.
+                let wide_op = n.ends_with("64");
+                let w = if wide_op { 8 } else { 4 };
+                let mask = if wide_op { u64::MAX } else { 0xFFFF_FFFF };
+                let at = self.arg(0);
+                match self.mem.read_int(at, w) {
+                    Err(_) => {
+                        self.log_api(dll, n, format!("{at:#x}"), "0 (location not readable)".into());
+                        self.ret(0);
+                    }
+                    Ok(old) => {
+                        let (new, result) = match n.trim_end_matches("64") {
+                            "InterlockedIncrement" => { let v = old.wrapping_add(1) & mask; (v, v) }
+                            "InterlockedDecrement" => { let v = old.wrapping_sub(1) & mask; (v, v) }
+                            "InterlockedExchange" => (self.arg(1) & mask, old),
+                            "InterlockedExchangeAdd" => (old.wrapping_add(self.arg(1)) & mask, old),
+                            _ => {
+                                let exchange = self.arg(1) & mask;
+                                let comparand = self.arg(2) & mask;
+                                (if old == comparand { exchange } else { old }, old)
+                            }
+                        };
+                        let _ = self.mem.write_int(at, new, w);
+                        self.log_api(dll, n, format!("{at:#x}: {old:#x} -> {new:#x}"), format!("{result:#x}"));
+                        self.ret(result);
+                    }
+                }
+            }
             (_, "GetStringTypeW") | (_, "GetStringTypeA") | (_, "GetStringTypeExW") | (_, "GetStringTypeExA") => { self.ret(1); }
             (_, "GetLocaleInfoA") | (_, "GetLocaleInfoW") | (_, "GetLocaleInfoEx") => { self.ret(0); }
             (_, "GetUserDefaultLCID") | (_, "GetSystemDefaultLCID") => { self.ret(0x409); }
@@ -5143,6 +5186,29 @@ mod tests {
             assert_eq!(mem.read_int(TEB_VA + 0x18, w).unwrap(), TEB_VA, "Self at {bits} bits");
             assert_eq!(mem.read_int(TEB_VA + peb_at, w).unwrap(), PEB_VA, "PEB at {bits} bits");
         }
+    }
+
+    #[test]
+    fn the_interlocked_family_returns_the_value_a_real_cpu_would() {
+        let mut e = blob_emu32(&[0xc3]);
+        let cell = 0x7000_0000u64;
+        e.mem.map(cell, PAGE);
+        let call = |e: &mut Emu, name: &str, cell_val: u64, a1: u64, a2: u64| -> (u64, u64) {
+            e.mem.write_int(cell, cell_val, 4).unwrap();
+            let sp = e.cpu.regs[RSP];
+            for (i, v) in [0x0040_1000u64, cell, a1, a2].iter().enumerate() {
+                e.mem.write_int(sp + 4 * i as u64, *v, 4).unwrap();
+            }
+            e.dispatch_api("kernel32.dll", name);
+            (e.cpu.regs[RAX] & 0xFFFF_FFFF, e.mem.read_int(cell, 4).unwrap())
+        };
+        assert_eq!(call(&mut e, "InterlockedIncrement", 0, 0, 0), (1, 1), "increment returns the NEW value");
+        assert_eq!(call(&mut e, "InterlockedDecrement", 5, 0, 0), (4, 4), "decrement returns the NEW value");
+        assert_eq!(call(&mut e, "InterlockedIncrement", 0xFFFF_FFFF, 0, 0), (0, 0), "increment wraps at 32 bits");
+        assert_eq!(call(&mut e, "InterlockedExchange", 7, 9, 0), (7, 9), "exchange returns the OLD value");
+        assert_eq!(call(&mut e, "InterlockedExchangeAdd", 7, 3, 0), (7, 10), "exchange-add returns the OLD value");
+        assert_eq!(call(&mut e, "InterlockedCompareExchange", 7, 9, 7), (7, 9), "equal comparand stores the exchange value");
+        assert_eq!(call(&mut e, "InterlockedCompareExchange", 7, 9, 8), (7, 7), "unequal comparand leaves the cell alone");
     }
 
     fn blob_emu(code: &[u8]) -> Emu {
