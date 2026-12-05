@@ -151,7 +151,7 @@ pub fn family_of(v: &str) -> &'static str {
 
 fn region_name(name: &str, exec: bool) -> String {
     if name.is_empty() { return "<unnamed>".into(); }
-    if exec { format!("{name} (code)") } else { format!("{name} (data)") }
+    if exec { format!("{name} (executable)") } else { name.to_string() }
 }
 
 /// Endpoints from strings, each attributed to the regions that carry it. The
@@ -199,11 +199,11 @@ pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize,
         if where_.is_empty() { where_.push("outside every section".into()); }
         let family = family_of(&value);
         if !families.iter().any(|x| x == family) { families.push(family.to_string()); }
-        let note = if in_code {
-            format!("{family} written into an executable section: the code path carries it, not a config blob")
-        } else {
-            format!("{family} found in file data only")
-        };
+        let note = format!(
+            "{family} appears in {}; {}",
+            where_.join(", "),
+            if in_code { "at least one of those regions is executable" } else { "none of those regions is executable" }
+        );
         out.push(Endpoint { value: value.clone(), family, regions: where_.join(", "), note });
         if out.len() >= 120 { break; }
     }
@@ -264,7 +264,7 @@ pub fn report_text(s: &EndpointScan, max: usize) -> String {
     if s.regions.is_empty() {
         o.push_str("none (no section table)\n");
     } else {
-        let parts: Vec<String> = s.regions.iter().map(|(n, sz, ex)| format!("{n} {sz} bytes{}", if *ex { " (code)" } else { "" })).collect();
+        let parts: Vec<String> = s.regions.iter().map(|(n, sz, ex)| format!("{n} {sz} bytes{}", if *ex { " (executable)" } else { "" })).collect();
         o.push_str(&parts.join(", "));
         o.push('\n');
     }
