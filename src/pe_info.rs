@@ -572,6 +572,61 @@ impl TlsFacts {
     }
 }
 
+/// The exception directory: absent, unreadable, or present with its entries.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ExceptionFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub entries: usize,
+    pub unwind_unreadable: usize,
+    pub unfinished: bool,
+    pub stopped_at: Option<u32>,
+    pub capped: bool,
+}
+
+impl ExceptionFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!(
+                "no exception directory: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Unreadable => vec![format!(
+                "the exception table could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let noun = if self.entries == 1 { "entry" } else { "entries" };
+                let mut head = format!(
+                    "{} exception table {noun} (12 bytes each: begin rva, end rva, unwind rva)",
+                    self.entries
+                );
+                if self.unwind_unreadable > 0 {
+                    head.push_str(&format!(
+                        ", {} with unwind information that could not be decoded",
+                        self.unwind_unreadable
+                    ));
+                }
+                let mut out = vec![head];
+                if self.unfinished {
+                    out.push(format!(
+                        "the exception table stops after {} {noun} at rva 0x{:x} because the bytes ran out mid-entry",
+                        self.entries,
+                        self.stopped_at.unwrap_or(0)
+                    ));
+                }
+                if self.capped {
+                    out.push(format!(
+                        "the exception table was read to the 4096-entry cap without reaching its end, so there may be more than {} entries",
+                        self.entries
+                    ));
+                }
+                out
+            }
+        }
+    }
+}
+
 /// Delay-loaded imports, counted apart from the real ones.
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct DelayImportFacts {
@@ -1447,7 +1502,6 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         ("delay-load directory", p.delay_imports.len(), 4096),
         ("resource tree", p.resources.len(), 4096),
         ("debug directory", p.debug_entries.len(), 256),
-        ("exception table", p.exceptions.len(), 4096),
     ] {
         if len > cap {
             p.parse_notes.push(format!(
@@ -1459,6 +1513,12 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     p.delay_imports.truncate(4096);
     p.resources.truncate(4096);
     p.debug_entries.truncate(256);
+    if p.exceptions.len() == 4096 && (exc_dir.1 / 12) as usize > 4096 {
+        p.parse_notes.push(
+            "the exception table was read to the 4096-entry cap without reaching its end, so there may be more than 4096 entries"
+                .to_string(),
+        );
+    }
     p.exceptions.truncate(4096);
     p.warnings = p.integrity();
     Ok(p)
@@ -1776,14 +1836,6 @@ impl Parsed {
         if self.export_dir != 0 && self.exports.is_empty() {
             w.push("export directory present but no names parsed".to_string());
         }
-        if let Some(t) = &self.tls {
-            if let Some(va) = t.callbacks.iter().find(|va| {
-                **va < self.headers.image_base
-                    || **va >= self.headers.image_base.saturating_add(self.headers.size_of_image as u64)
-            }) {
-                w.push(format!("TLS callback 0x{:x} is outside the image", va));
-            }
-        }
         if self.rich_marker && self.rich.is_empty() {
             w.push("Rich marker present but no Rich entries decoded".to_string());
         }
@@ -1994,6 +2046,47 @@ impl Parsed {
             callbacks_rva: cb_rva,
             array_maps_to_file_bytes: cb_rva.map(|r| self.rva_to_offset(r).is_some()).unwrap_or(false),
             capped: t.callbacks_capped,
+        }
+    }
+
+    pub fn exception_facts(&self) -> ExceptionFacts {
+        let (rva, size) = self.dir(3);
+        if rva == 0 {
+            return ExceptionFacts {
+                state: Presence::Absent,
+                reason: Some("the exception data directory entry is zero".to_string()),
+                ..Default::default()
+            };
+        }
+        if self.exceptions.is_empty() {
+            let reason = if self.rva_to_offset(rva).is_none() {
+                format!("the exception directory at rva 0x{rva:x} does not map to file bytes")
+            } else if size < 12 {
+                format!(
+                    "the exception directory entry at rva 0x{rva:x} is {size} bytes, too short for one 12-byte entry"
+                )
+            } else {
+                format!("no exception table entry could be read at rva 0x{rva:x}")
+            };
+            return ExceptionFacts { state: Presence::Unreadable, reason: Some(reason), ..Default::default() };
+        }
+        let claimed = ((size / 12) as usize).min(65_536);
+        let wanted = claimed.min(4096);
+        let unwind_unreadable = if self.headers.bits == 64 {
+            self.exceptions.iter().filter(|e| e.unwind.is_none()).count()
+        } else {
+            0
+        };
+        let entries = self.exceptions.len();
+        let unfinished = entries < wanted;
+        ExceptionFacts {
+            state: Presence::Present,
+            reason: None,
+            entries,
+            unwind_unreadable,
+            unfinished,
+            stopped_at: if unfinished { Some(rva.saturating_add((entries as u32).saturating_mul(12))) } else { None },
+            capped: claimed > 4096 && entries == 4096,
         }
     }
 
@@ -3471,7 +3564,7 @@ mod depth_tests {
     }
 
     #[test]
-    fn a_callback_outside_the_image_is_reported() {
+    fn a_callback_outside_the_image_is_not_a_parse_warning() {
         let mut b = sample();
         let dir = OH + 96 + 9 * 8;
         put32(&mut b, dir, 0x1100);
@@ -3480,7 +3573,16 @@ mod depth_tests {
         put32(&mut b, 0x380, 0x70_0000);
         put32(&mut b, 0x384, 0);
         let p = parse(b).expect("parse");
-        assert!(p.warnings.iter().any(|w| w.contains("TLS callback")), "{:?}", p.warnings);
+        assert!(!p.warnings.iter().any(|w| w.contains("TLS callback")), "{:?}", p.warnings);
+        let f = p.tls_facts();
+        assert!(f.callbacks[0].outside_image);
+        assert_eq!(
+            f.lines()[1],
+            "TLS callback 1: rva 0x300000 outside every section, no bytes on disk, past SizeOfImage"
+        );
+        let pr = crate::profile::build(&p, &[], None);
+        let tls_lines: Vec<&String> = pr.structure.iter().filter(|l| l.starts_with("TLS callback ")).collect();
+        assert_eq!(tls_lines.len(), 1, "one line per callback, no duplicate warning: {:?}", pr.structure);
     }
 
     #[test]
@@ -3947,6 +4049,95 @@ mod depth_tests {
             "TLS callback 2: rva 0x5000 outside every section, no bytes on disk, past SizeOfImage"
         );
         assert_eq!(lines[3], "1 of 2 TLS callback(s) point past SizeOfImage, 1 of them have no bytes on disk");
+    }
+
+    #[test]
+    fn exceptions_absent_says_the_directory_entry_is_zero() {
+        let f = parse(sample()).expect("parse").exception_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no exception directory: the exception data directory entry is zero".to_string()]);
+    }
+
+    #[test]
+    fn exceptions_unreadable_says_why() {
+        let mut b = sample();
+        with_dir(&mut b, 3, 0x5000, 0x18);
+        let f = parse(b).expect("parse").exception_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the exception table could not be read: the exception directory at rva 0x5000 does not map to file bytes"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn exceptions_present_report_their_count() {
+        let mut b = sample();
+        with_dir(&mut b, 3, 0x1100, 0x24);
+        for i in 0..3usize {
+            put32(&mut b, 0x300 + i * 12, 0x1000 + i as u32 * 0x10);
+            put32(&mut b, 0x304 + i * 12, 0x1010 + i as u32 * 0x10);
+            put32(&mut b, 0x308 + i * 12, 0x1180);
+        }
+        let f = parse(b).expect("parse").exception_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.entries, 3);
+        assert!(!f.unfinished);
+        assert_eq!(
+            f.lines(),
+            vec!["3 exception table entries (12 bytes each: begin rva, end rva, unwind rva)".to_string()]
+        );
+    }
+
+    #[test]
+    fn exceptions_that_run_out_of_bytes_say_so() {
+        let mut b = sample();
+        with_dir(&mut b, 3, 0x11f0, 0x30);
+        put32(&mut b, 0x3f0, 0x1000);
+        put32(&mut b, 0x3f4, 0x1010);
+        put32(&mut b, 0x3f8, 0x1180);
+        let f = parse(b).expect("parse").exception_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.entries, 1);
+        assert!(f.unfinished);
+        assert_eq!(f.stopped_at, Some(0x11fc));
+        assert_eq!(
+            f.lines(),
+            vec![
+                "1 exception table entry (12 bytes each: begin rva, end rva, unwind rva)".to_string(),
+                "the exception table stops after 1 entry at rva 0x11fc because the bytes ran out mid-entry".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_real_exception_table_counts_its_unreadable_unwind_info() {
+        let src = fixture("t64-signed-real.exe");
+        let clean = parse(src.clone()).expect("parse");
+        let f = clean.exception_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.entries, 240);
+        assert_eq!(f.unwind_unreadable, 0);
+        let (rva, _size) = clean.dir(3);
+        let off = clean.rva_to_offset(rva).expect("mapped") as usize;
+        let mut b = src.clone();
+        put32(&mut b, off + 8, 0x7fff_0000);
+        let p = parse(b.clone()).expect("parse");
+        let f = p.exception_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.entries, 240);
+        assert_eq!(f.unwind_unreadable, 1);
+        assert_eq!(
+            f.lines()[0],
+            "240 exception table entries (12 bytes each: begin rva, end rva, unwind rva), 1 with unwind information that could not be decoded"
+        );
+        assert_eq!(p.sections.len(), clean.sections.len());
+        assert!(p.bytes == b, "the kept bytes are the file as it is");
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.starts_with("240 exception table entries")), "{:?}", pr.structure);
     }
 
     fn put64(b: &mut [u8], off: usize, v: u64) {
