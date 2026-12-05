@@ -61,8 +61,9 @@ pub struct Memory {
     /// writes after load: (rip, address, first eight bytes as a value)
     write_log: Vec<(u64, u64, u64, u64)>,
     watch: Option<u64>,
-    watch_hits: Vec<(u64, u64, u64, u64)>,
+    watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     watch_count: u64,
+    cur_step: u64,
 }
 
 impl Memory {
@@ -98,10 +99,10 @@ impl Memory {
                 for (i, b) in data.iter().take(8).enumerate() {
                     v |= (*b as u64) << (8 * i);
                 }
-                if self.watch_hits.len() >= 32 {
+                if self.watch_hits.len() >= 128 {
                     self.watch_hits.remove(0);
                 }
-                self.watch_hits.push((self.cur_rip, va, v, data.len() as u64));
+                self.watch_hits.push((self.cur_step, self.cur_rip, va, v, data.len() as u64));
             }
         }
         for (i, b) in data.iter().enumerate() {
@@ -652,7 +653,9 @@ pub struct FakeNetEvent {
 #[derive(Serialize, Debug, Default)]
 pub struct EmuReport {
     pub packer_shapes: Vec<String>,
-    pub watch_hits: Vec<(u64, u64, u64, u64)>,
+    pub watch_hits: Vec<(u64, u64, u64, u64, u64)>,
+    pub watch_reads: Vec<(u64, u64, u64)>,
+    pub probe_hits: Vec<(u64, u64, u64)>,
     pub watch_count: u64,
     pub stop_reason: String,
     pub steps: u64,
@@ -805,6 +808,9 @@ pub struct Emu {
     handler_faults: u32,
     recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
     ea_log: std::cell::RefCell<std::collections::VecDeque<(u64, u64)>>,
+    watch_reads: std::cell::RefCell<Vec<(u64, u64, u64)>>,
+    probe: Option<u64>,
+    probe_hits: std::cell::RefCell<Vec<(u64, u64, u64)>>,
     reg_last: [std::collections::VecDeque<(u64, u64)>; 16],
     prev_regs: [u64; 16],
 }
@@ -955,6 +961,8 @@ impl Emu {
             report: EmuReport {
                 writes: 0,
                 watch_hits: Vec::new(),
+                watch_reads: Vec::new(),
+                probe_hits: Vec::new(),
                 watch_count: 0,
                 stop_reason: String::new(),
                 steps: 0,
@@ -1054,6 +1062,11 @@ impl Emu {
             handler_faults: 0,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            watch_reads: std::cell::RefCell::new(Vec::new()),
+            probe: std::env::var("DON_EMU_PROBE").ok().and_then(|v| {
+                u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+            }),
+            probe_hits: std::cell::RefCell::new(Vec::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
             prev_regs: [0; 16],
             initterm_queue: Vec::new(),
@@ -1401,6 +1414,8 @@ impl Emu {
         r.write_log = self.mem.write_log.clone();
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
+        r.watch_reads = self.watch_reads.borrow().clone();
+        r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
@@ -1489,6 +1504,8 @@ impl Emu {
         r.write_log = self.mem.write_log.clone();
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
+        r.watch_reads = self.watch_reads.borrow().clone();
+        r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
@@ -1568,6 +1585,7 @@ impl Emu {
             }
         }
         self.mem.cur_rip = rip;
+        self.mem.cur_step = self.steps;
         self.recent.push_back((rip, self.cpu.regs[RAX], self.cpu.regs[RDX], self.cpu.regs[11]));
         if self.recent.len() > 24 {
             self.recent.pop_front();
@@ -1924,6 +1942,27 @@ impl Emu {
             log.push_back((self.cpu.rip, addr));
             if log.len() > 32 {
                 log.pop_front();
+            }
+        }
+        if let Some(p) = self.probe {
+            if self.cpu.rip == p {
+                let size = ins.memory_size().size().max(1);
+                let v = self.mem.read_int(addr, size).unwrap_or(u64::MAX);
+                let mut ph = self.probe_hits.borrow_mut();
+                if ph.len() >= 32 {
+                    ph.remove(0);
+                }
+                ph.push((self.steps, addr, v));
+            }
+        }
+        if let Some(w) = self.mem.watch {
+            let size = ins.memory_size().size().max(1) as u64;
+            if addr <= w && w < addr + size {
+                let mut rd = self.watch_reads.borrow_mut();
+                if rd.len() >= 64 {
+                    rd.remove(0);
+                }
+                rd.push((self.steps, self.cpu.rip, addr));
             }
         }
         Ok((addr, ins.memory_size().size().max(1)))
@@ -4592,6 +4631,8 @@ mod tests {
                 writes: 0,
                 packer_shapes: Vec::new(),
                 watch_hits: Vec::new(),
+                watch_reads: Vec::new(),
+                probe_hits: Vec::new(),
                 watch_count: 0,
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
@@ -4665,6 +4706,9 @@ mod tests {
             handler_faults: 0,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            watch_reads: std::cell::RefCell::new(Vec::new()),
+            probe: None,
+            probe_hits: std::cell::RefCell::new(Vec::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
             prev_regs: [0; 16],
             initterm_queue: Vec::new(),
