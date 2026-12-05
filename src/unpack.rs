@@ -284,6 +284,30 @@ fn probe_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(s)
 }
 
+fn vmp_entry_note(image: &[u8]) -> String {
+    let Ok(q) = crate::pe_info::parse(image.to_vec()) else {
+        return String::new();
+    };
+    let ep = q.headers.entry_rva;
+    let where_ = q
+        .sections
+        .iter()
+        .find(|s| ep >= s.virtual_address && ep < s.virtual_address + s.virtual_size.max(s.raw_size).max(1))
+        .map(|s| crate::stub::section_label(&s.name))
+        .unwrap_or_else(|| "no section".to_string());
+    let mut out = format!(
+        "\nthe image's entry point was not rewritten: it still points at RVA {ep:#x} inside {where_}, which is the protector's own section, not the code the blocks carried"
+    );
+    match q.clr.as_ref() {
+        Some(c) if c.entry_point != 0 => out.push_str(&format!(
+            ". This is a managed image: the entry the runtime uses is the CLI header's token {:#x}, and the metadata and the recovered code are both in the image",
+            c.entry_point
+        )),
+        _ => out.push_str(". For a native image the real entry point is not known statically and Don does not invent one"),
+    }
+    out
+}
+
 pub fn vmp_static_report(st: &crate::vmp_static::StaticUnpack, out_path: &str) -> String {
     let mut out = format!(
         "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})",
@@ -294,6 +318,7 @@ pub fn vmp_static_report(st: &crate::vmp_static::StaticUnpack, out_path: &str) -
     );
     out.push_str("\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run");
     out.push_str("\nsection headers in the new image point their raw data at the section's own virtual address, which is what a memory image looks like, not what a file on disk looks like");
+    out.push_str(&vmp_entry_note(&st.image));
     if !st.clipped.is_empty() {
         let list: Vec<String> = st
             .clipped
