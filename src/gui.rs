@@ -1427,7 +1427,9 @@ impl eframe::App for App {
 
                     // center: current file (editable path) in monospace
                     let avail = ui.available_width();
-                    let right_w = if self.analysis.is_some() { 940.0 } else if self.script.is_some() { 720.0 } else { 130.0 };
+                    let pill_long = avail >= 1500.0;
+                    let pill_w = if self.analysis.is_some() { if pill_long { 258.0 } else { 118.0 } } else { 0.0 };
+                    let right_w = if self.analysis.is_some() { 940.0 + pill_w } else if self.script.is_some() { 720.0 } else { 130.0 };
                     let field_w = (avail - right_w - 20.0).max(120.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(field_w, ui.available_height()),
@@ -1460,10 +1462,9 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(20.0);
                         if let Some(a) = &self.analysis {
-                            if ui.available_width() >= 260.0 {
-                                pill_outlined(ui, &verdict_badge(a), verdict_color(a.verdict.level));
-                                ui.add_space(10.0);
-                            }
+                            let txt = if pill_long { verdict_badge(a) } else { verdict_badge_short(a) };
+                            pill_outlined(ui, &txt, verdict_color(a.verdict.level));
+                            ui.add_space(10.0);
                         }
                         let open = egui::Button::new(RichText::new("Open File").color(ACCENT).strong())
                             .fill(Color32::TRANSPARENT)
@@ -3134,6 +3135,21 @@ fn verdict_badge(a: &Analysis) -> String {
     }
 }
 
+fn verdict_badge_short(a: &Analysis) -> String {
+    if a.verdict.opaque {
+        "PROTECTED".to_string()
+    } else {
+        a.verdict.level.to_uppercase()
+    }
+}
+
+fn wrap_cell(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, width: f32) {
+    ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_max_width(width);
+        ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).wrap());
+    });
+}
+
 fn tab_profile(ui: &mut egui::Ui, a: &Analysis) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         let p = &a.profile;
@@ -3153,7 +3169,7 @@ fn tab_profile(ui: &mut egui::Ui, a: &Analysis) {
             }
         });
         let para = match (&a.packers.first(), &p.packing) {
-            (Some(h), Some(fact)) => format!("{} {} {fact}", h.evidence.first().cloned().unwrap_or_default(), if h.evidence.len() > 1 { format!("({} more line(s) of evidence below)", h.evidence.len() - 1) } else { String::new() }),
+            (Some(h), Some(fact)) => format!("{} {fact}", h.evidence.first().cloned().unwrap_or_default()),
             (Some(h), None) => h.evidence.join(" "),
             (None, Some(fact)) => format!("no protector signature matched. {fact}"),
             (None, None) => "no protector signature matched and no section shows a reason for the code to be missing".to_string(),
@@ -3170,14 +3186,17 @@ fn tab_profile(ui: &mut egui::Ui, a: &Analysis) {
             (format!("0x{:x}", a.parsed.headers.entry_rva), if p.entry_section_on_disk { "ENTRY POINT" } else { "ENTRY, INSIDE STUB" }, if p.entry_section_on_disk { fg() } else { WARN }),
             (format!("{} B", grouped(p.blank_named_bytes)), "ENCRYPTED ORIGINALS", fg()),
         ];
-        ui.horizontal(|ui| {
-            let w = ((cw - 30.0) / 4.0).max(110.0);
-            for (v, cap, col) in cells {
-                stat_cell(ui, &v, cap, w, col);
-                ui.add_space(10.0);
-            }
-        });
-        ui.add_space(12.0);
+        let per_row = if cw >= 900.0 { 4usize } else { 2usize };
+        let cell_w = ((cw - 10.0 * (per_row as f32 - 1.0)) / per_row as f32).max(120.0);
+        for row in cells.chunks(per_row) {
+            ui.horizontal(|ui| {
+                for (v, cap, col) in row {
+                    stat_cell(ui, v, cap, cell_w, *col);
+                    ui.add_space(10.0);
+                }
+            });
+            ui.add_space(6.0);
+        }
 
         let mut rows: Vec<(String, pe_info::Presence, String, String)> = Vec::new();
         match a.packers.first() {
@@ -3201,143 +3220,165 @@ fn tab_profile(ui: &mut egui::Ui, a: &Analysis) {
         let n_unreadable = rows.iter().filter(|r| r.1 == pe_info::Presence::Unreadable).count();
         let n_absent = rows.iter().filter(|r| r.1 == pe_info::Presence::Absent).count();
 
-        let left_w = (cw * 0.72).max(420.0);
-        let right_w = (cw - left_w - 16.0).max(260.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                card(ui, |ui| {
-                    let w = ui.available_width();
-                    let w_name = (w * 0.26).max(110.0);
-                    let w_state = 104.0;
-                    let w_method = (w * 0.24).max(120.0);
-                    let w_ev = (w - w_name - w_state - w_method - 24.0).max(90.0);
-                    ui.horizontal(|ui| {
-                        mono_cell(ui, "FINDING", 10.5, ACCENT, w_name);
-                        mono_cell(ui, "STATE", 10.5, ACCENT, w_state);
-                        mono_cell(ui, "EVIDENCE", 10.5, ACCENT, w_ev);
-                        push_right(ui, w_method);
-                        mono_cell(ui, "METHOD", 10.5, ACCENT, w_method);
-                    });
-                    ui.add_space(4.0);
-                    for (name, st, ev, method) in &rows {
-                        ui.horizontal(|ui| {
-                            mono_cell(ui, name, 11.5, fg(), w_name);
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(w_state, 18.0), Sense::hover());
-                            let mut ch = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                            chip(&mut ch, state_word(*st), state_color(*st));
-                            mono_cell(ui, ev, 11.0, muted(), w_ev);
-                            push_right(ui, w_method);
-                            mono_cell(ui, method, 10.0, muted().gamma_multiply(0.85), w_method);
-                        });
-                        ui.add_space(3.0);
-                    }
+        let wide = cw >= 1120.0;
+        if wide {
+            let left_w = (cw * 0.72).round();
+            let right_w = (cw - left_w - 14.0).max(240.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    profile_left(ui, a, &rows, left_w);
                 });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("NEXT").size(9.5).color(muted()).strong());
-                    let base = a.file.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("FILE").to_string();
-                    for cmd in [format!("don {base} sections"), format!("don {base} imports"), format!("don {base} unpack --emu")] {
-                        let b = egui::Button::new(RichText::new(&cmd).monospace().size(10.5).color(fg()))
-                            .fill(card_bg())
-                            .stroke(Stroke::new(1.0_f32, border()));
-                        if ui.add(b).on_hover_text("click to copy").clicked() {
-                            ui.ctx().copy_text(cmd.clone());
-                        }
-                    }
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    profile_right(ui, a, n_present, n_unreadable, n_absent, right_w);
+                });
+            });
+        } else {
+            profile_left(ui, a, &rows, cw);
+            ui.add_space(10.0);
+            let rw = cw.min(640.0);
+            ui.vertical(|ui| {
+                ui.set_width(rw);
+                profile_right(ui, a, n_present, n_unreadable, n_absent, rw);
+            });
+        }
+    });
+}
+
+fn profile_left(ui: &mut egui::Ui, a: &Analysis, rows: &[(String, pe_info::Presence, String, String)], w: f32) {
+    let p = &a.profile;
+    card(ui, |ui| {
+        let w = w.min(ui.available_width());
+        let w_state = 106.0;
+        let w_name = (w * 0.22).max(96.0);
+        let w_method = (w * 0.20).max(96.0);
+        let w_ev = (w - w_name - w_state - w_method - 40.0).max(80.0);
+        ui.horizontal(|ui| {
+            mono_cell(ui, "FINDING", 10.5, ACCENT, w_name);
+            mono_cell(ui, "STATE", 10.5, ACCENT, w_state);
+            wrap_cell(ui, "EVIDENCE", 10.5, ACCENT, w_ev);
+            wrap_cell(ui, "METHOD", 10.5, ACCENT, w_method);
+        });
+        ui.add_space(4.0);
+        for (name, st, ev, method) in rows {
+            ui.horizontal_top(|ui| {
+                wrap_cell(ui, name, 11.5, fg(), w_name);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(w_state, 18.0), Sense::hover());
+                let mut ch = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                chip(&mut ch, state_word(*st), state_color(*st));
+                wrap_cell(ui, ev, 11.0, muted(), w_ev);
+                wrap_cell(ui, method, 10.0, muted().gamma_multiply(0.85), w_method);
+            });
+            ui.add_space(4.0);
+        }
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("NEXT").size(9.5).color(muted()).strong());
+        let base = a.file.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("FILE").to_string();
+        for cmd in [format!("don {base} sections"), format!("don {base} imports"), format!("don {base} unpack --emu")] {
+            let b = egui::Button::new(RichText::new(&cmd).monospace().size(10.5).color(fg()))
+                .fill(card_bg())
+                .stroke(Stroke::new(1.0_f32, border()));
+            if ui.add(b).on_hover_text("click to copy").clicked() {
+                ui.ctx().copy_text(cmd.clone());
+            }
+        }
+    });
+    ui.add_space(10.0);
+    let (bt, bc, btext) = if p.packing.is_some() {
+        (
+            "STATE - NO STATIC RECOVERY POSSIBLE".to_string(),
+            WARN,
+            format!(
+                "{} of {} section(s) hold bytes on disk and the rest reserve space with nothing to read. Nothing above was decoded, and nothing in this file was run.",
+                p.sections_on_disk, p.sections_total
+            ),
+        )
+    } else if !p.structure_read {
+        ("STATE - THE SECTION TABLE WAS NOT READ".to_string(), muted(), "nothing about the sections was measured, so nothing here is a statement about the code".to_string())
+    } else {
+        ("STATE - THE CODE IS READABLE IN THIS FILE".to_string(), GOOD, format!("{} of {} section(s) hold bytes on disk and none of them shows a reason for the code to be missing. Nothing in this file was run.", p.sections_on_disk, p.sections_total))
+    };
+    card_styled(ui, bc, |ui| {
+        ui.label(RichText::new(bt).size(11.5).strong().color(bc));
+        ui.label(RichText::new(btext).size(12.0).color(fg()));
+    });
+    ui.add_space(6.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(RichText::new("NOTHING IN THIS FILE WAS EXECUTED - EVERY LINE FROM THE BYTES").size(9.5).color(muted()));
+    });
+}
+
+fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable: usize, n_absent: usize, w: f32) {
+    let p = &a.profile;
+    card(ui, |ui| {
+        ui.set_max_width((w - 24.0).max(120.0));
+        ui.label(RichText::new("THIS FILE - FROM THE OLD OVERVIEW CARDS").size(9.5).color(muted()).strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (n, word, cap, col) in [
+                (n_present, "present", "read from the file", GOOD),
+                (n_unreadable, "unreadable", "there, not decodable", WARN),
+                (n_absent, "absent", "checked, none found", muted()),
+            ] {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(n.to_string()).size(18.0).strong().color(col));
+                        ui.label(RichText::new(word).size(11.0).color(fg()));
+                    });
+                    ui.label(RichText::new(cap).size(9.0).color(muted()));
                 });
                 ui.add_space(10.0);
-                let (bt, bc, btext) = if p.packing.is_some() {
-                    (
-                        "STATE - NO STATIC RECOVERY POSSIBLE".to_string(),
-                        WARN,
-                        format!(
-                            "{} of {} section(s) hold bytes on disk and the rest reserve space with nothing to read. Nothing above was decoded, and nothing in this file was run.",
-                            p.sections_on_disk, p.sections_total
-                        ),
-                    )
-                } else if !p.structure_read {
-                    ("STATE - THE SECTION TABLE WAS NOT READ".to_string(), muted(), "nothing about the sections was measured, so nothing here is a statement about the code".to_string())
-                } else {
-                    ("STATE - THE CODE IS READABLE IN THIS FILE".to_string(), GOOD, format!("{} of {} section(s) hold bytes on disk and none of them shows a reason for the code to be missing. Nothing in this file was run.", p.sections_on_disk, p.sections_total))
-                };
-                card_styled(ui, bc, |ui| {
-                    ui.label(RichText::new(bt).size(11.5).strong().color(bc));
-                    ui.label(RichText::new(btext).size(12.0).color(fg()));
-                });
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("NOTHING IN THIS FILE WAS EXECUTED - EVERY LINE FROM THE BYTES").size(9.5).color(muted()));
-                });
-            });
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                ui.set_width(right_w);
-                card(ui, |ui| {
-                    ui.label(RichText::new("THIS FILE - FROM THE OLD OVERVIEW CARDS").size(9.5).color(muted()).strong());
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        for (n, word, cap, col) in [
-                            (n_present, "present", "read from the file", GOOD),
-                            (n_unreadable, "unreadable", "there, not decodable", WARN),
-                            (n_absent, "absent", "checked, none found", muted()),
-                        ] {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(n.to_string()).size(18.0).strong().color(col));
-                                    ui.label(RichText::new(word).size(11.0).color(fg()));
-                                });
-                                ui.label(RichText::new(cap).size(9.0).color(muted()));
-                            });
-                            ui.add_space(12.0);
-                        }
-                    });
-                    ui.add_space(6.0);
-                    let h = &a.parsed.headers;
-                    let arch = if h.bits == 64 { "PE32+" } else { "PE32" };
-                    let sha = a.hashes.sha256.clone();
-                    let short = if sha.len() > 16 { format!("{}{}{}", &sha[..8], "\u{2026}", &sha[sha.len() - 6..]) } else { sha };
-                    wrap_mono(ui, &format!("{arch}, {}, {} B, entropy {:.3}", h.machine, grouped(h.file_size as u64), h.file_entropy), 10.5, muted());
-                    wrap_mono(ui, &format!("sha256 {short}"), 10.5, muted());
-                    let comp = a.detections.first().map(|d| d.toolchain.clone()).unwrap_or_else(|| "unknown".into());
-                    wrap_mono(ui, &format!("{} sections, {} imports, {comp}", p.sections_total, a.parsed.imports.len()), 10.5, muted());
-                });
-                ui.add_space(8.0);
-                card(ui, |ui| {
-                    card_title(ui, "vbars", "SECTION MAP", Some(p.sections.len()));
-                    for (i, s) in p.sections.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let nm = if s.name.trim().is_empty() { format!("(blank #{})", i + 1) } else { s.name.clone() };
-                            mono_cell(ui, &nm, 11.0, fg(), 78.0);
-                            if s.no_bytes_on_disk {
-                                mono_cell(ui, "0 B", 10.5, muted(), 34.0);
-                                ui.label(RichText::new("nothing on disk").size(9.5).color(muted()));
-                            } else {
-                                let col = if s.high_entropy { WARN } else if s.entropy >= 4.0 { GOOD } else { muted() };
-                                let bw = (ui.available_width() - 44.0).max(40.0);
-                                let (r, _) = ui.allocate_exact_size(egui::vec2(bw, 4.0), Sense::hover());
-                                ui.painter().rect_filled(r, 2.0, border());
-                                let frac = (s.entropy / 8.0).clamp(0.0, 1.0) as f32;
-                                let fill = egui::Rect::from_min_size(r.min, egui::vec2(r.width() * frac, 4.0));
-                                ui.painter().rect_filled(fill, 2.0, col);
-                                mono_cell(ui, &format!("{:.2}", s.entropy), 10.5, fg(), 38.0);
-                            }
-                        });
-                    }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("bars are entropy over the bytes on disk; a section with nothing on disk has nothing to measure").size(9.5).color(muted()));
-                });
-                ui.add_space(8.0);
-                card(ui, |ui| {
-                    card_title(ui, "info", "NOT ATTEMPTED", Some(p.not_attempted.len()));
-                    for n in &p.not_attempted {
-                        ui.label(RichText::new(format!("- {}", n.what)).size(11.5).color(fg()).strong());
-                        wrap_mono(ui, &format!("   {}", n.why), 10.0, muted());
-                        ui.add_space(3.0);
-                    }
-                });
-            });
+            }
         });
+        ui.add_space(6.0);
+        let h = &a.parsed.headers;
+        let arch = if h.bits == 64 { "PE32+" } else { "PE32" };
+        let sha = a.hashes.sha256.clone();
+        let short = if sha.len() > 16 { format!("{}{}{}", &sha[..8], "\u{2026}", &sha[sha.len() - 6..]) } else { sha };
+        wrap_cell(ui, &format!("{arch}, {}, {} B, entropy {:.3}", h.machine, grouped(h.file_size as u64), h.file_entropy), 10.5, muted(), (w - 24.0).max(120.0));
+        wrap_cell(ui, &format!("sha256 {short}"), 10.5, muted(), (w - 24.0).max(120.0));
+        let comp = a.detections.first().map(|d| d.toolchain.clone()).unwrap_or_else(|| "unknown".into());
+        wrap_cell(ui, &format!("{} sections, {} imports, {comp}", p.sections_total, a.parsed.imports.len()), 10.5, muted(), (w - 24.0).max(120.0));
+    });
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.set_max_width((w - 24.0).max(120.0));
+        card_title(ui, "vbars", "SECTION MAP", Some(p.sections.len()));
+        for (i, s) in p.sections.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let nm = if s.name.trim().is_empty() { format!("(blank #{})", i + 1) } else { s.name.clone() };
+                mono_cell(ui, &nm, 11.0, fg(), 74.0);
+                if s.no_bytes_on_disk {
+                    mono_cell(ui, "0 B", 10.5, muted(), 32.0);
+                    wrap_cell(ui, "nothing on disk", 9.5, muted(), (w - 130.0).max(60.0));
+                } else {
+                    let col = if s.high_entropy { WARN } else if s.entropy >= 4.0 { GOOD } else { muted() };
+                    let bw = (ui.available_width() - 44.0).max(30.0);
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(bw, 4.0), Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, border());
+                    let frac = (s.entropy / 8.0).clamp(0.0, 1.0) as f32;
+                    let fill = egui::Rect::from_min_size(r.min, egui::vec2(r.width() * frac, 4.0));
+                    ui.painter().rect_filled(fill, 2.0, col);
+                    mono_cell(ui, &format!("{:.2}", s.entropy), 10.5, fg(), 38.0);
+                }
+            });
+        }
+        ui.add_space(4.0);
+        wrap_cell(ui, "bars are entropy over the bytes on disk; a section with nothing on disk has nothing to measure", 9.5, muted(), (w - 24.0).max(120.0));
+    });
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.set_max_width((w - 24.0).max(120.0));
+        card_title(ui, "info", "NOT ATTEMPTED", Some(p.not_attempted.len()));
+        for n in &p.not_attempted {
+            ui.label(RichText::new(format!("- {}", n.what)).size(11.5).color(fg()).strong());
+            wrap_cell(ui, &n.why, 10.0, muted(), (w - 40.0).max(100.0));
+            ui.add_space(3.0);
+        }
     });
 }
 
