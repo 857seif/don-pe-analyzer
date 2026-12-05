@@ -2249,7 +2249,7 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                     card_styled(ui, col, |ui| {
                         ui.horizontal(|ui| {
                             nav_icon(ui, "warn", col);
-                            ui.label(RichText::new("Packing verdict").size(13.5).color(col).strong());
+                            ui.label(RichText::new("Why this verdict").size(13.5).color(col).strong());
                         });
                         ui.add_space(4.0);
                         // long levels ("ENCRYPTED / NOT STATICALLY RESOLVABLE") used to
@@ -2275,6 +2275,26 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                         });
                         for r in a.verdict.reasons.iter().take(3) {
                             wrap_mono(ui, &trunc(r, 46), 11.0, muted());
+                        }
+                        {
+                            // the threat assessment: one band, how sure, and the
+                            // offsets that pulled the score down
+                            let t = &a.verdict.threat;
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let tc = verdict_color(t.level);
+                                chip(ui, &format!("threat: {} {}/100", t.level, t.score), tc);
+                                chip(ui, &format!("{} confidence", t.confidence), muted());
+                                if t.behaviours > 0 {
+                                    chip(ui, &format!("{} behaviour(s)", t.behaviours), ACCENT2);
+                                }
+                            });
+                            for b in t.benign_signals.iter().take(2) {
+                                wrap_mono(ui, &trunc(b, 46), 11.0, GOOD);
+                            }
+                            for c in t.caveats.iter().take(2) {
+                                wrap_mono(ui, &trunc(c, 46), 11.0, WARN);
+                            }
                         }
                     });
                 }
@@ -3043,6 +3063,21 @@ fn tab_mitre(ui: &mut egui::Ui, a: &Analysis) {
             });
             ui.label(RichText::new("imports suggest capabilities; they do not prove behavior").size(11.0).italics().color(muted()));
         });
+        if !a.behaviors.is_empty() {
+            slot!(cols, |ui| {
+                heading(ui, "From behaviour");
+                for b in a.behaviors.iter().take(10) {
+                    ui.horizontal(|ui| {
+                        if let Some((id, _)) = crate::report::technique_for(b.category) {
+                            chip(ui, id, ACCENT2);
+                        }
+                        ui.label(RichText::new(b.name).color(fg()).size(12.5));
+                    });
+                    ui.label(RichText::new(format!("    {} - {} confidence", b.category, b.confidence)).size(11.0).color(muted()));
+                }
+                ui.label(RichText::new("behaviours are what the static scan can show the code asks for, not proof it ran").size(11.0).italics().color(muted()));
+            });
+        }
         for m in &a.mitre {
             slot!(cols, |ui| {
                 ui.horizontal(|ui| {
