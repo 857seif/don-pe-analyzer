@@ -245,3 +245,35 @@ fn a_one_operand_multiply_is_not_a_simple_update() {
     let c = render(code, &[]);
     assert!(c.contains("/* imul rcx */"), "{c}");
 }
+
+#[test]
+fn a_bit_test_feeds_the_condition_that_reads_it() {
+    let code: &[u8] = &[
+        0x0f, 0xba, 0xe0, 0x0c, // bt eax,0xc
+        0x0f, 0x92, 0xc0, // setb al
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("al = (((eax >> 0xc) & 1) != 0);"), "{c}");
+    assert!(!c.contains("/* bt "), "{c}");
+}
+
+#[test]
+fn a_bit_set_keeps_the_bit_operation() {
+    let code: &[u8] = &[
+        0x0f, 0xab, 0xc8, // bts eax,ecx
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("eax |= (1 << ecx);"), "{c}");
+}
+
+#[test]
+fn a_borrow_chain_without_a_known_carry_stays_raw() {
+    let code: &[u8] = &[
+        0x48, 0x19, 0xc0, // sbb rax,rax with no flag-setting instruction before it
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("/* sbb rax, rax */"), "{c}");
+}
