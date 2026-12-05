@@ -135,6 +135,16 @@ Rust effort (my estimate, not measured): about 300 to 500 lines. PE section pars
 
 Test plan for Don: the three aegis outputs are an oracle (compare section hashes against the files saved from this run); add a negative test with themida-free (must report "no packed sections", as all three tools do).
 
+### 4.1 What Don says about a VMProtect file, and the three cases
+
+The static path above only applies to a build that packed the original sections into sections with no raw data. Real VMProtect output also comes in a mode where it does not, and Don now says which mode it is looking at instead of asserting one for the family. Three facts decide it, all already in the profile: whether the bytes at the entry point are a jump whose target lands in the protector's section, the entropy of the section the entry sits in, and whether that entropy is low enough to be plain code.
+
+- **Entry replaced, section intact.** vmp-x64-test.vmp.exe: entry `e9 bb 92 00 00`, a jump to RVA 0xa2c0 inside .vmp0, and .text at entropy 3.26. Compared against the unprotected build that ships with it, 1000 of its 1024 .text bytes are identical at the same RVA from +0x18. The protector replaced one function and left the rest of the section alone, so the output says that and points at the section, rather than telling a reader the original code is not there in a form anyone can follow.
+- **Section transformed.** Entropy 6.5 or above in the entry section means those bytes are not the original code and are not a readable transformation of it. Nothing in the file decodes that, and the output says so.
+- **Cannot tell.** vmp3-x86-test.vmp.exe: entry `e8 a3 02 00 00`, a call rather than a jump, and .text at 5.86. Neither plainly unchanged nor plainly transformed. The output says Don cannot tell from the bytes alone and names what would settle it, which is a comparison against the unprotected build.
+
+What this does not change: the block path still needs a build whose original sections have no raw data, and neither of these has one. Detection, the mode sentence and the refusal are the whole claim for these two files.
+
 ## 5. Themida: what a genuine packed sample looks like, and what to build
 
 What the aegis themida-free file is: the original code is still there. About 81% of sampled 8-byte chunks of plain's .text appear in this .text (shifted). The second function begins with `e9 ff f9 0b 00`, a jmp into the high-entropy `.vlizer` section. So some functions were virtualised and replaced by jump stubs, and the rest was left alone. That is a virtualisation-only protection, with no packing and no import hiding (78 KERNEL32 imports intact, strings visible). I cannot name the exact Oreans product or option from the file alone.
