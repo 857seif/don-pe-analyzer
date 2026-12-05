@@ -435,8 +435,11 @@ fn print_watch(r: &emu::EmuReport, want: u64) {
     }
     if !r.prov_chain.is_empty() {
         println!("  where the value came from, newest first:");
-        for (step, rip, addr, value, src) in &r.prov_chain {
+        for (step, rip, addr, value, src, _) in &r.prov_chain {
             println!("  step {step} {rip:#x} wrote {value:#x} at {addr:#x} from {src:#x}");
+        }
+        if let Some(rip) = r.prov_origin {
+            println!("  the value was produced by the instruction at {rip:#x}");
         }
     }
     if !r.watch_reads.is_empty() {
