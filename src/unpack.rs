@@ -2823,14 +2823,63 @@ fn sec_label(name: &str, idx: usize) -> String {
     }
 }
 
+fn entry_jump_target(p: &crate::pe_info::Parsed) -> Option<u64> {
+    let off = p.rva_to_offset(p.headers.entry_rva)?;
+    let b = p.bytes.get(off..off + 5)?;
+    let here = p.headers.entry_rva as i64;
+    let t = match b[0] {
+        0xE9 => here + 5 + i32::from_le_bytes([b[1], b[2], b[3], b[4]]) as i64,
+        0xEB => here + 2 + b[1] as i8 as i64,
+        _ => return None,
+    };
+    if t < 0 {
+        return None;
+    }
+    Some(t as u64)
+}
+
 fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
-    let virtualised = p.sections.iter().any(|s| {
-        s.name.to_ascii_lowercase().contains(".vmp") && s.raw_size > 0 && s.entropy >= 6.5
-    });
-    let opening = if name.contains("VMProtect") && virtualised {
-        format!("{name}: this build is virtualised, not compressed. The original code is not packed into sections with no raw data, it is translated into the virtual machine held in the .vmp section, and a static path cannot undo that translation. Don detects the mode and does not claim to unpack it.")
-    } else if name.contains("VMProtect") {
-        format!("{name}: no PACKER_INFO table was found in this build, so the static path does not apply and Don does not claim one.")
+    let opening = if name.contains("VMProtect") {
+        let prot = p
+            .sections
+            .iter()
+            .find(|s| s.name.to_ascii_lowercase().contains(".vmp") && s.raw_size > 0);
+        let entry_sec = p.section_of_rva(p.headers.entry_rva);
+        let target = entry_jump_target(p);
+        let jumped = match (prot, target) {
+            (Some(pr), Some(t)) => {
+                let lo = pr.virtual_address as u64;
+                let hi = lo + pr.virtual_size.max(pr.raw_size) as u64;
+                if t >= lo && t < hi {
+                    Some(pr.name.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match (&jumped, entry_sec) {
+            (Some(pr), Some(sec)) if sec.entropy < 5.0 => format!(
+                "{name}: the entry function was replaced by a jump into {pr}, and the rest of {} is present unchanged at entropy {:.2}: the protector replaced the entry, it did not transform the section, so what a reader can follow there is the original code",
+                sec.name, sec.entropy
+            ),
+            (_, Some(sec)) if sec.entropy >= 6.5 => format!(
+                "{name}: the entry section {} is transformed, at entropy {:.2}, which is what a virtualised or encrypted section looks like; the original bytes of that section are not in the file",
+                sec.name, sec.entropy
+            ),
+            (_, Some(sec)) => format!(
+                "{name}: {} sits at entropy {:.2}, which is neither plainly unchanged nor plainly transformed, and the entry is {}; Don cannot tell which of those this file is from its bytes alone, and what would settle it is a comparison against the unprotected build",
+                sec.name,
+                sec.entropy,
+                match &jumped {
+                    Some(pr) => format!("a jump into {pr}"),
+                    None => "not a jump into the protector's section".to_string(),
+                }
+            ),
+            _ => format!(
+                "{name}: no PACKER_INFO table was found in this build and the entry is not a jump into a protector section, so the static path does not apply and Don does not claim one."
+            ),
+        }
     } else {
         format!("{name}: the static path has no method for this protector, so nothing is claimed for it.")
     };
