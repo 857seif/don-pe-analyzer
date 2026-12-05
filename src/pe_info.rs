@@ -84,6 +84,9 @@ pub struct Resource {
     pub lang: u32,
     pub rva: u32,
     pub size: u32,
+    pub type_label: Option<String>,
+    pub name_label: Option<String>,
+    pub lang_name: String,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -113,7 +116,14 @@ pub struct ManifestInfo {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct TlsInfo {
-    pub callbacks: Vec<u64>, // VAs of TLS callback functions
+    pub callbacks: Vec<u64>,
+    pub callbacks_rva: Vec<u32>,
+    pub start_raw: u64,
+    pub end_raw: u64,
+    pub index_addr: u64,
+    pub index: Option<u32>,
+    pub size_of_zero_fill: u32,
+    pub characteristics: u32,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -258,6 +268,18 @@ pub struct RuntimeFunction {
     pub begin_rva: u32,
     pub end_rva: u32,
     pub unwind_rva: u32,
+    pub unwind: Option<UnwindInfo>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct UnwindInfo {
+    pub version: u8,
+    pub flags: Vec<String>,
+    pub prolog_size: u8,
+    pub code_slots: u8,
+    pub frame_register: Option<String>,
+    pub frame_offset: u8,
+    pub handler_rva: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -516,6 +538,45 @@ fn guid_string(s: &[u8; 16]) -> String {
         "{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
         s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]
     )
+}
+
+fn lang_name(l: u32) -> String {
+    match l {
+        0 => "neutral".to_string(),
+        0x409 => "en-US".to_string(),
+        0x809 => "en-GB".to_string(),
+        0x40c => "fr-FR".to_string(),
+        0x407 => "de-DE".to_string(),
+        0x410 => "it-IT".to_string(),
+        0x40a => "es-ES".to_string(),
+        0x416 => "pt-BR".to_string(),
+        0x816 => "pt-PT".to_string(),
+        0x413 => "nl-NL".to_string(),
+        0x419 => "ru-RU".to_string(),
+        0x415 => "pl-PL".to_string(),
+        0x405 => "cs-CZ".to_string(),
+        0x40e => "hu-HU".to_string(),
+        0x418 => "ro-RO".to_string(),
+        0x41f => "tr-TR".to_string(),
+        0x401 => "ar-SA".to_string(),
+        0x40d => "he-IL".to_string(),
+        0x411 => "ja-JP".to_string(),
+        0x412 => "ko-KR".to_string(),
+        0x804 => "zh-CN".to_string(),
+        0x404 => "zh-TW".to_string(),
+        0xc04 => "zh-HK".to_string(),
+        0x406 => "da-DK".to_string(),
+        0x40b => "fi-FI".to_string(),
+        0x414 => "nb-NO".to_string(),
+        0x41d => "sv-SE".to_string(),
+        0x408 => "el-GR".to_string(),
+        0x42d => "eu-ES".to_string(),
+        0x42a => "vi-VN".to_string(),
+        0x41e => "th-TH".to_string(),
+        0x421 => "id-ID".to_string(),
+        0x43e => "ms-MY".to_string(),
+        o => format!("lang 0x{o:x}"),
+    }
 }
 
 fn resource_type_name(t: u32) -> String {
@@ -1257,7 +1318,7 @@ impl Parsed {
     /// Resource directory tree walk (depth: type -> name/id -> language).
     fn parse_resources(&mut self, dir: u32) {
         let mut out = Vec::new();
-        self.walk_resource(dir, dir, 0, 0, 0, &mut out, 0);
+        self.walk_resource(dir, dir, 0, None, 0, None, &mut out, 0);
         self.resources = out;
         // version info + manifest from leaf resources
         let ver = self.resources.iter().find(|r| r.type_id == 16).cloned();
@@ -1280,7 +1341,40 @@ impl Parsed {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk_resource(&self, base: u32, dir: u32, type_id: u32, id: u32, _lang: u32, out: &mut Vec<Resource>, depth: u32) {
+    fn res_name(&self, base: u32, field: u32) -> Option<String> {
+        if field & 0x8000_0000 == 0 {
+            return None;
+        }
+        let off = base.checked_add(field & 0x7fff_ffff)?;
+        let len = self.u16_at(off)? as usize;
+        let bytes = self.bytes_at_rva(off.checked_add(2)?)?;
+        let n = (len / 2).min(bytes.len() / 2).min(128);
+        let mut s = String::new();
+        for i in 0..n {
+            let c = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+            if c == 0 {
+                break;
+            }
+            s.push(char::from_u32(c as u32).unwrap_or('?'));
+        }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    fn walk_resource(
+        &self,
+        base: u32,
+        dir: u32,
+        type_id: u32,
+        type_label: Option<&str>,
+        id: u32,
+        name_label: Option<&str>,
+        out: &mut Vec<Resource>,
+        depth: u32,
+    ) {
         if depth > 4 || out.len() > 4096 {
             return;
         }
@@ -1289,16 +1383,16 @@ impl Parsed {
         for i in 0..total {
             let e = dir + 16 + i * 8;
             let (Some(name), Some(off)) = (self.u32_at(e), self.u32_at(e + 4)) else { break };
+            let label = self.res_name(base, name);
             let this_id = name & 0x7fff;
-            let (t, nid, l) = match depth {
-                0 => (this_id, 0, 0),
-                1 => (type_id, this_id, 0),
-                _ => (type_id, id, this_id),
+            let (t, tl, nid, nl, l) = match depth {
+                0 => (this_id, label.as_deref(), 0, None, 0),
+                1 => (type_id, type_label, this_id, label.as_deref(), 0),
+                _ => (type_id, type_label, id, name_label, this_id),
             };
             if off & 0x8000_0000 != 0 {
-                self.walk_resource(base, base + (off & 0x7fff_ffff), t, nid, l, out, depth + 1);
+                self.walk_resource(base, base + (off & 0x7fff_ffff), t, tl, nid, nl, out, depth + 1);
             } else {
-                // leaf: IMAGE_RESOURCE_DATA_ENTRY at base + off
                 let de = base + off;
                 if let (Some(rva), Some(size)) = (self.u32_at(de), self.u32_at(de + 4)) {
                     out.push(Resource {
@@ -1308,6 +1402,9 @@ impl Parsed {
                         lang: l,
                         rva,
                         size,
+                        type_label: tl.map(|s| s.to_string()),
+                        name_label: nl.map(|s| s.to_string()),
+                        lang_name: lang_name(l),
                     });
                 }
             }
@@ -1318,20 +1415,57 @@ impl Parsed {
     fn parse_tls(&self, dir: u32) -> Option<TlsInfo> {
         let is64 = self.headers.bits == 64;
         let base = self.headers.image_base;
-        let cb_va = if is64 { self.u64_at(dir + 24)? } else { self.u32_at(dir + 12)? as u64 };
-        if cb_va == 0 {
-            return Some(TlsInfo { callbacks: Vec::new() });
+        let (start_raw, end_raw, index_addr, cb_va, zero_fill, characteristics) = if is64 {
+            (
+                self.u64_at(dir)?,
+                self.u64_at(dir + 8)?,
+                self.u64_at(dir + 16)?,
+                self.u64_at(dir + 24)?,
+                self.u32_at(dir + 32).unwrap_or(0),
+                self.u32_at(dir + 36).unwrap_or(0),
+            )
+        } else {
+            (
+                self.u32_at(dir)? as u64,
+                self.u32_at(dir + 4)? as u64,
+                self.u32_at(dir + 8)? as u64,
+                self.u32_at(dir + 12)? as u64,
+                self.u32_at(dir + 16).unwrap_or(0),
+                self.u32_at(dir + 20).unwrap_or(0),
+            )
+        };
+        let index = if index_addr >= base {
+            self.u32_at((index_addr - base) as u32)
+        } else {
+            None
+        };
+        let mut info = TlsInfo {
+            callbacks: Vec::new(),
+            callbacks_rva: Vec::new(),
+            start_raw,
+            end_raw,
+            index_addr,
+            index,
+            size_of_zero_fill: zero_fill,
+            characteristics,
+        };
+        if cb_va == 0 || cb_va < base {
+            return Some(info);
         }
-        let cb_rva = cb_va.checked_sub(base)? as u32;
-        let mut callbacks = Vec::new();
+        let cb_rva = (cb_va - base) as u32;
         for i in 0..64u32 {
             let va = if is64 { self.u64_at(cb_rva + i * 8) } else { self.u32_at(cb_rva + i * 4).map(|v| v as u64) };
             match va {
                 Some(0) | None => break,
-                Some(v) => callbacks.push(v),
+                Some(v) => {
+                    info.callbacks.push(v);
+                    if v >= base {
+                        info.callbacks_rva.push((v - base) as u32);
+                    }
+                }
             }
         }
-        Some(TlsInfo { callbacks })
+        Some(info)
     }
 
     /// Base relocation table summary.
@@ -1510,13 +1644,67 @@ impl Parsed {
         if rva == 0 {
             return out;
         }
-        let n = size / 12;
+        let n = (size / 12).min(65_536);
         for i in 0..n {
             let e = rva + i * 12;
             let (Some(b), Some(en), Some(u)) = (self.u32_at(e), self.u32_at(e + 4), self.u32_at(e + 8)) else { break };
-            out.push(RuntimeFunction { begin_rva: b, end_rva: en, unwind_rva: u });
+            let unwind = if self.headers.bits == 64 { self.unwind_info(u) } else { None };
+            out.push(RuntimeFunction { begin_rva: b, end_rva: en, unwind_rva: u, unwind });
         }
         out
+    }
+
+    fn unwind_info(&self, rva: u32) -> Option<UnwindInfo> {
+        let off = self.rva_to_offset(rva)?;
+        let b = self.bytes.get(off..off + 4)?;
+        let version = b[0] & 7;
+        let fl = b[0] >> 3;
+        let mut flags = Vec::new();
+        if fl & 1 != 0 {
+            flags.push("EXCEPTION_HANDLER".to_string());
+        }
+        if fl & 2 != 0 {
+            flags.push("TERMINATOR".to_string());
+        }
+        if fl & 4 != 0 {
+            flags.push("CHAININFO".to_string());
+        }
+        let reg = b[3] & 0xf;
+        let frame_register = match reg {
+            0 => None,
+            1 => Some("rcx".to_string()),
+            2 => Some("rdx".to_string()),
+            3 => Some("rbx".to_string()),
+            4 => Some("rsp".to_string()),
+            5 => Some("rbp".to_string()),
+            6 => Some("rsi".to_string()),
+            7 => Some("rdi".to_string()),
+            8 => Some("r8".to_string()),
+            9 => Some("r9".to_string()),
+            10 => Some("r10".to_string()),
+            11 => Some("r11".to_string()),
+            12 => Some("r12".to_string()),
+            13 => Some("r13".to_string()),
+            14 => Some("r14".to_string()),
+            _ => Some("r15".to_string()),
+        };
+        let code_slots = b[2];
+        let handler_rva = if fl & 1 != 0 {
+            let at = off + 4 + (code_slots as usize) * 2;
+            let at = if code_slots % 2 == 1 { at + 2 } else { at };
+            self.u32_off(at)
+        } else {
+            None
+        };
+        Some(UnwindInfo {
+            version,
+            flags,
+            prolog_size: b[1],
+            code_slots,
+            frame_register,
+            frame_offset: b[3] >> 4,
+            handler_rva,
+        })
     }
 
     fn parse_debug_entries(&self, rva: u32, size: u32) -> Vec<DebugEntry> {
@@ -2029,18 +2217,18 @@ mod coff_name_tests {
 mod image_tests {
     use super::*;
 
-    fn put16(b: &mut [u8], off: usize, v: u16) {
+    pub(super) fn put16(b: &mut [u8], off: usize, v: u16) {
         b[off..off + 2].copy_from_slice(&v.to_le_bytes());
     }
-    fn put32(b: &mut [u8], off: usize, v: u32) {
+    pub(super) fn put32(b: &mut [u8], off: usize, v: u32) {
         b[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    const OH: usize = 0x98;
+    pub(super) const OH: usize = 0x98;
     const SH: usize = 0x178;
     const CKSUM: usize = 0xd8;
 
-    fn sample() -> Vec<u8> {
+    pub(super) fn sample() -> Vec<u8> {
         let mut b = vec![0u8; 0x400];
         b[0] = b'M';
         b[1] = b'Z';
@@ -2194,5 +2382,121 @@ mod image_tests {
                 assert!(r.is_ok(), "parse panicked with byte 0x{off:x} flipped by 0x{mask:02x}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::image_tests::{put16, put32, sample, OH};
+    use super::parse;
+
+    #[test]
+    fn the_tls_directory_yields_its_index_and_callback_targets() {
+        let mut b = sample();
+        let dir = OH + 96 + 9 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 24);
+        put32(&mut b, 0x300, 0x40_1000);
+        put32(&mut b, 0x304, 0x40_1010);
+        put32(&mut b, 0x308, 0x40_1190);
+        put32(&mut b, 0x30c, 0x40_1180);
+        put32(&mut b, 0x310, 8);
+        put32(&mut b, 0x314, 0x0030_0000);
+        put32(&mut b, 0x380, 0x40_1000);
+        put32(&mut b, 0x384, 0);
+        put32(&mut b, 0x390, 1);
+        let p = parse(b).expect("parse");
+        let t = p.tls.as_ref().expect("tls present");
+        assert_eq!(t.index, Some(1));
+        assert_eq!(t.callbacks, vec![0x40_1000]);
+        assert_eq!(t.callbacks_rva, vec![0x1000]);
+        assert_eq!(t.size_of_zero_fill, 8);
+        assert_eq!(t.characteristics, 0x0030_0000);
+        assert_eq!(t.start_raw, 0x40_1000);
+        assert!(!p.warnings.iter().any(|w| w.contains("TLS")), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn a_callback_outside_the_image_is_reported() {
+        let mut b = sample();
+        let dir = OH + 96 + 9 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 24);
+        put32(&mut b, 0x30c, 0x40_1180);
+        put32(&mut b, 0x380, 0x70_0000);
+        put32(&mut b, 0x384, 0);
+        let p = parse(b).expect("parse");
+        assert!(p.warnings.iter().any(|w| w.contains("TLS callback")), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn unwind_info_decodes_version_flags_and_the_handler() {
+        let mut b = sample();
+        b[0x300] = 0x09;
+        b[0x301] = 0x10;
+        b[0x302] = 2;
+        b[0x303] = 0x50;
+        put32(&mut b, 0x308, 0x1_2345);
+        let p = parse(b).expect("parse");
+        let u = p.unwind_info(0x1100).expect("unwind");
+        assert_eq!(u.version, 1);
+        assert_eq!(u.flags, vec!["EXCEPTION_HANDLER".to_string()]);
+        assert_eq!(u.prolog_size, 0x10);
+        assert_eq!(u.code_slots, 2);
+        assert_eq!(u.frame_register, None);
+        assert_eq!(u.frame_offset, 5);
+        assert_eq!(u.handler_rva, Some(0x1_2345));
+    }
+
+    #[test]
+    fn a_named_resource_type_keeps_its_name() {
+        let mut b = sample();
+        let dir = OH + 96 + 2 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x100);
+        let base = 0x300usize;
+        put16(&mut b, base + 12, 1);
+        put16(&mut b, base + 14, 0);
+        put32(&mut b, base + 16, 0x8000_0040);
+        put32(&mut b, base + 20, 0x8000_0080);
+        let name_at = base + 0x40;
+        put16(&mut b, name_at, 12);
+        for (i, c) in "CUSTOM".encode_utf16().enumerate() {
+            put16(&mut b, name_at + 2 + i * 2, c);
+        }
+        let sub = base + 0x80;
+        put16(&mut b, sub + 12, 0);
+        put16(&mut b, sub + 14, 1);
+        put32(&mut b, sub + 16, 7);
+        put32(&mut b, sub + 20, 0xc0);
+        let leaf = base + 0xc0;
+        put32(&mut b, leaf, 0x1000);
+        put32(&mut b, leaf + 4, 0x40);
+        let p = parse(b).expect("parse");
+        assert_eq!(p.resources.len(), 1, "{:?}", p.resources.len());
+        let r = &p.resources[0];
+        assert_eq!(r.type_label.as_deref(), Some("CUSTOM"));
+        assert_eq!(r.id, 7);
+        assert_eq!(r.size, 0x40);
+        assert_eq!(r.lang_name, "neutral");
+    }
+
+    #[test]
+    fn language_ids_get_readable_names() {
+        assert_eq!(super::lang_name(0x409), "en-US");
+        assert_eq!(super::lang_name(0), "neutral");
+        assert_eq!(super::lang_name(0x1234), "lang 0x1234");
+    }
+
+    #[test]
+    fn ordinal_tables_answer_only_for_known_pairs() {
+        assert_eq!(crate::ordinals::resolve("WS2_32.dll", 23), Some("socket"));
+        assert_eq!(crate::ordinals::resolve("wsock32.dll", 23), Some("recvfrom"));
+        assert_eq!(crate::ordinals::resolve("oleaut32.dll", 6), Some("SysFreeString"));
+        assert_eq!(crate::ordinals::resolve("kernel32.dll", 6), None);
+        assert_eq!(
+            crate::ordinals::display_name("ws2_32.dll", "ordinal#23", 23),
+            "ordinal#23 (socket, ordinal table)"
+        );
     }
 }

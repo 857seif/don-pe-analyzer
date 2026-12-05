@@ -20,6 +20,11 @@ pub struct CertDetail {
     pub expired: Option<bool>,
     pub not_yet_valid: Option<bool>,
     pub self_signed: bool,
+    pub signature_algorithm: String,
+    pub public_key_algorithm: String,
+    pub key_bits: Option<usize>,
+    pub is_ca: Option<bool>,
+    pub extended_key_usage: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -140,6 +145,57 @@ fn time_str(b: &[u8], t: &Tlv) -> Option<(String, i64)> {
 }
 
 /// Parse one X.509 Certificate SEQUENCE. Returns (detail, der bytes used).
+fn oid_of(b: &[u8], t: &Tlv) -> String {
+    let kids = children(b, t.start, t.end);
+    match kids.first() {
+        Some(k) if k.tag == 6 => oid_str(b, k),
+        _ => String::new(),
+    }
+}
+
+fn alg_name(oid: &str) -> String {
+    match oid {
+        "1.2.840.113549.1.1.1" => "RSA",
+        "1.2.840.113549.1.1.5" => "sha1WithRSA",
+        "1.2.840.113549.1.1.11" => "sha256WithRSA",
+        "1.2.840.113549.1.1.12" => "sha384WithRSA",
+        "1.2.840.113549.1.1.13" => "sha512WithRSA",
+        "1.2.840.113549.1.1.10" => "RSASSA-PSS",
+        "1.2.840.10045.2.1" => "EC",
+        "1.2.840.10045.4.3.2" => "ecdsa-with-SHA256",
+        "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384",
+        "1.2.840.10045.4.3.4" => "ecdsa-with-SHA512",
+        "1.3.101.112" => "Ed25519",
+        "" => "",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+fn curve_bits(oid: &str) -> Option<usize> {
+    match oid {
+        "1.2.840.10045.3.1.7" => Some(256),
+        "1.3.132.0.34" => Some(384),
+        "1.3.132.0.35" => Some(521),
+        "1.3.132.0.10" => Some(256),
+        _ => None,
+    }
+}
+
+fn eku_name(oid: &str) -> String {
+    match oid {
+        "1.3.6.1.5.5.7.3.1" => "serverAuth",
+        "1.3.6.1.5.5.7.3.2" => "clientAuth",
+        "1.3.6.1.5.5.7.3.3" => "codeSigning",
+        "1.3.6.1.5.5.7.3.4" => "emailProtection",
+        "1.3.6.1.5.5.7.3.8" => "timeStamping",
+        "1.3.6.1.5.5.7.3.9" => "OCSPSigning",
+        "2.5.29.37.0" => "anyExtendedKeyUsage",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
 fn parse_cert(b: &[u8], off: usize) -> Option<(CertDetail, usize)> {
     let top = tlv(b, off)?;
     if top.tag != 0x30 { return None; }
@@ -158,6 +214,75 @@ fn parse_cert(b: &[u8], off: usize) -> Option<(CertDetail, usize)> {
     let (nb, nb_ts) = validity.first().and_then(|t| time_str(b, t)).unwrap_or(("?".into(), 0));
     let (na, na_ts) = validity.get(1).and_then(|t| time_str(b, t)).unwrap_or(("?".into(), 0));
     let subject = name_str(b, &f[4]);
+    let signature_algorithm = alg_name(&oid_of(b, &f[1]));
+    let mut public_key_algorithm = String::new();
+    let mut key_bits = None;
+    if let Some(spki) = f.get(5) {
+        let sk = children(b, spki.start, spki.end);
+        if let Some(alg) = sk.first() {
+            let alg_children = children(b, alg.start, alg.end);
+            let key_oid = alg_children.first().map(|t| oid_str(b, t)).unwrap_or_default();
+            public_key_algorithm = alg_name(&key_oid);
+            if let Some(bits) = sk.get(1) {
+                let raw = &b[bits.start..bits.end];
+                let body = if raw.len() > 1 { &raw[1..] } else { &[][..] };
+                if key_oid == "1.2.840.113549.1.1.1" {
+                    if let Some(rsa) = tlv(body, 0) {
+                        let parts = children(body, rsa.start, rsa.end);
+                        if let Some(m) = parts.first() {
+                            let modb = &body[m.start..m.end];
+                            let skip = modb.iter().take_while(|&&x| x == 0).count();
+                            let significant = &modb[skip.min(modb.len())..];
+                            if let Some(&top_byte) = significant.first() {
+                                let lead = top_byte.leading_zeros() as usize;
+                                key_bits = Some(significant.len() * 8 - lead);
+                            }
+                        }
+                    }
+                } else if key_oid == "1.2.840.10045.2.1" {
+                    key_bits = alg_children.get(1).map(|t| curve_bits(&oid_str(b, t))).unwrap_or(None);
+                }
+            }
+        }
+    }
+    let mut is_ca = None;
+    let mut extended_key_usage: Vec<String> = Vec::new();
+    for fld in f.iter().skip(6) {
+        if fld.tag != 0xa3 {
+            continue;
+        }
+        for ext in children(b, fld.start, fld.end) {
+            for one in children(b, ext.start, ext.end) {
+                let parts = children(b, one.start, one.end);
+                if parts.len() < 2 || parts[0].tag != 6 {
+                    continue;
+                }
+                let oid = oid_str(b, &parts[0]);
+                let val = parts.iter().rev().find(|t| t.tag == 4);
+                let Some(val) = val else { continue };
+                let inner = &b[val.start..val.end];
+                match oid.as_str() {
+                    "2.5.29.19" => {
+                        if let Some(seq) = tlv(inner, 0) {
+                            let kids = children(inner, seq.start, seq.end);
+                            let ca = kids.first().map(|t| t.tag == 1 && inner.get(t.start) == Some(&0xff)).unwrap_or(false);
+                            is_ca = Some(ca);
+                        }
+                    }
+                    "2.5.29.37" => {
+                        if let Some(seq) = tlv(inner, 0) {
+                            for k in children(inner, seq.start, seq.end) {
+                                if k.tag == 6 {
+                                    extended_key_usage.push(eku_name(&oid_str(inner, &k)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let der = &b[off..top.next];
     let now = crate::wallclock::unix_now() as i64;
     Some((CertDetail {
@@ -168,6 +293,11 @@ fn parse_cert(b: &[u8], off: usize) -> Option<(CertDetail, usize)> {
         not_before: nb, not_after: na,
         expired: Some(na_ts != 0 && now > na_ts),
         not_yet_valid: Some(nb_ts != 0 && now < nb_ts),
+        signature_algorithm,
+        public_key_algorithm,
+        key_bits,
+        is_ca,
+        extended_key_usage,
     }, top.next))
 }
 
@@ -199,4 +329,47 @@ pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_common_signature_and_key_algorithms_are_named() {
+        assert_eq!(alg_name("1.2.840.113549.1.1.11"), "sha256WithRSA");
+        assert_eq!(alg_name("1.2.840.10045.4.3.2"), "ecdsa-with-SHA256");
+        assert_eq!(alg_name("1.2.840.10045.2.1"), "EC");
+        assert_eq!(alg_name("1.3.101.112"), "Ed25519");
+        assert_eq!(alg_name("1.2.3.4.5"), "1.2.3.4.5");
+        assert_eq!(alg_name(""), "");
+    }
+
+    #[test]
+    fn extended_key_usage_names_cover_the_code_signing_family() {
+        assert_eq!(eku_name("1.3.6.1.5.5.7.3.3"), "codeSigning");
+        assert_eq!(eku_name("1.3.6.1.5.5.7.3.8"), "timeStamping");
+        assert_eq!(eku_name("1.2.3"), "1.2.3");
+    }
+
+    #[test]
+    fn curve_names_carry_their_size() {
+        assert_eq!(curve_bits("1.2.840.10045.3.1.7"), Some(256));
+        assert_eq!(curve_bits("1.3.132.0.34"), Some(384));
+        assert_eq!(curve_bits("9.9"), None);
+    }
+
+    #[test]
+    fn a_broken_blob_yields_an_empty_report_instead_of_a_panic() {
+        for blob in [
+            Vec::new(),
+            vec![0x30],
+            vec![0x30, 0x82, 0xff, 0xff],
+            vec![0x30, 0x03, 0xa0, 0x01, 0x30],
+            vec![0x30, 0x84, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            let r = parse_pkcs7(&blob);
+            assert!(r.certs.is_empty());
+        }
+    }
 }
