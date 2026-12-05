@@ -870,6 +870,7 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
         let mut ctx = Ctx { frame, bits: d.bits, env: HashMap::new(), pushes: Vec::new(), vars: BTreeMap::new() };
         let mut cmp: Option<CmpState> = None;
         let mut stmts = Vec::new();
+        let mut stmt_insns: Vec<u64> = Vec::new();
         let n = b.insns.len();
         for (k, insn) in b.insns.iter().enumerate() {
             let last = k + 1 == n;
@@ -912,10 +913,19 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
                         Tail::Fall(insn.next_ip())
                     }
                 };
-                out.insert(b.start, PBlock { start: b.start, stmts: prune_arg_setup(prune_dead_ret(stmts.clone(), ret)).into_iter().map(|l| annotate_api(annotate_strings(d, l))).collect(), tail });
+                let (kept, dropped) = prune_arg_setup(prune_dead_ret(stmts.clone(), ret));
+                for (i, a) in stmt_insns.iter().enumerate() {
+                    record_insn(*a, if dropped.contains(&i) { ELIDED_ARG } else { "stmt" });
+                }
+                record_insn(insn.ip(), "tail");
+                out.insert(b.start, PBlock { start: b.start, stmts: kept.into_iter().map(|l| annotate_api(annotate_strings(d, l))).collect(), tail });
                 stmts.clear();
+                stmt_insns.clear();
             } else if let Some(l) = one(d, &mut fm, insn, &mut cmp, ret, &mut ctx) {
                 stmts.push(l);
+                stmt_insns.push(insn.ip());
+            } else {
+                record_insn(insn.ip(), ELIDED_NONE);
             }
         }
     }
@@ -1626,8 +1636,16 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64, frame: &Frame) 
 
 /// Render the whole function as pseudo-C.
 
+const ELIDED_ARG: &str = "argument setup folded into the call that uses it";
+const ELIDED_NONE: &str = "formats to no statement";
+
 thread_local! {
     static EMITTED: std::cell::RefCell<Option<BTreeSet<u64>>> = const { std::cell::RefCell::new(None) };
+    static INSN: std::cell::RefCell<Vec<(u64, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_insn(a: u64, why: &'static str) {
+    INSN.with(|r| r.borrow_mut().push((a, why)));
 }
 
 fn record_emitted(a: u64) {
@@ -1642,6 +1660,13 @@ fn record_emitted(a: u64) {
 /// tail reached it. The set is what the renderer did, not what it should have done: a
 /// test compares it against reachability computed from the CFG.
 #[doc(hidden)]
+pub fn instruction_report(d: &Disassembler, f: &Function) -> (String, Vec<(u64, &'static str)>) {
+    let text = render(d, f);
+    let recs = INSN.with(|r| r.borrow().clone());
+    (text, recs)
+}
+
+#[doc(hidden)]
 pub fn render_coverage(d: &Disassembler, f: &Function) -> (String, BTreeSet<u64>) {
     EMITTED.with(|e| *e.borrow_mut() = Some(BTreeSet::new()));
     let text = render(d, f);
@@ -1650,6 +1675,7 @@ pub fn render_coverage(d: &Disassembler, f: &Function) -> (String, BTreeSet<u64>
 }
 
 pub fn render(d: &Disassembler, f: &Function) -> String {
+    INSN.with(|r| r.borrow_mut().clear());
     let frame = detect_frame(f, d.bits);
     let mut pblocks = build_pblocks(d, f, &frame);
     let saved = rewrite_saved(&mut pblocks, f.start, &frame);
@@ -1786,6 +1812,18 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         out.push_str("    // stack variables named from the frame layout; args are incoming stack args\n");
     }
     render_region(&tree, 1, &labels, &present, &inline_skip, &mut out);
+    let mut elided: BTreeMap<&str, usize> = BTreeMap::new();
+    INSN.with(|r| {
+        for (_, why) in r.borrow().iter() {
+            if *why != "stmt" && *why != "tail" {
+                *elided.entry(why).or_default() += 1;
+            }
+        }
+    });
+    if !elided.is_empty() {
+        let parts: Vec<String> = elided.iter().map(|(w, c)| format!("{c} {w}")).collect();
+        out.push_str(&format!("    // elided: {}\n", parts.join(", ")));
+    }
     out.push_str("}\n");
     // a stack slot is declared with the width it is used at, so a cast that only
     // repeats the declaration adds noise: `*(u32*)var_8` reads better as `var_8`.
@@ -1923,7 +1961,7 @@ fn is_call_stmt(st: &str) -> bool {
 /// `rcx = X;` right before a call whose argument list already shows X is setup noise.
 /// Only straight-line, same-block: the register must not be read between the assignment
 /// and the call, and the assigned value must not depend on the register itself.
-fn prune_arg_setup(stmts: Vec<String>) -> Vec<String> {
+fn prune_arg_setup(stmts: Vec<String>) -> (Vec<String>, Vec<usize>) {
     let mut drop = vec![false; stmts.len()];
     for i in 0..stmts.len() {
         let st = &stmts[i];
@@ -1961,7 +1999,9 @@ fn prune_arg_setup(stmts: Vec<String>) -> Vec<String> {
             drop[i] = true;
         }
     }
-    stmts.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(s, _)| s).collect()
+    let dropped: Vec<usize> = drop.iter().enumerate().filter(|(_, d)| **d).map(|(i, _)| i).collect();
+    let kept = stmts.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(s, _)| s).collect();
+    (kept, dropped)
 }
 
 /// Remove `goto L;` when `L:` is the very next line (pure fall-through), then drop labels nothing jumps to.
