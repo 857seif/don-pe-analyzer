@@ -716,7 +716,9 @@ pub struct Emu {
     step_states: Vec<crate::audit::Step>,
     dump_spec: Option<(u64, usize)>,
     asm_spec: Option<(u64, usize)>,
-    ring: Vec<(u64, [u64; 16], u8)>,
+    ring: Vec<(u64, [u64; 16], u8, String)>,
+    watch_reg: Option<usize>,
+    watch_log: Vec<(u64, u64, u64, u64)>,
     /// the entry point's own section, as (lo, hi) virtual addresses
     entry_span: Option<(u64, u64)>,
     /// the OEP landed outside the entry section, so a later return into that
@@ -804,6 +806,11 @@ impl Emu {
 
     pub fn with_trace_max(mut self, n: usize) -> Self {
         self.trace_max = n.max(1);
+        self
+    }
+
+    pub fn with_watch_reg(mut self, reg: Option<usize>) -> Self {
+        self.watch_reg = reg;
         self
     }
 
@@ -940,6 +947,8 @@ impl Emu {
             dump_spec: None,
             asm_spec: None,
             ring: Vec::new(),
+            watch_reg: None,
+            watch_log: Vec::new(),
             entry_span,
             oep_outside_entry: false,
             returned_after_oep: false,
@@ -1259,7 +1268,17 @@ impl Emu {
                 self.stop = Some(format!("step limit reached ({} instructions)", self.max_steps));
                 break;
             }
+            let watch = self.watch_reg.map(|i| (i, self.cpu.rip, self.cpu.regs[i]));
             self.step();
+            if let Some((i, at, before)) = watch {
+                let after = self.cpu.regs[i];
+                if after != before {
+                    self.watch_log.push((self.steps, at, before, after));
+                    if self.watch_log.len() > 400 {
+                        self.watch_log.remove(0);
+                    }
+                }
+            }
             self.steps += 1;
         }
         if self.trace && !self.ring.is_empty() {
@@ -1268,12 +1287,19 @@ impl Emu {
                 None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip),
             }
             let show = if self.trace_from.is_some() || self.trace_at.is_some() || self.trace_step > 0 { self.ring.len() } else { 40 };
-            for (a, r, f) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
+            for (a, r, f, t) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
+                eprintln!("  {a:#x}  {t}");
                 eprintln!(
-                    "  {a:#x}  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} cf={} zf={} sf={} of={} pf={} df={}",
+                    "  {a:#x}  rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x} rsp={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} cf={} zf={} sf={} of={} pf={} df={}",
                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15],
                     f & 1, (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 4) & 1, (f >> 5) & 1
                 );
+            }
+            if let Some(i) = self.watch_reg {
+                eprintln!("[emu trace] register {i} changed {} time(s), newest last:", self.watch_log.len());
+                for (st, at, from, to) in self.watch_log.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+                    eprintln!("  step {st} at {at:#x}: {from:#x} -> {to:#x}  {}", self.insn_text(*at));
+                }
             }
             let r = &self.cpu.regs;
             eprintln!(
@@ -1357,7 +1383,17 @@ impl Emu {
                 self.stop = Some(format!("step limit reached ({} instructions) - possible loop or just incomplete coverage", self.max_steps));
                 break;
             }
+            let watch = self.watch_reg.map(|i| (i, self.cpu.rip, self.cpu.regs[i]));
             self.step();
+            if let Some((i, at, before)) = watch {
+                let after = self.cpu.regs[i];
+                if after != before {
+                    self.watch_log.push((self.steps, at, before, after));
+                    if self.watch_log.len() > 400 {
+                        self.watch_log.remove(0);
+                    }
+                }
+            }
             self.steps += 1;
         }
         let ds = self.disasm_now();
@@ -1443,6 +1479,7 @@ impl Emu {
                         r[13], r[14], r[15],
                     ],
                     f,
+                    self.insn_text(rip),
                 ));
                 let keep_last = self.trace_at.is_some() || self.trace_from.is_none();
                 if keep_last && self.ring.len() > self.trace_max {
@@ -2797,6 +2834,21 @@ impl Emu {
 
 
 impl Emu {
+    fn insn_text(&self, at: u64) -> String {
+        let Ok(bytes) = self.mem.read(at, 16) else {
+            return "(unreadable)".into();
+        };
+        if bytes.is_empty() {
+            return "(unreadable)".into();
+        }
+        let mut dec = Decoder::with_ip(self.bits as u32, &bytes, at, DecoderOptions::NONE);
+        let ins = dec.decode();
+        if ins.is_invalid() {
+            return "(undecodable)".into();
+        }
+        fmt_insn(&ins)
+    }
+
     fn disasm_now(&self) -> Vec<String> {
         let Some((va, n)) = self.asm_spec else {
             return Vec::new();
@@ -4381,6 +4433,8 @@ mod tests {
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
             files: HashMap::new(),
+            watch_reg: None,
+            watch_log: Vec::new(),
             steps: 0,
             max_steps: 100_000,
             report: EmuReport {
@@ -4613,7 +4667,7 @@ mod tests {
             e.steps += 1;
         }
         assert_eq!(e.ring.len(), 256, "the ring keeps its window, not the first hits");
-        assert!(e.ring.iter().all(|(rip, _, _)| *rip == 0x0040_1000), "only the requested address is recorded");
+        assert!(e.ring.iter().all(|(rip, _, _, _)| *rip == 0x0040_1000), "only the requested address is recorded");
     }
 
     #[test]
