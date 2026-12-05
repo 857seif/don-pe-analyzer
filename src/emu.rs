@@ -878,6 +878,11 @@ impl Emu {
         self
     }
 
+    pub fn with_probe(mut self, rip: Option<u64>) -> Self {
+        self.probe = rip;
+        self
+    }
+
     pub fn with_watch_addr(mut self, addr: Option<u64>) -> Self {
         self.mem.watch = addr;
         self
@@ -1063,9 +1068,7 @@ impl Emu {
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             watch_reads: std::cell::RefCell::new(Vec::new()),
-            probe: std::env::var("DON_EMU_PROBE").ok().and_then(|v| {
-                u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
-            }),
+            probe: None,
             probe_hits: std::cell::RefCell::new(Vec::new()),
             reg_last: std::array::from_fn(|_| std::collections::VecDeque::new()),
             prev_regs: [0; 16],
