@@ -685,6 +685,47 @@ enum Region {
     DoWhile { addr: u64, cond: String, body: Box<Region> },
 }
 
+/// A loop that is already printed as while or do-while does not need the jump back to
+/// its own header: the closing brace says it. The label goes with it, since nothing
+/// else points at the header.
+fn strip_loop_back_edges(r: &mut Region) {
+    match r {
+        Region::While { addr, body, .. } | Region::DoWhile { addr, body, .. } => {
+            let h = *addr;
+            strip_tail_goto(body, h);
+            strip_loop_back_edges(body);
+        }
+        Region::If { then, els, .. } => {
+            strip_loop_back_edges(then);
+            if let Some(e) = els {
+                strip_loop_back_edges(e);
+            }
+        }
+        Region::Seq(v) => {
+            for x in v.iter_mut() {
+                strip_loop_back_edges(x);
+            }
+        }
+        Region::Block(_) => {}
+    }
+}
+
+fn strip_tail_goto(r: &mut Region, target: u64) {
+    match r {
+        Region::Seq(v) => {
+            if let Some(last) = v.last_mut() {
+                strip_tail_goto(last, target);
+            }
+        }
+        Region::Block(b) => {
+            if matches!(b.tail, Tail::Goto(t) | Tail::Fall(t) if t == target) {
+                b.tail = Tail::None;
+            }
+        }
+        _ => {}
+    }
+}
+
 fn first_addr(r: &Region) -> u64 {
     match r {
         Region::Block(b) => b.start,
@@ -1668,7 +1709,8 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         let ss: Vec<u64> = b.succ.iter().copied().filter(|s| present.contains(s)).collect();
         succ.insert(b.start, ss);
     }
-    let tree = structurize(Graph { regions, succ }, f.start, 0);
+    let mut tree = structurize(Graph { regions, succ }, f.start, 0);
+    strip_loop_back_edges(&mut tree);
     let mut labels = BTreeSet::new();
     collect_labels(&tree, &mut labels);
 
