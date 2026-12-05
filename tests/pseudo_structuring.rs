@@ -193,3 +193,55 @@ fn restoring_the_frame_register_is_not_a_statement() {
     assert!(c.contains("var_8 = eax;"), "{c}");
     assert!(!c.contains("rbp = pop();"), "{c}");
 }
+
+#[test]
+fn an_all_ones_or_is_an_assignment_not_an_update() {
+    let code: &[u8] = &[
+        0x48, 0x83, 0xc8, 0xff, // or rax,-1
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rax = 0xffffffffffffffff;"), "{c}");
+    assert!(!c.contains("rax |= "), "{c}");
+}
+
+#[test]
+fn a_mask_that_is_not_all_ones_stays_an_update() {
+    let code: &[u8] = &[
+        0x48, 0x83, 0xe0, 0xff, // and rax,-1: value unchanged, only the flags are set
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rax &= 0xffffffffffffffff;"), "{c}");
+}
+
+#[test]
+fn a_setcc_becomes_an_assignment_of_the_condition() {
+    let code: &[u8] = &[
+        0x85, 0xc0, // test eax,eax
+        0x0f, 0x94, 0xc0, // sete al
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("al = (eax == 0);"), "{c}");
+}
+
+#[test]
+fn a_three_operand_multiply_names_its_source_and_scale() {
+    let code: &[u8] = &[
+        0x48, 0x6b, 0xc9, 0x58, // imul rcx,rcx,0x58
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rcx = rcx * 0x58;"), "{c}");
+}
+
+#[test]
+fn a_one_operand_multiply_is_not_a_simple_update() {
+    let code: &[u8] = &[
+        0x48, 0xf7, 0xe9, // imul rcx: rdx:rax = rax * rcx
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("/* imul rcx */"), "{c}");
+}
