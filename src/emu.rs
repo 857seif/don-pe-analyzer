@@ -398,6 +398,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("LoadLibraryExA", 3),
     ("LoadLibraryExW", 3),
     ("GetProcAddress", 2),
+    ("SetDefaultDllDirectories", 1),
     ("GetModuleHandleA", 1),
     ("GetModuleHandleW", 1),
     ("CreateFileA", 7),
@@ -3139,6 +3140,10 @@ impl Emu {
                 self.ret(h);
             }
             (_, "FreeLibrary") => { self.ret(1); }
+            (_, "SetDefaultDllDirectories") => {
+                self.log_api(dll, n, format!("{:#x}", self.arg(0)), "1".into());
+                self.ret(1);
+            }
             (_, "VirtualAlloc") => {
                 let (addr, size, _typ, prot) = (self.arg(0), self.arg(1), self.arg(2), self.arg(3));
                 let a = if addr == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { addr };
