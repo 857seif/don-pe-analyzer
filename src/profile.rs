@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::{Parsed, ResourceFact};
+use crate::pe_info::{DllImportStats, Parsed, ResourceFact};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -45,6 +45,7 @@ pub struct Profile {
     pub does: Vec<String>,
     pub structure: Vec<String>,
     pub resources: Vec<ResourceFact>,
+    pub imports: Vec<DllImportStats>,
     pub signing: Option<SigningFacts>,
 }
 
@@ -305,6 +306,23 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
         pr.structure.push(format!("{} embedded certificate(s)", p.certs.len()));
     }
     pr.resources = p.resource_facts();
+    pr.imports = p.import_stats();
+    if !pr.imports.is_empty() {
+        let named: usize = pr.imports.iter().map(|s| s.by_name).sum();
+        let ord: usize = pr.imports.iter().map(|s| s.by_ordinal).sum();
+        pr.structure.push(format!(
+            "imports: {} by name, {} by ordinal across {} DLL(s)",
+            named,
+            ord,
+            pr.imports.len()
+        ));
+        for s in pr.imports.iter().filter(|s| s.ordinal_only) {
+            pr.structure.push(format!(
+                "{} imports only by ordinal ({} call(s), no names in the import table)",
+                s.dll, s.by_ordinal
+            ));
+        }
+    }
     if let Some(c) = p.certs.iter().find(|c| c.cert_type.starts_with("PKCS#7")) {
         let start = c.file_offset as usize + 8;
         let end = (c.file_offset as usize + c.length as usize).min(p.bytes.len());
@@ -454,6 +472,30 @@ mod tests {
         assert!(md.contains("Structure and integrity"), "{md}");
         assert!(md.contains("entry point is 0"));
         assert!(md.contains("0x401000"));
+    }
+
+    #[test]
+    fn ordinal_only_imports_are_counted_per_dll() {
+        let mk = |dll: &str, name: &str, ordinal: u16| crate::pe_info::Import {
+            dll: dll.to_string(),
+            name: name.to_string(),
+            ordinal,
+            iat_rva: 0,
+        };
+        let imports = vec![
+            mk("KERNEL32.dll", "CreateFileW", 0),
+            mk("WS2_32.dll", "ordinal#23", 23),
+            mk("WS2_32.dll", "ordinal#115", 115),
+            mk("msvcrt.dll", "ordinal#42", 42),
+            mk("msvcrt.dll", "printf", 0),
+        ];
+        let stats = crate::pe_info::import_stats(&imports, &[]);
+        let ws = stats.iter().find(|s| s.dll == "WS2_32.dll").expect("ws2_32");
+        assert_eq!((ws.by_name, ws.by_ordinal, ws.ordinal_only), (0, 2, true));
+        let crt = stats.iter().find(|s| s.dll == "msvcrt.dll").expect("msvcrt");
+        assert_eq!((crt.by_name, crt.by_ordinal, crt.ordinal_only), (1, 1, false));
+        let k = stats.iter().find(|s| s.dll == "KERNEL32.dll").expect("kernel32");
+        assert_eq!((k.by_name, k.by_ordinal, k.ordinal_only), (1, 0, false));
     }
 
     #[test]
