@@ -228,7 +228,16 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
     }
     if verdict != Verdict::Recovered {
         if let Some(img) = &image {
-            files.push((work.clone(), img.len()));
+            // An explicit --output names the file the user will look for: put the
+            // memory image there, whatever the verdict says it is. The verdict text
+            // still states what it is. Only the default name is chosen to not overclaim.
+            match output {
+                Some(dst) if std::fs::write(dst, img).is_ok() => {
+                    let _ = std::fs::remove_file(&work);
+                    files.push((dst.to_string(), img.len()));
+                }
+                _ => files.push((work.clone(), img.len())),
+            }
         }
         if let Some((rp, sz, _, _)) = &rebuilt {
             let dst = mem_dst("exe");
