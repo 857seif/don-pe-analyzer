@@ -112,6 +112,8 @@ struct CmpState {
     a: String,
     b: String,
     is_test: bool,
+    // a bit expression that lands in CF, for instructions that only test or set a bit
+    carry: Option<String>,
 }
 
 struct Ctx<'a> {
@@ -167,6 +169,30 @@ fn ones_mask(i: &Instruction) -> u64 {
 
 fn imm_all_ones(i: &Instruction) -> bool {
     imm_of(i).map(|v| v & ones_mask(i) == ones_mask(i)).unwrap_or(false)
+}
+
+/// The bit index of a bt/bts/btr/btc, when the operation stays inside one operand.
+fn bt_certain(i: &Instruction) -> bool {
+    match i.op1_kind() {
+        OpKind::Register => true,
+        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => i.immediate(1) < operand_bits(i),
+        _ => false,
+    }
+}
+
+fn bt_index(i: &Instruction) -> String {
+    match i.op1_kind() {
+        OpKind::Register => reg_name(i.op1_register()),
+        _ => format!("0x{:x}", i.immediate(1)),
+    }
+}
+
+fn operand_bits(i: &Instruction) -> u64 {
+    if i.op0_kind() == OpKind::Register {
+        i.op0_register().size() as u64 * 8
+    } else {
+        i.memory_size().size() as u64 * 8
+    }
 }
 
 fn ty_of(size: u32) -> &'static str {
@@ -274,6 +300,18 @@ fn clobber_caller_saved(ctx: &mut Ctx) {
 fn cond_text(cc: ConditionCode, c: &Option<CmpState>) -> String {
     use ConditionCode as C;
     let Some(c) = c else { return format!("flags({cc:?})") };
+    if let Some(cf) = &c.carry {
+        match cc {
+            C::b => return cf.clone(),
+            C::ae => {
+                return match cf.strip_suffix(" != 0") {
+                    Some(bit) => format!("{bit} == 0"),
+                    None => format!("!({cf})"),
+                }
+            }
+            _ => {}
+        }
+    }
     if c.is_test {
         let expr = if c.a == c.b { c.a.clone() } else { format!("({} & {})", c.a, c.b) };
         return match cc {
@@ -472,11 +510,11 @@ fn one(
         }
         Leave => "leave();  // mov rsp, rbp; pop rbp".to_string(),
         Cmp if two => {
-            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: false });
+            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: false, carry: None });
             return None;
         }
         Test if two => {
-            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: true });
+            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: true, carry: None });
             return None;
         }
         Call => {
@@ -491,6 +529,41 @@ fn one(
             ctx.pushes.clear();
             clobber_caller_saved(ctx);
             format!("{ret} = {target}({args});")
+        }
+        // bt reads one bit into CF and changes nothing else, so the useful statement is
+        // the branch that follows; bts, btr and btc also set, clear or flip the bit. A
+        // bit index past the operand width walks into the next word, which this does
+        // not model, so those keep the raw form.
+        Bt | Bts | Btr | Btc if two && bt_certain(i) => {
+            let dst = op(fm, i, 0, ctx);
+            let idx = bt_index(i);
+            *cmp = Some(CmpState {
+                a: String::new(),
+                b: String::new(),
+                is_test: false,
+                carry: Some(format!("(({dst} >> {idx}) & 1) != 0")),
+            });
+            match m {
+                Bt => return None,
+                Bts => {
+                    if is_reg0 {
+                        env_kill(ctx, &reg0());
+                    }
+                    format!("{dst} |= (1 << {idx});")
+                }
+                Btr => {
+                    if is_reg0 {
+                        env_kill(ctx, &reg0());
+                    }
+                    format!("{dst} &= ~(1 << {idx});")
+                }
+                _ => {
+                    if is_reg0 {
+                        env_kill(ctx, &reg0());
+                    }
+                    format!("{dst} ^= (1 << {idx});")
+                }
+            }
         }
         Sete | Setne | Setl | Setle | Setg | Setge | Seta | Setae | Setb | Setbe | Sets | Setns | Seto | Setno | Setp | Setnp => {
             let dst = op(fm, i, 0, ctx);
@@ -515,7 +588,7 @@ fn one(
     // compares against zero instead of printing an opaque flags(...) expression
     if matches!(m, Inc | Dec | Add | Sub | And | Or | Xor | Shl | Shr | Sar | Neg) && !zeroing {
         let dst = op(fm, i, 0, ctx);
-        *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true });
+        *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true, carry: None });
     }
     Some(stmt)
 }
