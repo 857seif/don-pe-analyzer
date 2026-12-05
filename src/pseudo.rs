@@ -1516,9 +1516,6 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
     for s in &b.stmts {
         out.push_str(&format!("{pad}{s}\n"));
     }
-    if suppress_tail {
-        return;
-    }
     match &b.tail {
         Tail::None => {}
         Tail::Ret(r) => out.push_str(&format!("{pad}{r}\n")),
@@ -1551,10 +1548,12 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
             out.push_str(&format!("{pad}}}\n"));
         }
         Tail::Fall(t) | Tail::Goto(t) => {
-            if present.contains(t) {
-                out.push_str(&format!("{pad}goto loc_{t:x};\n"));
-            } else {
-                out.push_str(&format!("{pad}/* branch to 0x{t:x}: outside decoded code (undecodable or data) */\n"));
+            if !suppress_tail {
+                if present.contains(t) {
+                    out.push_str(&format!("{pad}goto loc_{t:x};\n"));
+                } else {
+                    out.push_str(&format!("{pad}/* branch to 0x{t:x}: outside decoded code (undecodable or data) */\n"));
+                }
             }
         }
         Tail::Indirect(s) => out.push_str(&format!("{pad}{s}\n")),
@@ -1622,6 +1621,7 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64, frame: &Frame) 
 }
 
 /// Render the whole function as pseudo-C.
+
 pub fn render(d: &Disassembler, f: &Function) -> String {
     let frame = detect_frame(f, d.bits);
     let mut pblocks = build_pblocks(d, f, &frame);
