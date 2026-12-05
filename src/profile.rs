@@ -110,6 +110,12 @@ pub struct Profile {
     pub entry_section: String,
     pub entry_section_on_disk: bool,
     pub decode_attempted: bool,
+    pub decoded_sections: usize,
+    pub blank_entropy_min: f64,
+    pub blank_entropy_max: f64,
+    pub stub_section: String,
+    pub stub_bytes: u64,
+    pub stub_entropy: f64,
 }
 
 /// Well-known family or tool markers. A marker string match is a lead (strings can be copied,
@@ -671,88 +677,98 @@ fn screen_facts(pr: &mut Profile, p: &Parsed) {
     pr.reserved_virtual_bytes = secs.iter().filter(|s| s.no_bytes_on_disk).map(|s| s.virtual_not_on_disk as u64).sum();
     pr.blank_named_sections = secs.iter().filter(|s| s.blank_name).count();
     pr.blank_named_bytes = secs.iter().filter(|s| s.blank_name).map(|s| s.raw_size as u64).sum();
+    let blank_ent: Vec<f64> = secs.iter().filter(|s| s.blank_name && !s.no_bytes_on_disk).map(|s| s.entropy).collect();
+    pr.blank_entropy_min = blank_ent.iter().cloned().fold(f64::INFINITY, f64::min);
+    pr.blank_entropy_max = blank_ent.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    if blank_ent.is_empty() {
+        pr.blank_entropy_min = 0.0;
+        pr.blank_entropy_max = 0.0;
+    }
+    pr.decoded_sections = 0;
 
     let entry = p.headers.entry_rva;
-    match p.section_of_rva(entry) {
-        Some(s) => {
-            pr.entry_section = if s.name.trim().is_empty() { "<blank name>".to_string() } else { s.name.clone() };
-            pr.entry_section_on_disk = s.raw_size > 0;
+    let entry_name = p.section_of_rva(entry).map(|s| s.name.clone());
+    match entry_name.as_ref() {
+        Some(n) => {
+            pr.entry_section = if n.trim().is_empty() { "<blank name>".to_string() } else { n.clone() };
+            pr.entry_section_on_disk = secs.iter().find(|s| &s.name == n).map(|s| !s.no_bytes_on_disk).unwrap_or(false);
         }
         None => pr.entry_section = "no section".to_string(),
     }
 
-    let method = "raw size vs virtual size, entropy per section, entry point vs section ranges";
-    let mut f: Vec<Finding> = Vec::new();
-    f.push(if !pr.structure_read {
-        Finding {
-            name: "Packing (structure)".into(),
-            state: Presence::Unreadable,
-            evidence: "the section table was not read, so nothing about the sections was measured".into(),
-            method: method.into(),
-        }
-    } else if let Some(pk) = pr.packing.clone() {
-        Finding { name: "Packing (structure)".into(), state: Presence::Present, evidence: pk, method: method.into() }
-    } else {
-        Finding {
-            name: "Packing (structure)".into(),
-            state: Presence::Absent,
-            evidence: format!("none of the {} section(s) shows a reason for the code to be missing", pr.sections_total),
-            method: method.into(),
-        }
-    });
-
-    let guess_method = format!("{} import(s) and {} string(s) examined", pr.imports_examined, pr.strings_examined);
-    match pr.type_guesses.first() {
-        Some(g) => f.push(Finding {
-            name: "Type guess".into(),
-            state: Presence::Present,
-            evidence: format!("{} [{} confidence]", g.label, g.confidence),
-            method: guess_method.clone(),
-        }),
-        None => f.push(Finding {
-            name: "Type guess".into(),
-            state: Presence::Absent,
-            evidence: "no guess cleared the evidence bar".into(),
-            method: guess_method.clone(),
-        }),
+    let stub = secs
+        .iter()
+        .filter(|s| holds_code(s, entry_name.as_deref()) && !s.no_bytes_on_disk)
+        .max_by_key(|s| s.raw_size);
+    if let Some(s) = stub {
+        pr.stub_section = if s.name.trim().is_empty() { "<blank name>".to_string() } else { s.name.clone() };
+        pr.stub_bytes = s.raw_size as u64;
+        pr.stub_entropy = s.entropy;
     }
+    let stub_hot = stub.map(|s| s.high_entropy).unwrap_or(false);
+    let code_readable = pr.structure_read && pr.packing.is_none();
 
-    let (fam_state, fam_ev) = if pr.strings_examined == 0 {
-        (Presence::Unreadable, "no strings were extracted, so the marker strings were not searched for".to_string())
-    } else if pr.family_guesses.is_empty() {
-        (Presence::Absent, "none of the marker strings is in this file".to_string())
-    } else {
-        (Presence::Present, pr.family_guesses.iter().map(|g| g.label.clone()).collect::<Vec<_>>().join("; "))
-    };
+    let mut f: Vec<Finding> = Vec::new();
     f.push(Finding {
-        name: "Family markers".into(),
-        state: fam_state,
-        evidence: fam_ev,
-        method: format!("marker table against {} string(s) examined", pr.strings_examined),
+        name: "Stub".into(),
+        state: if !pr.structure_read { Presence::Unreadable } else if stub_hot || pr.entry_section_on_disk == false { Presence::Present } else { Presence::Absent },
+        evidence: if pr.stub_section.is_empty() {
+            "no section was read".into()
+        } else {
+            format!("{} {} B on disk, entropy {:.2}", pr.stub_section, pr.stub_bytes, pr.stub_entropy)
+        },
+        method: "section table walk, entropy over raw bytes".into(),
     });
-
-    let fact = |f: &mut Vec<Finding>, name: &str, state: Presence, present: String, absent: &str, method: &str| {
-        let evidence = match state {
-            Presence::Present => present,
-            Presence::Unreadable => "the directory entry is set and its data could not be read".to_string(),
-            Presence::Absent => absent.to_string(),
-        };
-        f.push(Finding { name: name.into(), state, evidence, method: method.into() });
-    };
-
-    fact(&mut f, "Imports", if pr.imports.is_empty() { Presence::Absent } else { Presence::Present }, format!("{} DLL(s)", pr.imports.len()), "the import directory entry is zero", "import directory as-is");
-    fact(&mut f, "Delay-load imports", pr.delay_imports.state, format!("{} DLL(s)", pr.delay_imports.dlls.len()), "the delay-load directory entry is zero", "delay-load import directory");
-    fact(&mut f, "Resources", if pr.resources.is_empty() { Presence::Absent } else { Presence::Present }, format!("{} entr(ies)", pr.resources.len()), "the resource directory entry is zero", "resource directory walk");
-    fact(&mut f, "Debug directory", pr.debug.state, format!("{} entr(ies)", pr.debug.entries), "the debug directory entry is zero", "debug data directory");
-    fact(&mut f, "PDB path", pr.pdb.state, pr.pdb.path.clone().unwrap_or_else(|| "read, no path string in the CodeView entry".to_string()), "the debug directory entry is zero", "debug directory, CodeView entry");
-    fact(&mut f, "TLS callbacks", pr.tls.state, format!("{} callback(s)", pr.tls.callbacks.len()), "the TLS directory entry is zero", "TLS data directory");
-    fact(&mut f, "Exception directory", pr.exceptions.state, format!("{} entr(ies)", pr.exceptions.entries), "the exception directory entry is zero", "exception data directory");
-    fact(&mut f, "Load configuration", pr.load_config.state, format!("declared size {} byte(s)", pr.load_config.declared_size), "the load config directory entry is zero", "load config data directory");
-    fact(&mut f, "Base relocations", pr.relocations.state, format!("{} block(s), {} entr(ies)", pr.relocations.blocks, pr.relocations.entries), "the relocation directory entry is zero", "base relocation directory");
-    fact(&mut f, "Rich header", pr.rich.state, format!("{} build tool entr(ies)", pr.rich.entries.len()), "no Rich header between the DOS stub and the PE header", "scan from the DOS header");
-    fact(&mut f, "Overlay", if pr.overlay.is_some() { Presence::Present } else { Presence::Absent }, pr.overlay.as_ref().map(|o| format!("{} byte(s) at {:#x}", o.size, o.offset)).unwrap_or_default(), "no bytes after the last section", "file size vs last section end");
-    let sign_state = if p.certs.is_empty() { Presence::Absent } else if pr.signing.is_some() { Presence::Present } else { Presence::Unreadable };
-    fact(&mut f, "Signing", sign_state, pr.signing.as_ref().map(|s| format!("signer digest {}", s.signer_digest)).unwrap_or_default(), "no certificate table in the file", "certificate table, PKCS#7");
+    f.push(Finding {
+        name: "Space filled at run time".into(),
+        state: if !pr.structure_read { Presence::Unreadable } else if pr.reserved_virtual_bytes > 0 { Presence::Present } else { Presence::Absent },
+        evidence: if pr.reserved_virtual_bytes > 0 {
+            format!("{} reserving {} B, 0 on disk", pr.reserved_sections, pr.reserved_virtual_bytes)
+        } else {
+            "no section reserves space without bytes".into()
+        },
+        method: "virtual size vs raw size".into(),
+    });
+    f.push(Finding {
+        name: "Encrypted originals".into(),
+        state: if !pr.structure_read { Presence::Unreadable } else if pr.blank_named_bytes > 0 { Presence::Present } else { Presence::Absent },
+        evidence: if pr.blank_named_bytes > 0 {
+            format!("{} blank-named, {} B, entropy {:.2} to {:.2}", pr.blank_named_sections, pr.blank_named_bytes, pr.blank_entropy_min, pr.blank_entropy_max)
+        } else {
+            "no blank-named section holds bytes".into()
+        },
+        method: "blank name plus entropy per section".into(),
+    });
+    f.push(Finding {
+        name: "Original machine code".into(),
+        state: if code_readable { Presence::Present } else { Presence::Unreadable },
+        evidence: if pr.decode_attempted {
+            format!("{} of {} candidate section(s) decoded", pr.decoded_sections, pr.blank_named_sections)
+        } else if code_readable {
+            format!("{} of {} code-bearing section(s) hold readable bytes", pr.sections_on_disk, pr.sections_total)
+        } else {
+            format!("0 of {} candidate section(s) decoded, no decode pass run", pr.blank_named_sections)
+        },
+        method: "static decode attempt".into(),
+    });
+    f.push(Finding {
+        name: "Program entry point".into(),
+        state: if code_readable { Presence::Present } else { Presence::Unreadable },
+        evidence: format!("EP 0x{:x} lands in {}{}", entry, pr.entry_section, if pr.entry_section_on_disk { "" } else { ", which has nothing on disk" }),
+        method: "entry point vs section ranges".into(),
+    });
+    f.push(Finding {
+        name: "Program's own imports".into(),
+        state: if code_readable { Presence::Present } else if pr.imports.is_empty() { Presence::Absent } else { Presence::Unreadable },
+        evidence: if pr.imports.is_empty() { "the import directory entry is zero".to_string() } else { format!("{} DLL(s), {} name(s) and {} ordinal(s)", pr.imports.len(), pr.imports.iter().map(|d| d.by_name).sum::<usize>(), pr.imports.iter().map(|d| d.by_ordinal).sum::<usize>()) },
+        method: "import directory as-is".into(),
+    });
+    f.push(Finding {
+        name: "Recovered image".into(),
+        state: Presence::Absent,
+        evidence: "no unpack was run from this view".into(),
+        method: "recovery pipeline".into(),
+    });
     pr.findings = f;
 
     let mut na: Vec<NotAttempted> = Vec::new();
@@ -765,17 +781,14 @@ fn screen_facts(pr: &mut Profile, p: &Parsed) {
     if pr.packing.is_some() {
         na.push(NotAttempted {
             what: "Disassembly of protected code".into(),
-            why: format!("{} of {} section(s) hold bytes on disk, and the rest reserve space with nothing to read", pr.sections_on_disk, pr.sections_total),
+            why: format!("no plain code to disassemble ({} of {} section(s) hold bytes)", pr.sections_on_disk, pr.sections_total),
         });
     }
-    na.push(NotAttempted { what: "Running the file".into(), why: "static analysis only: the file is never executed".into() });
+    na.push(NotAttempted { what: "Running the file".into(), why: "static analysis only, the file is never executed".into() });
     na.push(NotAttempted {
-        what: "A debugger on an isolated machine".into(),
-        why: "outside what this tool does; the VM hand-off page packages the file and a checklist for you".into(),
+        what: "Debugger, isolated machine".into(),
+        why: "outside what this tool does, the VM hand-off page packages the file for you".into(),
     });
-    if pr.strings_examined == 0 {
-        na.push(NotAttempted { what: "The marker table".into(), why: "no strings were extracted, so the marker strings were not searched for".into() });
-    }
     pr.not_attempted = na;
 }
 
