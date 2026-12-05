@@ -4,11 +4,18 @@
 // works at instruction level, which is where a pass can make a function look smaller than
 // what was read without either of the others noticing.
 //
-// The corpus is deliberately mixed rather than a set of clean compiler output: x86 and
-// x64, and packed files (aspack, enigma, obsidium, themida, vmprotect shaped, the real
-// MPress sample, every upx and upxlz variant, the xoralloc-upx recovery chain). Packed
-// input is where the CFG has jumps into the middle of instructions and blocks with no
-// decoded predecessor, so a zero here is a zero about those files too.
+// What the corpus is, and how that was established. Comparing each fixture byte for byte
+// against t64.exe: aspack-like.exe, enigma-like.exe, themida-like.exe and vmprotect-like.exe
+// are that binary with only the section names changed (7, 14, 13 and 13 differing bytes, all
+// of them inside a section header name field), and obsidium-like.exe is the same with six
+// further bytes changed outside the headers. Their names describe a protector; their contents
+// are a clean 64-bit compiler binary. t64-xorloop.exe differs from t64.exe in 19 bytes, none
+// of them a section name, so it is a patched variant rather than a rename.
+//
+// What is genuinely packed: the upx, upxlz, upxmod, upx32 and upx32lz families, mpress-real
+// and its recovery chain, crypt-xoralloc-upx and its recovery chain, packed32-embed and
+// t-mpress1. Those are the files where the CFG has jumps into the middle of instructions and
+// blocks with no decoded predecessor. The rest is clean compiler output, x86 and x64.
 
 use don::{disasm, pe_info, pseudo};
 use std::collections::{BTreeSet, HashMap};
