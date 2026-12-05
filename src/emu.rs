@@ -1247,6 +1247,12 @@ impl Emu {
         }
     }
 
+    fn push_mem_value(&self, ins: &iced_x86::Instruction) -> Option<u64> {
+        let addr = crate::packer_tail::mem_addr(ins, &self.cpu.regs)?;
+        let bytes = self.mem.read(addr, 4).ok()?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64)
+    }
+
     fn stub_for(&mut self, dll: &str, name: &str) -> u64 {
         let key = (dll.to_ascii_lowercase(), name.to_string());
         if let Some((va, _)) = self.apis.iter().find(|(_, v)| **v == key) {
@@ -1732,10 +1738,17 @@ impl Emu {
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
             return;
         }
-        let (kind, imm) = crate::packer_tail::classify(&ins);
+        let (kind, mut imm) = crate::packer_tail::classify(&ins);
+        if kind == crate::packer_tail::PUSH_MEM {
+            imm = self.push_mem_value(&ins).unwrap_or(u64::MAX);
+        }
         if let Some(finding) = self.shape.observe(rip, kind, imm) {
             if self.report.packer_shapes.len() < 8 {
-                let line = crate::packer_tail::line(finding);
+                let line = if finding.0 == crate::packer_tail::UNRESOLVED {
+                    crate::packer_tail::unresolved_line(finding.1, &self.insn_text(finding.1))
+                } else {
+                    crate::packer_tail::line(finding)
+                };
                 if !self.report.packer_shapes.contains(&line) {
                     self.report.packer_shapes.push(line);
                 }
