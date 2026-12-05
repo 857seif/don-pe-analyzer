@@ -688,6 +688,7 @@ pub struct EmuReport {
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
+    pub img_trace: Vec<u64>,
     /// multi-API behavior chains detected after the run (injection, hollowing, persistence)
     pub chains: Vec<String>,
     pub summary: Vec<String>,
@@ -765,6 +766,8 @@ pub struct Emu {
     oep_step: Option<u64>,
     oep_va: Option<u64>,
     handoff_return: Option<u64>,
+    img_trace: Vec<u64>,
+    img_pages: std::collections::HashSet<u64>,
     last_write_step: u64,
     /// true once the OEP came from an executed byte the program wrote itself,
     /// which is more trustworthy than the dirty-page guess
@@ -1005,6 +1008,7 @@ impl Emu {
                 stop_slot: None,
                 oep_own_section: None,
                 handoff_return: None,
+                img_trace: Vec::new(),
                 chains: Vec::new(),
                 summary: Vec::new(),
                 trace_capped: false,
@@ -1032,6 +1036,8 @@ impl Emu {
             oep_step: None,
             oep_va: None,
             handoff_return: None,
+            img_pages: Default::default(),
+            img_trace: Vec::new(),
             last_write_step: 0,
             oep_precise: false,
             // tracing is switched on by the caller (see with_trace): the emulation
@@ -1424,6 +1430,7 @@ impl Emu {
         r.returned_after_oep = self.returned_after_oep;
         r.oep_own_section = self.oep_own_section;
         r.handoff_return = self.handoff_return;
+        r.img_trace = self.img_trace.clone();
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
         r.recent = self.recent.iter().copied().collect();
@@ -1820,6 +1827,15 @@ impl Emu {
                         self.step_ceiling
                     ));
                     return;
+                }
+            }
+        }
+        if self.oep_step.is_some() {
+            let in_image = self.sec_ranges.iter().any(|(_, lo, hi)| rip >= *lo && rip < *hi);
+            if in_image && self.img_trace.len() < 4096 {
+                let pg = rip & !0xFFF;
+                if self.img_pages.insert(pg) {
+                    self.img_trace.push(rip);
                 }
             }
         }
