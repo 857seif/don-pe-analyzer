@@ -269,6 +269,28 @@ fn a_bit_set_keeps_the_bit_operation() {
 }
 
 #[test]
+fn a_conditional_move_is_a_ternary() {
+    let code: &[u8] = &[
+        0x85, 0xc0, // test eax,eax
+        0x48, 0x0f, 0x44, 0xc3, // cmove rax,rbx
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rax = (eax == 0) ? rbx : rax;"), "{c}");
+}
+
+#[test]
+fn a_self_subtract_that_only_materialises_the_carry() {
+    let code: &[u8] = &[
+        0xf7, 0xdf, // neg edi: CF is set when edi was not zero
+        0x48, 0x19, 0xc0, // sbb rax,rax
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rax = (edi != 0) ? 0xffffffffffffffff : 0;"), "{c}");
+}
+
+#[test]
 fn a_borrow_chain_without_a_known_carry_stays_raw() {
     let code: &[u8] = &[
         0x48, 0x19, 0xc0, // sbb rax,rax with no flag-setting instruction before it
