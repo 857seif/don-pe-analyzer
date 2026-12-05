@@ -14,6 +14,10 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub name: String,
     pub path: String,
+    /// parent process id, 0 when the OS did not say
+    pub ppid: u32,
+    /// full command line, empty when the OS did not give one
+    pub cmdline: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -53,7 +57,15 @@ mod imp {
                 let path = std::fs::read_link(e.path().join("exe"))
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
-                out.push(ProcessInfo { pid, name: comm, path });
+                let cmdline = std::fs::read(e.path().join("cmdline"))
+                    .map(|b| String::from_utf8_lossy(&b).replace('\0', " ").trim().to_string())
+                    .unwrap_or_default();
+                let ppid = std::fs::read_to_string(e.path().join("stat"))
+                    .ok()
+                    .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.to_string()))
+                    .and_then(|rest| rest.split_whitespace().nth(1).and_then(|x| x.parse::<u32>().ok()))
+                    .unwrap_or(0);
+                out.push(ProcessInfo { pid, name: comm, path, ppid, cmdline });
             }
         }
         out.sort_by_key(|p| p.pid);
@@ -234,7 +246,7 @@ mod imp {
                 loop {
                     let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
                     let name = String::from_utf16_lossy(&e.szExeFile[..len]);
-                    out.push(ProcessInfo { pid: e.th32ProcessID, name, path: String::new() });
+                    out.push(ProcessInfo { pid: e.th32ProcessID, name, path: String::new(), ppid: e.th32ParentProcessID, cmdline: String::new() });
                     if Process32NextW(snap, &mut e) == 0 {
                         break;
                     }
@@ -443,3 +455,139 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// Per-process detail for the live view: threads, resident memory, state.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ProcessDetail {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub ppid: u32,
+    pub threads: u32,
+    pub rss_kb: u64,
+    pub state: String,
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_detail(pid: u32) -> Option<ProcessDetail> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let get = |k: &str| status.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
+    let info = processes().into_iter().find(|p| p.pid == pid);
+    let num = |v: Option<String>| -> u64 {
+        v.map(|x| x.split_whitespace().next().unwrap_or("").parse::<u64>().unwrap_or(0)).unwrap_or(0)
+    };
+    Some(ProcessDetail {
+        pid,
+        name: get("Name:").or_else(|| info.as_ref().map(|p| p.name.clone())).unwrap_or_default(),
+        path: info.as_ref().map(|p| p.path.clone()).unwrap_or_default(),
+        ppid: info.as_ref().map(|p| p.ppid).unwrap_or(0),
+        threads: num(get("Threads:")) as u32,
+        rss_kb: num(get("VmRSS:")),
+        state: get("State:").unwrap_or_default(),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_detail(_pid: u32) -> Option<ProcessDetail> {
+    None
+}
+
+/// Files mapped into a process: its loaded modules. Linux reads the maps file;
+/// other systems return an empty list rather than a guess.
+#[cfg(target_os = "linux")]
+pub fn modules(pid: u32) -> Vec<String> {
+    let mut out: Vec<String> = memory_map(pid)
+        .into_iter()
+        .map(|m| m.name)
+        .filter(|n| !n.is_empty() && n.starts_with('/'))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn modules(_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
+/// Whether module enumeration works on this system, so the UI can say so once
+/// instead of showing an empty list that looks like "no modules".
+pub fn modules_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Render every process as an indented tree, parents above their children.
+pub fn process_tree() -> Vec<String> {
+    tree_lines(&processes())
+}
+
+fn tree_lines(procs: &[ProcessInfo]) -> Vec<String> {
+    use std::collections::HashMap;
+    let known: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+    let mut kids: HashMap<u32, Vec<&ProcessInfo>> = HashMap::new();
+    let mut roots: Vec<&ProcessInfo> = Vec::new();
+    for p in procs {
+        if p.ppid != 0 && known.contains(&p.ppid) && p.ppid != p.pid {
+            kids.entry(p.ppid).or_default().push(p);
+        } else {
+            roots.push(p);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    fn walk(p: &ProcessInfo, depth: usize, kids: &HashMap<u32, Vec<&ProcessInfo>>, out: &mut Vec<String>, seen: &mut Vec<u32>) {
+        if depth > 32 || out.len() >= 2000 || seen.contains(&p.pid) {
+            return;
+        }
+        seen.push(p.pid);
+        out.push(format!("{}{} ({})", "  ".repeat(depth), if p.name.is_empty() { "?" } else { &p.name }, p.pid));
+        if let Some(v) = kids.get(&p.pid) {
+            for k in v {
+                walk(k, depth + 1, kids, out, seen);
+            }
+        }
+    }
+    for r in roots {
+        walk(r, 0, &kids, &mut out, &mut seen);
+    }
+    out
+}
+
+/// Connections belonging to one of these pids, for watching a process that was
+/// just started. Pure filter over the live table.
+pub fn connections_of(pids: &[u32]) -> Vec<NetConn> {
+    connections().into_iter().filter(|c| pids.contains(&c.pid)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_process_list_has_names_and_parents() {
+        let p = processes();
+        assert!(!p.is_empty(), "a linux box always has processes");
+        assert!(p.iter().any(|x| !x.name.is_empty()));
+        let me = process_detail(std::process::id()).expect("this process must be visible");
+        assert!(me.threads >= 1, "{me:?}");
+        assert!(!process_tree().is_empty());
+        let _ = connections();
+        let _ = connections_of(&[0]);
+    }
+
+    #[test]
+    fn tree_puts_a_child_under_its_parent() {
+        let p = vec![
+            ProcessInfo { pid: 1, name: "init".into(), path: String::new(), ppid: 0, cmdline: String::new() },
+            ProcessInfo { pid: 2, name: "child".into(), path: String::new(), ppid: 1, cmdline: String::new() },
+            ProcessInfo { pid: 3, name: "orphan".into(), path: String::new(), ppid: 99, cmdline: String::new() },
+        ];
+        let lines = tree_lines(&p);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "init (1)");
+        assert_eq!(lines[1], "  child (2)", "a child sits one level under its parent: {lines:?}");
+        assert_eq!(lines[2], "orphan (3)", "a parent outside the list makes the process a root: {lines:?}");
+    }
+}
