@@ -559,3 +559,33 @@ fn the_cached_rule_sets_still_match() {
         "the parsed-once default set matched nothing: {default:?}"
     );
 }
+
+#[test]
+fn a_section_table_larger_than_the_file_states_the_overflow() {
+    let mut b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64-signed-real.exe")).unwrap();
+    let pe = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+    b[pe + 6] = 200;
+    b[pe + 7] = 0;
+    let p = pe_info::parse(b).expect("a 200-section header still parses");
+    assert_eq!(p.headers.num_sections, 200);
+    let over: Vec<&str> = p
+        .sections
+        .iter()
+        .filter(|s| s.raw_offset.checked_add(s.raw_size).is_none())
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(!over.is_empty(), "the patched table should produce at least one section that cannot fit");
+    let a = don::anomaly::scan(&p);
+    assert!(
+        a.iter().any(|x| x.title.contains("overflows a 32-bit")),
+        "the overflow has to be stated, not wrapped: {:?}",
+        a.iter().map(|x| x.title.clone()).collect::<Vec<_>>()
+    );
+    for h in evasion::scan(&p) {
+        for e in &h.evidence {
+            assert!(!e.contains("18446744"), "a wrapped offset reached the evidence: {e}");
+        }
+    }
+    let t = verdict::analyze(&p);
+    assert!(!t.reasons.is_empty());
+}

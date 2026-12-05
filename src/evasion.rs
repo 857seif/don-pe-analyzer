@@ -131,7 +131,20 @@ const IMPS: &[Imp] = &[
 ];
 
 fn exec_ranges(p: &Parsed) -> Vec<(usize, usize)> {
-    let v: Vec<(usize, usize)> = p.sections.iter().filter(|s| s.executable && s.raw_size > 0).map(|s| (s.raw_offset as usize, (s.raw_offset + s.raw_size) as usize)).collect();
+    // raw_offset + raw_size is a pair of u32 fields: a hand-made header can give
+    // a sum that does not fit, so the extent is computed in 64 bits and clamped
+    // to the file. A wrapped range would point the scan at bytes that are not
+    // there and the verdict would inherit the result.
+    let v: Vec<(usize, usize)> = p
+        .sections
+        .iter()
+        .filter(|s| s.executable && s.raw_size > 0)
+        .filter_map(|s| {
+            let start = (s.raw_offset as u64).min(p.bytes.len() as u64) as usize;
+            let end = (s.raw_offset as u64 + s.raw_size as u64).min(p.bytes.len() as u64) as usize;
+            if start < end { Some((start, end)) } else { None }
+        })
+        .collect();
     if v.is_empty() { vec![(0, p.bytes.len())] } else { v }
 }
 
