@@ -58,7 +58,7 @@ enum Cond {
 }
 
 #[derive(Debug, Clone)]
-struct Rule {
+pub(crate) struct Rule {
     name: String,
     author: String,
     description: String,
@@ -861,10 +861,36 @@ fn describe_hit(id: &str, pat: &Pattern, n: usize) -> String {
 
 pub fn match_rules(file_bytes: &[u8], rules_text: &str, pe: Option<&Parsed>) -> Result<Vec<RuleMatch>, String> {
     let rules = parse_rules(rules_text)?;
+    Ok(match_parsed(&rules, file_bytes, pe))
+}
+
+static BUNDLED_CACHE: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+static DEFAULT_CACHE: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+
+/// The bundled rule set, parsed once per process: parsing the rule text costs
+/// more than matching a small file, and a folder triage runs it for every file.
+pub(crate) fn bundled_parsed() -> &'static [Rule] {
+    BUNDLED_CACHE.get_or_init(|| parse_rules(BUNDLED).unwrap_or_default())
+}
+
+/// The full default rule set (bundled + community + DIE), parsed once per process.
+pub(crate) fn default_parsed() -> &'static [Rule] {
+    DEFAULT_CACHE.get_or_init(|| parse_rules(&default_ruleset()).unwrap_or_default())
+}
+
+pub fn match_bundled(file_bytes: &[u8], pe: Option<&Parsed>) -> Vec<RuleMatch> {
+    match_parsed(bundled_parsed(), file_bytes, pe)
+}
+
+pub fn match_default(file_bytes: &[u8], pe: Option<&Parsed>) -> Vec<RuleMatch> {
+    match_parsed(default_parsed(), file_bytes, pe)
+}
+
+pub(crate) fn match_parsed(rules: &[Rule], file_bytes: &[u8], pe: Option<&Parsed>) -> Vec<RuleMatch> {
     let lower_hay = lower(file_bytes);
     let hist_raw = histogram(file_bytes);
     let hist_low = histogram(&lower_hay);
-    let fast = precount(&rules, file_bytes, &lower_hay);
+    let fast = precount(rules, file_bytes, &lower_hay);
     let mut out = Vec::new();
     for (ri, r) in rules.iter().enumerate() {
         let mut matched: Vec<String> = Vec::new();
@@ -908,7 +934,7 @@ pub fn match_rules(file_bytes: &[u8], rules_text: &str, pe: Option<&Parsed>) -> 
         }
     }
     out.sort_by_key(|m| std::cmp::Reverse(m.severity_rank()));
-    Ok(out)
+    out
 }
 
 /// List rules in a ruleset as (name, description, severity) for display.
