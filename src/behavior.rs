@@ -74,6 +74,267 @@ fn any(names: &[String], pats: &[&str]) -> Vec<String> {
     pats.iter().filter_map(|p| has(names, p)).collect()
 }
 
+struct Det {
+    category: &'static str,
+    name: &'static str,
+    explanation: &'static str,
+    confidence: &'static str,
+    groups: &'static [&'static [&'static str]],
+    needles: &'static [&'static str],
+    min_needles: usize,
+}
+
+const DETS: &[Det] = &[
+    Det {
+        category: "credential access",
+        name: "browser credential and cookie store access",
+        explanation: "the file references the files where Chrome, Edge and Firefox keep saved passwords, cookies and session keys - stealing those gives logins without any keylogging",
+        confidence: "high",
+        groups: &[&["CopyFile", "CreateFile", "ReadFile", "_wfopen", "fopen"]],
+        needles: &["login data", "web data", "\\user data\\default", "\\local state", "\\cookies", "cookies.sqlite", "logins.json", "key4.db", "\\network\\cookies"],
+        min_needles: 2,
+    },
+    Det {
+        category: "credential access",
+        name: "crypto wallet file access",
+        explanation: "names the files that hold cryptocurrency keys: taking them moves the funds with no password needed",
+        confidence: "high",
+        groups: &[&["CreateFile", "CopyFile", "ReadFile", "FindFirstFile"]],
+        needles: &["wallet.dat", "electrum\\wallets", "exodus.wallet", "keystore\\utc--", "metamask", "\\wallets\\"],
+        min_needles: 1,
+    },
+    Det {
+        category: "credential access",
+        name: "LSASS memory read",
+        explanation: "opens another process and reads or dumps its memory while naming lsass: that is where Windows keeps logon credentials in memory",
+        confidence: "high",
+        groups: &[&["OpenProcess", "NtOpenProcess"], &["ReadProcessMemory", "MiniDumpWriteDump", "NtReadVirtualMemory"]],
+        needles: &["lsass"],
+        min_needles: 1,
+    },
+    Det {
+        category: "credential access",
+        name: "DPAPI blob decryption",
+        explanation: "decrypts Windows DPAPI blobs: browser passwords, saved tokens and Wi-Fi keys are stored that way",
+        confidence: "medium",
+        groups: &[&["CryptUnprotectData", "CryptDecrypt"]],
+        needles: &["dpapi", "masterkey", "protect\\s-1-5-18", "cryptunprotectdata"],
+        min_needles: 1,
+    },
+    Det {
+        category: "collection",
+        name: "clipboard read / overwrite",
+        explanation: "opens the clipboard and reads or replaces its content - used to lift copied passwords and to swap copied wallet addresses",
+        confidence: "medium",
+        groups: &[&["OpenClipboard"], &["GetClipboardData", "SetClipboardData"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "execution",
+        name: "download then execute",
+        explanation: "fetches a file over the network and starts a process in the same program: the two halves of a downloader",
+        confidence: "high",
+        groups: &[&["URLDownloadToFile", "InternetReadFile", "WinHttpReadData", "InternetOpenUrl", "HttpSendRequest", "WinHttpSendRequest"], &["CreateProcess", "ShellExecute", "WinExec"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "execution",
+        name: "command shell execution",
+        explanation: "starts a process and names a command interpreter or an encoded command line: running commands instead of calling APIs",
+        confidence: "medium",
+        groups: &[&["CreateProcess", "ShellExecute", "WinExec", "system"]],
+        needles: &["cmd.exe /c", "cmd /c", "powershell", "-enc ", "-encodedcommand", "invoke-expression", "frombase64string", "wscript", "cscript", "mshta ", "certutil"],
+        min_needles: 1,
+    },
+    Det {
+        category: "process injection",
+        name: "shellcode staging in its own process",
+        explanation: "allocates memory, changes its protection and starts a thread on it: the standard way to run shellcode inside the current process",
+        confidence: "medium",
+        groups: &[&["VirtualAlloc", "VirtualAllocEx", "NtAllocateVirtualMemory"], &["VirtualProtect", "NtProtectVirtualMemory"], &["CreateThread", "NtCreateThreadEx", "CreateThreadpoolWork"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "execution",
+        name: "drops and runs an embedded resource",
+        explanation: "reads a resource out of its own image, writes it to disk and starts it: the next stage never has to exist as a separate file",
+        confidence: "medium",
+        groups: &[&["FindResource", "LoadResource", "SizeofResource"], &["CreateFile", "WriteFile"], &["CreateProcess", "ShellExecute", "WinExec", "LoadLibrary"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "privilege escalation",
+        name: "kernel driver load",
+        explanation: "loads a kernel driver: kernel code can hide files, processes and network traffic from every user-mode tool",
+        confidence: "high",
+        groups: &[&["NtLoadDriver", "ZwLoadDriver"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "persistence",
+        name: "service created from a driver image",
+        explanation: "registers and starts a service whose image is a .sys driver: the usual way to get a driver loaded at boot",
+        confidence: "medium",
+        groups: &[&["CreateService", "OpenSCManager"], &["StartService"]],
+        needles: &[".sys"],
+        min_needles: 1,
+    },
+    Det {
+        category: "privilege escalation",
+        name: "token privilege adjustment",
+        explanation: "enables a powerful token privilege by name (debug, backup, restore, take-ownership): the step before reading another process or another user's files",
+        confidence: "high",
+        groups: &[&["LookupPrivilegeValue", "AdjustTokenPrivileges"]],
+        needles: &["sedebugprivilege", "sebackupprivilege", "serestoreprivilege", "setakeownershipprivilege", "seloaddriverprivilege"],
+        min_needles: 1,
+    },
+    Det {
+        category: "impact",
+        name: "terminates other processes",
+        explanation: "opens a process and terminates it, naming security products: the sample clears protection before it acts",
+        confidence: "medium",
+        groups: &[&["OpenProcess", "NtOpenProcess"], &["TerminateProcess", "NtTerminateProcess"]],
+        needles: &["taskkill", "msmpeng", "windefend", "avast", "avp.exe", "kaspersky", "360tray", "mcafee", "sophos", "eset"],
+        min_needles: 1,
+    },
+    Det {
+        category: "network",
+        name: "HTTP client capability",
+        explanation: "builds and sends HTTP requests itself: command-and-control over the web, or an update check - the strings around it decide which",
+        confidence: "low",
+        groups: &[&["InternetOpen", "WinHttpOpen", "HttpOpenRequest", "WinHttpConnect"], &["HttpSendRequest", "WinHttpSendRequest", "InternetWriteFile"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "network",
+        name: "listening socket",
+        explanation: "opens, binds, listens on and accepts a socket: the program can be connected to from outside - a backdoor listener",
+        confidence: "medium",
+        groups: &[&["WSAStartup"], &["bind"], &["listen"], &["accept"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "exfiltration",
+        name: "uploads data to a remote server",
+        explanation: "writes to a remote FTP or HTTP endpoint: how collected data leaves the machine",
+        confidence: "medium",
+        groups: &[&["FtpPutFile", "FtpOpenFile", "InternetWriteFile", "HttpSendRequest", "WinHttpSendRequest"]],
+        needles: &["ftp://", "upload", "post /", "gate.php", "panel", "bot"],
+        min_needles: 1,
+    },
+    Det {
+        category: "execution",
+        name: "WMI call",
+        explanation: "talks to WMI: running a process or subscribing to an event through WMI leaves far less behind than CreateProcess",
+        confidence: "medium",
+        groups: &[&["CoCreateInstance", "CoInitializeEx", "CoInitialize", "IWbemLocator"]],
+        needles: &["win32_process", "wbemlocator", "root\\cimv2", "__eventfilter", "commandlineeventconsumer"],
+        min_needles: 1,
+    },
+    Det {
+        category: "lateral movement",
+        name: "network share connection",
+        explanation: "mounts a network share with supplied credentials: moving to another machine on the same network",
+        confidence: "medium",
+        groups: &[&["WNetAddConnection", "WNetAddConnection2", "NetUseAdd", "NetShareAdd"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "persistence",
+        name: "copies itself into a user-writable directory",
+        explanation: "copies or moves a file into AppData, ProgramData or Users\\Public: where a dropped copy survives without administrator rights",
+        confidence: "medium",
+        groups: &[&["CopyFile", "MoveFileEx", "MoveFile"]],
+        needles: &["\\appdata\\roaming\\", "\\appdata\\local\\temp\\", "\\programdata\\", "\\users\\public\\"],
+        min_needles: 1,
+    },
+    Det {
+        category: "collection",
+        name: "microphone capture",
+        explanation: "opens a recording device and starts capturing: audio surveillance",
+        confidence: "medium",
+        groups: &[&["waveInOpen", "waveInStart", "IAudioCaptureClient", "AudioCaptureClient"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "collection",
+        name: "camera capture",
+        explanation: "opens a video capture window and connects a capture driver: webcam surveillance",
+        confidence: "medium",
+        groups: &[&["capCreateCaptureWindow", "capDriverConnect", "capCaptureSequence"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "impact",
+        name: "system shutdown / reboot",
+        explanation: "shuts the machine down or forces a reboot: used to finish an install, and used by destructive samples to force a restart mid-damage",
+        confidence: "low",
+        groups: &[&["ExitWindowsEx", "InitiateSystemShutdown", "InitiateSystemShutdownEx", "NtShutdownSystem"]],
+        needles: &[],
+        min_needles: 0,
+    },
+    Det {
+        category: "surveillance",
+        name: "synthetic input injection",
+        explanation: "injects keyboard or mouse input: remote-control capability, and the way a sample drives another program's dialogs",
+        confidence: "low",
+        groups: &[&["SendInput", "keybd_event", "mouse_event", "SetCursorPos"]],
+        needles: &[],
+        min_needles: 0,
+    },
+];
+
+fn extra(imports: &[String], hay: &str) -> Vec<Behavior> {
+    let mut out = Vec::new();
+    for d in DETS {
+        let mut ev: Vec<String> = Vec::new();
+        let mut all = true;
+        for grp in d.groups.iter().copied() {
+            let hit = grp.iter().copied().find_map(|alt| imports.iter().find(|n| n.starts_with(alt)));
+            match hit {
+                Some(n) => ev.push(n.clone()),
+                None => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if !all {
+            continue;
+        }
+        let mut needle_hits = 0usize;
+        for n in d.needles.iter().copied() {
+            if hay.contains(n) {
+                needle_hits += 1;
+                if needle_hits <= 4 {
+                    ev.push(format!("string: {n}"));
+                }
+            }
+        }
+        if needle_hits < d.min_needles || (d.min_needles > 0 && needle_hits == 0) {
+            continue;
+        }
+        out.push(Behavior {
+            category: d.category,
+            name: d.name,
+            evidence: ev,
+            explanation: d.explanation,
+            confidence: d.confidence,
+        });
+    }
+    out
+}
+
 /// strings_l: every extracted string, lowercased.
 pub fn scan(import_names: &[String], strings_l: &[String], ops: OpcodeCounts) -> Vec<Behavior> {
     let mut out = Vec::new();
@@ -257,6 +518,11 @@ pub fn scan(import_names: &[String], strings_l: &[String], ops: OpcodeCounts) ->
             explanation: "reads the screen's device context and copies pixels - takes screenshots of the victim's desktop",
             confidence: "medium",
         });
+    }
+    for b in extra(import_names, &hay) {
+        if !out.iter().any(|x| x.name == b.name) {
+            out.push(b);
+        }
     }
     out
 }
