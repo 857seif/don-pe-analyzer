@@ -609,6 +609,8 @@ pub struct EmuReport {
     pub fault_rip: Option<u64>,
     /// the eight bytes at the faulting instruction, as they stood at the fault
     pub fault_bytes: Option<Vec<u8>>,
+    /// (instruction, effective address) that sent execution out of the image
+    pub stop_slot: Option<(u64, u64)>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -865,6 +867,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
+                stop_slot: None,
                 oep_own_section: None,
                 handoff_return: None,
                 chains: Vec::new(),
@@ -1481,6 +1484,8 @@ impl Emu {
             return;
         }
         if !self.mem.is_mapped(rip) {
+            let from = self.recent.iter().rev().nth(1).map(|r| r.0).unwrap_or(0);
+            self.report.stop_slot = Some((from, self.ea_log.borrow().back().map(|(_, ea)| *ea).unwrap_or(0)));
             self.stop = Some(format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)"));
             return;
         }
@@ -4165,7 +4170,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None,
+                fault_rip: None, fault_bytes: None, stop_slot: None,
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
