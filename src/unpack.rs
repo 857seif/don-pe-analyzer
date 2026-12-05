@@ -285,12 +285,16 @@ fn probe_line(report: &crate::emu::EmuReport) -> Option<String> {
 }
 
 pub fn families_line(path: &str) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let p = crate::pe_info::parse(bytes).ok()?;
-    sigrules_line(&p)
+    families_line_with(path, None)
 }
 
-fn sigrules_line(p: &crate::pe_info::Parsed) -> Option<String> {
+pub fn families_line_with(path: &str, outcome: Option<&str>) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let p = crate::pe_info::parse(bytes).ok()?;
+    sigrules_line(&p, outcome)
+}
+
+fn sigrules_line(p: &crate::pe_info::Parsed, outcome: Option<&str>) -> Option<String> {
     let text = match std::env::var("DON_SIGRULES") {
         Ok(path) => std::fs::read_to_string(&path).ok()?,
         Err(_) => include_str!("../data/sigrules.json").to_string(),
@@ -301,10 +305,13 @@ fn sigrules_line(p: &crate::pe_info::Parsed) -> Option<String> {
     if hits.is_empty() {
         return Some("\nfamilies recognised in this file: none of the loaded signature rules matched".to_string());
     }
-    let mut s = String::from("\nfamilies recognised in this file (detection only, not a claim that the payload was recovered):");
+    let mut s = String::from("\nfamilies recognised in this file (detection is not a claim that the payload was recovered):");
     for h in &hits {
         let what = if h.kind == "compression" { "container" } else { "packer" };
-        s.push_str(&format!("\n  {:<12} {:<10} {}", h.name, what, h.reason));
+        match outcome {
+            Some(o) => s.push_str(&format!("\n  {:<12} {:<10} {:<24} {}", h.name, what, h.reason, o)),
+            None => s.push_str(&format!("\n  {:<12} {:<10} {}", h.name, what, h.reason)),
+        }
     }
     Some(s)
 }
@@ -1494,7 +1501,7 @@ pub fn unpack_emu_facts(
                         Some(_) if entry_sec_packed => "unchanged",
                         Some(_) => "changed",
                     };
-                    if let Some(line) = sigrules_line(&p) {
+                    if let Some(line) = sigrules_line(&p, None) {
                         out.push_str(&line);
                     }
                     out.push_str(&gates_block(
