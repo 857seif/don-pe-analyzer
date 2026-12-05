@@ -331,6 +331,8 @@ pub struct IconGroup {
 pub struct SectionFact {
     pub name: String,
     pub blank_name: bool,
+    /// how the name field is blank: "spaces", "zero bytes", or empty when it is not blank
+    pub blank_name_kind: String,
     pub no_bytes_on_disk: bool,
     pub raw_size: u32,
     pub virtual_size: u32,
@@ -1978,14 +1980,6 @@ impl Parsed {
         } else if self.headers.timestamp > 4_102_444_800 {
             w.push(format!("link timestamp {} is past 2100", self.headers.timestamp));
         }
-        if let Some(c) = self.checksum_computed {
-            if self.headers.checksum != 0 && c != self.headers.checksum {
-                w.push(format!(
-                    "PE checksum stored 0x{:08x}, computed 0x{:08x}",
-                    self.headers.checksum, c
-                ));
-            }
-        }
         for d in &self.directories {
             if d.rva == 0 || d.name == "security" {
                 continue;
@@ -2084,6 +2078,13 @@ impl Parsed {
                 SectionFact {
                     name: s.name.clone(),
                     blank_name: s.name.trim().is_empty(),
+                    blank_name_kind: if s.name.is_empty() {
+                        "zero bytes".to_string()
+                    } else if s.name.trim().is_empty() {
+                        "spaces".to_string()
+                    } else {
+                        String::new()
+                    },
                     no_bytes_on_disk: s.raw_size == 0,
                     raw_size: s.raw_size,
                     virtual_size: s.virtual_size,
@@ -2226,6 +2227,19 @@ impl Parsed {
             array_maps_to_file_bytes: cb_rva.map(|r| self.rva_to_offset(r).is_some()).unwrap_or(false),
             capped: t.callbacks_capped,
         }
+    }
+
+    /// What the checksum field says, including when it says nothing.
+    pub fn checksum_line(&self) -> Option<String> {
+        let computed = self.checksum_computed?;
+        let stored = self.headers.checksum;
+        Some(if stored == 0 {
+            format!("PE checksum is not set (the field is 0); the computed value is 0x{computed:08x}")
+        } else if stored == computed {
+            format!("PE checksum matches the stored 0x{stored:08x}")
+        } else {
+            format!("PE checksum stored 0x{stored:08x}, computed 0x{computed:08x}, so the field is stale or edited")
+        })
     }
 
     pub fn reloc_facts(&self) -> RelocFacts {
@@ -3764,7 +3778,7 @@ mod image_tests {
         let mut stale = p.bytes.clone();
         stale[CKSUM] ^= 0xff;
         let q = parse(stale).expect("parse");
-        assert!(q.warnings.iter().any(|w| w.contains("checksum")), "{:?}", q.warnings);
+        assert!(q.checksum_line().unwrap_or_default().contains("stale or edited"), "{:?}", q.warnings);
     }
 
     #[test]
@@ -4448,12 +4462,11 @@ mod depth_tests {
         put32(&mut b, sh + 40 + 16, 0);
         let p = parse(b).expect("parse");
         let pr = crate::profile::build(&p, &[], None);
-        let wanted = "section with a blank name: no bytes on disk to measure (virtual size 14404)";
+        let wanted = "section with a blank name (spaces): no bytes on disk to measure (virtual size 14404)";
         assert!(pr.structure.iter().any(|l| l == wanted), "{:?}", pr.structure);
         assert!(
-            pr.structure
-                .iter()
-                .any(|l| l == "section with a blank name: 14404 bytes of virtual space with nothing on disk"),
+            pr.structure.iter().any(|l| l
+                == "section with a blank name (spaces): 14404 bytes of virtual space with nothing on disk"),
             "{:?}",
             pr.structure
         );
@@ -4461,6 +4474,107 @@ mod depth_tests {
         let sec = pr.sections.iter().find(|s| s.blank_name).expect("blank-named section");
         assert!(sec.no_bytes_on_disk);
         assert_eq!(sec.name, "        ");
+    }
+
+    #[test]
+    fn a_name_field_of_zero_bytes_and_one_of_spaces_are_named_apart() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let sh = opt + u16::from_le_bytes([src[pe + 20], src[pe + 21]]) as usize;
+        for (fill, kind) in [(b' ', "spaces"), (0u8, "zero bytes")] {
+            let mut b = src.clone();
+            b[sh + 40..sh + 48].copy_from_slice(&[fill; 8]);
+            let p = parse(b).expect("parse");
+            let pr = crate::profile::build(&p, &[], None);
+            let sec = pr.sections.iter().find(|s| s.blank_name).expect("blank-named section");
+            assert!(sec.blank_name);
+            assert_eq!(sec.blank_name_kind, kind);
+            let prefix = format!("section with a blank name ({kind}):");
+            assert!(pr.structure.iter().any(|l| l.starts_with(&prefix)), "{:?}", pr.structure);
+            assert!(
+                !pr.structure.iter().any(|l| l.starts_with("section with a blank name:")),
+                "{:?}",
+                pr.structure
+            );
+        }
+    }
+
+    #[test]
+    fn the_entropy_tally_counts_only_sections_with_bytes_on_disk() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let sh = opt + u16::from_le_bytes([src[pe + 20], src[pe + 21]]) as usize;
+        let mut b = src.clone();
+        put32(&mut b, sh + 16, 0);
+        let p = parse(b).expect("parse");
+        let pr = crate::profile::build(&p, &[], None);
+        let measurable = pr.sections.iter().filter(|s| !s.no_bytes_on_disk).count();
+        let hot = pr.sections.iter().filter(|s| !s.no_bytes_on_disk && s.high_entropy).count();
+        assert!(pr.sections.len() > measurable, "the fixture lost a section to the patch");
+        let wanted = format!("{hot} of {measurable} section(s) with bytes on disk sit at or above 7.0 bits per byte");
+        assert!(pr.structure.iter().any(|l| l == &wanted), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn the_checksum_line_states_the_good_case_and_the_unset_one() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let sum_off = opt + 64;
+        let p = parse(src.clone()).expect("parse");
+        let computed = p.checksum_computed.expect("computed checksum");
+        let stored = p.headers.checksum;
+        assert_ne!(stored, 0, "the fixture should carry a checksum");
+        let line = p.checksum_line().expect("line");
+        assert!(line.contains(&format!("0x{stored:08x}")), "{line}");
+        let mut zero = src.clone();
+        put32(&mut zero, sum_off, 0);
+        let p = parse(zero).expect("parse");
+        let line = p.checksum_line().expect("line");
+        assert!(line.starts_with("PE checksum is not set (the field is 0)"), "{line}");
+        assert!(line.contains(&format!("0x{computed:08x}")), "{line}");
+        let mut off = src.clone();
+        put32(&mut off, sum_off, stored ^ 1);
+        let p = parse(off).expect("parse");
+        let line = p.checksum_line().expect("line");
+        assert!(line.contains("stale or edited"), "{line}");
+    }
+
+    #[test]
+    fn the_renamed_section_fixtures_are_t64_with_only_their_names_changed() {
+        let base = fixture("t64.exe");
+        let pe = rd32(&base, 0x3c) as usize;
+        let nsec = u16::from_le_bytes([base[pe + 6], base[pe + 7]]) as usize;
+        let opt = pe + 24;
+        let sh = opt + u16::from_le_bytes([base[pe + 20], base[pe + 21]]) as usize;
+        let name_fields: Vec<(usize, usize)> = (0..nsec).map(|i| (sh + 40 * i, sh + 40 * i + 8)).collect();
+        let base_pr = crate::profile::build(&parse(base.clone()).expect("parse"), &[], None);
+        let labels = |g: &[crate::profile::Guess]| -> Vec<(String, &'static str)> {
+            g.iter().map(|x| (x.label.clone(), x.confidence)).collect()
+        };
+        for (name, extra) in [
+            ("t64-renamed-sections-themida.exe", None),
+            ("t64-renamed-sections-vmprotect.exe", None),
+            ("t64-renamed-sections-obsidium.exe", Some((0x367cusize, 0x3682usize))),
+            ("t64-renamed-sections-enigma.exe", None),
+        ] {
+            let f = fixture(name);
+            assert_eq!(f.len(), base.len(), "{name}");
+            let mut fields = name_fields.clone();
+            if let Some(e) = extra {
+                fields.push(e);
+            }
+            let stray: Vec<usize> = (0..f.len())
+                .filter(|i| f[*i] != base[*i])
+                .filter(|i| !fields.iter().any(|(a, b)| *i >= *a && *i < *b))
+                .collect();
+            assert!(stray.is_empty(), "{name} differs outside its name fields at {stray:?}");
+            let pr = crate::profile::build(&parse(f).expect("parse"), &[], None);
+            assert_eq!(labels(&pr.type_guesses), labels(&base_pr.type_guesses), "{name}");
+            assert_eq!(labels(&pr.family_guesses), labels(&base_pr.family_guesses), "{name}");
+        }
     }
 
     #[test]
