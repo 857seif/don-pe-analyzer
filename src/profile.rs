@@ -293,6 +293,9 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             });
         }
     }
+    if let Some(line) = p.checksum_line() {
+        pr.structure.push(line);
+    }
     for w in &p.warnings {
         push_unique(&mut pr.structure, w.clone());
     }
@@ -332,7 +335,11 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     }
     pr.sections = p.section_facts();
     for s in &pr.sections {
-        let label = if s.blank_name { "with a blank name".to_string() } else { s.name.clone() };
+        let label = if s.blank_name {
+            format!("with a blank name ({})", s.blank_name_kind)
+        } else {
+            s.name.clone()
+        };
         if s.no_bytes_on_disk {
             pr.structure.push(format!(
                 "section {label}: no bytes on disk to measure (virtual size {})",
@@ -360,11 +367,12 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             pr.structure.push(format!("section {label} is {u}"));
         }
     }
-    let hot = pr.sections.iter().filter(|s| s.high_entropy).count();
+    let measurable: Vec<&SectionFact> = pr.sections.iter().filter(|s| !s.no_bytes_on_disk).collect();
+    let hot = measurable.iter().filter(|s| s.high_entropy).count();
     pr.structure.push(format!(
-        "{} of {} section(s) sit at or above 7.0 bits per byte",
+        "{} of {} section(s) with bytes on disk sit at or above 7.0 bits per byte",
         hot,
-        pr.sections.len()
+        measurable.len()
     ));
     pr.structure.push(p.overlay_line());
     if let Some(o) = &pr.overlay {
