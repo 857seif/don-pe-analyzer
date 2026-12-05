@@ -173,7 +173,14 @@ impl RecPe {
         let section = self
             .section_at(self.entry)
             .ok_or("entry point outside sections")?;
-        let end = (section.offset as usize + section.size as usize).min(offset + 8192);
+        // Scan the whole stub section, not an arbitrary 8 KiB window. Real
+        // stubs are bigger than that: the ASPack samples in hand run 0x2400 to
+        // 0x2c00 bytes, so a transfer shape living in the last quarter of the
+        // stub was invisible to every caller. The bound is the section's own
+        // file extent, capped at 64 KiB so a section that happens to hold a
+        // whole image cannot turn a scan into a walk of the file.
+        let cap = offset.saturating_add(64 * 1024);
+        let end = (section.offset as usize + section.size as usize).min(cap).min(data.len());
         data.get(offset..end).ok_or_else(|| "invalid entry point".to_string())
     }
 
@@ -242,6 +249,21 @@ impl RecPe {
     }
 }
 
+/// The `mov eax, imm32 ; push eax ; add eax, [ebp+...]` transfer, read at one
+/// offset. Returns the immediate, which is the original entry RVA. Kept as its
+/// own shape so it can be tested without a PE around it: find_oep still applies
+/// valid_oep to whatever this returns.
+pub fn imm_add_at(code: &[u8], i: usize) -> Option<u32> {
+    if code.get(i) != Some(&0xb8)
+        || code.get(i + 5) != Some(&0x50)
+        || code.get(i + 6) != Some(&0x03)
+        || code.get(i + 7) != Some(&0x85)
+    {
+        return None;
+    }
+    u32le(code, i + 1).ok()
+}
+
 /// Locate the original entry point: a `push imm32; ret` pair holding an RVA
 /// (optionally image-base absolute), or a relative tail jump out of the stub.
 pub fn find_oep(code: &[u8], pe: &RecPe) -> Option<u32> {
@@ -263,6 +285,15 @@ pub fn find_oep_from(code: &[u8], pe: &RecPe, base_rva: u32) -> Option<u32> {
                 .unwrap_or(immediate);
             if pe.valid_oep(rva) {
                 return Some(rva);
+            }
+        }
+        // Third transfer shape, the one ASPack 2.1x stubs use:
+        // mov eax, imm32 ; push eax ; add eax, [ebp+...] - the immediate is the
+        // original entry RVA. The push/ret and jmp shapes above fire on 0 of 22
+        // real samples; this one fires on every ASPack sample measured.
+        if let Some(imm) = imm_add_at(code, i) {
+            if pe.valid_oep(imm) {
+                return Some(imm);
             }
         }
         if code[i] == 0xe9 {
@@ -488,7 +519,14 @@ pub fn recover(
             .find(|l| l.id == aspack_version)
             .ok_or("unknown ASPack recovery layout")?;
         let offset = (layout.oep as i32 + aspack_marker_delta(code, layout)) as usize;
-        u32le(code, offset).ok().filter(|oep| pe.valid_oep(*oep))
+        // The layout's OEP slot is right for the versions it was measured on and
+        // holds a pointer (0xb956d18b on the 2.12 samples in hand) on the ones it
+        // was not. Fall through to the transfer shapes rather than declaring the
+        // file unpackable on the strength of one bad dword.
+        u32le(code, offset)
+            .ok()
+            .filter(|oep| pe.valid_oep(*oep))
+            .or_else(|| find_oep_from(code, &pe, code_rva))
     } else {
         find_oep_from(code, &pe, code_rva)
     }

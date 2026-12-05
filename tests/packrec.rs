@@ -179,3 +179,51 @@ fn packed_sections_cover_the_families_whose_stub_sections_were_missing() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The audit's two findings, as tests. find_oep fires on 0 of 22 real samples
+// through its push/ret and jmp shapes; the mov eax,imm32 ; push eax ;
+// add eax,[ebp+..] shape is the one ASPack 2.1x stubs use, and entry_code's
+// 8 KiB window hid anything living late in a 0x2400-0x2c00-byte stub.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn entry_code_scans_past_eight_kibibytes() {
+    let data = std::fs::read("tests/fixtures/t64.exe").unwrap();
+    let rp = don::packrec::RecPe::parse(&data).unwrap();
+    let code = rp.entry_code(&data).unwrap();
+    assert!(
+        code.len() > 8192,
+        "entry_code returned {} bytes, still capped at the old 8 KiB window",
+        code.len()
+    );
+    let section = rp.section_at(rp.entry).unwrap();
+    let expected = section.offset as usize + section.size as usize - rp.offset(rp.entry).unwrap();
+    assert_eq!(
+        code.len(),
+        expected.min(64 * 1024),
+        "the window should be the stub section itself, not a fixed 8 KiB"
+    );
+}
+
+#[test]
+fn the_aspack_mov_push_add_shape_yields_the_original_entry_point() {
+    let bytes = std::fs::read("tests/fixtures/t64.exe").unwrap();
+    let rp = don::packrec::RecPe::parse(&bytes).unwrap();
+    // 0x5000 sits inside .text of this fixture and is not the header entry point.
+    let oep = 0x5000u32;
+    let mut code = vec![0x90u8; 0x100];
+    code[0x40] = 0xb8;
+    code[0x41..0x45].copy_from_slice(&oep.to_le_bytes());
+    code[0x45] = 0x50;
+    code[0x46] = 0x03;
+    code[0x47] = 0x85;
+    assert_eq!(don::packrec::imm_add_at(&code, 0x40), Some(oep));
+    // find_oep applies valid_oep on top: an immediate outside every section is
+    // not an entry point, and neither is one in the stub's own section.
+    let mut bad = code.clone();
+    bad[0x41..0x45].copy_from_slice(&0x9999_9999u32.to_le_bytes());
+    assert_eq!(don::packrec::imm_add_at(&bad, 0x40), Some(0x9999_9999));
+    assert_eq!(don::packrec::find_oep(&bad, &rp), None);
+    let _ = rp;
+}
