@@ -272,9 +272,27 @@ fn packer_line(r: &crate::emu::EmuReport) -> Option<String> {
     Some(s)
 }
 
-fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
+fn watch_addr() -> Option<u64> {
     let spec = std::env::var("DON_EMU_WATCH").ok()?;
-    let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
+    u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()
+}
+
+fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
+    let want = watch_addr()?;
+    if report.watch_count > 0 {
+        let recent: Vec<String> = report
+            .watch_hits
+            .iter()
+            .rev()
+            .take(4)
+            .map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))"))
+            .collect();
+        return Some(format!(
+            "\nwatch {want:#x}: {} write(s) landed on it, counted for the whole run; most recent first: {}",
+            report.watch_count,
+            recent.join("; ")
+        ));
+    }
     if let Some(line) = watch_span_line(report, want) {
         return Some(line);
     }
@@ -1049,7 +1067,7 @@ pub fn unpack_emu_facts(
         .collect();
     let e = crate::emu::Emu::load(&p, max_steps)
         .map_err(|e| anyhow::anyhow!(e))?
-        .with_trace(emu_trace_on(), emu_trace_from()).with_trace_identity(binary_identity()).with_trace_max(emu_trace_max()).with_step_log(emu_audit_on())
+        .with_trace(emu_trace_on(), emu_trace_from()).with_trace_identity(binary_identity()).with_watch_addr(watch_addr()).with_trace_max(emu_trace_max()).with_step_log(emu_audit_on())
         .with_trace_at(emu_trace_at())
         .with_watch_reg(watch_reg_index())
         .with_asm(emu_asm_spec())
