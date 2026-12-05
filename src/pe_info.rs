@@ -575,6 +575,7 @@ pub struct Parsed {
     pub overlay: Option<Overlay>,
     pub rich: Vec<RichEntry>,
     pub rich_key: Option<u32>,
+    pub rich_broken: Option<String>,
     pub rich_dans: Option<usize>,
     pub import_dir: u32,
     pub load_config: Option<LoadConfig>,
@@ -903,16 +904,96 @@ fn coff_long_name(bytes: &[u8], sym_ptr: u32, nsym: u32, raw: &str) -> Option<St
     }
 }
 
+/// Where the Rich header sits, its key, and where the DanS marker was found
+/// (if it was). Works on raw bytes, before any parse.
+fn rich_marker(bytes: &[u8]) -> Option<(usize, u32, Option<usize>)> {
+    let pe_off = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let limit = pe_off.min(bytes.len());
+    let mut at = None;
+    let mut i = 0x80.min(limit);
+    while i + 8 <= limit {
+        if &bytes[i..i + 4] == b"Rich" {
+            at = Some(i);
+            break;
+        }
+        i += 4;
+    }
+    let r = at?;
+    let key = u32::from_le_bytes(bytes.get(r + 4..r + 8)?.try_into().ok()?);
+    let mut j = r;
+    let mut dans = None;
+    while j >= 8 {
+        j -= 8;
+        let a = u32::from_le_bytes(bytes.get(j..j + 4)?.try_into().ok()?) ^ key;
+        if a == 0x536e_6144 {
+            dans = Some(j);
+            break;
+        }
+    }
+    Some((r, key, dans))
+}
+
+/// A Rich header the parser would refuse, named so the file can still be read.
+fn rich_problem(bytes: &[u8]) -> Option<String> {
+    let (r, _key, dans) = rich_marker(bytes)?;
+    if dans.is_none() {
+        return Some(format!(
+            "a Rich signature sits at file offset 0x{r:x} but the DanS marker was not found before it"
+        ));
+    }
+    None
+}
+
+/// Take the Rich signature out of a copy of the file so the parser skips a
+/// header it cannot read, without weakening the parser for anyone else.
+fn without_rich_signature(bytes: &mut [u8]) -> bool {
+    match rich_marker(bytes) {
+        Some((r, _, _)) => {
+            bytes[r + 3] = 0;
+            true
+        }
+        None => false,
+    }
+}
+
+fn parse_pe(src: &[u8]) -> std::result::Result<PE<'_>, String> {
+    match PE::parse(src) {
+        Ok(pe) => Ok(pe),
+        Err(strict) => {
+            let mut opts = goblin::pe::options::ParseOptions::default();
+            opts.parse_attribute_certificates = false;
+            opts.parse_mode = goblin::pe::options::ParseMode::Permissive;
+            PE::parse_with_opts(src, &opts).map_err(|perm| {
+                format!("not a valid PE file (strict parse: {strict}; permissive parse: {perm})")
+            })
+        }
+    }
+}
+
 pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
+    let rich_broken = rich_problem(&bytes);
+    let mut patched: Option<Vec<u8>> = None;
+    if rich_broken.is_some() {
+        let mut copy = bytes.clone();
+        if without_rich_signature(&mut copy) {
+            patched = Some(copy);
+        }
+    }
     let (headers, sections, imports, exports, export_dll_name, export_dir, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir, bound_dir, dir_entries) = {
-        let pe = match PE::parse(&bytes) {
+        let pe = match parse_pe(patched.as_deref().unwrap_or(&bytes)) {
             Ok(pe) => pe,
-            Err(strict) => {
-                let mut opts = goblin::pe::options::ParseOptions::default();
-                opts.parse_attribute_certificates = false;
-                opts.parse_mode = goblin::pe::options::ParseMode::Permissive;
-                PE::parse_with_opts(&bytes, &opts)
-                    .with_context(|| format!("not a valid PE file (strict parse: {strict})"))?
+            Err(msg) => {
+                if patched.is_none() && msg.contains("Rich") {
+                    let mut copy = bytes.clone();
+                    if without_rich_signature(&mut copy) {
+                        patched = Some(copy);
+                        parse_pe(patched.as_deref().unwrap_or(&bytes)).map_err(anyhow::Error::msg)?
+                    } else {
+                        return Err(anyhow::anyhow!(msg));
+                    }
+                } else {
+                    return Err(anyhow::anyhow!(msg));
+                }
             }
         };
         let oh = pe
@@ -1104,6 +1185,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         entry_section: None,
         rich_marker: false,
         rich_key: None,
+        rich_broken: None,
         rich_dans: None,
         warnings: Vec::new(),
     };
@@ -1162,10 +1244,16 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         p.certs = p.parse_certs(cert_off, cert_size);
     }
     p.overlay = p.find_overlay();
+    p.rich_broken = rich_broken;
     let rh = p.parse_rich();
     p.rich = rh.entries;
     p.rich_key = rh.key;
     p.rich_dans = rh.dans;
+    if p.rich_broken.is_some() {
+        p.rich.clear();
+        p.rich_key = None;
+        p.rich_dans = None;
+    }
     if loadcfg_dir.0 != 0 {
         p.load_config = p.parse_load_config(loadcfg_dir.0);
     }
@@ -1596,6 +1684,13 @@ impl Parsed {
     /// The Rich header, with the linker key recomputed from the DOS header
     /// (e_lfanew zeroed) and the entries themselves.
     pub fn rich_facts(&self) -> RichFacts {
+        if let Some(reason) = &self.rich_broken {
+            return RichFacts {
+                state: Presence::Unreadable,
+                reason: Some(reason.clone()),
+                ..Default::default()
+            };
+        }
         let Some(key) = self.rich_key else {
             return RichFacts {
                 state: Presence::Absent,
@@ -3341,15 +3436,27 @@ mod depth_tests {
     }
 
     #[test]
-    fn a_rich_header_without_dans_never_reaches_the_facts() {
+    fn a_corrupted_rich_header_does_not_stop_the_parse() {
         let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).expect("fixture");
+        let clean = parse(bytes.clone()).expect("clean parse");
         let mut b = bytes.clone();
         b[0x80] ^= 0x01;
-        let err = match parse(b) {
-            Ok(_) => panic!("a Rich header without DanS must be refused"),
-            Err(e) => format!("{e}"),
-        };
-        assert!(err.contains("Rich header does not contain the DanS marker"), "{err}");
+        let p = parse(b.clone()).expect("a corrupted Rich header must not refuse the file");
+        assert_eq!(p.sections.len(), clean.sections.len());
+        assert_eq!(p.imports.len(), clean.imports.len());
+        assert_eq!(p.resources.len(), clean.resources.len());
+        assert!(p.bytes == b, "the parsed bytes are the file as it is");
+        let f = p.rich_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the Rich header could not be read: a Rich signature sits at file offset 0xd8 but the DanS marker was not found before it"
+                    .to_string()
+            ]
+        );
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.join("\n").contains("the Rich header could not be read"), "{:?}", pr.structure);
     }
 
     #[test]
