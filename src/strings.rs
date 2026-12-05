@@ -398,8 +398,16 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
             }
         }
     }
+    let tag = |v: &str| -> String {
+        let (a, u) = encodings_of(strings, v);
+        match (a, u) {
+            (false, true) => format!("{v} (utf16le)"),
+            (true, true) => format!("{v} (ascii, utf16le)"),
+            _ => v.to_string(),
+        }
+    };
     Iocs {
-        urls: urls.into_iter().collect(),
+        urls: urls.into_iter().map(|v| tag(&v)).collect(),
         ips: {
             // many version-shaped addresses at once (lookup tables, Go/ICU data) are noise: keep 3 and summarize
             let all: Vec<String> = ips.into_iter().collect();
@@ -411,9 +419,26 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
             } else { out.extend(ver); }
             out
         },
-        domains: doms.into_iter().collect(),
-        emails: mails.into_iter().collect(),
+        domains: doms.into_iter().map(|v| tag(&v)).collect(),
+        emails: mails.into_iter().map(|v| tag(&v)).collect(),
     }
+}
+
+/// Which encodings an indicator appears in. A value seen twice is still one row,
+/// and the label says where it was found: ASCII only stays plain, UTF-16LE only
+/// says so, both say both.
+fn encodings_of(strings: &[Found], value: &str) -> (bool, bool) {
+    let needle = value.to_ascii_lowercase();
+    let (mut a, mut u) = (false, false);
+    for f in strings {
+        if (a && u) || !f.text.to_ascii_lowercase().contains(&needle) { continue; }
+        match f.encoding {
+            "ascii" => a = true,
+            "utf16le" => u = true,
+            _ => {}
+        }
+    }
+    (a, u)
 }
 
 /// A dotted quad is probably a version number, not an IP, when the text right
