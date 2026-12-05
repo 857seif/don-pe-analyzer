@@ -1780,7 +1780,8 @@ fn main() -> Result<()> {
                         }
                     }
                     Err(e) => {
-                        if let Some(line) = unpack::families_line(&cli.file) {
+                        let why = format!("not extracted: {e}");
+                        if let Some(line) = unpack::families_line_with(&cli.file, Some(&why)) {
                             println!("{line}");
                         }
                         eprintln!("unpack: {e}");
@@ -1791,12 +1792,13 @@ fn main() -> Result<()> {
                 match unpack::unpack(&cli.file, output.as_deref()) {
                     Ok(p) => {
                         println!("{p}");
-                        if let Some(line) = unpack::families_line(&cli.file) {
+                        if let Some(line) = unpack::families_line_with(&cli.file, Some("statically extracted")) {
                             println!("{line}");
                         }
                     }
                     Err(e) => {
-                        if let Some(line) = unpack::families_line(&cli.file) {
+                        let why = format!("not extracted: {e}");
+                        if let Some(line) = unpack::families_line_with(&cli.file, Some(&why)) {
                             println!("{line}");
                         }
                         eprintln!("unpack: {e}");
