@@ -802,6 +802,8 @@ pub struct EmuReport {
     pub stop_reason: String,
     pub steps: u64,
     pub api_calls: Vec<ApiCall>,
+    pub watchdog: Vec<crate::watchdog::Event>,
+    pub watchdog_dropped: u64,
     pub files: Vec<FakeFsEvent>,
     pub registry: Vec<FakeRegEvent>,
     pub network: Vec<FakeNetEvent>,
@@ -896,6 +898,7 @@ pub struct Emu {
     last_heap_write: u64,
     step_ceiling: u64,
     report: EmuReport,
+    watchdog: crate::watchdog::Watchdog,
     executed_dirty: HashSet<u64>,
     fake_fs: Vec<(String, Vec<u8>)>,
     fake_env: Vec<(String, String)>,
@@ -1163,6 +1166,7 @@ impl Emu {
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
             files: HashMap::new(),
+            watchdog: crate::watchdog::Watchdog::new(),
             steps: 0,
             max_steps,
             oep_window: 0,
@@ -1180,6 +1184,8 @@ impl Emu {
                 steps: 0,
                 step_states: Vec::new(),
                 api_calls: Vec::new(),
+                watchdog: Vec::new(),
+                watchdog_dropped: 0,
                 files: Vec::new(),
                 registry: Vec::new(),
                 network: Vec::new(),
@@ -1524,6 +1530,7 @@ impl Emu {
     }
 
     fn log_api(&mut self, dll: &str, name: &str, args: String, ret: String) {
+        self.watchdog.observe_api(self.steps, name, &args, &ret);
         if self.report.api_calls.len() < 5000 {
             self.report.api_calls.push(ApiCall { step: self.steps, dll: dll.into(), name: name.into(), args, ret });
         } else {
@@ -1622,6 +1629,8 @@ impl Emu {
         let mut r = std::mem::take(&mut self.report);
         r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
         r.api_stubs.sort_by_key(|(va, _, _)| *va);
+        r.watchdog = self.watchdog.events().to_vec();
+        r.watchdog_dropped = self.watchdog.dropped();
         r.returned_after_oep = self.returned_after_oep;
         r.oep_own_section = self.oep_own_section;
         r.handoff_return = self.handoff_return;
@@ -1768,6 +1777,8 @@ impl Emu {
         let budget_note = self.stop.as_deref().and_then(|s| self.step_budget_note(s));
         let ds = self.disasm_now();
         let mut r = self.report;
+        r.watchdog = self.watchdog.events().to_vec();
+        r.watchdog_dropped = self.watchdog.dropped();
         r.disasm = ds;
         r.steps = self.steps;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
@@ -1950,9 +1961,14 @@ impl Emu {
         if let Some((dll, name)) = self.apis.get(&rip).cloned() {
             self.arg_seen.set(0);
             let logged = self.report.api_calls.len();
+            let wd_logged = self.watchdog.len();
             self.dispatch_api(&dll, &name);
             if self.cpu.regs[RAX] == 0 && POINTER_APIS.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
                 self.zero_api = Some((self.steps, format!("{dll}!{name}")));
+            }
+            if self.watchdog.len() == wd_logged {
+                let ret = format!("{:#x}", self.cpu.regs[RAX]);
+                self.watchdog.observe_api(self.steps, &name, "", &ret);
             }
             if self.report.api_calls.len() == logged && !self.report.trace_capped && self.report.api_calls.len() < 5000 {
                 let ret = format!("{:#x}", self.cpu.regs[RAX]);
@@ -4904,6 +4920,19 @@ pub fn print_human(r: &EmuReport) {
             println!("  ... trace capped at 5000 entries");
         }
     }
+    if !r.watchdog.is_empty() {
+        println!("\nwatchdog - everything the program asked the OS for, in the order it asked:");
+        let lines = crate::watchdog::Watchdog::render(&r.watchdog);
+        for line in lines.iter().take(1000) {
+            println!("  {line}");
+        }
+        if lines.len() > 1000 {
+            println!("  ... {} more (run with --json for the full list)", lines.len() - 1000);
+        }
+        if r.watchdog_dropped > 0 {
+            println!("  ... {} events dropped past the {} cap", r.watchdog_dropped, crate::watchdog::MAX_EVENTS);
+        }
+    }
     if !r.files.is_empty() {
         println!("\nfile operations (all fake, in-memory):");
         for f in &r.files {
@@ -5110,6 +5139,7 @@ mod tests {
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
             files: HashMap::new(),
+            watchdog: crate::watchdog::Watchdog::new(),
             shape: Default::default(),
             watch_reg: None,
             watch_log: Vec::new(),
@@ -5131,6 +5161,7 @@ mod tests {
                 watch_reads: Vec::new(),
                 probe_hits: Vec::new(),
                 watch_count: 0,
+                watchdog: Vec::new(), watchdog_dropped: 0,
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
