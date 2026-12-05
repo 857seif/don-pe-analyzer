@@ -101,3 +101,4 @@ pub fn load(path: &str) -> Result<pe_info::Parsed> {
 pub mod re_tab;
 pub mod vmhandoff;
 pub mod vmcorr;
+pub mod watchdog;
