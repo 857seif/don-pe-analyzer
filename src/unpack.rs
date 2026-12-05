@@ -2893,7 +2893,7 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
             std::fs::write(&out_path, &u.pe)?;
             // sanity: the rebuilt dump must parse as PE
             let parse_note = match crate::pe_info::parse(u.pe) {
-                Ok(_) => "rebuilt PE parses cleanly".to_string(),
+                Ok(_) => "the rebuilt image re-parses as a PE (structure only - no claim is made here about the decoded code)".to_string(),
                 Err(e) => format!("warning: rebuilt dump does not fully parse as PE ({e}); raw sections are still in the file for carving"),
             };
             return Ok(format!("{out_path}: {}. {parse_note}", u.summary));
@@ -3183,7 +3183,7 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
             Ok(r) => {
                 std::fs::write(&out_path, &r.pe)?;
                 let parse_note = match crate::pe_info::parse(r.pe.clone()) {
-                    Ok(_) => "unpacked PE parses cleanly".to_string(),
+                    Ok(_) => "the unpacked file re-parses as a PE (structure only - no containment check runs on this path)".to_string(),
                     Err(e) => format!("warning: unpacked file does not fully parse as PE ({e})"),
                 };
                 let imps: usize = r.imports.iter().map(|(_, f)| f.len()).sum();
@@ -3210,11 +3210,21 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         match crate::aspack_unpack::unpack_pe(bytes) {
             Ok(r) => {
                 std::fs::write(&out_path, &r.pe)?;
+                // "Parses cleanly" is a claim about the decode, not about the
+                // file structure, so it is only made when every call target
+                // lands inside the image. A gate that passes at 99.31% still
+                // leaves targets pointing at nothing, and the reader has to see
+                // that number rather than the word "cleanly".
+                let (ok, total) = r.containment;
+                let complete = total > 0 && ok == total;
                 let parse_note = match crate::pe_info::parse(r.pe.clone()) {
-                    Ok(_) => "unpacked PE parses cleanly".to_string(),
+                    Ok(_) if complete => "the unpacked image parses cleanly".to_string(),
+                    Ok(_) => format!(
+                        "the unpacked image parses, but {} of {total} call targets resolve outside the image, so the decode is not complete",
+                        total.saturating_sub(ok)
+                    ),
                     Err(e) => format!("warning: unpacked file does not fully parse as PE ({e})"),
                 };
-                let (ok, total) = r.containment;
                 return Ok(format!(
                     "{out_path}: ASPack statically unpacked ({} object(s) decoded, {} E8/E9 call operand(s) restored, {ok} of {total} call targets resolve inside the image, OEP restored to {:#x}). {}. {parse_note}",
                     r.objects, r.fixed_calls, r.oep_rva, r.notes.join("; ")
@@ -3236,8 +3246,10 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
     match crate::packrec::recover(bytes, engine, version, 256 * 1024 * 1024) {
         Ok((out, notes, decoded)) => {
             std::fs::write(&out_path, &out)?;
+            // No containment number exists on this path, so no claim is made
+            // about the decode: the file re-parses, and that is all it says.
             let parse_note = match crate::pe_info::parse(out.clone()) {
-                Ok(_) => "recovered PE parses cleanly".to_string(),
+                Ok(_) => "the recovered file re-parses as a PE".to_string(),
                 Err(e) => format!("warning: recovered file does not fully parse as PE ({e})"),
             };
             let level = if decoded {
