@@ -168,3 +168,28 @@ fn a_stack_slot_is_read_and_written_by_name() {
     assert!(c.contains("ecx = var_8;"), "{c}");
     assert!(!c.contains("*(u32*)var_8"), "{c}");
 }
+
+#[test]
+fn a_store_through_a_register_pointer_keeps_its_width() {
+    let code: &[u8] = &[
+        0x89, 0x38, // mov [rax],edi
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("*(u32*)(rax) = edi;"), "{c}");
+    assert!(!c.contains("*(rax) = edi;"), "{c}");
+}
+
+#[test]
+fn restoring_the_frame_register_is_not_a_statement() {
+    let code: &[u8] = &[
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp,rsp
+        0x89, 0x45, 0xf8, // mov [rbp-8],eax
+        0x5d, // pop rbp
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("var_8 = eax;"), "{c}");
+    assert!(!c.contains("rbp = pop();"), "{c}");
+}
