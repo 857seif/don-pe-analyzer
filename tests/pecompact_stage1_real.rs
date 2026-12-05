@@ -12,9 +12,10 @@
 //! - the handler's descriptor table decodes to exactly its declared length:
 //!   0x16dc and 0x167c bytes of aPLib;
 //! - the decoded stage-2 header is where the stub's own length field says it
-//!   is, declares 5 and 6 object records, and its record table is NOT in the
-//!   file - that is the fact that keeps the payload out of reach, so it is
-//!   asserted rather than described.
+//!   is, declares 5 and 6 import descriptors (four and five real ones plus the
+//!   all-zero terminator), and the import descriptor table is NOT in the file -
+//!   it is written at run time by generated code, which is the fact that keeps
+//!   the payload out of reach, so it is asserted rather than described.
 
 use don::pecompact;
 
@@ -26,7 +27,7 @@ fn a_real_pecompact_file_yields_stage_one_and_no_payload() {
     ) else {
         return;
     };
-    for (path, stage1_len, stage2_entry, header_len, objects) in [
+    for (path, stage1_len, stage2_entry, header_len, import_records) in [
         (p1, 0x16dcusize, 0x9e0usize, 0xe0usize, 5u32),
         (p2, 0x167cusize, 0x980usize, 0xfcusize, 6u32),
     ] {
@@ -35,10 +36,10 @@ fn a_real_pecompact_file_yields_stage_one_and_no_payload() {
         assert_eq!(s.stage1_len, stage1_len, "{path}: stage-1 length");
         assert_eq!(s.stage2_entry, stage2_entry, "{path}: stage-2 entry");
         assert_eq!(s.header_len, header_len, "{path}: stage-2 header length");
-        assert_eq!(s.objects, objects, "{path}: object records");
+        assert_eq!(s.import_records, import_records, "{path}: import descriptors");
         assert!(
             !s.table_in_file,
-            "{path}: the stage-2 record table at {:#x} must not be in the file - if it ever is, the payload may become reachable and this test should be replaced, not relaxed",
+            "{path}: the import descriptor table at {:#x} must not be in the file - if it ever is, the payload may become reachable and this test should be replaced, not relaxed",
             s.table_rva
         );
     }

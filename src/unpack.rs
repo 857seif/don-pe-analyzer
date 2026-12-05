@@ -3283,21 +3283,21 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
         if let Ok(s) = crate::pecompact::analyse(bytes) {
             let why = if s.table_in_file {
                 format!(
-                    "the stage-2 record table sits at RVA {:#x}, inside its section's raw data, but no walker for it is implemented",
+                    "the payload's import descriptor table sits at RVA {:#x}, inside its section's raw data, but no reader for it is implemented",
                     s.table_rva
                 )
             } else {
                 format!(
-                    "the stage-2 record table sits at RVA {:#x}, past the raw data of its section, so it is materialised at run time and the writer could not be named",
+                    "the payload's import descriptor table is not in the file: it sits at RVA {:#x}, past the raw data of its section, and is written at run time by generated code running out of a separate allocation (emulator write log: byte-at-a-time stores into the image from code that does not exist on disk)",
                     s.table_rva
                 )
             };
             return Ok(format!(
-                "{path}: PECompact stage 1 decoded, payload NOT recovered ({stage1:#x} bytes of aPLib from the handler's stream, stage-2 stub at +{entry:#x} inside that blob, stage-2 header {hdr:#x} bytes, {objs} object record(s) declared). {why}. No image was produced, so this file is not unpacked; `unpack --emu` runs the stub in Don's own CPU interpreter",
+                "{path}: PECompact stage 1 decoded, payload NOT recovered ({stage1:#x} bytes of aPLib from the handler's stream, stage-2 stub at +{entry:#x} inside that blob, stage-2 header {hdr:#x} bytes, {objs} import descriptor(s) declared including the terminator). {why}. No image was produced, so this file is not unpacked; `unpack --emu` runs the stub in Don's own CPU interpreter",
                 stage1 = s.stage1_len,
                 entry = s.stage2_entry,
                 hdr = s.header_len,
-                objs = s.objects,
+                objs = s.import_records,
             ));
         }
     }

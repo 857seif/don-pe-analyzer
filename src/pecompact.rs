@@ -24,14 +24,21 @@
 //!
 //! Stage 1 is aPLib and it decodes exactly `+0x04` bytes. What comes out is not
 //! an image: it is a second-stage stub with a header of its own (`'P'`, version
-//! 1.0, image base, packed entry RVA, its own offset at +0x30, the object count
-//! at +0x3C and an object-record table of 0x14-byte records). Stage 2 walks a
-//! *second* record table to decode the sections, and that one is not in the
-//! file: its pointer is `+0x34` of the
-//! stage-2 header added to the image base, which lands in the virtual-but-not-
-//! raw part of `.text`. Nothing in the handler or in the stage-2 stub writes
-//! it, so it is materialised at run time by something this module could not
-//! name.
+//! 1.0, image base, packed entry RVA, its own offset at +0x30, the record count
+//! at +0x3C and a table of 0x14-byte records at +0x50).
+//!
+//! `+0x34` is the RVA of the payload's **import descriptor table**, not a decode
+//! table. It is not in the file: it lands in the virtual-but-not-raw part of
+//! `.text` (0x227d0 on pecompact_cmd.exe, 0x23420 on pecompact_du.exe) and it
+//! is written at run time by generated code running out of a separate
+//! allocation, one byte at a time - measured in the emulator's write log, which
+//! shows the stores into 0x4ad227d0 coming from RIP 0x5000828 inside a block at
+//! 0x5000000 that does not exist on disk. The 0x14-byte records match what the
+//! run leaves there: {thunk-list RVA, 0xffffffff, 0xffffffff, DLL-name RVA,
+//! RVA}, four of them plus an all-zero terminator, naming WINBAND.dll,
+//! KERNEL32.dll, ntdll.dll and msvcrt.dll, with hint/name arrays behind them.
+//! The count this module reads at +0x3C (5 on cmd, 6 on du) is that count
+//! including the terminator.
 //!
 //! That is why this module stops where it does. It reports the decoded stage 1
 //! and says the payload needs the emulator. It never produces an image and
@@ -55,12 +62,16 @@ pub struct Stage1 {
     /// the entry plus four, and the header names its own start at +0x30.
     pub header_len: usize,
     pub image_base: u32,
-    /// Object records the stage-2 header declares (+0x3C).
-    pub objects: u32,
-    /// RVA of the record table stage 2 walks (+0x34); see `table_in_file`.
+    /// Import descriptors the stage-2 header declares (+0x3C), including the
+    /// all-zero terminator. Five on cmd and six on du is four and five real
+    /// descriptors plus that terminator.
+    pub import_records: u32,
+    /// RVA of the payload's import descriptor table (+0x34); see
+    /// `table_in_file`. This is an import table, not a decode table.
     pub table_rva: u32,
     /// Whether that RVA falls inside a section's raw data. False on both real
-    /// samples, which is the whole reason the payload cannot be walked here.
+    /// samples, and that is the whole reason the import table cannot be read
+    /// here: it is built at run time by generated code.
     pub table_in_file: bool,
 }
 
@@ -170,7 +181,7 @@ pub fn analyse(data: &[u8]) -> Result<Stage1, String> {
     // is the header length minus four. Both have to agree with where the magic
     // actually is, or this is not the structure we think we are reading.
     let header_off = dword(&blob, header_start + 0x30).ok_or("stage-2 header is truncated")?;
-    let objects = dword(&blob, header_start + 0x3C).ok_or("stage-2 header is truncated")?;
+    let import_records = dword(&blob, header_start + 0x3C).ok_or("stage-2 header is truncated")?;
     let table_rva = dword(&blob, header_start + 0x34).ok_or("stage-2 header is truncated")?;
     if header_off as usize != header_start {
         return Err(format!(
@@ -178,8 +189,10 @@ pub fn analyse(data: &[u8]) -> Result<Stage1, String> {
         ));
     }
     let header_len = entry_off - header_start;
-    if objects == 0 || objects > 4096 {
-        return Err(format!("stage-2 header declares {objects} object records"));
+    if import_records == 0 || import_records > 4096 {
+        return Err(format!(
+            "stage-2 header declares {import_records} import descriptors"
+        ));
     }
 
     Ok(Stage1 {
@@ -187,7 +200,7 @@ pub fn analyse(data: &[u8]) -> Result<Stage1, String> {
         stage2_entry: entry_off,
         header_len: header_len as usize,
         image_base,
-        objects,
+        import_records,
         table_rva,
         table_in_file: in_raw(&pe, table_rva),
     })
