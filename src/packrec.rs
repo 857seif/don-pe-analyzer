@@ -67,6 +67,10 @@ pub const PACKED_SECTIONS: &[&str] = &[
     ".nsp0", ".nsp1", ".upx0", ".upx1", "UPX0", "UPX1", ".themida", ".vmp0",
     ".vmp1", ".enigma1", ".enigma2", "MEW", ".yP", ".yC", ".pelock", "PELOCKnt",
     ".armadil", ".EPACK", "EPACK", ".pebundl",
+    // Families the stub-location work touched: FSG, WinUpack and kkrunchy
+    // store code in sections named after themselves, and an OEP landing in
+    // one of those was previously accepted as valid.
+    ".fsg", "fsg!", "FSG", ".upack", ".bydwing", ".rick", "kkrunchy",
 ];
 
 impl RecPe {
@@ -185,11 +189,71 @@ impl RecPe {
             })
             && self.offset(value).is_ok()
     }
+
+    /// RVA of the unpacker stub for files whose header entry point cannot be
+    /// trusted. Packed files routinely carry a meaningless AddressOfEntryPoint
+    /// (the ASPack samples in this repo hold 0x9010b while their last section
+    /// ends at 0x57000), and every step that starts from it - entry_code,
+    /// find_oep, the ASPack layout markers - then reads nothing.
+    ///
+    /// Order: a packed-storage section that holds file data, because that is
+    /// where these stubs live; then the section the header entry point claims
+    /// when it claims one at all; then the first executable section that
+    /// contains the `push imm32; ret` transfer find_oep looks for.
+    pub fn stub_rva(&self, data: &[u8]) -> Option<u32> {
+        let holds_data = |s: &RecSection| s.size >= 16 && self.offset(s.rva).is_ok();
+        if let Some(s) = self
+            .sections
+            .iter()
+            .find(|s| PACKED_SECTIONS.contains(&s.name.as_str()) && holds_data(s))
+        {
+            return Some(s.rva);
+        }
+        if let Some(s) = self.section_at(self.entry) {
+            return Some(s.rva);
+        }
+        self.sections
+            .iter()
+            .filter(|s| s.flags & 0x2000_0000 != 0 && holds_data(s))
+            .find(|s| {
+                let start = s.offset as usize;
+                let end = (start + s.size as usize).min(start + 8192).min(data.len());
+                data.get(start..end).is_some_and(|code| {
+                    code.windows(6).any(|w| w[0] == 0x68 && w[5] == 0xc3)
+                })
+            })
+            .map(|s| s.rva)
+    }
+
+    /// Code of the located stub, with the RVA it was read from. Falls back to
+    /// the header entry point when that one is usable.
+    pub fn stub_code<'a>(&self, data: &'a [u8]) -> Result<(&'a [u8], u32), String> {
+        if let Ok(code) = self.entry_code(data) {
+            return Ok((code, self.entry));
+        }
+        let rva = self
+            .stub_rva(data)
+            .ok_or("no entry point and no stub section to read")?;
+        let section = self.section_at(rva).ok_or("stub RVA outside sections")?;
+        let start = section.offset as usize;
+        let end = (start + section.size as usize).min(start + 8192).min(data.len());
+        let code = data.get(start..end).ok_or("stub section has no file data")?;
+        Ok((code, rva))
+    }
 }
 
 /// Locate the original entry point: a `push imm32; ret` pair holding an RVA
 /// (optionally image-base absolute), or a relative tail jump out of the stub.
 pub fn find_oep(code: &[u8], pe: &RecPe) -> Option<u32> {
+    find_oep_from(code, pe, pe.entry)
+}
+
+/// Same search, but with the address `code` was read from given explicitly.
+/// The header entry point is not trustworthy in a packed file: ASPack samples
+/// carry values like 0x9010b while their last section ends at 0x57000, so a
+/// relative jump resolved from `pe.entry` points nowhere. Callers that located
+/// the stub by section pass that RVA here instead.
+pub fn find_oep_from(code: &[u8], pe: &RecPe, base_rva: u32) -> Option<u32> {
     for i in 0..code.len().saturating_sub(4) {
         let Ok(immediate) = u32le(code, i + 1) else { continue };
         if code[i] == 0x68 && code.get(i + 5) == Some(&0xc3) {
@@ -202,7 +266,7 @@ pub fn find_oep(code: &[u8], pe: &RecPe) -> Option<u32> {
             }
         }
         if code[i] == 0xe9 {
-            let target = i64::from(pe.entry) + i as i64 + 5 + i64::from(immediate as i32);
+            let target = i64::from(base_rva) + i as i64 + 5 + i64::from(immediate as i32);
             if let Ok(rva) = u32::try_from(target) {
                 if pe.valid_oep(rva) {
                     return Some(rva);
@@ -319,14 +383,36 @@ pub const ASPACK_LAYOUTS: &[AspackLayout] = &[
 ];
 
 pub fn aspack_identify(code: &[u8]) -> Result<Option<&'static AspackLayout>, String> {
-    let mut candidates = ASPACK_LAYOUTS
-        .iter()
-        .filter(|layout| code.get(layout.signature..layout.signature + 6) == Some(b"\x68\0\0\0\0\xc3"));
+    const MARKER: &[u8] = b"\x68\0\0\0\0\xc3";
+    // The layout offsets were measured from the stub entry point. When the stub
+    // is located by section instead, the entry sits up to a couple of bytes
+    // further in, so the marker can appear at offset-2..=offset+2.
+    let mut candidates = ASPACK_LAYOUTS.iter().filter(|layout| {
+        (-2i32..=2).any(|d| {
+            let at = layout.signature as i32 + d;
+            at >= 0 && code.get(at as usize..at as usize + 6) == Some(MARKER)
+        })
+    });
     let found = candidates.next();
     if candidates.next().is_some() {
         return Err("ambiguous ASPack version markers".into());
     }
     Ok(found)
+}
+
+/// How far the stub entry the layouts were measured from sits inside `code`.
+/// Zero for a stub read from the entry point, +1 or so when the stub was
+/// located by section instead; the marker's real offset is the layout's
+/// offset shifted by this amount.
+pub fn aspack_marker_delta(code: &[u8], layout: &AspackLayout) -> i32 {
+    const MARKER: &[u8] = b"\x68\0\0\0\0\xc3";
+    for d in 0i32..=2 {
+        let at = layout.signature as i32 + d;
+        if at >= 0 && code.get(at as usize..at as usize + 6) == Some(MARKER) {
+            return d;
+        }
+    }
+    0
 }
 
 /// Full static recovery attempt for a detected packer. Returns
@@ -338,19 +424,25 @@ pub fn recover(
     max_size: usize,
 ) -> Result<(Vec<u8>, Vec<String>, bool), String> {
     let pe = RecPe::parse(data)?;
-    let code = pe.entry_code(data)?;
+    let (code, code_rva) = pe.stub_code(data)?;
     let mut notes = Vec::new();
+    if code_rva != pe.entry {
+        notes.push(format!(
+            "header entry point {:#x} is not usable (no section holds it); stub located at RVA {code_rva:#x}",
+            pe.entry
+        ));
+    }
     let mut decoded = false;
 
     let oep = if packer == "ASPack" {
-        let offset = ASPACK_LAYOUTS
+        let layout = ASPACK_LAYOUTS
             .iter()
             .find(|l| l.id == aspack_version)
-            .ok_or("unknown ASPack recovery layout")?
-            .oep;
+            .ok_or("unknown ASPack recovery layout")?;
+        let offset = (layout.oep as i32 + aspack_marker_delta(code, layout)) as usize;
         u32le(code, offset).ok().filter(|oep| pe.valid_oep(*oep))
     } else {
-        find_oep(code, &pe)
+        find_oep_from(code, &pe, code_rva)
     }
     .ok_or_else(|| format!("{packer}: no verifiable original entry point"))?;
     notes.push(format!("original entry point restored: RVA {oep:#x}"));

@@ -3165,7 +3165,7 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
     let mut version = 0u32;
     if engine == "ASPack" {
         let rp = crate::packrec::RecPe::parse(bytes).map_err(|e| anyhow::anyhow!(e))?;
-        let code = rp.entry_code(bytes).map_err(|e| anyhow::anyhow!(e))?;
+        let (code, _stub_rva) = rp.stub_code(bytes).map_err(|e| anyhow::anyhow!(e))?;
         match crate::packrec::aspack_identify(code).map_err(|e| anyhow::anyhow!(e))? {
             Some(l) => version = l.id,
             None => bail!("ASPack detected but the stub matches no known recovery layout (2.1/2.12/2.42)"),
