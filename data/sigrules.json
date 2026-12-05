@@ -1,0 +1,209 @@
+[
+ {
+  "name": "UPX",
+  "kind": "packer",
+  "sections": [
+   "UPX0",
+   "UPX1"
+  ],
+  "signatures": [
+   {
+    "hex": "55505821",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "ASPack",
+  "kind": "packer",
+  "sections": [
+   ".aspack",
+   ".adata"
+  ],
+  "signatures": [
+   {
+    "hex": "41535061636b",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "MPRESS",
+  "kind": "packer",
+  "sections": [
+   ".MPRESS",
+   ".MPRESS1",
+   ".MPRESS2"
+  ],
+  "signatures": [
+   {
+    "hex": "4d5052455353",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "PECompact",
+  "kind": "packer",
+  "sections": [
+   ".pec",
+   ".pec2"
+  ],
+  "signatures": [
+   {
+    "hex": "5045436f6d70616374",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "NSPack",
+  "kind": "packer",
+  "sections": [
+   ".nsp0",
+   ".nsp1",
+   "nsp0",
+   "nsp1"
+  ],
+  "signatures": [
+   {
+    "hex": "4e535061636b",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "Petite",
+  "kind": "packer",
+  "sections": [
+   ".petite",
+   "petite"
+  ],
+  "signatures": [
+   {
+    "hex": "504574697465",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "PESpin",
+  "kind": "packer",
+  "sections": [
+   ".pespin",
+   "pespin"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "MEW",
+  "kind": "packer",
+  "sections": [
+   "MEW"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "Themida",
+  "kind": "packer",
+  "sections": [
+   ".themida"
+  ],
+  "signatures": [
+   {
+    "hex": "5468656d696461",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "VMProtect",
+  "kind": "packer",
+  "sections": [
+   ".vmp0",
+   ".vmp1",
+   ".vmp2"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "Enigma",
+  "kind": "packer",
+  "sections": [
+   ".enigma1",
+   ".enigma2"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "Armadillo",
+  "kind": "packer",
+  "sections": [
+   ".armadil",
+   ".EPACK"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "PELock",
+  "kind": "packer",
+  "sections": [
+   ".pelock",
+   "PELOCKnt"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "PEBundle",
+  "kind": "packer",
+  "sections": [
+   ".pebundl"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "Yoda",
+  "kind": "packer",
+  "sections": [
+   ".yP",
+   ".yC"
+  ],
+  "signatures": []
+ },
+ {
+  "name": "FSG",
+  "kind": "packer",
+  "sections": [],
+  "signatures": [
+   {
+    "hex": "46534721",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "WinUpack",
+  "kind": "packer",
+  "sections": [
+   ".upx0",
+   ".upx1"
+  ],
+  "signatures": [
+   {
+    "hex": "57696e557061636b",
+    "offset": null
+   }
+  ]
+ },
+ {
+  "name": "AP32",
+  "kind": "compression",
+  "sections": [],
+  "signatures": [
+   {
+    "hex": "41503332",
+    "offset": null
+   }
+  ]
+ }
+]
