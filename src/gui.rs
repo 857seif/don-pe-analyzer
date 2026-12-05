@@ -8,20 +8,23 @@ use crate::{anomaly, apis, behavior, classify, compiler, config, crypto, deobf, 
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-const ACCENT: Color32 = Color32::from_rgb(0x00, 0xe5, 0xff); // electric cyan
-const ACCENT2: Color32 = Color32::from_rgb(0xd2, 0xa8, 0xff);
-const GOOD: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
-const WARN: Color32 = Color32::from_rgb(0xff, 0xb0, 0x20); // amber
-const BAD: Color32 = Color32::from_rgb(0xff, 0x4d, 0x5e);
+// Palette taken from the black design he sent on Dec 5: neutral near-black
+// surfaces with no blue cast, light grey text, grey headings, and quiet warm
+// accents. Every value here was sampled out of that image rather than guessed.
+const ACCENT: Color32 = Color32::from_rgb(0x9a, 0xa1, 0xa7); // headings, icons, buttons
+const ACCENT2: Color32 = Color32::from_rgb(0xb0, 0xa8, 0xa2); // secondary headings
+const GOOD: Color32 = Color32::from_rgb(0x6f, 0xa8, 0x8a);
+const WARN: Color32 = Color32::from_rgb(0xc4, 0x8a, 0x66); // the copper from the bars
+const BAD: Color32 = Color32::from_rgb(0xc0, 0x6a, 0x62);
 
 static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn is_light() -> bool { LIGHT.load(std::sync::atomic::Ordering::Relaxed) }
 fn pick(d: (u8, u8, u8), l: (u8, u8, u8)) -> Color32 { let c = if is_light() { l } else { d }; Color32::from_rgb(c.0, c.1, c.2) }
-fn bg() -> Color32 { pick((0x07, 0x0a, 0x0f), (0xf4, 0xf6, 0xf9)) }
-fn panel() -> Color32 { pick((0x0b, 0x11, 0x19), (0xe8, 0xec, 0xf2)) }
-fn card_bg() -> Color32 { pick((0x0d, 0x14, 0x1f), (0xff, 0xff, 0xff)) }
-fn border() -> Color32 { pick((0x1c, 0x27, 0x36), (0xcc, 0xd3, 0xdd)) }
-fn fg() -> Color32 { pick((0xe6, 0xed, 0xf3), (0x1b, 0x22, 0x2c)) }
+fn bg() -> Color32 { pick((0x0b, 0x0c, 0x10), (0xf4, 0xf6, 0xf9)) }
+fn panel() -> Color32 { pick((0x0c, 0x0f, 0x14), (0xe8, 0xec, 0xf2)) }
+fn card_bg() -> Color32 { pick((0x0e, 0x11, 0x16), (0xff, 0xff, 0xff)) }
+fn border() -> Color32 { pick((0x1d, 0x21, 0x26), (0xcc, 0xd3, 0xdd)) }
+fn fg() -> Color32 { pick((0xd7, 0xd8, 0xdc), (0x1b, 0x22, 0x2c)) }
 const API_CATS: &[(&str, ())] = &[("all", ()), ("file", ()), ("registry", ()), ("network", ()), ("process", ()), ("memory", ()), ("crypto", ()), ("service", ()), ("evasion", ()), ("other", ())];
 
 fn api_category(name: &str) -> &'static str {
@@ -52,7 +55,7 @@ fn api_cat_color(c: &str) -> Color32 {
     }
 }
 
-fn muted() -> Color32 { pick((0x8b, 0x94, 0x9e), (0x5b, 0x65, 0x72)) }
+fn muted() -> Color32 { pick((0x87, 0x8e, 0x94), (0x5b, 0x65, 0x72)) }
 #[allow(dead_code)]
 const MONO: &str = "monospace";
 
@@ -126,8 +129,9 @@ fn pill_outlined(ui: &mut egui::Ui, text: &str, color: Color32) {
 /// small rounded severity/status pill
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::default()
-        .fill(color.gamma_multiply(0.15))
-        .corner_radius(10u8)
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
+        .corner_radius(6u8)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(color).size(11.5).strong());
