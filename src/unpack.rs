@@ -368,7 +368,7 @@ fn api_tail_line(report: &crate::emu::EmuReport) -> Option<String> {
         .api_calls
         .iter()
         .rev()
-        .take(4)
+        .take(12)
         .map(|c| format!("{}!{}({}) -> {}", c.dll, c.name, c.args, c.ret))
         .collect();
     Some(format!("the last API calls before the stop, newest first: {}", tail.join("; ")))
