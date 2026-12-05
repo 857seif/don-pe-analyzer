@@ -370,3 +370,84 @@ fn every_inline_evasion_detector_is_reachable_and_carries_evidence() {
     let missing: Vec<&&str> = evasion::INLINE_NAMES.iter().filter(|n| !produced.contains(*n)).collect();
     assert!(missing.is_empty(), "inline detectors with no test case: {missing:?}");
 }
+
+#[test]
+fn a_quiet_verdict_says_what_came_back_clean() {
+    let quiet = verdict::CheckInputs {
+        behaviors: &[],
+        import_names: &names(&["GetProcAddress", "CreateFileW", "RegOpenKeyExW"]),
+        strings: &found(&["hello world", "an ordinary updater"]),
+        rule_points: 0,
+        structure_alerts: 0,
+        writable_executable_section: false,
+        entry_in_code: true,
+        max_section_entropy: 6.1,
+    };
+    let checks = verdict::clean_evidence(&quiet);
+    assert!(checks.len() >= 5, "a quiet file must say what was checked: {}", checks.len());
+    for c in &checks {
+        assert!(!c.name.is_empty() && !c.evidence.is_empty() && !c.why.is_empty(), "{c:?}");
+        assert!(c.confidence == "high" || c.confidence == "medium", "{c:?}");
+    }
+    let seen: Vec<&str> = checks.iter().map(|c| c.name).collect();
+    assert!(seen.iter().any(|n| n.contains("injection")), "{seen:?}");
+    assert!(seen.iter().any(|n| n.contains("encryption")), "{seen:?}");
+
+    let dirty = verdict::CheckInputs {
+        behaviors: &[b("credential access", "LSASS memory read", "high")],
+        import_names: &names(&["WriteProcessMemory", "ReadProcessMemory", "CryptEncrypt", "CreateService"]),
+        strings: &found(&["powershell -enc SQBFAFgA"]),
+        rule_points: 8,
+        structure_alerts: 2,
+        writable_executable_section: true,
+        entry_in_code: false,
+        max_section_entropy: 7.6,
+    };
+    let loud = verdict::clean_evidence(&dirty);
+    assert!(loud.len() < checks.len(), "a dirty file must not read as checked clean: {}", loud.len());
+    let loud_names: Vec<&str> = loud.iter().map(|c| c.name).collect();
+    for bad in ["injection", "encryption", "structural anomaly", "signature rules", "compressed"] {
+        assert!(!loud_names.iter().any(|n| n.contains(bad)), "{bad} claimed clean: {loud_names:?}");
+    }
+}
+
+#[test]
+fn confidence_follows_the_strength_of_the_signals() {
+    // two weak signals must not carry the confidence of one specific detector
+    assert_eq!(verdict::confidence_for(&[(4, "low"), (3, "low")], false, 7, 0, false), "low");
+    assert_eq!(verdict::confidence_for(&[(34, "high"), (26, "high")], true, 60, 0, false), "high");
+    assert_eq!(verdict::confidence_for(&[(26, "medium"), (18, "medium")], true, 44, 0, false), "medium");
+    // one specific detector diluted by a stack of weak ones lands at medium, not high
+    assert_eq!(
+        verdict::confidence_for(&[(26, "high"), (4, "low"), (4, "low"), (4, "low")], false, 38, 0, false),
+        "medium"
+    );
+    // a quiet file is only as confident as the number of checks behind it
+    assert_eq!(verdict::confidence_for(&[], false, 0, 6, false), "high");
+    assert_eq!(verdict::confidence_for(&[], false, 0, 1, false), "medium");
+    assert_eq!(verdict::confidence_for(&[], false, 0, 0, false), "low");
+    assert_eq!(verdict::confidence_for(&[], false, 0, 0, true), "medium");
+    // a file that stays in the low band is as confident as the checks behind it,
+    // not as the handful of weak signals that nudged the score off zero
+    assert_eq!(verdict::confidence_for(&[(4, "medium")], false, 2, 10, false), "high");
+}
+
+#[test]
+fn a_clean_fixture_reads_as_checked_clean() {
+    let p = fixture("t64.exe");
+    let v = verdict::analyze(&p);
+    let t = &v.threat;
+    assert!(t.score < 10, "the clean fixture should stay in the low band: {} {}", t.level, t.score);
+    let clean: Vec<&str> = t.signals.iter().filter(|s| s.kind == "clean").map(|s| s.name.as_str()).collect();
+    assert!(clean.len() >= 5, "a quiet verdict must say what was checked: {clean:?}");
+    assert!(
+        t.reasons.iter().any(|r| r.contains("checked clean")),
+        "the reason lines must carry the clean checks: {:?}",
+        t.reasons
+    );
+    for s in t.signals.iter().filter(|s| s.kind == "clean") {
+        assert_eq!(s.points, 0, "a clean check must not move the score: {}", s.name);
+        assert!(!s.evidence.is_empty() && !s.why.is_empty(), "{}", s.name);
+    }
+    assert_eq!(t.confidence, "high", "ten passing checks is a confident benign call");
+}
