@@ -453,6 +453,137 @@ fn list_changes(title: &str, added: &[String], removed: &[String]) {
     }
 }
 
+pub fn human_lines(d: &Diff) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if d.same_file {
+        out.push("identical files (same SHA-256)".to_string());
+        return out;
+    }
+    out.push(format!("A: {} ({} bytes)", d.file_a, d.size_a));
+    out.push(format!("B: {} ({} bytes)", d.file_b, d.size_b));
+    if let Some((ma, mb)) = &d.machine_changed {
+        out.push(format!("machine CHANGED: {ma} -> {mb}"));
+    }
+    out.push(format!("timestamp: {} -> {} (forgeable)", d.timestamp.0, d.timestamp.1));
+    if d.toolchain.0 != d.toolchain.1 {
+        out.push(format!("toolchain: {} -> {}", d.toolchain.0, d.toolchain.1));
+    }
+    if d.verdict.0 != d.verdict.1 {
+        out.push(format!("verdict: {} -> {}", d.verdict.0, d.verdict.1));
+    }
+    out.push(format!("shared bytes: {:.0}% of A's 4 KiB blocks are identical in B", d.shared_blocks_pct));
+    if d.entry.0 != d.entry.1 {
+        out.push(format!("entry point: {} -> {}", d.entry.0, d.entry.1));
+    }
+    if d.packer.0 != d.packer.1 {
+        out.push(format!("packer: {} -> {}", d.packer.0, d.packer.1));
+    }
+    for (title, added, removed) in [
+        ("sections", &d.sections_added, &d.sections_removed),
+        ("imports", &d.imports_added, &d.imports_removed),
+        ("exports", &d.exports_added, &d.exports_removed),
+        ("resources", &d.resources_added, &d.resources_removed),
+        ("URLs", &d.urls_added, &d.urls_removed),
+        ("domains", &d.domains_added, &d.domains_removed),
+        ("IPs", &d.ips_added, &d.ips_removed),
+    ] {
+        for a in added {
+            out.push(format!("{title}: + {a}"));
+        }
+        for r in removed {
+            out.push(format!("{title}: - {r}"));
+        }
+    }
+    for s in &d.sections_changed {
+        out.push(format!("section rewritten: {s}"));
+    }
+    for s in &d.section_detail {
+        out.push(format!("  {s}"));
+    }
+    for r in &d.resources_changed {
+        out.push(format!("resource rewritten: {r}"));
+    }
+    if d.tls.0 != d.tls.1 {
+        out.push(format!("TLS: {} -> {}", d.tls.0, d.tls.1));
+    }
+    if d.pdb.0 != d.pdb.1 {
+        out.push(format!("debug path: {} -> {}", d.pdb.0, d.pdb.1));
+    }
+    if d.certificates.0 != d.certificates.1 {
+        out.push(format!("certificates: {} -> {}", d.certificates.0, d.certificates.1));
+    }
+    if d.rich.0 != d.rich.1 {
+        out.push(format!("Rich header: {} -> {}", d.rich.0, d.rich.1));
+    }
+    out.push(String::new());
+    out.extend(d.summary.iter().cloned());
+    out
+}
+
+pub fn to_markdown(d: &Diff) -> String {
+    let mut s = String::from("## Two-file comparison\n\n");
+    if d.same_file {
+        s.push_str(&format!("A and B are identical (same SHA-256).\n\nA: {}\nB: {}\n", d.file_a, d.file_b));
+        return s;
+    }
+    s.push_str(&format!("- A: {} ({} bytes)\n- B: {} ({} bytes)\n", d.file_a, d.size_a, d.file_b, d.size_b));
+    s.push_str(&format!("- verdict: {} -> {}\n", d.verdict.0, d.verdict.1));
+    s.push_str(&format!("- timestamp: {} -> {}\n", d.timestamp.0, d.timestamp.1));
+    if d.toolchain.0 != d.toolchain.1 {
+        s.push_str(&format!("- toolchain: {} -> {}\n", d.toolchain.0, d.toolchain.1));
+    }
+    if d.entry.0 != d.entry.1 {
+        s.push_str(&format!("- entry point: {} -> {}\n", d.entry.0, d.entry.1));
+    }
+    if d.packer.0 != d.packer.1 {
+        s.push_str(&format!("- packer: {} -> {}\n", d.packer.0, d.packer.1));
+    }
+    s.push_str(&format!("- shared bytes: {:.0}% of A's 4 KiB blocks are identical in B\n", d.shared_blocks_pct));
+    s.push_str("\n**What changed:**\n");
+    for line in &d.summary {
+        s.push_str(&format!("- {line}\n"));
+    }
+    for (title, added, removed) in [
+        ("sections", &d.sections_added, &d.sections_removed),
+        ("imports", &d.imports_added, &d.imports_removed),
+        ("exports", &d.exports_added, &d.exports_removed),
+        ("resources", &d.resources_added, &d.resources_removed),
+        ("URLs", &d.urls_added, &d.urls_removed),
+        ("domains", &d.domains_added, &d.domains_removed),
+        ("IPs", &d.ips_added, &d.ips_removed),
+    ] {
+        if added.is_empty() && removed.is_empty() {
+            continue;
+        }
+        s.push_str(&format!("\n**{title}:**\n"));
+        for a in added {
+            s.push_str(&format!("- added: {a}\n"));
+        }
+        for r in removed {
+            s.push_str(&format!("- removed: {r}\n"));
+        }
+    }
+    if !d.resources_changed.is_empty() {
+        s.push_str("\n**resources with changed bytes:**\n");
+        for r in &d.resources_changed {
+            s.push_str(&format!("- {r}\n"));
+        }
+    }
+    if d.tls.0 != d.tls.1 {
+        s.push_str(&format!("\n**TLS:** {} -> {}\n", d.tls.0, d.tls.1));
+    }
+    if d.pdb.0 != d.pdb.1 {
+        s.push_str(&format!("\n**debug path:** {} -> {}\n", d.pdb.0, d.pdb.1));
+    }
+    if d.certificates.0 != d.certificates.1 {
+        s.push_str(&format!("\n**certificates:** {} -> {}\n", d.certificates.0, d.certificates.1));
+    }
+    if d.rich.0 != d.rich.1 {
+        s.push_str(&format!("\n**Rich header:** {} -> {}\n", d.rich.0, d.rich.1));
+    }
+    s
+}
+
 pub fn print_human(d: &Diff) {
     if d.same_file {
         println!("identical files (same SHA-256)");
@@ -593,6 +724,8 @@ mod tests {
         let d = diff("a", &pa, "b", &pb);
         assert!(d.resources_changed.iter().any(|c| c.starts_with(&key_before)), "{:?}", d.resources_changed);
         assert!(d.summary.iter().any(|s| s.contains("changed bytes")), "{:?}", d.summary);
+        assert!(to_markdown(&d).contains("resources with changed bytes"));
+        assert!(human_lines(&d).iter().any(|l| l.contains("resource rewritten")), "{:?}", human_lines(&d));
     }
 
     #[test]
