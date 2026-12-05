@@ -112,6 +112,8 @@ struct CmpState {
     a: String,
     b: String,
     is_test: bool,
+    // a bit expression that lands in CF, for instructions that only test or set a bit
+    carry: Option<String>,
 }
 
 struct Ctx<'a> {
@@ -167,6 +169,30 @@ fn ones_mask(i: &Instruction) -> u64 {
 
 fn imm_all_ones(i: &Instruction) -> bool {
     imm_of(i).map(|v| v & ones_mask(i) == ones_mask(i)).unwrap_or(false)
+}
+
+/// The bit index of a bt/bts/btr/btc, when the operation stays inside one operand.
+fn bt_certain(i: &Instruction) -> bool {
+    match i.op1_kind() {
+        OpKind::Register => true,
+        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => i.immediate(1) < operand_bits(i),
+        _ => false,
+    }
+}
+
+fn bt_index(i: &Instruction) -> String {
+    match i.op1_kind() {
+        OpKind::Register => reg_name(i.op1_register()),
+        _ => format!("0x{:x}", i.immediate(1)),
+    }
+}
+
+fn operand_bits(i: &Instruction) -> u64 {
+    if i.op0_kind() == OpKind::Register {
+        i.op0_register().size() as u64 * 8
+    } else {
+        i.memory_size().size() as u64 * 8
+    }
 }
 
 fn ty_of(size: u32) -> &'static str {
@@ -274,6 +300,18 @@ fn clobber_caller_saved(ctx: &mut Ctx) {
 fn cond_text(cc: ConditionCode, c: &Option<CmpState>) -> String {
     use ConditionCode as C;
     let Some(c) = c else { return format!("flags({cc:?})") };
+    if let Some(cf) = &c.carry {
+        match cc {
+            C::b => return cf.clone(),
+            C::ae => {
+                return match cf.strip_suffix(" != 0") {
+                    Some(bit) => format!("{bit} == 0"),
+                    None => format!("!({cf})"),
+                }
+            }
+            _ => {}
+        }
+    }
     if c.is_test {
         let expr = if c.a == c.b { c.a.clone() } else { format!("({} & {})", c.a, c.b) };
         return match cc {
@@ -472,11 +510,11 @@ fn one(
         }
         Leave => "leave();  // mov rsp, rbp; pop rbp".to_string(),
         Cmp if two => {
-            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: false });
+            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: false, carry: None });
             return None;
         }
         Test if two => {
-            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: true });
+            *cmp = Some(CmpState { a: op(fm, i, 0, ctx), b: op(fm, i, 1, ctx), is_test: true, carry: None });
             return None;
         }
         Call => {
@@ -491,6 +529,69 @@ fn one(
             ctx.pushes.clear();
             clobber_caller_saved(ctx);
             format!("{ret} = {target}({args});")
+        }
+        // bt reads one bit into CF and changes nothing else, so the useful statement is
+        // the branch that follows; bts, btr and btc also set, clear or flip the bit. A
+        // bit index past the operand width walks into the next word, which this does
+        // not model, so those keep the raw form.
+        Bt | Bts | Btr | Btc if two && bt_certain(i) => {
+            let dst = op(fm, i, 0, ctx);
+            let idx = bt_index(i);
+            *cmp = Some(CmpState {
+                a: String::new(),
+                b: String::new(),
+                is_test: false,
+                carry: Some(format!("(({dst} >> {idx}) & 1) != 0")),
+            });
+            match m {
+                Bt => return None,
+                Bts => {
+                    if is_reg0 {
+                        env_kill(ctx, &reg0());
+                    }
+                    format!("{dst} |= (1 << {idx});")
+                }
+                Btr => {
+                    if is_reg0 {
+                        env_kill(ctx, &reg0());
+                    }
+                    format!("{dst} &= ~(1 << {idx});")
+                }
+                _ => {
+                    if is_reg0 {
+                        env_kill(ctx, &reg0());
+                    }
+                    format!("{dst} ^= (1 << {idx});")
+                }
+            }
+        }
+        Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg if two => {
+            let dst = op(fm, i, 0, ctx);
+            let src = op(fm, i, 1, ctx);
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{dst} = ({}) ? {src} : {dst};", cond_text(i.condition_code(), cmp))
+        }
+        // sbb x, x gives 0 or all ones from the carry. That is certain only when the
+        // carry is one this pass derived (a compare, a negate or a bit test); a borrow
+        // chain out of a wider compare is not, and keeps the raw form.
+        Sbb if two && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register
+            && i.op0_register() == i.op1_register()
+            && cmp.as_ref().map(|c| c.carry.is_some()).unwrap_or(false) =>
+        {
+            let dst = op(fm, i, 0, ctx);
+            let cond = cond_text(ConditionCode::b, cmp);
+            let ones = match i.op0_register().size() {
+                8 => "0xffffffffffffffff",
+                4 => "0xffffffff",
+                2 => "0xffff",
+                _ => "0xff",
+            };
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{dst} = ({cond}) ? {ones} : 0;")
         }
         Sete | Setne | Setl | Setle | Setg | Setge | Seta | Setae | Setb | Setbe | Sets | Setns | Seto | Setno | Setp | Setnp => {
             let dst = op(fm, i, 0, ctx);
@@ -515,7 +616,8 @@ fn one(
     // compares against zero instead of printing an opaque flags(...) expression
     if matches!(m, Inc | Dec | Add | Sub | And | Or | Xor | Shl | Shr | Sar | Neg) && !zeroing {
         let dst = op(fm, i, 0, ctx);
-        *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true });
+        let carry = if m == Neg { Some(format!("{dst} != 0")) } else { None };
+        *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true, carry });
     }
     Some(stmt)
 }
@@ -581,6 +683,47 @@ enum Region {
     If { addr: u64, cond: String, then: Box<Region>, els: Option<Box<Region>> },
     While { addr: u64, cond: String, forever: bool, body: Box<Region> },
     DoWhile { addr: u64, cond: String, body: Box<Region> },
+}
+
+/// A loop that is already printed as while or do-while does not need the jump back to
+/// its own header: the closing brace says it. The label goes with it, since nothing
+/// else points at the header.
+fn strip_loop_back_edges(r: &mut Region) {
+    match r {
+        Region::While { addr, body, .. } | Region::DoWhile { addr, body, .. } => {
+            let h = *addr;
+            strip_tail_goto(body, h);
+            strip_loop_back_edges(body);
+        }
+        Region::If { then, els, .. } => {
+            strip_loop_back_edges(then);
+            if let Some(e) = els {
+                strip_loop_back_edges(e);
+            }
+        }
+        Region::Seq(v) => {
+            for x in v.iter_mut() {
+                strip_loop_back_edges(x);
+            }
+        }
+        Region::Block(_) => {}
+    }
+}
+
+fn strip_tail_goto(r: &mut Region, target: u64) {
+    match r {
+        Region::Seq(v) => {
+            if let Some(last) = v.last_mut() {
+                strip_tail_goto(last, target);
+            }
+        }
+        Region::Block(b) => {
+            if matches!(b.tail, Tail::Goto(t) | Tail::Fall(t) if t == target) {
+                b.tail = Tail::None;
+            }
+        }
+        _ => {}
+    }
 }
 
 fn first_addr(r: &Region) -> u64 {
@@ -1432,10 +1575,15 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
 
 const CALLEE_SAVED: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
 
+/// rbp is a saved register too unless the function actually uses it as the frame.
+fn is_saved(r: &str, frame: &Frame) -> bool {
+    CALLEE_SAVED.contains(&r) || (r == "rbp" && !matches!(frame, Frame::Rbp))
+}
+
 /// `push rbx` ... `pop rbx` is a saved register, not a stack value: name it.
 /// Only registers that are both saved and restored are renamed, and only inside
 /// the function that does it.
-fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64) -> Vec<String> {
+fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64, frame: &Frame) -> Vec<String> {
     let mut saved = Vec::new();
     let pushed: Vec<String> = pblocks
         .get(&entry)
@@ -1443,7 +1591,7 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64) -> Vec<String> 
             b.stmts
                 .iter()
                 .filter_map(|s| s.strip_prefix("push(").and_then(|r| r.strip_suffix(");")).map(|r| r.to_string()))
-                .filter(|r| CALLEE_SAVED.contains(&r.as_str()))
+                .filter(|r| is_saved(r, frame))
                 .collect()
         })
         .unwrap_or_default();
@@ -1477,7 +1625,7 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64) -> Vec<String> 
 pub fn render(d: &Disassembler, f: &Function) -> String {
     let frame = detect_frame(f, d.bits);
     let mut pblocks = build_pblocks(d, f, &frame);
-    let saved = rewrite_saved(&mut pblocks, f.start);
+    let saved = rewrite_saved(&mut pblocks, f.start, &frame);
     // a case target that only the switch reaches and that ends by returning is the
     // case body: print it under its `case N:` instead of a goto to a label below
     let mut inline_skip: BTreeSet<u64> = BTreeSet::new();
@@ -1566,7 +1714,8 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         let ss: Vec<u64> = b.succ.iter().copied().filter(|s| present.contains(s)).collect();
         succ.insert(b.start, ss);
     }
-    let tree = structurize(Graph { regions, succ }, f.start, 0);
+    let mut tree = structurize(Graph { regions, succ }, f.start, 0);
+    strip_loop_back_edges(&mut tree);
     let mut labels = BTreeSet::new();
     collect_labels(&tree, &mut labels);
 
