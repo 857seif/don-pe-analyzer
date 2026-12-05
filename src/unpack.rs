@@ -20,6 +20,10 @@ fn emu_trace_on() -> bool {
     std::env::var_os("DON_EMU_TRACE").is_some()
 }
 
+fn emu_trace_max() -> usize {
+    std::env::var("DON_EMU_TRACE_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
+}
+
 fn emu_trace_step() -> u64 {
     std::env::var("DON_EMU_TRACE_STEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }
@@ -920,7 +924,7 @@ pub fn unpack_emu_facts(
         .collect();
     let e = crate::emu::Emu::load(&p, max_steps)
         .map_err(|e| anyhow::anyhow!(e))?
-        .with_trace(emu_trace_on(), emu_trace_from())
+        .with_trace(emu_trace_on(), emu_trace_from()).with_trace_max(emu_trace_max())
         .with_trace_at(emu_trace_at())
         .with_asm(emu_asm_spec())
         .with_debug(emu_trace_step(), emu_dump_spec());

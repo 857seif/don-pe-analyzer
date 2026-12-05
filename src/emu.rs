@@ -709,6 +709,7 @@ pub struct Emu {
     trace_from: Option<u64>,
     trace_at: Option<u64>,
     trace_step: u64,
+    trace_max: usize,
     dump_spec: Option<(u64, usize)>,
     asm_spec: Option<(u64, usize)>,
     ring: Vec<(u64, [u64; 16], u8)>,
@@ -792,6 +793,11 @@ impl Emu {
     }
 
     /// record every execution of one address, keeping the most recent ones
+    pub fn with_trace_max(mut self, n: usize) -> Self {
+        self.trace_max = n.max(1);
+        self
+    }
+
     pub fn with_trace_at(mut self, trace_at: Option<u64>) -> Self {
         self.trace_at = trace_at;
         self
@@ -918,6 +924,7 @@ impl Emu {
             trace_from: None,
             trace_at: None,
             trace_step: 0,
+            trace_max: 256,
             dump_spec: None,
             asm_spec: None,
             ring: Vec::new(),
@@ -1424,7 +1431,7 @@ impl Emu {
                     f,
                 ));
                 let keep_last = self.trace_at.is_some() || self.trace_from.is_none();
-                if keep_last && self.ring.len() > 256 {
+                if keep_last && self.ring.len() > self.trace_max {
                     self.ring.remove(0);
                 }
             }
@@ -4331,6 +4338,7 @@ mod tests {
             trace_from: None,
             trace_at: None,
             trace_step: 0,
+            trace_max: 256,
             dump_spec: None,
             asm_spec: None,
             ring: Vec::new(),
@@ -4495,7 +4503,7 @@ mod tests {
             e.steps += 1;
         }
         assert_eq!(e.ring.len(), 256, "the ring keeps its window, not the first hits");
-        assert!(e.ring.iter().all(|(rip, _)| *rip == 0x0040_1000), "only the requested address is recorded");
+        assert!(e.ring.iter().all(|(rip, _, _)| *rip == 0x0040_1000), "only the requested address is recorded");
     }
 
     #[test]
