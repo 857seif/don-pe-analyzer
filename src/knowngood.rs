@@ -153,7 +153,7 @@ pub fn why(bytes: &[u8], file_label: &str) -> String {
     }
     let ignored = ignored_rules(&entries);
     let pe = crate::pe_info::parse(bytes.to_vec()).ok();
-    match crate::rules::match_rules(bytes, &crate::rules::default_ruleset(), pe.as_ref()) {
+    match Ok::<_, String>(crate::rules::match_default(bytes, pe.as_ref())) {
         Ok(ms) => {
             let (w, l) = crate::rules::verdict(&ms);
             o.push_str(&format!("Rules verdict: {l} ({w}/100): sum of the weights of matched rules\n"));

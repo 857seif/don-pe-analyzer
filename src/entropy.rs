@@ -112,7 +112,7 @@ pub fn scan(p: &Parsed) -> Vec<EntropyRegion> {
     let sec_of = |off: usize| -> Option<String> {
         p.sections
             .iter()
-            .find(|s| (s.raw_offset as usize) <= off && off < (s.raw_offset + s.raw_size) as usize)
+            .find(|s| (s.raw_offset as u64) <= off as u64 && (off as u64) < s.raw_offset as u64 + s.raw_size as u64)
             .map(|s| s.name.clone())
     };
     scan_raw(&p.bytes)
