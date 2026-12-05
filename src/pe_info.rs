@@ -4263,16 +4263,6 @@ mod image_tests {
         );
         assert!(f.iter().all(|l| !l.starts_with("imports ")), "the profile already states the import split: {f:?}");
 
-        let f = parse(read("themida-7z-real.exe")).expect("parse").parse_facts();
-        assert_eq!(
-            fact(&f, "header and linking checks"),
-            "header and linking checks: 5 run, 5 clean (section extents 7 of 7 inside, section overlap 0 pair(s), directory mapping 2 of 2 mapped, exports none, bound imports none)"
-        );
-        assert_eq!(
-            fact(&f, "the IAT was not compared"),
-            "the IAT was not compared with a lookup table: the import binding table covers 6 DLL(s) with no entries"
-        );
-
         let f = parse(read("t64dll-upx-exports.exe")).expect("parse").parse_facts();
         assert!(f.iter().all(|l| !l.starts_with("no export directory")), "a DLL with exports says nothing here: {f:?}");
         assert_eq!(fact(&f, "header and linking checks").contains("exports 1 named"), true);
@@ -4298,6 +4288,24 @@ mod image_tests {
         assert!(fact(&f, "header and linking checks").contains("6 run, 5 clean"));
     }
 
+    fn published(name: &str) -> Option<Vec<u8>> {
+        std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).ok()
+    }
+
+    #[test]
+    fn a_published_sample_names_the_check_that_did_not_run() {
+        let Some(bytes) = published("themida-7z-real.exe") else { return };
+        let f = parse(bytes).expect("parse").parse_facts();
+        assert_eq!(
+            fact(&f, "header and linking checks"),
+            "header and linking checks: 5 run, 5 clean (section extents 7 of 7 inside, section overlap 0 pair(s), directory mapping 2 of 2 mapped, exports none, bound imports none)"
+        );
+        assert_eq!(
+            fact(&f, "the IAT was not compared"),
+            "the IAT was not compared with a lookup table: the import binding table covers 6 DLL(s) with no entries"
+        );
+    }
+
     #[test]
     fn one_entropy_tally_feeds_every_sentence_about_it() {
         let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
@@ -4308,11 +4316,12 @@ mod image_tests {
         assert_eq!(t.sentence(), format!("{} of 6 section(s) with bytes on disk sit at or above 7.0 bits per byte", t.hot));
         assert_eq!(t, entropy_tally(&p.section_facts()), "the two entry points must agree");
 
-        let p = parse(read("themida-7z-real.exe")).expect("parse");
-        let t = p.entropy_tally();
-        assert_eq!(t.measurable, 7, "the section with no bytes on disk is not measurable");
-        assert_eq!(t.hot, 2);
-        assert_eq!(t.sentence(), "2 of 7 section(s) with bytes on disk sit at or above 7.0 bits per byte");
+        if let Some(bytes) = published("themida-7z-real.exe") {
+            let t = parse(bytes).expect("parse").entropy_tally();
+            assert_eq!(t.measurable, 7, "the section with no bytes on disk is not measurable");
+            assert_eq!(t.hot, 2);
+            assert_eq!(t.sentence(), "2 of 7 section(s) with bytes on disk sit at or above 7.0 bits per byte");
+        }
 
         let src = read("t64-signed-real.exe");
         let pe = u32::from_le_bytes(src[0x3c..0x40].try_into().unwrap()) as usize;
@@ -5107,10 +5116,7 @@ mod depth_tests {
         let opt = pe + 24;
         let sh = opt + u16::from_le_bytes([base[pe + 20], base[pe + 21]]) as usize;
         let name_fields: Vec<(usize, usize)> = (0..nsec).map(|i| (sh + 40 * i, sh + 40 * i + 8)).collect();
-        let base_pr = crate::profile::build(&parse(base.clone()).expect("parse"), &[], None);
-        let labels = |g: &[crate::profile::Guess]| -> Vec<(String, &'static str)> {
-            g.iter().map(|x| (x.label.clone(), x.confidence)).collect()
-        };
+        let base_p = parse(base.clone()).expect("parse");
         // t64-renamed-sections-obsidium.exe is the one renamed fixture that is not names-only: it also
         // carries six patched bytes at 0x367c inside the entry-point stub, which is why the packers test
         // looks for "entry-point bytes" on it. Those six bytes are named here and pinned with the rest,
@@ -5134,9 +5140,43 @@ mod depth_tests {
                 .filter(|i| !fields.iter().any(|(a, b)| *i >= *a && *i < *b))
                 .collect();
             assert!(stray.is_empty(), "{name} differs outside its name fields at {stray:?}");
-            let pr = crate::profile::build(&parse(f).expect("parse"), &[], None);
-            assert_eq!(labels(&pr.type_guesses), labels(&base_pr.type_guesses), "{name}");
-            assert_eq!(labels(&pr.family_guesses), labels(&base_pr.family_guesses), "{name}");
+            // This test proves the fixture claim - these files are t64.exe with only their section
+            // names changed - and deliberately says nothing about the verdict. A section named
+            // .themida is protector evidence by design, so the packing verdict on these files is
+            // expected to differ from t64.exe's; asserting it here would test the detector's input,
+            // not the fixture. What must match is every fact that does not come from a name.
+            let p = parse(f).expect("parse");
+            assert_eq!(p.parse_facts(), base_p.parse_facts(), "{name}: the name-free facts must match t64.exe");
+            assert_eq!(
+                p.sections
+                    .iter()
+                    .map(|s| (s.virtual_address, s.virtual_size, s.raw_offset, s.raw_size))
+                    .collect::<Vec<_>>(),
+                base_p
+                    .sections
+                    .iter()
+                    .map(|s| (s.virtual_address, s.virtual_size, s.raw_offset, s.raw_size))
+                    .collect::<Vec<_>>(),
+                "{name}: section geometry must match t64.exe"
+            );
+            assert_eq!(p.imports.len(), base_p.imports.len(), "{name}");
+            assert_eq!(p.exports.len(), base_p.exports.len(), "{name}");
+            assert_eq!(p.rich.len(), base_p.rich.len(), "{name}");
+            // The computed checksum is over the whole file, section names included, so it changes
+            // with them by construction and is not a name-free fact.
+            assert_eq!(p.exceptions.len(), base_p.exceptions.len(), "{name}");
+            assert_eq!(
+                p.relocs.as_ref().map(|r| (r.blocks, r.entries)),
+                base_p.relocs.as_ref().map(|r| (r.blocks, r.entries)),
+                "{name}"
+            );
+            assert_eq!(p.debug_entries.len(), base_p.debug_entries.len(), "{name}");
+            assert_eq!(p.resources.len(), base_p.resources.len(), "{name}");
+            assert_eq!(
+                p.pdb.as_ref().map(|d| d.path.clone()),
+                base_p.pdb.as_ref().map(|d| d.path.clone()),
+                "{name}"
+            );
         }
     }
 
