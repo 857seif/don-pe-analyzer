@@ -3,6 +3,7 @@ pub mod wallclock;
 pub mod anomaly;
 pub mod archive;
 pub mod asar;
+pub mod audit;
 pub mod ext_scan;
 pub mod filetype;
 pub mod apk_scan;
