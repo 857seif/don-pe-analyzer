@@ -54,6 +54,9 @@ pub struct Profile {
     pub packing: Option<String>,
     /// Whether the section table was read at all. False means nothing about the sections was measured
     pub structure_read: bool,
+    /// How much the guess was based on: imports and extracted strings
+    pub imports_examined: usize,
+    pub strings_examined: usize,
     pub type_guesses: Vec<Guess>,
     pub family_guesses: Vec<Guess>,
     pub encryption: Vec<String>,
@@ -175,6 +178,8 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     let imp_exact = |pat: &str| imps.iter().any(|n| n == pat || strip(n) == pat);
     let sfind = |pat: &str| low.iter().find(|s| s.contains(pat)).cloned();
     let mut pr = Profile { heuristic: true, ..Default::default() };
+    pr.imports_examined = p.imports.len() + p.delay_imports.len();
+    pr.strings_examined = strings.len();
     let section_facts = p.section_facts();
     pr.structure_read = !section_facts.is_empty();
     pr.packing = packing_fact_of(&section_facts, p);
@@ -576,7 +581,7 @@ pub fn print_human(pr: &Profile) {
         if pr.packing.is_some() && pr.structure_read {
             println!("  none found - the marker strings are not in this file either, and a file whose code is not in it cannot carry them: this is about what we could search, not about the family");
         } else {
-            println!("  none found (no known family marker strings)");
+            println!("  none found - {} marker strings matched as whole words against {} extracted string(s)", FAMILY_MARKERS.len(), pr.strings_examined);
         }
     }
     for g in &pr.family_guesses {
@@ -588,17 +593,21 @@ pub fn print_human(pr: &Profile) {
         (Some(_), false) => "nothing found - not measured: the section table could not be read, so this line says nothing about the file",
         (None, _) => "nothing found",
     };
-    let sect = |title: &str, v: &Vec<String>| {
+    let sect = |title: &str, v: &Vec<String>, method: &str| {
         println!("\n{title}:");
-        if v.is_empty() { println!("  {empty}"); }
+        if v.is_empty() {
+            if pr.packing.is_some() { println!("  {empty}"); } else { println!("  nothing found{method}"); }
+        }
         for s in v { println!("  - {s}"); }
     };
-    sect("What it does", &pr.does);
-    sect("How it encrypts", &pr.encryption);
-    sect("Where it writes", &pr.writes);
-    sect("Network", &pr.network);
-    sect("Persistence", &pr.persistence);
-    sect("Structure and integrity", &pr.structure);
+    let im = pr.imports_examined;
+    let st = pr.strings_examined;
+    sect("What it does", &pr.does, &format!(" - no behaviour class matched over {im} import(s) and {st} string(s)"));
+    sect("How it encrypts", &pr.encryption, &format!(" - no crypto constant table and no crypto API among {im} import(s) and {st} string(s)"));
+    sect("Where it writes", &pr.writes, &format!(" - no file-write API and no path string among {im} import(s) and {st} string(s)"));
+    sect("Network", &pr.network, &format!(" - no network import and no URL among {im} import(s) and {st} string(s)"));
+    sect("Persistence", &pr.persistence, &format!(" - no autorun path in {st} string(s) and no service API among {im} import(s)"));
+    sect("Structure and integrity", &pr.structure, " - no structural line came out of the parsed headers");
 }
 
 pub fn to_markdown(pr: &Profile) -> String {
@@ -620,21 +629,31 @@ pub fn to_markdown(pr: &Profile) -> String {
         if pr.packing.is_some() && pr.structure_read {
             s.push_str("- none found - the marker strings are not in this file either, and a file whose code is not in it cannot carry them: this is about what we could search, not about the family\n");
         } else {
-            s.push_str("- none found\n");
+            s.push_str(&format!("- none found - {} marker strings matched as whole words against {} extracted string(s)\n", FAMILY_MARKERS.len(), pr.strings_examined));
         }
     }
     for g in &pr.family_guesses {
         s.push_str(&format!("- {} ({} confidence): {}\n", g.label, g.confidence, g.evidence.join("; ")));
     }
-    for (t, v) in [("What it does", &pr.does), ("How it encrypts", &pr.encryption), ("Where it writes", &pr.writes), ("Network", &pr.network), ("Persistence", &pr.persistence), ("Structure and integrity", &pr.structure)] {
+    let im = pr.imports_examined;
+    let st = pr.strings_examined;
+    let rows: Vec<(&str, &Vec<String>, String)> = vec![
+        ("What it does", &pr.does, format!(" - no behaviour class matched over {im} import(s) and {st} string(s)")),
+        ("How it encrypts", &pr.encryption, format!(" - no crypto constant table and no crypto API among {im} import(s) and {st} string(s)")),
+        ("Where it writes", &pr.writes, format!(" - no file-write API and no path string among {im} import(s) and {st} string(s)")),
+        ("Network", &pr.network, format!(" - no network import and no URL among {im} import(s) and {st} string(s)")),
+        ("Persistence", &pr.persistence, format!(" - no autorun path in {st} string(s) and no service API among {im} import(s)")),
+        ("Structure and integrity", &pr.structure, " - no structural line came out of the parsed headers".to_string()),
+    ];
+    for (t, v, method) in rows {
         s.push_str(&format!("\n**{t}:**\n"));
         if v.is_empty() {
-            let line = match (&pr.packing, pr.structure_read) {
-                (Some(_), true) => "- nothing found - expected here: the code that would produce it is not in this file in readable form\n",
-                (Some(_), false) => "- nothing found - not measured: the section table could not be read, so this line says nothing about the file\n",
-                (None, _) => "- nothing found\n",
+            let line: String = match (&pr.packing, pr.structure_read) {
+                (Some(_), true) => "- nothing found - expected here: the code that would produce it is not in this file in readable form\n".to_string(),
+                (Some(_), false) => "- nothing found - not measured: the section table could not be read, so this line says nothing about the file\n".to_string(),
+                (None, _) => format!("- nothing found{method}\n"),
             };
-            s.push_str(line);
+            s.push_str(&line);
         }
         for x in v { s.push_str(&format!("- {x}\n")); }
     }
@@ -693,6 +712,14 @@ pub fn merge_json(json: &str, pr: &Profile, rr: &crate::ransom::RansomReport, vt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_section_says_what_was_examined_and_how() {
+        let pr = Profile { imports_examined: 5, strings_examined: 15, ..Default::default() };
+        let md = to_markdown(&pr);
+        assert!(md.contains("nothing found - no network import and no URL among 5 import(s) and 15 string(s)"), "{md}");
+        assert!(md.contains("nothing found - no behaviour class matched over 5 import(s) and 15 string(s)"), "{md}");
+    }
 
     #[test]
     fn a_packed_profile_says_why_the_empty_lines_are_empty() {
