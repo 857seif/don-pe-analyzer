@@ -40,9 +40,9 @@ fn report_data<'a>(
     path: &'a str, p: &'a pe_info::Parsed, h: &'a hashes::Hashes, v: &'a verdict::Verdict,
     dets: &'a [compiler::Detection], pk: &'a [packers::PackerHit], ni: &'a [netscan::NetImport],
     io: &'a strings::Iocs, m: &'a [mitre::MitreHit], sc: &'a mitre::CapabilityScore,
-    ss: &'a [stackstr::StackString], pv: &'a [deobf::DecodePreview],
+    ss: &'a [stackstr::StackString], pv: &'a [deobf::DecodePreview], ep: &'a netscan::EndpointScan,
 ) -> report::ReportData<'a> {
-    report::ReportData { path, p, hashes: h, verdict: v, compiler: dets, packers: pk, net_imports: ni, iocs: io, mitre: m, score: sc, stack_strings: ss, previews: pv, api_sites: &[] }
+    report::ReportData { path, p, hashes: h, verdict: v, compiler: dets, packers: pk, net_imports: ni, iocs: io, endpoints: ep, mitre: m, score: sc, stack_strings: ss, previews: pv, api_sites: &[] }
 }
 
 #[test]
@@ -61,7 +61,8 @@ fn report_includes_stack_strings_and_previews() {
     let sc = mitre::score(&hits);
     let ss = stackstr::scan(&p);
     let pv = deobf::preview(&p, &keyscan::scan(&p));
-    let d = report_data(path, &p, &h, &v, &dets, &pk, &ni, &io, &m, &sc, &ss, &pv);
+    let ep = netscan::endpoints_from_file(&p, &io);
+    let d = report_data(path, &p, &h, &v, &dets, &pk, &ni, &io, &m, &sc, &ss, &pv, &ep);
     let html = report::html(&d);
     let md = report::markdown(&d);
     assert!(html.contains("Decode preview"), "html missing decode preview card");
