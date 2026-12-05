@@ -2452,6 +2452,28 @@ impl Emu {
                         self.cpu.regs[RAX] = (snum / sd) as i32 as u32 as u64;
                         self.cpu.regs[RDX] = (snum % sd) as i32 as u32 as u64;
                     }
+                } else if size == 2 {
+                    let num: u32 = ((self.cpu.regs[RDX] as u32 & 0xFFFF) << 16) | (self.cpu.regs[RAX] as u32 & 0xFFFF);
+                    if m == Mnemonic::Div {
+                        let d = (dv & 0xFFFF) as u32;
+                        let q = num / d;
+                        let r = num % d;
+                        if q > 0xFFFF {
+                            return Err("divide overflow".into());
+                        }
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | q as u64;
+                        self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xFFFF) | r as u64;
+                    } else {
+                        let snum = num as i32;
+                        let sd = (dv & 0xFFFF) as u16 as i16 as i32;
+                        let q = snum / sd;
+                        let r = snum % sd;
+                        if !(-32768..=32767).contains(&q) {
+                            return Err("divide overflow".into());
+                        }
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xFFFF) | (q as u16 as u64);
+                        self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xFFFF) | (r as u16 as u64);
+                    }
                 } else if size == 1 {
                     let ax = self.cpu.regs[RAX] & 0xFFFF;
                     let d = dv & 0xFF;
@@ -5366,12 +5388,41 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_instruction_stops_cleanly() {
-        // div bl (F6 F3) is not in the implemented subset
-        let mut e = blob_emu(&[0xF6, 0xF3]);
+    fn div_and_idiv_take_a_sixteen_bit_operand_with_dx_ax_as_the_dividend() {
+        // div bx
+        let mut e = blob_emu(&[0x66, 0xF7, 0xF3]);
+        e.cpu.regs[RBX] = 2;
+        e.cpu.regs[RDX] = 1;
+        e.cpu.regs[RAX] = 0;
         e.step();
-        // one step: should stop with coverage-limit message
-        assert!(e.stop.as_deref().unwrap_or("").contains("unsupported instruction"));
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0x8000, "quotient in ax");
+        assert_eq!(e.cpu.regs[RDX] & 0xFFFF, 0, "remainder in dx");
+
+        // idiv bx, -7 / 2
+        let mut e = blob_emu(&[0x66, 0xF7, 0xFB]);
+        e.cpu.regs[RBX] = 2;
+        e.cpu.regs[RDX] = 0xFFFF;
+        e.cpu.regs[RAX] = 0xFFF9;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0xFFFD, "quotient -3 in ax");
+        assert_eq!(e.cpu.regs[RDX] & 0xFFFF, 0xFFFF, "remainder -1 in dx");
+    }
+
+    #[test]
+    fn a_sixteen_bit_division_whose_quotient_does_not_fit_raises_divide_overflow() {
+        let mut e = blob_emu(&[0x66, 0xF7, 0xF3]);
+        e.cpu.regs[RBX] = 1;
+        e.cpu.regs[RDX] = 0xFFFF;
+        e.cpu.regs[RAX] = 0xFFFF;
+        e.step();
+        assert!(e.stop.as_deref().unwrap_or("").contains("divide overflow"), "{:?}", e.stop);
+    }
+
+    #[test]
+    fn unsupported_instruction_stops_cleanly() {
+        let mut e = blob_emu(&[0xD9, 0x00]);
+        e.step();
+        assert!(e.stop.as_deref().unwrap_or("").contains("unsupported instruction"), "{:?}", e.stop);
         assert!(!e.report.unsupported.is_empty());
     }
 
