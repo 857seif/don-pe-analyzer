@@ -2145,6 +2145,25 @@ fn deep_report(recovered: Option<&[u8]>, dump: &[u8]) -> Vec<String> {
 pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     let bytes = std::fs::read(path)?;
     let p = crate::pe_info::parse(bytes.clone())?;
+    if crate::vmp_static::applicable(&p) {
+        let out_path = match output {
+            Some(o) => o.to_string(),
+            None => format!("{path}.unpacked.bin"),
+        };
+        match crate::vmp_static::unpack(&p) {
+            Ok(st) => {
+                std::fs::write(&out_path, &st.image)?;
+                return Ok(format!(
+                    "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run",
+                    st.image.len(),
+                    st.blocks,
+                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
+                    st.dict_size
+                ));
+            }
+            Err(e) => return Err(anyhow::anyhow!("the static VMProtect path recognised this file's section layout but stopped: {e}. It did not produce an image, and it will not guess at one")),
+        }
+    }
     // Scramblers (UPX$HIT / UPX PRIME family) rename the UPX sections and
     // destroy the PackHeader magic: when neither names nor signatures match,
     // route by a structurally recovered PackHeader. `gpl::upx::unpack_pe`
@@ -2195,7 +2214,7 @@ fn sec_label(name: &str, idx: usize) -> String {
 }
 
 fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
-    let mut o = format!("{name}: this protector has no static unpack, and Don does not claim one.\nwhat the file still shows:");
+    let mut o = format!("{name}: no PACKER_INFO table was found in this build, so the static path does not apply and Don does not claim one.\nwhat the file still shows:");
     let labels: Vec<String> = p.sections.iter().enumerate().map(|(i, s)| sec_label(&s.name, i + 1)).collect();
     let entry_idx = p
         .sections
