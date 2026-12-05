@@ -534,13 +534,27 @@ fn signature_overwritten_line(p: &crate::pe_info::Parsed, dump: &[u8], report: &
     ))
 }
 
-fn unwritten_fault_line(report: &crate::emu::EmuReport) -> Option<String> {
-    if !report.fault_unwritten {
+fn unwritten_fault_line(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> Option<String> {
+    let rip = report.fault_rip?;
+    let at = report.fault_bytes.as_ref()?;
+    if at.len() < 4 {
         return None;
     }
-    let rip = report.fault_rip?;
+    let rva = rip.checked_sub(p.headers.image_base as u64)? as usize;
+    let s = p.sections.iter().find(|s| {
+        let lo = s.virtual_address as usize;
+        rva >= lo && rva < lo + s.raw_size as usize
+    })?;
+    let src = (s.raw_offset as usize / 0x200) * 0x200;
+    let off = src + (rva - s.virtual_address as usize);
+    let n = at.len().min(p.bytes.len().checked_sub(off)?);
+    if n < 4 || p.bytes[off..off + n] != at[..n] {
+        return None;
+    }
+    let hex: Vec<String> = at[..n].iter().map(|b| format!("{b:02x}")).collect();
     Some(format!(
-        "the instruction that faulted at {rip:#x} had never been written by the run before the fault: the stub jumped into bytes it had not unpacked yet, so this is an early handoff rather than a payload that is broken"
+        "the instruction that faulted at {rip:#x} was still the packed file's own bytes when it ran ({}), which no unpacker had rewritten yet: the stub jumped into data it had not unpacked, so this is an early handoff rather than a payload that is broken",
+        hex.join(" ")
     ))
 }
 
@@ -1139,7 +1153,7 @@ pub fn unpack_emu_facts(
                 ));
             }
         }
-        if let Some(line) = unwritten_fault_line(&report) {
+        if let Some(line) = unwritten_fault_line(&p, &report) {
             out.push_str(&format!("\n{line}"));
         }
         if let Some(va) = entry {
