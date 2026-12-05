@@ -569,3 +569,47 @@ pub const HAND_CATEGORIES: &[&str] = &[
     "screen capture",
     "surveillance",
 ];
+
+/// One row of the detector table, exposed so a test can drive every detector
+/// with synthetic input instead of a sample file.
+pub struct DetectorSpec {
+    pub category: &'static str,
+    pub name: &'static str,
+    pub confidence: &'static str,
+    pub groups: &'static [&'static [&'static str]],
+    pub needles: &'static [&'static str],
+    pub min_needles: usize,
+}
+
+pub fn detectors() -> Vec<DetectorSpec> {
+    DETS.iter()
+        .map(|d| DetectorSpec {
+            category: d.category,
+            name: d.name,
+            confidence: d.confidence,
+            groups: d.groups,
+            needles: d.needles,
+            min_needles: d.min_needles,
+        })
+        .collect()
+}
+
+/// Names of the hand-written detectors in scan(). Each one needs a specific
+/// input shape, so the test drives them from its own table.
+pub const HAND_NAMES: &[&str] = &[
+    "classic remote-thread injection",
+    "APC injection",
+    "process hollowing",
+    "section-mapping injection",
+    "registry Run key autostart",
+    "Windows service install",
+    "scheduled task",
+    "debugger detection",
+    "VM and sandbox artifact checks",
+    "CPUID hypervisor fingerprinting",
+    "CPUID feature detection (no hypervisor leaf)",
+    "timing checks",
+    "keylogger pattern",
+    "key-state polling",
+    "screenshot capture",
+];
