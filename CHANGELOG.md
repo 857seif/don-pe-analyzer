@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Window: the two wrapped rows of navigation pills are gone. A single left rail names every section and fills the open one with the accent, the pages of that section sit in one row under the top bar, and every page carries a one-line purpose on hover, so the navigation cannot reflow at a narrow width.
+- Window: cards take more padding, a 12 px corner, an icon tile beside the title, the count as a quiet chip and a hairline under the header.
+- Window: Home replaces the blank window, with the drop actions, the recent files and the keys that reach everything.
+- Window: Ctrl+K also reaches actions (open a file, triage the loaded file, settings), not only pages.
 - Static VMProtect unpacker: finds the PACKER_INFO table, decodes its raw LZMA1 blocks into a SizeOfImage-sized image, and names the path that produced every image.
 - Emulator: xadd and xchg resolve their memory operand before they write a register, so a base register the instruction changes no longer moves the write.
 - Emulator: bit indexes are masked to the operand width and rotates leave the flags they do not define alone.
