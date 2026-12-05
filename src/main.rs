@@ -822,7 +822,7 @@ fn print_apis(hits: &[apis::ApiHit]) {
     }
 }
 
-fn print_net(p: &pe_info::Parsed, ni: &[netscan::NetImport], io: &strings::Iocs) {
+fn print_net(p: &pe_info::Parsed, ni: &[netscan::NetImport], io: &strings::Iocs, ep: &netscan::EndpointScan) {
     println!("Network-related imports ({}):", ni.len());
     for n in ni {
         println!("  {:<14} {:<28} [{}]", n.dll, n.function, n.category);
@@ -833,6 +833,8 @@ fn print_net(p: &pe_info::Parsed, ni: &[netscan::NetImport], io: &strings::Iocs)
             println!("  {x}");
         }
     }
+    println!();
+    print!("{}", netscan::report_text(ep, 60));
     let v = verdict::analyze(p);
     if v.level != "normal" {
         println!("\nNOTE: file looks {} (score {}). Strings may be hidden/encrypted, so an empty result above does NOT mean the file is clean. Run `packed` for reasons.", v.level, v.score);
@@ -1630,7 +1632,8 @@ fn main() -> Result<()> {
             let s = strings::extract(&p.bytes, 5);
             let io = strings::find_iocs(&s);
             let ni = netscan::net_imports(&all_imports(&p));
-            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"network_imports": ni, "iocs": io, "packed_verdict": verdict::analyze(&p)}))?) } else { print_net(&p, &ni, &io) }
+            let ep = netscan::endpoints(&p, &s);
+            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"network_imports": ni, "iocs": io, "endpoints": ep, "packed_verdict": verdict::analyze(&p)}))?) } else { print_net(&p, &ni, &io, &ep) }
         }
         Cmd::Live => {
             let conns = sys::connections();
@@ -1679,7 +1682,7 @@ fn main() -> Result<()> {
                 for e in p.exports.iter().take(50) { println!("{:#010x}  {}", e.rva, e.name.clone().unwrap_or("<ordinal>".into())); }
                 println!("\n=== IMPORTS ==="); print_imports(&p);
                 println!("\n=== INTERESTING APIS ==="); print_apis(&hits);
-                println!("\n=== NETWORK ==="); print_net(&p, &ni, &io);
+                println!("\n=== NETWORK ==="); print_net(&p, &ni, &io, &netscan::endpoints(&p, &s));
             }
         }
         Cmd::Functions { max, with_apis } => {
@@ -1943,9 +1946,10 @@ fn main() -> Result<()> {
                 eprintln!("VirusTotal: looking up the sha256 only, the file is not uploaded");
                 Some(don::vt::lookup(&key, &h.sha256, false).map_err(|e| anyhow::anyhow!(e))?)
             } else { None };
+            let ep = netscan::endpoints(&p, &s);
             let d = report::ReportData {
                 path: &cli.file, p: &p, hashes: &h, verdict: &v, compiler: &dets,
-                packers: &pk, net_imports: &ni, iocs: &io, mitre: &m, score: &sc,
+                packers: &pk, net_imports: &ni, iocs: &io, endpoints: &ep, mitre: &m, score: &sc,
                 stack_strings: &stackstr::scan(&p), previews: &deobf::preview(&p, &keyscan::scan(&p)),
                 api_sites: &api_sites,
             };
