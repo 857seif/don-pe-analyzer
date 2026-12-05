@@ -76,8 +76,8 @@ fn the_published_petite_sample_is_named() {
 }
 
 #[test]
-fn aspack_like_named() {
-    let t = don(&["tests/fixtures/aspack-like.exe", "packers"]);
+fn a_section_name_claiming_aspack_is_named() {
+    let t = don(&["tests/fixtures/t64-renamed-sections-aspack.exe", "packers"]);
     assert!(t.contains("ASPack"), "{t}");
 }
 
