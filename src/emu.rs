@@ -838,6 +838,7 @@ pub struct EmuReport {
     pub packer_shapes: Vec<String>,
     pub watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     pub watch_reads: Vec<(u64, u64, u64)>,
+    pub reg_watch: Vec<(u64, u64, u64, u64)>,
     pub probe_hits: Vec<(u64, u64, u64)>,
     pub watch_count: u64,
     pub stop_reason: String,
@@ -1243,6 +1244,7 @@ impl Emu {
                 perm_sites: Vec::new(),
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
+                reg_watch: Vec::new(),
                 probe_hits: Vec::new(),
                 watch_count: 0,
                 stop_reason: String::new(),
@@ -1699,6 +1701,7 @@ impl Emu {
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
+        r.reg_watch = self.watch_log.clone();
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
@@ -1935,6 +1938,7 @@ impl Emu {
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
+        r.reg_watch = self.watch_log.clone();
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;

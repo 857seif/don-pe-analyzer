@@ -368,6 +368,12 @@ enum Cmd {
         /// dump LEN bytes at VA from the live image when the run stops
         #[arg(long, value_name = "VA:LEN")]
         dump: Option<String>,
+        /// report every write and read of one address, with the step and the rip
+        #[arg(long, value_name = "VA")]
+        watch_addr: Option<String>,
+        /// report every change of one register, with the step and the rip
+        #[arg(long, value_name = "NAME")]
+        watch_reg: Option<String>,
     },
     /// Try to decode an unknown payload automatically: compression (zlib, gzip,
     /// raw deflate, LZMA), base64/hex, single-byte and repeating-key XOR (including
@@ -420,6 +426,27 @@ enum Cmd {
         #[arg(long)]
         baseline: Option<std::path::PathBuf>,
     },
+}
+
+fn print_watch(r: &emu::EmuReport, want: u64) {
+    println!("\nwatch {want:#x}: {} write(s) landed on it over the whole run", r.watch_count);
+    for (step, rip, va, v, len) in &r.watch_hits {
+        println!("  step {step} {rip:#x} wrote {v:#x} at {va:#x} ({len} byte(s))");
+    }
+    if !r.watch_reads.is_empty() {
+        println!("  reads of {want:#x}:");
+        for (step, rip, va) in &r.watch_reads {
+            println!("  step {step} {rip:#x} read {va:#x}");
+        }
+    }
+}
+
+fn print_reg_watch(r: &emu::EmuReport, i: usize) {
+    let name = emu::REG_NAMES.get(i).copied().unwrap_or("?");
+    println!("\nwatch {name}: {} change(s) kept, most recent last", r.reg_watch.len());
+    for (step, rip, before, after) in &r.reg_watch {
+        println!("  step {step} {rip:#x} {name} {before:#x} -> {after:#x}");
+    }
 }
 
 fn parse_addr(s: &str) -> Option<u64> {
@@ -2106,7 +2133,7 @@ fn main() -> Result<()> {
                 Err(e) => { println!("{e}"); std::process::exit(1); }
             }
         }
-        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump } => {
+        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump, watch_addr, watch_reg } => {
             let at = match trace_at.as_deref() {
                 Some(spec) => Some(parse_addr(spec).ok_or_else(|| anyhow::anyhow!("--trace-at needs a hex address, got {spec}"))?),
                 None => None,
@@ -2117,6 +2144,14 @@ fn main() -> Result<()> {
             };
             let dump = match dump.as_deref() {
                 Some(spec) => Some(parse_span(spec, "--dump")?),
+                None => None,
+            };
+            let watch = match watch_addr.as_deref() {
+                Some(spec) => Some(parse_addr(spec).ok_or_else(|| anyhow::anyhow!("--watch-addr needs a hex address, got {spec}"))?),
+                None => None,
+            };
+            let watch_reg = match watch_reg.as_deref() {
+                Some(name) => Some(emu::reg_index(name).ok_or_else(|| anyhow::anyhow!("--watch-reg needs a register name, got {name}"))?),
                 None => None,
             };
             let mut e = emu::Emu::load(&p, steps).map_err(|e| anyhow::anyhow!("emulator: {e}"))?;
@@ -2132,8 +2167,24 @@ fn main() -> Result<()> {
             if dump.is_some() {
                 e = e.with_debug(0, dump);
             }
+            if watch.is_some() {
+                e = e.with_watch_addr(watch);
+            }
+            if watch_reg.is_some() {
+                e = e.with_watch_reg(watch_reg);
+            }
             let r = e.run();
-            if cli.json { println!("{}", serde_json::to_string_pretty(&r)?) } else { emu::print_human(&r) }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&r)?)
+            } else {
+                emu::print_human(&r);
+                if let Some(w) = watch {
+                    print_watch(&r, w);
+                }
+                if let Some(i) = watch_reg {
+                    print_reg_watch(&r, i);
+                }
+            }
         }
         Cmd::Diff { other } => {
             let obytes = std::fs::read(&other).with_context(|| format!("cannot read {other}"))?;
