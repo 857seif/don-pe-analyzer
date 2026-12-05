@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::{DebugFacts, DelayImportFacts, DllImportStats, ExceptionFacts, LoadConfigFacts, Parsed, PdbFact, RelocFacts, ResourceFact, RichFacts, SectionFact, TlsFacts};
+use crate::pe_info::{DebugFacts, DelayImportFacts, DllImportStats, ExceptionFacts, LoadConfigFacts, Parsed, PdbFact, Presence, RelocFacts, ResourceFact, RichFacts, SectionFact, TlsFacts};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -47,6 +47,25 @@ pub struct SigningFacts {
     pub certificates: Vec<CertFact>,
 }
 
+/// One line of the profile screen: what was looked for, what state it was found in,
+/// what was seen, and how it was looked for. The method travels with the finding so
+/// a state of absent can be told apart from a search that never ran.
+#[derive(Serialize, Debug, Clone)]
+pub struct Finding {
+    pub name: String,
+    pub state: Presence,
+    pub evidence: String,
+    pub method: String,
+}
+
+/// Work the tool deliberately did not do, with the reason. Built here so every
+/// surface that shows the profile reads one list.
+#[derive(Serialize, Debug, Clone)]
+pub struct NotAttempted {
+    pub what: String,
+    pub why: String,
+}
+
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct Profile {
     pub heuristic: bool,
@@ -78,6 +97,19 @@ pub struct Profile {
     pub signing: Option<SigningFacts>,
     pub pdb: PdbFact,
     pub rich: RichFacts,
+    pub findings: Vec<Finding>,
+    pub not_attempted: Vec<NotAttempted>,
+    pub sections_total: usize,
+    pub sections_on_disk: usize,
+    pub sections_hot: usize,
+    pub hot_bytes: u64,
+    pub reserved_sections: usize,
+    pub reserved_virtual_bytes: u64,
+    pub blank_named_sections: usize,
+    pub blank_named_bytes: u64,
+    pub entry_section: String,
+    pub entry_section_on_disk: bool,
+    pub decode_attempted: bool,
 }
 
 /// Well-known family or tool markers. A marker string match is a lead (strings can be copied,
@@ -122,6 +154,65 @@ pub fn packing_fact(p: &Parsed) -> Option<String> {
     packing_fact_of(&p.section_facts(), p)
 }
 
+/// The hot-section tally and the population it is a fraction of: the sections that
+/// hold bytes on disk, since a section with nothing on disk has nothing to measure.
+/// The packing fact and the structure line both read this, so the two cannot
+/// disagree about the denominator for the same file.
+pub fn hot_tally(facts: &[SectionFact]) -> (usize, usize) {
+    let mut hot = 0usize;
+    let mut measurable = 0usize;
+    for s in facts.iter().filter(|s| !s.no_bytes_on_disk) {
+        measurable += 1;
+        if s.high_entropy {
+            hot += 1;
+        }
+    }
+    (hot, measurable)
+}
+
+/// Whether a section can hold code in the loaded image. Entropy in a section that
+/// cannot (compressed debug info, relocations, unwind and metadata tables) is not
+/// evidence that the program's own code is unreadable, so it never enters a packing
+/// claim. The name check is belt and braces: a debug section marked executable is
+/// still a debug section.
+fn can_hold_code(s: &SectionFact) -> bool {
+    let n = s.name.trim().to_ascii_lowercase();
+    let not_code = n.starts_with(".zdebug")
+        || n.starts_with(".debug")
+        || n.starts_with(".reloc")
+        || n.starts_with(".pdata")
+        || n.starts_with(".xdata")
+        || n.starts_with(".comment")
+        || n.starts_with(".note")
+        || n == ".eh_frame"
+        || n == ".gcc_except_table"
+        || n == ".drectve";
+    !not_code && (s.code || s.executable)
+}
+
+/// A section the packing claim may draw on: one that can hold code, or the section
+/// the entry point lands in. The entry point counts even when the flags do not say
+/// executable, because that is exactly the case where the stub hides the real code.
+fn holds_code(s: &SectionFact, entry_name: Option<&str>) -> bool {
+    can_hold_code(s) || entry_name.map(|n| n == s.name.as_str()).unwrap_or(false)
+}
+
+/// The hot-section count over the population that can carry the claim: sections
+/// that can hold code and have bytes on disk to measure. The packing fact prints
+/// these numbers and names this population, so it cannot be read as a statement
+/// about every section in the file.
+fn code_tally(facts: &[SectionFact], entry_name: Option<&str>) -> (usize, usize) {
+    let mut hot = 0usize;
+    let mut total = 0usize;
+    for s in facts.iter().filter(|s| holds_code(s, entry_name) && !s.no_bytes_on_disk) {
+        total += 1;
+        if s.high_entropy {
+            hot += 1;
+        }
+    }
+    (hot, total)
+}
+
 fn packing_fact_of(facts: &[SectionFact], p: &Parsed) -> Option<String> {
     if facts.is_empty() {
         let reason = p
@@ -132,24 +223,23 @@ fn packing_fact_of(facts: &[SectionFact], p: &Parsed) -> Option<String> {
             .unwrap_or_else(|| "the file carries no section table".to_string());
         return Some(format!("no section was read ({reason}), so the file's own structure was not measured"));
     }
-    let total = facts.len();
+    let entry = p.headers.entry_rva;
+    let entry_name = p.section_of_rva(entry).map(|s| s.name.clone());
+    let entry_sec = entry_name.as_ref().and_then(|n| facts.iter().find(|f| &f.name == n));
+    let entry_no_disk = entry_sec.map(|f| f.no_bytes_on_disk).unwrap_or(false);
+    let entry_hot = entry_sec.map(|f| f.high_entropy && !f.no_bytes_on_disk).unwrap_or(false);
+    let (hot_n, code_n) = code_tally(facts, entry_name.as_deref());
     let mut reserved: Vec<String> = vec![];
     let mut hot: Vec<String> = vec![];
-    for s in facts {
+    for s in facts.iter().filter(|s| holds_code(s, entry_name.as_deref())) {
         if s.raw_size == 0 && s.virtual_size > 0 {
             reserved.push(format!("{} reserves {} bytes with nothing on disk", s.name, s.virtual_size));
         }
-        if s.high_entropy {
+        if s.high_entropy && !s.no_bytes_on_disk {
             let nm = if s.name.trim().is_empty() { "<blank name>".to_string() } else { s.name.clone() };
             hot.push(format!("{nm} at {:.2} bits/byte", s.entropy));
         }
     }
-    let entry = p.headers.entry_rva;
-    let entry_hot = p
-        .section_of_rva(entry)
-        .and_then(|sec| facts.iter().find(|f| f.name == sec.name))
-        .map(|f| f.high_entropy)
-        .unwrap_or(false);
     let named: Vec<String> = facts
         .iter()
         .filter(|s| {
@@ -160,11 +250,12 @@ fn packing_fact_of(facts: &[SectionFact], p: &Parsed) -> Option<String> {
         })
         .map(|s| format!("section {} carries a protector's name", s.name.trim()))
         .collect();
-    if reserved.is_empty() && hot.is_empty() && !entry_hot && named.is_empty() { return None; }
+    if reserved.is_empty() && hot.is_empty() && !entry_hot && !entry_no_disk && named.is_empty() { return None; }
     let mut out: Vec<String> = vec![];
     if !reserved.is_empty() { out.push(reserved.join("; ")); }
-    if !hot.is_empty() { out.push(format!("{} of {} section(s) at or above 7.0 bits/byte: {}", hot.len(), total, hot.join(", "))); }
-    if entry_hot { out.push(format!("the entry point rva 0x{entry:x} sits in a high-entropy section")); }
+    if !hot.is_empty() { out.push(format!("{hot_n} of {code_n} code-bearing section(s) with bytes on disk sit at or above 7.0 bits per byte: {}", hot.join(", "))); }
+    if entry_no_disk { out.push(format!("the entry point rva 0x{entry:x} lands in a section with nothing on disk to read")); }
+    else if entry_hot { out.push(format!("the entry point rva 0x{entry:x} sits in a high-entropy code-bearing section")); }
     for n in &named { out.push(n.clone()); }
     Some(out.join("; "))
 }
@@ -345,11 +436,16 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
                 confidence: "high",
                 evidence: vec![fact.clone()],
             }),
-            (Some(fact), true) => pr.type_guesses.push(Guess {
-                label: "packed or encrypted: the program's own code is not readable in this file".into(),
-                confidence: "high",
-                evidence: vec![fact.clone()],
-            }),
+            (Some(fact), true) => {
+                let facts = p.section_facts();
+                let entry_name = p.section_of_rva(p.headers.entry_rva).map(|s| s.name.clone());
+                let hot_code = code_tally(&facts, entry_name.as_deref()).0;
+                pr.type_guesses.push(Guess {
+                    label: "packed or encrypted: the program's own code is not readable in this file".into(),
+                    confidence: if hot_code > 0 { "high" } else { "medium" },
+                    evidence: vec![fact.clone()],
+                });
+            }
             (None, _) => pr.type_guesses.push(Guess { label: "ordinary program: no malicious pattern matched".into(), confidence: "low", evidence: vec!["no combination of imports/strings matched a known behavior class (a miss is not proof of safety)".into()] }),
         }
     }
@@ -454,18 +550,16 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     if pr.sections.is_empty() {
         pr.structure.push("sections: none were read, so nothing about them was measured - a count of zero here would be a claim about a table we never had".to_string());
     } else {
-        let measurable: Vec<&SectionFact> = pr.sections.iter().filter(|s| !s.no_bytes_on_disk).collect();
-        if measurable.is_empty() {
+        let (hot, measurable) = hot_tally(&pr.sections);
+        if measurable == 0 {
             pr.structure.push(format!(
                 "none of the {} section(s) in this file have bytes on disk, so none of them could be measured",
                 pr.sections.len()
             ));
         } else {
-            let hot = measurable.iter().filter(|s| s.high_entropy).count();
             pr.structure.push(format!(
                 "{} of {} section(s) with bytes on disk sit at or above 7.0 bits per byte",
-                hot,
-                measurable.len()
+                hot, measurable
             ));
         }
     }
@@ -562,7 +656,127 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             }
         }
     }
+    pr.decode_attempted = emu.is_some();
+    screen_facts(&mut pr, p);
     pr
+}
+
+fn screen_facts(pr: &mut Profile, p: &Parsed) {
+    let secs = &pr.sections;
+    pr.sections_total = secs.len();
+    pr.sections_on_disk = secs.iter().filter(|s| !s.no_bytes_on_disk).count();
+    pr.sections_hot = hot_tally(secs).0;
+    pr.hot_bytes = secs.iter().filter(|s| s.high_entropy && !s.no_bytes_on_disk).map(|s| s.raw_size as u64).sum();
+    pr.reserved_sections = secs.iter().filter(|s| s.no_bytes_on_disk).count();
+    pr.reserved_virtual_bytes = secs.iter().filter(|s| s.no_bytes_on_disk).map(|s| s.virtual_not_on_disk as u64).sum();
+    pr.blank_named_sections = secs.iter().filter(|s| s.blank_name).count();
+    pr.blank_named_bytes = secs.iter().filter(|s| s.blank_name).map(|s| s.raw_size as u64).sum();
+
+    let entry = p.headers.entry_rva;
+    match p.section_of_rva(entry) {
+        Some(s) => {
+            pr.entry_section = if s.name.trim().is_empty() { "<blank name>".to_string() } else { s.name.clone() };
+            pr.entry_section_on_disk = s.raw_size > 0;
+        }
+        None => pr.entry_section = "no section".to_string(),
+    }
+
+    let method = "raw size vs virtual size, entropy per section, entry point vs section ranges";
+    let mut f: Vec<Finding> = Vec::new();
+    f.push(if !pr.structure_read {
+        Finding {
+            name: "Packing (structure)".into(),
+            state: Presence::Unreadable,
+            evidence: "the section table was not read, so nothing about the sections was measured".into(),
+            method: method.into(),
+        }
+    } else if let Some(pk) = pr.packing.clone() {
+        Finding { name: "Packing (structure)".into(), state: Presence::Present, evidence: pk, method: method.into() }
+    } else {
+        Finding {
+            name: "Packing (structure)".into(),
+            state: Presence::Absent,
+            evidence: format!("none of the {} section(s) shows a reason for the code to be missing", pr.sections_total),
+            method: method.into(),
+        }
+    });
+
+    let guess_method = format!("{} import(s) and {} string(s) examined", pr.imports_examined, pr.strings_examined);
+    match pr.type_guesses.first() {
+        Some(g) => f.push(Finding {
+            name: "Type guess".into(),
+            state: Presence::Present,
+            evidence: format!("{} [{} confidence]", g.label, g.confidence),
+            method: guess_method.clone(),
+        }),
+        None => f.push(Finding {
+            name: "Type guess".into(),
+            state: Presence::Absent,
+            evidence: "no guess cleared the evidence bar".into(),
+            method: guess_method.clone(),
+        }),
+    }
+
+    let (fam_state, fam_ev) = if pr.strings_examined == 0 {
+        (Presence::Unreadable, "no strings were extracted, so the marker strings were not searched for".to_string())
+    } else if pr.family_guesses.is_empty() {
+        (Presence::Absent, "none of the marker strings is in this file".to_string())
+    } else {
+        (Presence::Present, pr.family_guesses.iter().map(|g| g.label.clone()).collect::<Vec<_>>().join("; "))
+    };
+    f.push(Finding {
+        name: "Family markers".into(),
+        state: fam_state,
+        evidence: fam_ev,
+        method: format!("marker table against {} string(s) examined", pr.strings_examined),
+    });
+
+    let fact = |f: &mut Vec<Finding>, name: &str, state: Presence, present: String, absent: &str, method: &str| {
+        let evidence = match state {
+            Presence::Present => present,
+            Presence::Unreadable => "the directory entry is set and its data could not be read".to_string(),
+            Presence::Absent => absent.to_string(),
+        };
+        f.push(Finding { name: name.into(), state, evidence, method: method.into() });
+    };
+
+    fact(&mut f, "Imports", if pr.imports.is_empty() { Presence::Absent } else { Presence::Present }, format!("{} DLL(s)", pr.imports.len()), "the import directory entry is zero", "import directory as-is");
+    fact(&mut f, "Delay-load imports", pr.delay_imports.state, format!("{} DLL(s)", pr.delay_imports.dlls.len()), "the delay-load directory entry is zero", "delay-load import directory");
+    fact(&mut f, "Resources", if pr.resources.is_empty() { Presence::Absent } else { Presence::Present }, format!("{} entr(ies)", pr.resources.len()), "the resource directory entry is zero", "resource directory walk");
+    fact(&mut f, "Debug directory", pr.debug.state, format!("{} entr(ies)", pr.debug.entries), "the debug directory entry is zero", "debug data directory");
+    fact(&mut f, "PDB path", pr.pdb.state, pr.pdb.path.clone().unwrap_or_else(|| "read, no path string in the CodeView entry".to_string()), "the debug directory entry is zero", "debug directory, CodeView entry");
+    fact(&mut f, "TLS callbacks", pr.tls.state, format!("{} callback(s)", pr.tls.callbacks.len()), "the TLS directory entry is zero", "TLS data directory");
+    fact(&mut f, "Exception directory", pr.exceptions.state, format!("{} entr(ies)", pr.exceptions.entries), "the exception directory entry is zero", "exception data directory");
+    fact(&mut f, "Load configuration", pr.load_config.state, format!("declared size {} byte(s)", pr.load_config.declared_size), "the load config directory entry is zero", "load config data directory");
+    fact(&mut f, "Base relocations", pr.relocations.state, format!("{} block(s), {} entr(ies)", pr.relocations.blocks, pr.relocations.entries), "the relocation directory entry is zero", "base relocation directory");
+    fact(&mut f, "Rich header", pr.rich.state, format!("{} build tool entr(ies)", pr.rich.entries.len()), "no Rich header between the DOS stub and the PE header", "scan from the DOS header");
+    fact(&mut f, "Overlay", if pr.overlay.is_some() { Presence::Present } else { Presence::Absent }, pr.overlay.as_ref().map(|o| format!("{} byte(s) at {:#x}", o.size, o.offset)).unwrap_or_default(), "no bytes after the last section", "file size vs last section end");
+    let sign_state = if p.certs.is_empty() { Presence::Absent } else if pr.signing.is_some() { Presence::Present } else { Presence::Unreadable };
+    fact(&mut f, "Signing", sign_state, pr.signing.as_ref().map(|s| format!("signer digest {}", s.signer_digest)).unwrap_or_default(), "no certificate table in the file", "certificate table, PKCS#7");
+    pr.findings = f;
+
+    let mut na: Vec<NotAttempted> = Vec::new();
+    if !pr.decode_attempted {
+        na.push(NotAttempted {
+            what: "Decoding the program's own code".into(),
+            why: "no decode pass was run on this file, so nothing here is reported as undecoded".into(),
+        });
+    }
+    if pr.packing.is_some() {
+        na.push(NotAttempted {
+            what: "Disassembly of protected code".into(),
+            why: format!("{} of {} section(s) hold bytes on disk, and the rest reserve space with nothing to read", pr.sections_on_disk, pr.sections_total),
+        });
+    }
+    na.push(NotAttempted { what: "Running the file".into(), why: "static analysis only: the file is never executed".into() });
+    na.push(NotAttempted {
+        what: "A debugger on an isolated machine".into(),
+        why: "outside what this tool does; the VM hand-off page packages the file and a checklist for you".into(),
+    });
+    if pr.strings_examined == 0 {
+        na.push(NotAttempted { what: "The marker table".into(), why: "no strings were extracted, so the marker strings were not searched for".into() });
+    }
+    pr.not_attempted = na;
 }
 
 pub fn print_human(pr: &Profile) {
