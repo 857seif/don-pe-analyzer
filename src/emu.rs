@@ -26,6 +26,7 @@ const PAGE: u64 = 0x1000;
 const STACK_BASE: u64 = 0x10_0000;
 const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
+pub const INITIAL_SP: u64 = STACK_TOP - 0x100;
 const STUB_BASE: u64 = 0x7FF0_0000_0000;
 const STUB_BASE_32: u64 = 0x7FF0_0000;
 const HEAP_BASE: u64 = 0x500_0000;
@@ -1083,7 +1084,7 @@ impl Emu {
             emu.mem.write_at_load(base + imp.iat_rva, &slot)?;
         }
         // entry: push sentinel so a top-level ret exits cleanly
-        emu.cpu.regs[RSP] = STACK_TOP - 0x100;
+        emu.cpu.regs[RSP] = INITIAL_SP;
         let sentinel = if p.headers.bits == 32 { (EXIT_SENTINEL as u32).to_le_bytes().to_vec() } else { EXIT_SENTINEL.to_le_bytes().to_vec() };
         emu.mem.write_at_load(emu.cpu.regs[RSP], &sentinel)?;
         if p.headers.is_dll {
