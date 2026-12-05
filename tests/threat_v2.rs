@@ -245,3 +245,128 @@ fn every_hand_written_detector_is_reachable_and_carries_evidence() {
     missing.sort();
     assert!(missing.is_empty(), "hand-written detectors with no test case: {missing:?}");
 }
+
+fn found(texts: &[&str]) -> Vec<strings::Found> {
+    texts
+        .iter()
+        .map(|t| strings::Found { offset: 0, encoding: "ascii", text: t.to_string() })
+        .collect()
+}
+
+fn scan_bytes(bytes: &[u8], strs: &[&str], imports: &[&str]) -> Vec<behavior::Behavior> {
+    let ranges = [(0usize, bytes.len())];
+    let names_: Vec<String> = imports.iter().map(|s| s.to_string()).collect();
+    let f = found(strs);
+    evasion::scan_parts(&evasion::ScanInput {
+        bytes,
+        ranges: &ranges,
+        strings: &f,
+        import_names: &names_,
+        plain_imports: names_.len(),
+        dotnet: false,
+        crypto_present: false,
+    })
+}
+
+fn assert_evasion_hit(bs: &[behavior::Behavior], name: &str, category: &str, confidence: &str) {
+    let b = bs.iter().find(|b| b.name == name).unwrap_or_else(|| {
+        panic!(
+            "evasion detector '{name}' did not fire; got {:?}",
+            bs.iter().map(|b| b.name).collect::<Vec<_>>()
+        )
+    });
+    assert_eq!(b.category, category, "{name}");
+    assert_eq!(b.confidence, confidence, "{name}");
+    assert!(!b.evidence.is_empty(), "'{name}' produced no evidence");
+    assert!(!b.explanation.is_empty(), "'{name}' has no reason");
+    assert!(
+        mitre::category_technique(b.category).is_some() || mitre::NO_TECHNIQUE.contains(&b.category),
+        "category '{}' has neither a technique nor an explicit none",
+        b.category
+    );
+}
+
+#[test]
+fn every_evasion_opcode_row_is_reachable_and_carries_evidence() {
+    let specs = evasion::specs();
+    let mut tested = 0usize;
+    for op in &specs.opcodes {
+        if op.why.is_empty() {
+            continue;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        for _ in 0..op.min.max(1) {
+            for t in op.patterns[0].split_whitespace() {
+                bytes.push(if t == "??" { 0x00 } else { u8::from_str_radix(t, 16).expect("pattern byte") });
+            }
+            bytes.push(0xcc);
+        }
+        let bs = scan_bytes(&bytes, &[], &[]);
+        assert_evasion_hit(&bs, op.name, op.category, op.confidence);
+        tested += 1;
+    }
+    assert!(tested >= 14, "the opcode table looks truncated: {tested}");
+}
+
+#[test]
+fn every_evasion_string_group_is_reachable_and_carries_evidence() {
+    let specs = evasion::specs();
+    let mut tested = 0usize;
+    for g in &specs.strings {
+        let take = g.min.max(1).min(g.needles.len());
+        let strs: Vec<&str> = g.needles.iter().take(take).copied().collect();
+        let bs = scan_bytes(&[], &strs, &[]);
+        assert_evasion_hit(&bs, g.name, g.category, g.confidence);
+        tested += 1;
+    }
+    assert!(tested >= 25, "the string group table looks truncated: {tested}");
+}
+
+#[test]
+fn every_evasion_import_group_is_reachable_and_carries_evidence() {
+    let specs = evasion::specs();
+    let mut tested = 0usize;
+    for im in &specs.imports {
+        let names_: Vec<&str> = im.all_of.iter().map(|g| g[0]).collect();
+        let bs = scan_bytes(&[], &[], &names_);
+        assert_evasion_hit(&bs, im.name, im.category, im.confidence);
+        tested += 1;
+    }
+    assert!(tested >= 14, "the import group table looks truncated: {tested}");
+}
+
+#[test]
+fn every_inline_evasion_detector_is_reachable_and_carries_evidence() {
+    let mut produced: Vec<&str> = Vec::new();
+
+    let fnv = scan_bytes(&[0xc5, 0x9d, 0x1c, 0x81, 0x00, 0x93, 0x01, 0x00, 0x01], &[], &[]);
+    assert_evasion_hit(&fnv, "FNV-1a constants (string / API hashing)", "api hashing", "low");
+    produced.push("FNV-1a constants (string / API hashing)");
+
+    let peb = scan_bytes(&[0x64, 0xa1, 0x30, 0x00, 0x00, 0x00, 0x8b, 0x08, 0x0c], &[], &[]);
+    assert_evasion_hit(&peb, "PEB loader-list walk", "api hashing", "high");
+    produced.push("PEB loader-list walk");
+
+    let custom = scan_bytes(&[], &["ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210+/"], &[]);
+    assert_evasion_hit(&custom, "custom base64 alphabet", "encoding", "high");
+    produced.push("custom base64 alphabet");
+
+    let b32 = scan_bytes(&[], &["ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"], &[]);
+    assert_evasion_hit(&b32, "base32 alphabet", "encoding", "low");
+    produced.push("base32 alphabet");
+
+    let b58 = scan_bytes(&[], &["123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"], &[]);
+    assert_evasion_hit(&b58, "base58 alphabet", "encoding", "medium");
+    produced.push("base58 alphabet");
+
+    let ransom = scan_bytes(
+        &[],
+        &["your files", "bitcoin", "vssadmin", ".docx", ".xlsx", ".pptx", ".pdf", ".jpg"],
+        &[],
+    );
+    assert_evasion_hit(&ransom, "ransomware shape (combined)", "impact", "high");
+    produced.push("ransomware shape (combined)");
+
+    let missing: Vec<&&str> = evasion::INLINE_NAMES.iter().filter(|n| !produced.contains(*n)).collect();
+    assert!(missing.is_empty(), "inline detectors with no test case: {missing:?}");
+}
