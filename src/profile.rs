@@ -52,6 +52,8 @@ pub struct Profile {
     pub heuristic: bool,
     /// The structural reason the program's own code is not readable here, when the sections show one
     pub packing: Option<String>,
+    /// Whether the section table was read at all. False means nothing about the sections was measured
+    pub structure_read: bool,
     pub type_guesses: Vec<Guess>,
     pub family_guesses: Vec<Guess>,
     pub encryption: Vec<String>,
@@ -114,12 +116,23 @@ fn push_unique(v: &mut Vec<String>, s: String) {
 /// disk, most of the bytes at or above 7.0 bits/byte, or an entry point inside a
 /// high-entropy section. None of that is a claim about what the file does.
 pub fn packing_fact(p: &Parsed) -> Option<String> {
-    let facts = p.section_facts();
-    if facts.is_empty() { return None; }
+    packing_fact_of(&p.section_facts(), p)
+}
+
+fn packing_fact_of(facts: &[SectionFact], p: &Parsed) -> Option<String> {
+    if facts.is_empty() {
+        let reason = p
+            .parse_notes
+            .iter()
+            .find(|n| n.contains("section"))
+            .cloned()
+            .unwrap_or_else(|| "the file carries no section table".to_string());
+        return Some(format!("no section was read ({reason}), so the file's own structure was not measured"));
+    }
     let total = facts.len();
     let mut reserved: Vec<String> = vec![];
     let mut hot: Vec<String> = vec![];
-    for s in &facts {
+    for s in facts {
         if s.raw_size == 0 && s.virtual_size > 0 {
             reserved.push(format!("{} reserves {} bytes with nothing on disk", s.name, s.virtual_size));
         }
@@ -162,7 +175,9 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     let imp_exact = |pat: &str| imps.iter().any(|n| n == pat || strip(n) == pat);
     let sfind = |pat: &str| low.iter().find(|s| s.contains(pat)).cloned();
     let mut pr = Profile { heuristic: true, ..Default::default() };
-    pr.packing = packing_fact(p);
+    let section_facts = p.section_facts();
+    pr.structure_read = !section_facts.is_empty();
+    pr.packing = packing_fact_of(&section_facts, p);
     // Go and Rust runtimes statically embed crypto/hash tables from their standard libraries
     let runtime_embeds = low.iter().any(|s| s.contains("runtime.goexit") || s.contains("go build id") || s.contains("rust_begin_unwind") || s.contains("core::panicking") || s.contains("\\.cargo\\registry"));
 
@@ -319,13 +334,18 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
         pr.does.push("writes code into memory and jumps into it - the payload is not visible until it decodes itself".into());
     }
     if pr.type_guesses.is_empty() {
-        match &pr.packing {
-            Some(fact) => pr.type_guesses.push(Guess {
+        match (&pr.packing, pr.structure_read) {
+            (Some(fact), false) => pr.type_guesses.push(Guess {
+                label: "structure not read: the section table could not be parsed".into(),
+                confidence: "high",
+                evidence: vec![fact.clone()],
+            }),
+            (Some(fact), true) => pr.type_guesses.push(Guess {
                 label: "packed or encrypted: the program's own code is not readable in this file".into(),
                 confidence: "high",
                 evidence: vec![fact.clone()],
             }),
-            None => pr.type_guesses.push(Guess { label: "ordinary program: no malicious pattern matched".into(), confidence: "low", evidence: vec!["no combination of imports/strings matched a known behavior class (a miss is not proof of safety)".into()] }),
+            (None, _) => pr.type_guesses.push(Guess { label: "ordinary program: no malicious pattern matched".into(), confidence: "low", evidence: vec!["no combination of imports/strings matched a known behavior class (a miss is not proof of safety)".into()] }),
         }
     }
 
@@ -422,13 +442,24 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             pr.structure.push(format!("section {label} is {u}"));
         }
     }
-    let measurable: Vec<&SectionFact> = pr.sections.iter().filter(|s| !s.no_bytes_on_disk).collect();
-    let hot = measurable.iter().filter(|s| s.high_entropy).count();
-    pr.structure.push(format!(
-        "{} of {} section(s) with bytes on disk sit at or above 7.0 bits per byte",
-        hot,
-        measurable.len()
-    ));
+    if pr.sections.is_empty() {
+        pr.structure.push("sections: none were read, so nothing about them was measured - a count of zero here would be a claim about a table we never had".to_string());
+    } else {
+        let measurable: Vec<&SectionFact> = pr.sections.iter().filter(|s| !s.no_bytes_on_disk).collect();
+        if measurable.is_empty() {
+            pr.structure.push(format!(
+                "none of the {} section(s) in this file have bytes on disk, so none of them could be measured",
+                pr.sections.len()
+            ));
+        } else {
+            let hot = measurable.iter().filter(|s| s.high_entropy).count();
+            pr.structure.push(format!(
+                "{} of {} section(s) with bytes on disk sit at or above 7.0 bits per byte",
+                hot,
+                measurable.len()
+            ));
+        }
+    }
     pr.structure.push(p.overlay_line());
     if let Some(o) = &pr.overlay {
         if o.embedded.is_empty() {
@@ -529,7 +560,11 @@ pub fn print_human(pr: &Profile) {
     println!("Behavior and family guess (HEURISTIC - static evidence, a lead not a verdict)\n");
     if let Some(pk) = &pr.packing {
         println!("Packing (structure): {pk}");
-        println!("  empty lines below are expected for a file in this state, not evidence that it is clean\n");
+        if pr.structure_read {
+            println!("  empty lines below are expected for a file in this state, not evidence that it is clean\n");
+        } else {
+            println!("  empty lines below were not measured: the section table could not be read, so their absence says nothing about the file\n");
+        }
     }
     println!("Looks like:");
     for g in &pr.type_guesses {
@@ -537,15 +572,21 @@ pub fn print_human(pr: &Profile) {
         for e in &g.evidence { println!("      - {e}"); }
     }
     println!("\nFamily / tool markers:");
-    if pr.family_guesses.is_empty() { println!("  none found (no known family marker strings)"); }
+    if pr.family_guesses.is_empty() {
+        if pr.packing.is_some() && pr.structure_read {
+            println!("  none found - the marker strings are not in this file either, and a file whose code is not in it cannot carry them: this is about what we could search, not about the family");
+        } else {
+            println!("  none found (no known family marker strings)");
+        }
+    }
     for g in &pr.family_guesses {
         println!("  * {} [{} confidence]", g.label, g.confidence);
         for e in &g.evidence { println!("      - {e}"); }
     }
-    let empty = if pr.packing.is_some() {
-        "nothing found - expected here: the code that would produce it is not in this file in readable form"
-    } else {
-        "nothing found"
+    let empty = match (&pr.packing, pr.structure_read) {
+        (Some(_), true) => "nothing found - expected here: the code that would produce it is not in this file in readable form",
+        (Some(_), false) => "nothing found - not measured: the section table could not be read, so this line says nothing about the file",
+        (None, _) => "nothing found",
     };
     let sect = |title: &str, v: &Vec<String>| {
         println!("\n{title}:");
@@ -563,21 +604,37 @@ pub fn print_human(pr: &Profile) {
 pub fn to_markdown(pr: &Profile) -> String {
     let mut s = String::from("## Behavior and family guess (heuristic)\n\nStatic evidence only: a lead for the analyst, not a verdict.\n\n");
     if let Some(pk) = &pr.packing {
-        s.push_str(&format!("**Packing (structure):** {pk}\n\nEmpty lines below are expected for a file in this state, not evidence that it is clean.\n\n"));
+        let tail = if pr.structure_read {
+            "Empty lines below are expected for a file in this state, not evidence that it is clean."
+        } else {
+            "Empty lines below were not measured: the section table could not be read, so their absence says nothing about the file."
+        };
+        s.push_str(&format!("**Packing (structure):** {pk}\n\n{tail}\n\n"));
     }
     s.push_str("**Looks like:**\n");
     for g in &pr.type_guesses {
         s.push_str(&format!("- {} ({} confidence): {}\n", g.label, g.confidence, g.evidence.join("; ")));
     }
     s.push_str("\n**Family / tool markers:**\n");
-    if pr.family_guesses.is_empty() { s.push_str("- none found\n"); }
+    if pr.family_guesses.is_empty() {
+        if pr.packing.is_some() && pr.structure_read {
+            s.push_str("- none found - the marker strings are not in this file either, and a file whose code is not in it cannot carry them: this is about what we could search, not about the family\n");
+        } else {
+            s.push_str("- none found\n");
+        }
+    }
     for g in &pr.family_guesses {
         s.push_str(&format!("- {} ({} confidence): {}\n", g.label, g.confidence, g.evidence.join("; ")));
     }
     for (t, v) in [("What it does", &pr.does), ("How it encrypts", &pr.encryption), ("Where it writes", &pr.writes), ("Network", &pr.network), ("Persistence", &pr.persistence), ("Structure and integrity", &pr.structure)] {
         s.push_str(&format!("\n**{t}:**\n"));
         if v.is_empty() {
-            s.push_str(if pr.packing.is_some() { "- nothing found - expected here: the code that would produce it is not in this file in readable form\n" } else { "- nothing found\n" });
+            let line = match (&pr.packing, pr.structure_read) {
+                (Some(_), true) => "- nothing found - expected here: the code that would produce it is not in this file in readable form\n",
+                (Some(_), false) => "- nothing found - not measured: the section table could not be read, so this line says nothing about the file\n",
+                (None, _) => "- nothing found\n",
+            };
+            s.push_str(line);
         }
         for x in v { s.push_str(&format!("- {x}\n")); }
     }
@@ -641,6 +698,7 @@ mod tests {
     fn a_packed_profile_says_why_the_empty_lines_are_empty() {
         let pr = Profile {
             packing: Some("section .vmp0 carries a protector's name".to_string()),
+            structure_read: true,
             does: vec![],
             ..Default::default()
         };
@@ -648,6 +706,33 @@ mod tests {
         assert!(md.contains("Packing (structure):** section .vmp0 carries a protector's name"), "{md}");
         assert!(md.contains("Empty lines below are expected"), "{md}");
         assert!(md.contains("nothing found - expected here"), "{md}");
+    }
+
+    #[test]
+    fn a_structure_we_could_not_read_is_not_reported_as_an_empty_one() {
+        let pr = Profile {
+            packing: Some("no section was read, so the file's own structure was not measured".to_string()),
+            structure_read: false,
+            does: vec![],
+            ..Default::default()
+        };
+        let md = to_markdown(&pr);
+        assert!(md.contains("were not measured"), "{md}");
+        assert!(!md.contains("expected here"), "{md}");
+        assert!(md.contains("nothing found - not measured"), "{md}");
+    }
+
+    #[test]
+    fn a_packed_file_says_the_family_marker_absence_is_about_our_search() {
+        let pr = Profile {
+            packing: Some("section .vmp0 carries a protector's name".to_string()),
+            structure_read: true,
+            ..Default::default()
+        };
+        let md = to_markdown(&pr);
+        assert!(md.contains("about what we could search, not about the family"), "{md}");
+        let clean = to_markdown(&Profile { packing: None, ..Default::default() });
+        assert!(!clean.contains("about what we could search"), "{clean}");
     }
 
     #[test]
