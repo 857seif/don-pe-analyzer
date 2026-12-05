@@ -132,3 +132,50 @@ fn english_only() {
         assert!(n.is_ascii(), "{n}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The object table real ASPack 2.12 stubs carry at the layout's blocks offset
+// is 12-byte (va, size, flags) records with no count. recover_aspack_blocks
+// read that first va as a block count, so every real file died with an
+// "unsupported block table count" style error instead of naming what it found.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_real_aspack_object_table_is_read_as_records_not_as_a_count() {
+    let mut code = vec![0u8; 0x40];
+    let recs: [(u32, u32, u32); 3] = [
+        (0x1000, 0x22e00, 0x6000_0020),
+        (0x24000, 0x1ca00, 0xc000_0040),
+        (0x41350, 0x82b0, 0x4000_0040),
+    ];
+    for (i, (va, size, flags)) in recs.iter().enumerate() {
+        let p = 0x10 + i * 12;
+        code[p..p + 4].copy_from_slice(&va.to_le_bytes());
+        code[p + 4..p + 8].copy_from_slice(&size.to_le_bytes());
+        code[p + 8..p + 12].copy_from_slice(&flags.to_le_bytes());
+    }
+    let objects = don::packrec::aspack_object_table(&code, 0x10)
+        .expect("parse")
+        .expect("record-shaped table");
+    assert_eq!(objects.len(), 3);
+    assert_eq!(objects[0].va, 0x1000);
+    assert_eq!(objects[1].size, 0x1ca00);
+    assert_eq!(objects[2].flags, 0x4000_0040);
+}
+
+#[test]
+fn a_count_prefixed_legacy_table_is_not_mistaken_for_records() {
+    let mut code = vec![0u8; 0x40];
+    code[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+    assert!(don::packrec::aspack_object_table(&code, 0x10).expect("parse").is_none());
+}
+
+#[test]
+fn packed_sections_cover_the_families_whose_stub_sections_were_missing() {
+    for name in [".fsg", "fsg!", "FSG", ".upack", ".bydwing", ".rick", "kkrunchy"] {
+        assert!(
+            don::packrec::PACKED_SECTIONS.contains(&name),
+            "{name} must never be accepted as an OEP target"
+        );
+    }
+}
