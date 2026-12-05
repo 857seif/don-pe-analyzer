@@ -1115,7 +1115,13 @@ pub fn unpack_emu_facts(
         // No inner PE: the classic custom packer shape, where the original
         // sections are decrypted in place and execution jumps to the OEP. Rebuild
         // a readable file from the memory image and re-analyse that.
-        if let Some(va) = oep {
+        let img_end = base + p.headers.size_of_image as u64;
+        let from_handoff = oep.is_some_and(|va| va < base || va >= img_end)
+            && report.handoff_return.is_some_and(|va| va >= base && va < img_end);
+        let entry = oep
+            .filter(|va| *va >= base && *va < img_end)
+            .or_else(|| report.handoff_return.filter(|va| *va >= base && *va < img_end));
+        if let Some(va) = entry {
             let img_hi = base
                 + p.sections
                     .iter()
@@ -1131,6 +1137,11 @@ pub fn unpack_emu_facts(
                         let lo = s.virtual_address as u64;
                         (va - base) >= lo && (va - base) < lo + s.virtual_size.max(s.raw_size) as u64
                     });
+                    let handoff_note = if from_handoff {
+                        " - set to the first address inside the image that the stub's own decoded code returned to, which is where the payload begins running, not a value read from a header"
+                    } else {
+                        ""
+                    };
                     let entry_note = match entry_section {
                         Some(s) if crate::packrec::PACKED_SECTIONS.contains(&s.name.as_str()) => format!(
                             ", and that entry sits in the packer's own section {}: it is the stub's code, not the original program entry",
@@ -1140,7 +1151,7 @@ pub fn unpack_emu_facts(
                     };
                     match std::fs::write(&re_path, &rebuilt) {
                         Ok(_) => out.push_str(&format!(
-                            "\nrebuilt {re_path} from the memory image ({} bytes, entry set to RVA {:#x}{entry_note}): {}",
+                            "\nrebuilt {re_path} from the memory image ({} bytes, entry set to RVA {:#x}{entry_note}{handoff_note}): {}",
                             rebuilt.len(),
                             va - base,
                             if parsed_ok { "the headers parse - structurally valid and re-parsed, never run" } else { "the headers do not parse; the rebuild is incomplete" }
