@@ -17,26 +17,8 @@ use anyhow::{bail, Result};
 /// DON_EMU_TRACE=1 turns the step trace on, DON_EMU_TRACE_FROM=0xADDR starts it
 /// at that address. Read here, not in the emulator: emu.rs must stay host-free.
 fn watch_reg_index() -> Option<usize> {
-    let v = std::env::var("DON_EMU_WATCH_REG").ok()?.trim().to_ascii_lowercase();
-    Some(match v.as_str() {
-        "rax" | "eax" | "ax" => 0,
-        "rbx" | "ebx" | "bx" => 1,
-        "rcx" | "ecx" | "cx" => 2,
-        "rdx" | "edx" | "dx" => 3,
-        "rsi" | "esi" | "si" => 4,
-        "rdi" | "edi" | "di" => 5,
-        "rbp" | "ebp" | "bp" => 6,
-        "rsp" | "esp" | "sp" => 7,
-        "r8" => 8,
-        "r9" => 9,
-        "r10" => 10,
-        "r11" => 11,
-        "r12" => 12,
-        "r13" => 13,
-        "r14" => 14,
-        "r15" => 15,
-        _ => return None,
-    })
+    let v = std::env::var("DON_EMU_WATCH_REG").ok()?;
+    crate::emu::reg_index(&v)
 }
 
 fn emu_trace_on() -> bool {
