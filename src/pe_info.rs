@@ -313,6 +313,36 @@ pub struct IconGroup {
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct DllImportStats {
+    pub dll: String,
+    pub by_name: usize,
+    pub by_ordinal: usize,
+    pub ordinal_only: bool,
+}
+
+pub fn import_stats(imports: &[Import], delay: &[Import]) -> Vec<DllImportStats> {
+    let mut out: Vec<DllImportStats> = Vec::new();
+    for i in imports.iter().chain(delay.iter()) {
+        let idx = match out.iter().position(|x| x.dll.eq_ignore_ascii_case(&i.dll)) {
+            Some(k) => k,
+            None => {
+                out.push(DllImportStats { dll: i.dll.clone(), by_name: 0, by_ordinal: 0, ordinal_only: false });
+                out.len() - 1
+            }
+        };
+        if i.name.starts_with("ordinal#") {
+            out[idx].by_ordinal += 1;
+        } else {
+            out[idx].by_name += 1;
+        }
+    }
+    for e in &mut out {
+        e.ordinal_only = e.by_name == 0 && e.by_ordinal > 0;
+    }
+    out
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct ResourceFact {
     pub kind: String,
     pub name: String,
@@ -1344,6 +1374,10 @@ impl Parsed {
         }
         w.truncate(40);
         w
+    }
+
+    pub fn import_stats(&self) -> Vec<DllImportStats> {
+        import_stats(&self.imports, &self.delay_imports)
     }
 
     pub fn resource_facts(&self) -> Vec<ResourceFact> {
