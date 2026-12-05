@@ -95,13 +95,23 @@ pub fn identify(p: &Parsed) -> Vec<StubFinding> {
     out
 }
 
+pub fn section_label(name: &str) -> String {
+    if name.is_empty() {
+        "(blank name, zero bytes)".into()
+    } else if name.trim().is_empty() {
+        "(blank name, spaces)".into()
+    } else {
+        name.to_string()
+    }
+}
+
 pub fn print_human(finds: &[StubFinding]) {
     if finds.is_empty() {
         println!("no suspicious section roles detected");
         return;
     }
     for f in finds {
-        println!("{} [{}]", f.section, f.role);
+        println!("{} [{}]", section_label(&f.section), f.role);
         for e in &f.evidence {
             println!("    - {e}");
         }
