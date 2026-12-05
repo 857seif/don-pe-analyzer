@@ -128,7 +128,7 @@ fn block_limit(p: &Parsed, target: usize, cap: usize) -> usize {
     limit
 }
 
-fn lzma_raw(stream: &[u8], props: &[u8; PROPS_SIZE], cap: usize) -> Result<Vec<u8>, String> {
+fn lzma_raw(stream: &[u8], props: &[u8; PROPS_SIZE], cap: usize) -> Result<(Vec<u8>, bool), String> {
     let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
     let mut buf = Vec::with_capacity(stream.len() + 13);
     buf.push(props[0]);
@@ -146,7 +146,7 @@ fn lzma_raw(stream: &[u8], props: &[u8; PROPS_SIZE], cap: usize) -> Result<Vec<u
     if produced == 0 && !stream.is_empty() && !matches!(status, xz2::stream::Status::StreamEnd) {
         return Err("the LZMA stream produced no output".into());
     }
-    Ok(out)
+    Ok((out, matches!(status, xz2::stream::Status::StreamEnd)))
 }
 
 pub fn applicable(p: &Parsed) -> bool {
@@ -292,7 +292,7 @@ fn unpack_at(data: &[u8], p: &Parsed, want_len: usize, pos: usize) -> Result<Sta
             .and_then(|(next_src, _)| rva_to_offset(p, *next_src))
             .filter(|n| *n > off)
             .unwrap_or(data.len());
-        let mut out = lzma_raw(&data[off..bound], &props, cap)
+        let (mut out, reached_end) = lzma_raw(&data[off..bound], &props, cap)
             .map_err(|e| format!("block {idx} at RVA {src_rva:#x}: {e}"))?;
         if out.is_empty() {
             return Err(format!("block {idx} at RVA {src_rva:#x} decoded to nothing"));
@@ -302,6 +302,11 @@ fn unpack_at(data: &[u8], p: &Parsed, want_len: usize, pos: usize) -> Result<Sta
                 "block {idx} decoded to {} bytes at RVA {target:#x}, which overruns SizeOfImage {:#x}",
                 out.len(),
                 l.size_of_image
+            ));
+        }
+        if !reached_end && out.len() == cap {
+            return Err(format!(
+                "block {idx} at RVA {src_rva:#x} filled the {cap}-byte cap without reaching the end of its LZMA stream, so the block is longer than the image can hold. It is refused rather than written truncated"
             ));
         }
         let limit = block_limit(p, target, cap);

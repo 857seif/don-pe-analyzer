@@ -1,0 +1,46 @@
+# Packer capability matrix
+
+What Don does for every family it names, read from the code, with the function that does it. Three levels, and the difference between them is the whole point: a decode gives an image whose code is in it, a structural repair gives an image whose entry point and imports are right and whose code is still packed, and a detection gives a name and a verdict.
+
+## Decode: the code stream is decoded, the output is a structurally valid image
+
+| family | what is decoded | function |
+|---|---|---|
+| UPX, including a scrambled PackHeader | NRV2B/2D/2E and LZMA, calltrick unfilter, section rebuild | `gpl::upx::unpack_pe`, `src/gpl/upx.rs:451`; external `upx -d` fallback at `src/unpack.rs:2905` |
+| ASPack 2.1, 2.12, OTHER, 2.42 | legacy literal and back-reference block tables, decoded in place | `packrec::recover` → `recover_aspack_blocks`, `src/packrec.rs:334` and `:384`; codec `packrec::legacy_lz`, `src/packrec.rs:268` |
+| MPRESS, known stub versions | LZMAT/LZMA, E8/E9 fixup, import hints rebuilt into an IAT, OEP, relocations | `mpress::unpack_pe`, `src/mpress.rs:397` |
+| VMProtect, compression mode | PACKER_INFO table, LZMA blocks written into a SizeOfImage-sized image | `vmp_static::unpack` → `unpack_at`, `src/vmp_static.rs` |
+| VMProtect, sections from streams | sections only: no OEP, no import table, partial by construction | `vmprotect::recover`, `src/vmprotect.rs:120` |
+
+MPRESS decodes. PECompact does not. Anyone reading this list should assume the reverse only if they check, because the two names sit next to each other in most packer lists and their capability here is not the same.
+
+## Entry point and imports only: structural repair, code sections still packed
+
+| family | what is done | function |
+|---|---|---|
+| FSG, Petite, PECompact, NsPack, WinUpack, MEW, kkrunchy | OEP candidate and import table located and repaired, no codec | `packrec::recover` with `decoded=false`, `src/packrec.rs:334`, through `find_oep` `:192` and `repair_imports` `:219` |
+
+The output says so in those words: entry point and import table restored, code sections still packed, no public static codec ported for this packer yet.
+
+## Detection only: a name and a verdict, nothing decoded
+
+| family | what the reader gets | function |
+|---|---|---|
+| Themida / WinLicense | section facts and "no static recovery possible" | `unpack::protector_verdict` |
+| Enigma, ASProtect, Obsidium | the same verdict path | `unpack::protector_verdict` |
+| VMProtect, virtualisation variants | three-case verdict: entry replaced (the untouched section can be written out as `<file>.<section>.unchanged.bin`), section transformed, or cannot tell | `unpack::protector_verdict` and `unpack::unchanged_section` |
+| everything else detected: Armadillo, SecuROM, PELock, SVKP, PKLITE, WWPack32, NeoLite, PESpin, PEBundle, RLPack, yoda's Protector and Crypter, and the .NET protectors ConfuserEx, .NET Reactor, Eazfuscator, Dotfuscator, SmartAssembly | the refusal "detected but has no public static unpack method" | `unpack_other`, `src/unpack.rs:3086` |
+
+## Generic, no family name needed
+
+`unpack --emu` runs the stub in Don's own interpreter, takes the first executed byte the stub wrote, dumps the live image and rebuilds a PE with a real import directory: `emu::Emu::run_and_dump`, `src/emu.rs:1364`, then `unpack::rebuild_iat`. Nothing is executed on the machine; the interpreter is fake.
+
+## The shape of the problem
+
+Detection covers 25 section-name signatures, 17 body markers and 3 entry-point stubs, about 32 distinct families. Four of them decode, and one of those four, VMProtect, decodes only in compression mode. Seven get an entry point and an import table and nothing more. Everything else is a name and a verdict.
+
+## Two gaps
+
+1. `src/aspack_lzx.rs` is an ASPack LZX decoder with two tests, and nothing calls it. `aspack_lzx_decompress` appears only in `tests/aspack_lzx.rs`; `src/lib.rs` declares the module and no other file references it. `aspack_identify` (`src/packrec.rs:321`) matches only the four legacy layouts, so a newer ASPack, the LZX generation, reports "no known recovery layout" while a decoder for its stream already sits in the tree. The codec is written and the wiring is missing, which makes it the cheapest real unpacker available.
+
+2. The seven structural-only families are seven codecs nobody has ported, and they are not equal in difficulty: FSG and Petite are small LZ-style codecs, PECompact and NsPack are larger, kkrunchy is a byte-oriented context mixer with no published format description.
