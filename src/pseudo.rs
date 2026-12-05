@@ -291,7 +291,8 @@ fn one(
     let two = i.op_count() == 2;
     let is_reg0 = i.op0_kind() == OpKind::Register;
     let reg0 = || reg_name(i.op0_register());
-    Some(match m {
+    let zeroing = matches!(m, Xor | Sub) && two && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register();
+    let stmt = match m {
         Nop | Int3 => return None,
         // stack-pointer bookkeeping is frame noise once variables are named
         Add | Sub if is_reg0 && matches!(i.op0_register(), Register::RSP | Register::ESP) => return None,
@@ -435,7 +436,14 @@ fn one(
             fm.format(i, &mut t);
             format!("/* {t} */")
         }
-    })
+    };
+    // an ALU write leaves ZF/SF describing its own result, so the branch that follows
+    // compares against zero instead of printing an opaque flags(...) expression
+    if matches!(m, Inc | Dec | Add | Sub | And | Or | Xor | Shl | Shr | Sar | Neg) && !zeroing {
+        let dst = op(fm, i, 0, ctx);
+        *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true });
+    }
+    Some(stmt)
 }
 
 /// Best-effort call arguments from the linear env of this block.
@@ -470,10 +478,12 @@ fn call_args(ctx: &Ctx) -> String {
 
 #[derive(Clone)]
 enum Tail {
+    None,
     Ret(String),
     Fall(u64),
     Goto(u64),
     Indirect(String),
+    Switch { index: String, jt: crate::switch::JumpTable, default: Option<u64> },
     Cond { cc: ConditionCode, cmp: Option<CmpState>, t: u64, f: u64 },
 }
 
@@ -490,14 +500,87 @@ enum Region {
     Seq(Vec<Region>),
     If { addr: u64, cond: String, then: Box<Region>, els: Option<Box<Region>> },
     While { addr: u64, cond: String, forever: bool, body: Box<Region> },
+    DoWhile { addr: u64, cond: String, body: Box<Region> },
 }
 
 fn first_addr(r: &Region) -> u64 {
     match r {
         Region::Block(b) => b.start,
         Region::Seq(v) => v.first().map(first_addr).unwrap_or(0),
-        Region::If { addr, .. } | Region::While { addr, .. } => *addr,
+        Region::If { addr, .. } | Region::While { addr, .. } | Region::DoWhile { addr, .. } => *addr,
     }
+}
+
+fn in_data_va(d: &Disassembler, t: u64) -> bool {
+    t >= d.base
+        && t - d.base <= u32::MAX as u64
+        && d.p.section_of_rva((t - d.base) as u32).map(|s| s.readable && !s.executable).unwrap_or(false)
+}
+
+/// Recognise a switch dispatch in this block: the table it reads and the index
+/// expression the cases are selected with.
+fn switch_shape(d: &Disassembler, b: &crate::disasm::Block, ctx: &Ctx) -> Option<(String, crate::switch::JumpTable, Option<u64>)> {
+    let mut rel_base: Option<u64> = None;
+    let mut data_lea: Option<u64> = None;
+    let mut loaded_index: Option<Register> = None;
+    let mut direct: Option<(u64, Option<Register>)> = None;
+    let mut bound: Option<(Register, u64)> = None;
+    let mut default: Option<u64> = None;
+    for ins in &b.insns {
+        if ins.mnemonic() == Mnemonic::Lea && ins.op1_kind() == OpKind::Memory && ins.is_ip_rel_memory_operand() {
+            let t = ins.ip_rel_memory_address();
+            if in_data_va(d, t) {
+                data_lea = Some(t);
+            } else if d.is_exec(t) {
+                rel_base = Some(t);
+            }
+            continue;
+        }
+        if ins.mnemonic() == Mnemonic::Cmp && ins.op0_kind() == OpKind::Register {
+            if let Some(v) = (0..ins.op_count()).filter(|&k| k > 0).find_map(|k| match ins.op_kind(k) {
+                OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => Some(ins.immediate(k)),
+                _ => None,
+            }) {
+                bound = Some((ins.op0_register().full_register(), v));
+            }
+            continue;
+        }
+        if ins.flow_control() == FlowControl::ConditionalBranch {
+            if let Some((r, _)) = bound {
+                let cc = ins.condition_code();
+                if matches!(cc, ConditionCode::a | ConditionCode::ae | ConditionCode::b | ConditionCode::be | ConditionCode::g | ConditionCode::ge | ConditionCode::l | ConditionCode::le) {
+                    let t = ins.near_branch_target();
+                    if d.is_exec(t) {
+                        default = Some(t);
+                    }
+                }
+                let _ = r;
+            }
+            continue;
+        }
+        if ins.memory_index() != Register::None {
+            if ins.is_ip_rel_memory_operand() {
+                direct = Some((ins.ip_rel_memory_address(), Some(ins.memory_index())));
+            } else if ins.memory_base() == Register::None {
+                direct = Some((ins.memory_displacement64(), Some(ins.memory_index())));
+            } else {
+                loaded_index = Some(ins.memory_index());
+            }
+        }
+    }
+    let (table, idx) = match direct {
+        Some((t, i)) => (t, i),
+        None => (data_lea?, loaded_index),
+    };
+    let jt = crate::switch::table_at_with(d.p, table, rel_base)?;
+    let index = idx
+        .map(|r| {
+            let n = reg_name(r);
+            ctx.env.get(&n).cloned().unwrap_or(n)
+        })
+        .unwrap_or_else(|| "index".to_string());
+    let default = default.filter(|t| *t != table);
+    Some((index, jt, default))
 }
 
 fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, PBlock> {
@@ -528,22 +611,13 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
                         Tail::Ret(format!("return {}(/* tail call through the import table */);", d.import_target(insn).unwrap_or_default()))
                     }
                     FlowControl::IndirectBranch if matches!(insn.mnemonic(), Mnemonic::Jmp) => {
-                        let target = op(&mut fm, insn, 0, &mut ctx);
-                            let table = b.insns.iter().filter(|i| i.is_ip_rel_memory_operand()).find_map(|i| crate::switch::table_at(d.p, i.ip_rel_memory_address()));
-                            match table {
-                                Some(jt) => {
-                                    let mut s = format!("switch_jump({target}) {{  // jump table @ {:#x}: {} cases, {}\n", jt.table_va, jt.entries, jt.kind);
-                                    for (i, t) in jt.targets.iter().take(24).enumerate() {
-                                        s.push_str(&format!("    case {i}: goto loc_{t:x};\n"));
-                                    }
-                                    if jt.targets.len() > 24 {
-                                        s.push_str(&format!("    /* ... {} more cases */\n", jt.targets.len() - 24));
-                                    }
-                                    s.push_str("}  // pseudo-syntax: the index is the value used to read the table; targets are not turned into real C cases");
-                                    Tail::Indirect(s)
-                                }
-                                None => Tail::Indirect(format!("goto *{target};  // indirect (no jump table found in this block)")),
+                        match switch_shape(d, b, &ctx) {
+                            Some((index, jt, default)) => Tail::Switch { index, jt, default },
+                            None => {
+                                let target = op(&mut fm, insn, 0, &mut ctx);
+                                Tail::Indirect(format!("goto *{target};  // indirect (no jump table found in this block)"))
                             }
+                        }
                     }
                     FlowControl::ConditionalBranch => Tail::Cond {
                         cc: insn.condition_code(),
@@ -732,6 +806,11 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
             if matches!(g.regions.get(&a), Some(Region::Block(pb)) if matches!(pb.tail, Tail::Cond{..})) {
                 continue;
             }
+            // folding the back-edge source into the loop header would hide the loop:
+            // the header has to stay a single block for the loop pass to see it
+            if g.succ.get(&b).map(|ss| ss.contains(&a)).unwrap_or(false) {
+                continue;
+            }
             let ra = g.regions.remove(&a).unwrap();
             let rb = g.regions.remove(&b).unwrap();
             let merged = match ra {
@@ -828,6 +907,11 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
                     let mut stack = vec![s];
                     let preds = g.preds();
                     while let Some(m) = stack.pop() {
+                        // the header is the loop entry: its own predecessors are outside
+                        // the body, so the preheader must not be pulled in
+                        if m == h {
+                            continue;
+                        }
                         for p in preds.get(&m).cloned().unwrap_or_default() {
                             if lset.insert(p) {
                                 stack.push(p);
@@ -852,6 +936,15 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
                     Tail::Cond { cc, cmp, t, f } => {
                         let t_in = lset.contains(t);
                         let f_in = lset.contains(f);
+                        if *t == h && !f_in {
+                            // the test sits at the bottom of the same block: do/while, not while
+                            let mut h_only = hb.clone();
+                            h_only.tail = Tail::None;
+                            g.regions.insert(h, Region::DoWhile { addr: h, cond: cond_text(*cc, cmp), body: Box::new(Region::Block(h_only)) });
+                            g.succ.insert(h, vec![*f]);
+                            changed = true;
+                            break 'outer;
+                        }
                         if t_in && !f_in {
                             (cond_text(*cc, cmp), false, Some(*t), vec![*f])
                         } else if f_in && !t_in {
@@ -875,6 +968,69 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
                     }
                 }
                 if escapes {
+                    // do-while: the header is only entered from outside plus the back edge,
+                    // and the single escape leaves from the back-edge source, whose other
+                    // edge returns to the header. That is `do { ... } while (cond);`.
+                    let mut ok = s != h;
+                    let mut escape: Option<u64> = None;
+                    for &n in &body_set {
+                        for x in g.succ.get(&n).cloned().unwrap_or_default() {
+                            if !lset.contains(&x) {
+                                if n != s || escape.is_some() {
+                                    ok = false;
+                                }
+                                escape = Some(x);
+                            }
+                        }
+                    }
+                    if ok {
+                        let preds = g.preds();
+                        let inside: Vec<u64> = preds.get(&h).cloned().unwrap_or_default().into_iter().filter(|p| lset.contains(p)).collect();
+                        ok = inside.iter().all(|p| *p == s);
+                    }
+                    if ok {
+                        let Some(Region::Block(hb)) = g.regions.get(&h).cloned() else { continue };
+                        let entry_ok = matches!(&hb.tail, Tail::Goto(t) | Tail::Fall(t) if lset.contains(t));
+                        let Some(Region::Block(sb)) = g.regions.get(&s).cloned() else { continue };
+                        let (cond, _) = match &sb.tail {
+                            Tail::Cond { cc, cmp, t, f } => {
+                                if *t == h {
+                                    (cond_text(*cc, cmp), *f)
+                                } else if *f == h {
+                                    (cond_text(negate_cc(*cc), cmp), *t)
+                                } else {
+                                    continue;
+                                }
+                            }
+                            _ => continue,
+                        };
+                        if !entry_ok || escape.is_none() {
+                            continue;
+                        }
+                        let mut h_only = hb.clone();
+                        h_only.tail = Tail::None;
+                        let mut s_only = sb.clone();
+                        s_only.tail = Tail::None;
+                        let inner_set: BTreeSet<u64> = body_set.iter().copied().filter(|&n| n != s).collect();
+                        let inner = if inner_set.is_empty() {
+                            Region::Seq(vec![])
+                        } else {
+                            let be = match &hb.tail {
+                                Tail::Goto(t) | Tail::Fall(t) => *t,
+                                _ => continue,
+                            };
+                            if !inner_set.contains(&be) {
+                                continue;
+                            }
+                            take_sub(&mut g, &inner_set, be, depth)
+                        };
+                        g.regions.remove(&s);
+                        let body = Region::Seq(vec![Region::Block(h_only), inner, Region::Block(s_only)]);
+                        g.regions.insert(h, Region::DoWhile { addr: h, cond, body: Box::new(body) });
+                        g.succ.insert(h, vec![escape.unwrap_or(0)]);
+                        changed = true;
+                        break;
+                    }
                     continue;
                 }
                 // collect exit targets for graph consistency
@@ -966,6 +1122,14 @@ fn collect_labels(r: &Region, out: &mut BTreeSet<u64>) {
                 out.insert(*t);
                 out.insert(*f);
             }
+            Tail::Switch { jt, default, .. } => {
+                for t in &jt.targets {
+                    out.insert(*t);
+                }
+                if let Some(d) = default {
+                    out.insert(*d);
+                }
+            }
             _ => {}
         },
         Region::Seq(v) => {
@@ -1003,7 +1167,7 @@ fn collect_labels(r: &Region, out: &mut BTreeSet<u64>) {
                 collect_labels(e, out);
             }
         }
-        Region::While { body, .. } => collect_labels(body, out),
+        Region::While { body, .. } | Region::DoWhile { body, .. } => collect_labels(body, out),
     }
 }
 
@@ -1051,6 +1215,14 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
             render_region(body, ind + 1, labels, present, out);
             out.push_str(&format!("{pad}}}\n"));
         }
+        Region::DoWhile { addr, cond, body } => {
+            if labels.contains(addr) {
+                out.push_str(&format!("{pad}loc_{addr:x}:\n"));
+            }
+            out.push_str(&format!("{pad}do {{\n"));
+            render_region(body, ind + 1, labels, present, out);
+            out.push_str(&format!("{pad}}} while ({cond});\n"));
+        }
     }
 }
 
@@ -1066,7 +1238,24 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
         return;
     }
     match &b.tail {
+        Tail::None => {}
         Tail::Ret(r) => out.push_str(&format!("{pad}{r}\n")),
+        Tail::Switch { index, jt, default } => {
+            out.push_str(&format!("{pad}switch ({index}) {{  // jump table @ {:#x}: {} cases, {}\n", jt.table_va, jt.entries, jt.kind));
+            for (i, t) in jt.targets.iter().enumerate() {
+                let note = if present.contains(t) { "" } else { "  /* outside decoded code */" };
+                out.push_str(&format!("{pad}    case {i}: goto loc_{t:x};{note}\n"));
+            }
+            if jt.entries > jt.targets.len() {
+                out.push_str(&format!("{pad}    /* ... +{} more cases */\n", jt.entries - jt.targets.len()));
+            }
+            if let Some(df) = default {
+                if present.contains(df) {
+                    out.push_str(&format!("{pad}    default: goto loc_{df:x};\n"));
+                }
+            }
+            out.push_str(&format!("{pad}}}\n"));
+        }
         Tail::Fall(t) | Tail::Goto(t) => {
             if present.contains(t) {
                 out.push_str(&format!("{pad}goto loc_{t:x};\n"));
@@ -1090,10 +1279,54 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
     }
 }
 
+const CALLEE_SAVED: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
+
+/// `push rbx` ... `pop rbx` is a saved register, not a stack value: name it.
+/// Only registers that are both saved and restored are renamed, and only inside
+/// the function that does it.
+fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64) -> Vec<String> {
+    let mut saved = Vec::new();
+    let pushed: Vec<String> = pblocks
+        .get(&entry)
+        .map(|b| {
+            b.stmts
+                .iter()
+                .filter_map(|s| s.strip_prefix("push(").and_then(|r| r.strip_suffix(");")).map(|r| r.to_string()))
+                .filter(|r| CALLEE_SAVED.contains(&r.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for r in pushed {
+        let pop = format!("{r} = pop();");
+        let restored = pblocks.values().any(|b| b.stmts.iter().any(|s| s == &pop));
+        if !restored {
+            continue;
+        }
+        let push = format!("push({r});");
+        if let Some(b) = pblocks.get_mut(&entry) {
+            for s in b.stmts.iter_mut() {
+                if *s == push {
+                    *s = format!("saved_{r} = {r};");
+                }
+            }
+        }
+        for b in pblocks.values_mut() {
+            for s in b.stmts.iter_mut() {
+                if *s == pop {
+                    *s = format!("{r} = saved_{r};");
+                }
+            }
+        }
+        saved.push(format!("saved_{r}"));
+    }
+    saved
+}
+
 /// Render the whole function as pseudo-C.
 pub fn render(d: &Disassembler, f: &Function) -> String {
     let frame = detect_frame(f, d.bits);
-    let pblocks = build_pblocks(d, f, &frame);
+    let mut pblocks = build_pblocks(d, f, &frame);
+    let saved = rewrite_saved(&mut pblocks, f.start);
     let mut regions: HashMap<u64, Region> = HashMap::new();
     let mut succ: HashMap<u64, Vec<u64>> = HashMap::new();
     let present: BTreeSet<u64> = pblocks.keys().copied().collect();
@@ -1127,6 +1360,9 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     out.push_str(&format!("// {} @ 0x{:x}\nvoid {}(void) {{\n", f.name, f.start, f.name));
     let mut decls: Vec<(String, u32)> = decl.into_iter().collect();
     decls.sort_by(|a, b| a.0.cmp(&b.0));
+    for name in &saved {
+        out.push_str(&format!("    u64 {name};\n"));
+    }
     for (name, size) in decls {
         if name.starts_with("var_") {
             let ty = match size {
