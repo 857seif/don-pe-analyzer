@@ -99,10 +99,10 @@ pub fn resolve(dll: &str, ordinal: u16) -> Option<&'static str> {
 
 /// Whether a stable ordinal table exists for this DLL at all. Lets the report
 /// say "no table for this DLL" instead of implying the ordinal is unknown.
+pub const TABLED_MODULES: &[&str] = &["ws2_32.dll", "wsock32.dll", "oleaut32.dll"];
+
 pub fn has_table(dll: &str) -> bool {
-    dll.eq_ignore_ascii_case("ws2_32.dll")
-        || dll.eq_ignore_ascii_case("wsock32.dll")
-        || dll.eq_ignore_ascii_case("oleaut32.dll")
+    TABLED_MODULES.iter().any(|d| dll.eq_ignore_ascii_case(d))
 }
 
 /// Human display for an import: resolve ordinal#N names via the table.
