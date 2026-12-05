@@ -12,6 +12,10 @@ use std::sync::mpsc;
 // surfaces with no blue cast, light grey text, grey headings, and quiet warm
 // accents. Every value here was sampled out of that image rather than guessed.
 const ACCENT: Color32 = Color32::from_rgb(0x9a, 0xa1, 0xa7); // headings, icons, buttons
+// The one place his design keeps a colour: the selected rail item and the mark
+// beside the name. Sampled from the active tab in the drawing, where the fill is
+// a dark teal and the label goes white.
+const FOCUS: Color32 = Color32::from_rgb(0x2e, 0x6f, 0x7a);
 const ACCENT2: Color32 = Color32::from_rgb(0xb0, 0xa8, 0xa2); // secondary headings
 const GOOD: Color32 = Color32::from_rgb(0x6f, 0xa8, 0x8a);
 const WARN: Color32 = Color32::from_rgb(0xc4, 0x8a, 0x66); // the copper from the bars
@@ -1467,7 +1471,11 @@ impl eframe::App for App {
                         ui.add_space(20.0);
                         if let Some(a) = &self.analysis {
                             let txt = if pill_long { verdict_badge(a) } else { verdict_badge_short(a) };
-                            pill_outlined(ui, &txt, verdict_color(a.verdict.level));
+                            // an opaque verdict is a finding, not a failure: his drawing
+                            // shows PROTECTED in amber and that reads correctly - the file
+                            // is protected, nothing has been proven about it either way
+                            let col = if a.verdict.opaque { WARN } else { verdict_color(a.verdict.level) };
+                            pill_outlined(ui, &txt, col);
                             ui.add_space(10.0);
                         }
                         let open = egui::Button::new(RichText::new("Open File").color(ACCENT).strong())
@@ -1683,16 +1691,16 @@ impl eframe::App for App {
                     let sel = gi == gsel;
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
                     if sel {
-                        ui.painter().rect_filled(r, 7.0, ACCENT.gamma_multiply(0.14));
-                        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(r.left(), r.top() + 6.0), egui::vec2(2.0, 20.0)), 1.0, ACCENT);
+                        ui.painter().rect_filled(r, 7.0, FOCUS.gamma_multiply(0.45));
+                        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(r.left(), r.top() + 6.0), egui::vec2(2.0, 20.0)), 1.0, FOCUS);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(r, 7.0, border().gamma_multiply(0.35));
                     }
                     let tile = egui::Rect::from_min_size(egui::pos2(r.left() + 10.0, r.center().y - 9.0), egui::vec2(18.0, 18.0));
-                    ui.painter().rect_filled(tile, 5.0, if sel { ACCENT } else { border() });
+                    ui.painter().rect_filled(tile, 5.0, if sel { FOCUS } else { border() });
                     let initial = name.chars().next().unwrap_or('?').to_string();
                     ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(10.5), if sel { bg() } else { fg() });
-                    ui.painter().text(egui::pos2(tile.right() + 9.0, r.center().y), egui::Align2::LEFT_CENTER, *name, egui::FontId::proportional(12.5), if sel { ACCENT } else { pick((0xae, 0xb8, 0xc2), (0x3a, 0x44, 0x50)) });
+                    ui.painter().text(egui::pos2(tile.right() + 9.0, r.center().y), egui::Align2::LEFT_CENTER, *name, egui::FontId::proportional(12.5), if sel { fg() } else { pick((0xae, 0xb8, 0xc2), (0x3a, 0x44, 0x50)) });
                     if resp.on_hover_text(ts[0].purpose()).clicked() && !sel { goto = Some(ts[0]); }
                     ui.add_space(2.0);
                 }
