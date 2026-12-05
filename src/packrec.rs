@@ -400,6 +400,54 @@ pub fn aspack_identify(code: &[u8]) -> Result<Option<&'static AspackLayout>, Str
     Ok(found)
 }
 
+/// One object of an ASPack LZX-era stub table: where the unpacked section
+/// goes, how big it is once decoded, and the flags to give its section header.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AspackObject {
+    pub va: u32,
+    pub size: u32,
+    pub flags: u32,
+}
+
+/// Read the object table an ASPack 2.1x stub keeps at `at`.
+///
+/// Real files carry 12-byte records - (va, size, flags), terminated by a zero
+/// va - and no count, while the legacy block path in recover_aspack_blocks
+/// expects a count followed by 16-byte records. Reading the first record's va
+/// as a count is what made every real ASPack 2.12 file fail with an
+/// unsupported-count error. Returns Ok(None) when the bytes are not shaped
+/// like the record table, so the caller can fall back to the legacy layout.
+pub fn aspack_object_table(code: &[u8], at: usize) -> Result<Option<Vec<AspackObject>>, String> {
+    let mut objects: Vec<AspackObject> = Vec::new();
+    let mut last_va = 0u32;
+    for i in 0..64 {
+        let p = at + i * 12;
+        let Some(rec) = code.get(p..p + 12) else { break };
+        let va = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let size = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+        let flags = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+        if va == 0 {
+            break;
+        }
+        // A record must describe a mapped, non-empty object in ascending order,
+        // and its flags must look like section characteristics (never zero, no
+        // bits outside the low word's image flags).
+        // Section characteristics: content bits (0x20..0x0200_0000) and memory
+        // bits (0x2000_0000..0x8000_0000) are expected, the alignment field
+        // (0x0000_FF00) is zero in every real ASPack record.
+        let flags_sane = flags & 0x0000_ff00 == 0 && flags & 0xe200_00e0 != 0;
+        if size == 0 || size > 256 * 1024 * 1024 || va <= last_va || !flags_sane {
+            return Ok(None);
+        }
+        last_va = va;
+        objects.push(AspackObject { va, size, flags });
+    }
+    if objects.len() < 2 {
+        return Ok(None);
+    }
+    Ok(Some(objects))
+}
+
 /// How far the stub entry the layouts were measured from sits inside `code`.
 /// Zero for a stub read from the entry point, +1 or so when the stub was
 /// located by section instead; the marker's real offset is the layout's
@@ -492,6 +540,16 @@ fn recover_aspack_blocks(
         .find(|s| s.name == ".aspack")
         .ok_or("missing ASPack section")?;
     let compressed = bytes(data, section.offset as usize, section.size as usize)?;
+    // The record table comes first: reading its first va as a block count is
+    // what broke this path on real files. The LZX codec is the one that
+    // applies to those, and it is not this function.
+    if let Some(objects) = aspack_object_table(code, table)? {
+        return Err(format!(
+            "ASPack {}: the stub carries the LZX object table ({} objects at stub+{table:#x}), not the legacy block table this decoder reads",
+            layout.name,
+            objects.len()
+        ));
+    }
     let count = u32le(code, table)? as usize;
     if count == 0 {
         return Ok(0);
