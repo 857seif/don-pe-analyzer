@@ -870,6 +870,20 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
             Ok(o)
         }
         None => {
+            let dump_ok = !facts.output_path.is_empty()
+                && std::fs::metadata(&facts.output_path).map(|m| m.len() > 0).unwrap_or(false);
+            if dump_ok {
+                std::fs::copy(&facts.output_path, out).map_err(|e| format!("could not write {out}: {e}"))?;
+                drop(&facts.output_path);
+                for (p, _, _) in &facts.recovered {
+                    drop(p);
+                }
+                let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+                return Ok(format!(
+                    "unpacked: {out}\nthe stub did not hand over to a rebuilt PE, so this file is the memory image at the point the run stopped ({size} bytes), not a rebuilt PE. It is structurally valid and re-parsed, never run.\nemulator: {} steps, stop: {}",
+                    facts.steps, facts.stop_reason
+                ));
+            }
             drop(&facts.output_path);
             for (p, _, _) in &facts.recovered {
                 drop(p);
