@@ -1403,6 +1403,73 @@ pub fn unpack_emu_facts(
         out.push_str(&deep.join("\n  "));
     }
     facts.inner_layers = inner.clone();
+    let entry_zeros = |bytes: &[u8], parsed: &crate::pe_info::Parsed| -> usize {
+        let entry = parsed.headers.entry_rva;
+        let Some(sec) = parsed.sections.iter().find(|s| {
+            entry >= s.virtual_address && entry < s.virtual_address.saturating_add(s.virtual_size.max(s.raw_size))
+        }) else {
+            return 0;
+        };
+        let off = sec.raw_offset as usize + (entry - sec.virtual_address) as usize;
+        if off >= bytes.len() {
+            return 0;
+        }
+        let end = (off + 16).min(bytes.len());
+        bytes[off..end].iter().filter(|b| **b == 0).count()
+    };
+    let mut note: Option<String> = None;
+    if facts.rebuilt.is_none() {
+        let best = facts
+            .recovered
+            .iter()
+            .filter(|(rp, _, _)| std::fs::metadata(rp).map(|m| m.len() > 0).unwrap_or(false))
+            .filter_map(|(rp, size, origin)| {
+                let bytes = std::fs::read(rp).ok()?;
+                let parsed = crate::pe_info::parse(bytes).ok()?;
+                Some((rp.clone(), *size, origin.clone(), parsed))
+            })
+            .max_by_key(|(_, size, _, _)| *size);
+        if let Some((rp, size, origin, parsed)) = best {
+            if std::fs::copy(&rp, &out_path).is_ok() {
+                facts.output_bytes = size;
+                let entry = parsed.headers.entry_rva;
+                let nsec = parsed.headers.num_sections;
+                let here = entry_zeros(&dump, &p);
+                let there = entry_zeros(&p.bytes, &p);
+                let mut n = format!(
+                    "the stub produced a complete PE ({size} bytes, {nsec} section(s), entry RVA {entry:#x}) and that payload is what was written, recovered from {origin}. It is structurally valid and re-parsed, never run"
+                );
+                if here > 0 && there == 0 {
+                    n.push_str(&format!(
+                        ". The memory image at the stop point was not used as the output: it has {here} zero byte(s) at the original entry RVA {entry:#x} while the file itself has code there"
+                    ));
+                }
+                note = Some(n);
+                let stale = format!(" ({} bytes,", dump.len());
+                let fresh = format!(" ({size} bytes,");
+                if let Some(pos) = out.find(&stale) {
+                    out.replace_range(pos..pos + stale.len(), &fresh);
+                }
+            }
+        }
+    }
+    if note.is_none() {
+        let here = entry_zeros(&dump, &p);
+        let there = entry_zeros(&p.bytes, &p);
+        if here > 0 && there == 0 {
+            note = Some(format!(
+                "this output is incomplete: the image has {here} zero byte(s) at the original entry RVA {:#x} while the file itself has code there, so the run did not restore the entry code",
+                p.headers.entry_rva
+            ));
+        }
+    }
+    if let Some(n) = note {
+        if let Some(pos) = out.find('\n') {
+            out.insert_str(pos, &format!("\n{n}"));
+        } else {
+            out.push_str(&format!("\n{n}"));
+        }
+    }
     Ok(out)
 }
 
