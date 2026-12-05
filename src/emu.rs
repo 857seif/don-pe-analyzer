@@ -675,6 +675,7 @@ pub struct Emu {
     apis: HashMap<u64, (String, String)>,
     /// fake module handle -> module name, so GetProcAddress can name its dll
     handles: HashMap<u64, String>,
+    crt_vars: HashMap<String, u64>,
     next_stub: u64,
     heap_next: u64,
     next_handle: u64,
@@ -896,6 +897,7 @@ impl Emu {
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
+            crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
             fake_env: fake_env(),
             stop: None,
@@ -2765,6 +2767,73 @@ impl Emu {
         self.next_handle += 0x10;
         self.next_handle
     }
+    fn crt_var(&mut self, key: &str) -> u64 {
+        if let Some(a) = self.crt_vars.get(key) {
+            return *a;
+        }
+        let a = self.heap_next;
+        self.heap_next += 16;
+        self.mem.map(a, 16);
+        self.crt_vars.insert(key.to_string(), a);
+        a
+    }
+
+    fn crt_block(&mut self) -> u64 {
+        if let Some(a) = self.crt_vars.get("block") {
+            return *a;
+        }
+        let path = "C:\\Users\\Sandbox\\AppData\\Local\\Temp\\sample.exe";
+        let base = self.heap_next;
+        self.heap_next += 0x400;
+        self.mem.map(base, 0x400);
+        let ansi = format!("{path}\0").into_bytes();
+        let _ = self.mem.write(base, &ansi);
+        let wide: Vec<u8> = format!("{path}\0").encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        let _ = self.mem.write(base + 0x100, &wide);
+        let _ = self.mem.write_int(base + 0x200, base, 4);
+        let _ = self.mem.write_int(base + 0x204, 0, 4);
+        let _ = self.mem.write_int(base + 0x220, 0, 4);
+        self.crt_vars.insert("block".to_string(), base);
+        base
+    }
+
+    fn crt_data_symbol(&mut self, n: &str) -> Option<u64> {
+        let data = matches!(
+            n,
+            "_acmdln" | "_wcmdln" | "_pgmptr" | "_wpgmptr" | "__argv" | "__argc" | "_environ" | "_wenviron"
+        );
+        if !data {
+            return None;
+        }
+        self.crt_symbol(n)
+    }
+
+    fn crt_symbol(&mut self, n: &str) -> Option<u64> {
+        let known = matches!(
+            n,
+            "_acmdln" | "__p__acmdln" | "_pgmptr" | "__p__pgmptr"
+                | "_wcmdln" | "__p__wcmdln" | "_wpgmptr" | "__p__wpgmptr"
+                | "__argv" | "__p___argv" | "__argc" | "__p___argc"
+                | "_environ" | "__p__environ" | "_wenviron" | "__p__wenviron"
+                | "__p__fmode" | "__p__commode" | "_errno" | "__doserrno"
+        );
+        if !known {
+            return None;
+        }
+        let b = self.crt_block();
+        let w = self.word();
+        let val = match n {
+            "_wcmdln" | "__p__wcmdln" | "_wpgmptr" | "__p__wpgmptr" => b + 0x100,
+            "__argv" | "__p___argv" => b + 0x200,
+            "_environ" | "__p__environ" | "_wenviron" | "__p__wenviron" => b + 0x220,
+            "__argc" | "__p___argc" => 1,
+            "__p__fmode" | "__p__commode" | "_errno" | "__doserrno" => 0,
+            _ => b,
+        };
+        let v = self.crt_var(n);
+        let _ = self.mem.write_int(v, val, w);
+        Some(v)
+    }
     fn arg_str(&self, n: usize, wide: bool) -> String {
         let va = self.arg(n);
         if va == 0 {
@@ -3132,6 +3201,11 @@ impl Emu {
                     return;
                 }
                 let fname = if raw.is_empty() { format!("{name_va:#x}") } else { raw };
+                if let Some(v) = self.crt_data_symbol(&fname) {
+                    self.log_api(dll, n, format!("module {:#x}, \"{fname}\"", self.arg(0)), format!("{v:#x} (fake CRT variable)"));
+                    self.ret(v);
+                    return;
+                }
                 let lib = self
                     .handles
                     .get(&self.arg(0))
@@ -3224,30 +3298,23 @@ impl Emu {
             (_, "VirtualFree") => { self.ret(1); }
             (_, "GetProcessHeap") => { self.ret(0x50000); }
             (_, "HeapCreate") => { let h = self.handle(); self.log_api(dll, n, "".into(), format!("{h:#x} (fake heap)")); self.ret(h); }
-            (_, "__p__fmode") | (_, "__p__commode") | (_, "__p___argc") | (_, "__p___argv") | (_, "__p__acmdln") | (_, "__p__wcmdln") | (_, "__p__environ") | (_, "__p__wenviron") | (_, "__p__pgmptr") | (_, "__p__wpgmptr") | (_, "_errno") | (_, "__doserrno") => {
-                let a = self.heap_next;
-                self.heap_next += 16;
-                self.mem.map(a, 16);
-                self.log_api(dll, n, "".into(), format!("{a:#x} (fake CRT variable)"));
-                self.ret(a);
+            (_, "__p__fmode") | (_, "__p__commode") | (_, "_errno") | (_, "__doserrno")
+            | (_, "_acmdln") | (_, "__p__acmdln") | (_, "_pgmptr") | (_, "__p__pgmptr")
+            | (_, "_wcmdln") | (_, "__p__wcmdln") | (_, "_wpgmptr") | (_, "__p__wpgmptr")
+            | (_, "__argv") | (_, "__p___argv") | (_, "__argc") | (_, "__p___argc")
+            | (_, "_environ") | (_, "__p__environ") | (_, "_wenviron") | (_, "__p__wenviron") => {
+                let v = self.crt_symbol(n).unwrap_or(0);
+                self.log_api(dll, n, "".into(), format!("{v:#x} (fake CRT variable)"));
+                self.ret(v);
             }
             (_, "__wgetmainargs") | (_, "__getmainargs") => {
-                let wide = n == "__wgetmainargs";
                 let (p_argc, p_argv, p_env) = (self.arg(0), self.arg(1), self.arg(2));
-                let base = self.heap_next;
-                self.heap_next += 0x100;
-                self.mem.map(base, 0x100);
-                let name = if wide { "don.exe\0".encode_utf16().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>() } else { b"don.exe\0".to_vec() };
-                for (i, b) in name.iter().enumerate() {
-                    let _ = self.mem.write_int(base + i as u64, *b as u64, 1);
-                }
-                let (argv_va, env_va) = (base + 0x40, base + 0x60);
-                let _ = self.mem.write_int(argv_va, base, 4);
-                let _ = self.mem.write_int(argv_va + 4, 0, 4);
-                let _ = self.mem.write_int(env_va, 0, 4);
-                let _ = self.mem.write_int(p_argc, 1, 4);
-                let _ = self.mem.write_int(p_argv, argv_va, 4);
-                let _ = self.mem.write_int(p_env, env_va, 4);
+                let w = self.word();
+                let base = self.crt_block();
+                let (argv_va, env_va) = (base + 0x200, base + 0x220);
+                let _ = self.mem.write_int(p_argc, 1, w);
+                let _ = self.mem.write_int(p_argv, argv_va, w);
+                let _ = self.mem.write_int(p_env, env_va, w);
                 self.log_api(dll, n, format!("{p_argc:#x}, {p_argv:#x}, {p_env:#x}"), "0 (fake argc/argv/env: one argument)".into());
                 self.ret(0);
             }
@@ -4231,6 +4298,7 @@ mod tests {
             },
             executed_dirty: HashSet::new(),
             handles: HashMap::new(),
+            crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
             fake_env: fake_env(),
             stop: None,
