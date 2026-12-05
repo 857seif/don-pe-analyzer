@@ -34,6 +34,10 @@ pub struct CertReport {
     pub timestamp_countersignature: bool,
     pub signing_time_attr: bool,
     pub flags: Vec<String>,
+    pub signer_count: usize,
+    pub signer_digest: String,
+    pub chain: Vec<String>,
+    pub chain_complete: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -166,6 +170,19 @@ fn alg_name(oid: &str) -> String {
         "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384",
         "1.2.840.10045.4.3.4" => "ecdsa-with-SHA512",
         "1.3.101.112" => "Ed25519",
+        "" => "",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+fn digest_name(oid: &str) -> String {
+    match oid {
+        "1.2.840.113549.2.5" => "MD5",
+        "1.3.14.3.2.26" => "SHA-1",
+        "2.16.840.1.101.3.4.2.1" => "SHA-256",
+        "2.16.840.1.101.3.4.2.2" => "SHA-384",
+        "2.16.840.1.101.3.4.2.3" => "SHA-512",
         "" => "",
         other => return other.to_string(),
     }
@@ -319,12 +336,36 @@ pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
     let Some(sd) = tlv(blob, expl.start) else { return r; };
     if sd.tag != 0x30 { return r; }
     for el in children(blob, sd.start, sd.end) {
-        if el.tag != 0xa0 { continue; } // certificates [0] IMPLICIT
+        if el.tag != 0xa0 { continue; }
         let mut off = el.start;
         while off < el.end {
             match parse_cert(blob, off) {
                 Some((c, next)) if next > off => { r.certs.push(c); off = next; }
                 _ => break,
+            }
+        }
+    }
+    for i in 0..r.certs.len().saturating_sub(1) {
+        let linked = !r.certs[i].issuer.is_empty() && r.certs[i].issuer == r.certs[i + 1].subject;
+        r.chain.push(format!(
+            "{} -> {}: {}",
+            i,
+            i + 1,
+            if linked { "issuer matches the next subject" } else { "issuer does not match the next subject" }
+        ));
+    }
+    let linked_pairs = (0..r.certs.len().saturating_sub(1))
+        .all(|i| !r.certs[i].issuer.is_empty() && r.certs[i].issuer == r.certs[i + 1].subject);
+    let root_closes = r.certs.last().map(|c| c.self_signed).unwrap_or(false);
+    r.chain_complete = r.certs.len() > 1 && linked_pairs && root_closes;
+    let kids = children(blob, sd.start, sd.end);
+    if let Some(si_set) = kids.iter().rev().find(|t| t.tag == 0x31) {
+        let signers = children(blob, si_set.start, si_set.end);
+        r.signer_count = signers.len();
+        if let Some(first) = signers.first() {
+            let f = children(blob, first.start, first.end);
+            if let Some(alg) = f.get(1) {
+                r.signer_digest = digest_name(&oid_of(blob, alg));
             }
         }
     }
@@ -350,6 +391,14 @@ mod tests {
         assert_eq!(eku_name("1.3.6.1.5.5.7.3.3"), "codeSigning");
         assert_eq!(eku_name("1.3.6.1.5.5.7.3.8"), "timeStamping");
         assert_eq!(eku_name("1.2.3"), "1.2.3");
+    }
+
+    #[test]
+    fn digest_algorithms_are_named() {
+        assert_eq!(digest_name("2.16.840.1.101.3.4.2.1"), "SHA-256");
+        assert_eq!(digest_name("1.3.14.3.2.26"), "SHA-1");
+        assert_eq!(digest_name("1.2.3.4"), "1.2.3.4");
+        assert_eq!(digest_name(""), "");
     }
 
     #[test]
