@@ -458,9 +458,11 @@ pub fn unpack_pe(data: &[u8]) -> Result<MpressUnpack, String> {
         .ok_or("unknown MPRESS fix stub version")?;
 
     let hints_at = fix_stub_off + fix.import_hints as usize;
-    let import_hints = hints_at
-        .checked_add(u32le(&blob, hints_at)? as usize)
-        .ok_or("MPRESS import hints offset overflow")?;
+    // The hint word is a signed 32-bit delta from the fix stub, and it is
+    // negative on real stubs (mpress-real.exe carries 0xFFFFF923), so the sum
+    // must wrap in 32 bits exactly as the reference implementation's u32
+    // arithmetic does. Widening to usize here rejected every real file.
+    let import_hints = (hints_at as u32).wrapping_add(u32le(&blob, hints_at)?) as usize;
     if import_hints >= blob.len() {
         return Err("MPRESS import hints outside unpacked content".into());
     }
@@ -527,10 +529,13 @@ pub fn unpack_pe(data: &[u8]) -> Result<MpressUnpack, String> {
     w32(&mut blob, rp, 0);
 
     // OEP (read before the fix stub is zeroed).
-    let oep_rva = (packed.rva as i64
-        + fix_stub_off as i64
-        + fix.import_hints as i64
-        + u32le(&blob, fix_stub_off + fix.oep as usize)? as i64) as u32;
+    // Same wrapping rule as the hints offset above: the OEP word is a signed
+    // delta from the fix stub and is added in 32-bit space.
+    let oep_rva = packed
+        .rva
+        .wrapping_add(fix_stub_off as u32)
+        .wrapping_add(fix.import_hints)
+        .wrapping_add(u32le(&blob, fix_stub_off + fix.oep as usize)?);
     let in_packed = oep_rva >= packed.rva && oep_rva < packed.rva + blob.len() as u32;
     if !in_packed {
         return Err("MPRESS OEP outside unpacked content".into());
