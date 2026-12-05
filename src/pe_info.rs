@@ -496,6 +496,30 @@ fn rich_tool_name(prod: u16) -> String {
     }
 }
 
+fn coff_long_name(bytes: &[u8], sym_ptr: u32, nsym: u32, raw: &str) -> Option<String> {
+    let off: usize = raw.strip_prefix('/')?.parse().ok()?;
+    let table = (sym_ptr as usize).checked_add((nsym as usize).checked_mul(18)?)?;
+    if table.checked_add(4)? > bytes.len() {
+        return None;
+    }
+    let size = u32::from_le_bytes([bytes[table], bytes[table + 1], bytes[table + 2], bytes[table + 3]]) as usize;
+    if size < 4 || off == 0 {
+        return None;
+    }
+    let end = table.checked_add(size)?.min(bytes.len());
+    let from = table.checked_add(off)?;
+    if from >= end {
+        return None;
+    }
+    let stop = bytes[from..end].iter().position(|b| *b == 0).map(|p| from + p).unwrap_or(end);
+    let name = String::from_utf8_lossy(&bytes[from..stop]).to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     let (headers, sections, imports, exports, export_dll_name, export_dir, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir) = {
         let pe = match PE::parse(&bytes) {
@@ -517,7 +541,9 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         let dir_rva = |g: Option<&goblin::pe::data_directories::DataDirectory>| g.map(|d| (d.virtual_address, d.size)).unwrap_or((0, 0));
         let mut sections = Vec::new();
         for s in &pe.sections {
-            let name = s.name().unwrap_or("?").to_string();
+            let raw_name = s.name().unwrap_or("?").to_string();
+            let name = coff_long_name(&bytes, coff.pointer_to_symbol_table, coff.number_of_symbol_table, &raw_name)
+                .unwrap_or(raw_name);
             let off = s.pointer_to_raw_data as usize;
             let sz = s.size_of_raw_data as usize;
             let data = if off < bytes.len() {
@@ -1652,5 +1678,34 @@ mod export_table_tests {
         put32(&mut b, 0x200 + 0x1c, 0x2);
         let out = export_table_entries(&b, &sec(), 0x1000, 0x200);
         assert!(out.is_empty(), "junk tables must not produce entries: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod coff_name_tests {
+    use super::coff_long_name;
+
+    #[test]
+    fn a_slash_number_resolves_through_the_string_table() {
+        let mut bytes = vec![0u8; 0x40];
+        let table = 0x20usize;
+        let names: &[u8] = b".longname\x00other\x00";
+        let size = (4 + names.len()) as u32;
+        bytes[table..table + 4].copy_from_slice(&size.to_le_bytes());
+        bytes[table + 4..table + 4 + names.len()].copy_from_slice(names);
+        assert_eq!(coff_long_name(&bytes, table as u32, 0, "/4").as_deref(), Some(".longname"));
+    }
+
+    #[test]
+    fn a_table_past_the_end_of_the_file_resolves_to_nothing() {
+        let bytes = vec![0u8; 0x40];
+        assert_eq!(coff_long_name(&bytes, 0x24400, 2355, "/4"), None);
+    }
+
+    #[test]
+    fn ordinary_names_are_left_alone() {
+        let bytes = vec![0u8; 0x40];
+        assert_eq!(coff_long_name(&bytes, 0x20, 0, ".text"), None);
+        assert_eq!(coff_long_name(&bytes, 0x20, 0, "/abc"), None);
     }
 }
