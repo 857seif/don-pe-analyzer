@@ -261,3 +261,17 @@ mod tests {
         for i in IMPS { assert!(i.mitre.starts_with('T') && !i.all_of.is_empty()); }
     }
 }
+
+/// Every category the evasion tables can emit, for technique and scoring coverage.
+pub fn categories() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = Vec::new();
+    v.extend(OPS.iter().map(|o| o.category));
+    v.extend(GROUPS.iter().map(|g| g.category));
+    v.extend(IMPS.iter().map(|i| i.category));
+    v.extend_from_slice(&INLINE_CATEGORIES);
+    v.sort();
+    v.dedup();
+    v
+}
+
+const INLINE_CATEGORIES: &[&str] = &["api hashing", "encoding", "impact", "obfuscation"];
