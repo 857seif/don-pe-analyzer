@@ -3496,6 +3496,45 @@ impl Emu {
     fn ret(&mut self, v: u64) {
         self.cpu.regs[RAX] = if self.bits == 32 { v & 0xFFFF_FFFF } else { v };
     }
+    fn module_stem(name: &str) -> String {
+        let l = name.trim().to_ascii_lowercase();
+        let base = l.rsplit(['\\', '/']).next().unwrap_or(&l).to_string();
+        base.strip_suffix(".dll").unwrap_or(&base).to_string()
+    }
+
+    fn module_region(&self) -> (u64, u64) {
+        if self.bits == 32 { (0x7E20_0000, 0x7F00_0000) } else { (0x7FEF_F200_0000, 0x7FEF_F800_0000) }
+    }
+
+    /// A loaded module's handle is the base of a mapped image with a readable
+    /// DOS/NT header, so a program that walks from the handle to the header
+    /// finds one. kernel32 and ntdll keep their own bases; every other name gets
+    /// the next slot of the module region, the same slot on every load. When the
+    /// region is full the old small handle is the fallback and the caller can
+    /// tell, since it is not inside the region.
+    fn module_base_for(&mut self, name: &str) -> u64 {
+        let stem = Self::module_stem(name);
+        let (ntdll_base, k32_base) = fake_module_bases(self.bits != 32);
+        if stem == "kernel32" {
+            return k32_base;
+        }
+        if stem == "ntdll" {
+            return ntdll_base;
+        }
+        if let Some((&h, _)) = self.handles.iter().find(|(_, v)| Self::module_stem(v) == stem) {
+            return h;
+        }
+        let (lo, hi) = self.module_region();
+        let used = self.handles.keys().filter(|h| **h >= lo && **h < hi).count() as u64;
+        let base = lo + used * FAKE_MODULE_SIZE;
+        if base + FAKE_MODULE_SIZE > hi {
+            return self.handle();
+        }
+        self.mem.map(base, FAKE_MODULE_SIZE);
+        let _ = write_fake_pe_header(&mut self.mem, base, self.bits != 32);
+        base
+    }
+
     fn handle(&mut self) -> u64 {
         self.next_handle += 0x10;
         self.next_handle
@@ -3986,7 +4025,7 @@ impl Emu {
             }
             (_, "LoadLibraryA") | (_, "LoadLibraryW") | (_, "LoadLibraryExA") | (_, "LoadLibraryExW") => {
                 let lib = self.arg_str(0, wide);
-                let h = self.handle();
+                let h = self.module_base_for(&lib);
                 if !lib.is_empty() {
                     self.handles.insert(h, lib.clone());
                 }
@@ -5217,6 +5256,32 @@ mod tests {
         assert_eq!(call(&mut e, "InterlockedExchangeAdd", 7, 3, 0), (7, 10), "exchange-add returns the OLD value");
         assert_eq!(call(&mut e, "InterlockedCompareExchange", 7, 9, 7), (7, 9), "equal comparand stores the exchange value");
         assert_eq!(call(&mut e, "InterlockedCompareExchange", 7, 9, 8), (7, 7), "unequal comparand leaves the cell alone");
+    }
+
+    #[test]
+    fn a_loaded_module_handle_is_the_base_of_a_readable_image() {
+        let mut e = blob_emu32(&[0xc3]);
+        e.bits = 32;
+        let name = 0x7000_0000u64;
+        e.mem.map(name, PAGE);
+        let mut load = |e: &mut Emu, lib: &str| -> u64 {
+            e.mem.write_at_load(name, lib.as_bytes()).unwrap();
+            e.mem.write_at_load(name + lib.len() as u64, &[0]).unwrap();
+            let sp = e.cpu.regs[RSP];
+            e.mem.write_int(sp, 0x0040_1000, 4).unwrap();
+            e.mem.write_int(sp + 4, name, 4).unwrap();
+            e.dispatch_api("kernel32.dll", "LoadLibraryA");
+            e.cpu.regs[RAX] & 0xFFFF_FFFF
+        };
+        let a = load(&mut e, "gdi32.dll");
+        let b = load(&mut e, "ole32.dll");
+        let a2 = load(&mut e, "GDI32.DLL");
+        assert_ne!(a, b, "two modules get two bases");
+        assert_eq!(a, a2, "a second load of the same module returns the same handle");
+        assert_eq!(a % 0x1000, 0, "a handle is a page-aligned base");
+        assert_eq!(e.mem.read(a, 2).unwrap(), b"MZ", "the handle points at a DOS header");
+        let nt = a + e.mem.read_int(a + 0x3c, 4).unwrap();
+        assert_eq!(e.mem.read(nt, 4).unwrap(), b"PE\0\0", "and the header leads to an NT header");
     }
 
     fn blob_emu(code: &[u8]) -> Emu {
