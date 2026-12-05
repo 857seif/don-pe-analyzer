@@ -301,6 +301,7 @@ pub struct IconEntry {
     pub bit_count: u16,
     pub bytes: u32,
     pub id: u16,
+    pub image_sha256: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -325,6 +326,7 @@ pub struct BoundImport {
     pub timestamp: u32,
     pub timestamp_utc: String,
     pub forwarders: u16,
+    pub kind: String,
 }
 
 #[derive(Serialize)]
@@ -368,6 +370,7 @@ pub struct Parsed {
     pub directories: Vec<DataDir>,
     pub bound_imports: Vec<BoundImport>,
     pub string_tables: Vec<String>,
+    pub string_ids: Vec<(u32, String)>,
     pub icon_groups: Vec<IconGroup>,
     pub version_infos: Vec<(String, VersionInfo)>,
     pub checksum_computed: Option<u32>,
@@ -878,6 +881,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         directories: Vec::new(),
         bound_imports: Vec::new(),
         string_tables: Vec::new(),
+        string_ids: Vec::new(),
         icon_groups: Vec::new(),
         version_infos: Vec::new(),
         checksum_computed: None,
@@ -1028,14 +1032,15 @@ impl Parsed {
         out
     }
 
-    fn parse_string_tables(&self) -> Vec<String> {
+    fn parse_string_tables(&self) -> Vec<(u32, String)> {
         let mut out = Vec::new();
         for r in self.resources.iter().filter(|r| r.type_id == 6) {
+            let block = r.name_label.as_deref().and_then(|n| n.parse::<u32>().ok()).unwrap_or(r.id);
             let Some(off) = self.rva_to_offset(r.rva) else { continue };
             let end = (off + r.size as usize).min(self.bytes.len());
             let d = &self.bytes[off..end];
             let mut p = 0usize;
-            for _ in 0..16 {
+            for slot in 0..16u32 {
                 if p + 2 > d.len() {
                     break;
                 }
@@ -1053,7 +1058,8 @@ impl Parsed {
                     }
                     p = p.saturating_add(n * 2);
                     if !text.trim().is_empty() && out.len() < 512 {
-                        out.push(text);
+                        let id = block.saturating_sub(1).saturating_mul(16).saturating_add(slot);
+                        out.push((id, text));
                     }
                 }
                 if p >= d.len() {
@@ -1062,6 +1068,13 @@ impl Parsed {
             }
         }
         out
+    }
+
+    fn icon_image_hash(&self, id: u16) -> Option<String> {
+        let r = self.resources.iter().find(|r| r.type_id == 3 && r.id == id as u32)?;
+        let b = self.bytes_at_rva(r.rva)?;
+        let n = (r.size as usize).min(b.len());
+        Some(crate::hashes::hex(&crate::hashes::md5(&b[..n])))
     }
 
     fn parse_icon_groups(&self) -> Vec<IconGroup> {
@@ -1089,7 +1102,11 @@ impl Parsed {
                     bit_count: u16::from_le_bytes([d[e + 6], d[e + 7]]),
                     bytes: u32::from_le_bytes([d[e + 8], d[e + 9], d[e + 10], d[e + 11]]),
                     id: u16::from_le_bytes([d[e + 12], d[e + 13]]),
+                    image_sha256: None,
                 });
+            }
+            for icon in &mut icons {
+                icon.image_sha256 = self.icon_image_hash(icon.id);
             }
             out.push(IconGroup {
                 name: r.name_label.clone().unwrap_or_else(|| format!("#{}", r.id)),
@@ -1104,21 +1121,40 @@ impl Parsed {
     fn parse_bound_imports(&self, dir: u32) -> Vec<BoundImport> {
         let mut out = Vec::new();
         let Some(base) = self.rva_to_offset(dir) else { return out };
-        for i in 0..256usize {
-            let e = base + i * 8;
+        let name_of = |at: usize| -> String {
+            if at >= self.bytes.len() {
+                return String::new();
+            }
+            let tail = &self.bytes[at..];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len()).min(256);
+            String::from_utf8_lossy(&tail[..end]).to_string()
+        };
+        let mut off = 0usize;
+        for _ in 0..256usize {
+            let e = base + off;
             let (Some(tds), Some(name_off), Some(fwd)) = (self.u32_off(e), self.u16_off(e + 4), self.u16_off(e + 6)) else { break };
             if tds == 0 && name_off == 0 {
                 break;
             }
-            let name_at = base + name_off as usize;
-            let dll = if name_at < self.bytes.len() {
-                let tail = &self.bytes[name_at..];
-                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len()).min(256);
-                String::from_utf8_lossy(&tail[..end]).to_string()
-            } else {
-                String::new()
-            };
-            out.push(BoundImport { dll, timestamp: tds, timestamp_utc: utc_string(tds), forwarders: fwd });
+            out.push(BoundImport {
+                dll: name_of(base + name_off as usize),
+                timestamp: tds,
+                timestamp_utc: utc_string(tds),
+                forwarders: fwd,
+                kind: "module".to_string(),
+            });
+            for k in 0..fwd as usize {
+                let fe = e + 8 + k * 8;
+                let (Some(fts), Some(fname)) = (self.u32_off(fe), self.u16_off(fe + 4)) else { break };
+                out.push(BoundImport {
+                    dll: name_of(base + fname as usize),
+                    timestamp: fts,
+                    timestamp_utc: utc_string(fts),
+                    forwarders: 0,
+                    kind: "forwarder".to_string(),
+                });
+            }
+            off += 8 + 8 * fwd as usize;
         }
         out
     }
@@ -1463,7 +1499,8 @@ impl Parsed {
             }
         }
         self.version_infos = self.collect_version_infos();
-        self.string_tables = self.parse_string_tables();
+        self.string_ids = self.parse_string_tables();
+        self.string_tables = self.string_ids.iter().map(|(_, s)| s.clone()).collect();
         self.icon_groups = self.parse_icon_groups();
         let man = self.resources.iter().find(|r| r.type_id == 24).cloned();
         if let Some(m) = man {
@@ -2477,10 +2514,12 @@ mod image_tests {
         put16(&mut b, t + 6, 1);
         b[t + 0x20..t + 0x20 + 13].copy_from_slice(b"KERNEL32.dll\0");
         let p = parse(b).expect("parse");
-        assert_eq!(p.bound_imports.len(), 1, "{:?}", p.bound_imports);
+        assert_eq!(p.bound_imports.len(), 2, "{:?}", p.bound_imports);
         assert_eq!(p.bound_imports[0].dll, "KERNEL32.dll");
+        assert_eq!(p.bound_imports[0].kind, "module");
         assert_eq!(p.bound_imports[0].forwarders, 1);
         assert_eq!(p.bound_imports[0].timestamp, 1_600_000_000);
+        assert_eq!(p.bound_imports[1].kind, "forwarder");
     }
 
     #[test]
