@@ -313,6 +313,17 @@ pub struct IconGroup {
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct SectionFact {
+    pub name: String,
+    pub raw_size: u32,
+    pub virtual_size: u32,
+    pub entropy: f64,
+    pub high_entropy: bool,
+    pub disk_beyond_virtual: u32,
+    pub virtual_not_on_disk: u32,
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct DllImportStats {
     pub dll: String,
     pub by_name: usize,
@@ -1374,6 +1385,31 @@ impl Parsed {
         }
         w.truncate(40);
         w
+    }
+
+    pub fn section_facts(&self) -> Vec<SectionFact> {
+        self.sections
+            .iter()
+            .map(|s| SectionFact {
+                name: s.name.clone(),
+                raw_size: s.raw_size,
+                virtual_size: s.virtual_size,
+                entropy: s.entropy,
+                high_entropy: s.entropy >= 7.0,
+                disk_beyond_virtual: s.raw_size.saturating_sub(s.virtual_size),
+                virtual_not_on_disk: s.virtual_size.saturating_sub(s.raw_size),
+            })
+            .collect()
+    }
+
+    pub fn overlay_line(&self) -> String {
+        match &self.overlay {
+            None => "no bytes after the last section".to_string(),
+            Some(o) => format!(
+                "{} bytes after the last section, starting at file offset 0x{:x} (entropy {:.2} bits/byte)",
+                o.size, o.offset, o.entropy
+            ),
+        }
     }
 
     pub fn import_stats(&self) -> Vec<DllImportStats> {
@@ -2779,6 +2815,35 @@ mod depth_tests {
         assert_eq!(u.frame_register, None);
         assert_eq!(u.frame_offset, 5);
         assert_eq!(u.handler_rva, Some(0x1_2345));
+    }
+
+    #[test]
+    fn section_facts_carry_entropy_and_slack() {
+        let mut b = sample();
+        for i in 0..0x200usize {
+            b[0x200 + i] = (i % 256) as u8;
+        }
+        let p = parse(b).expect("parse");
+        let f = p.section_facts();
+        assert_eq!(f.len(), 1);
+        assert!((f[0].entropy - 8.0).abs() < 1e-9, "{}", f[0].entropy);
+        assert!(f[0].high_entropy);
+        assert_eq!(f[0].disk_beyond_virtual, 0x100);
+        assert_eq!(f[0].virtual_not_on_disk, 0);
+    }
+
+    #[test]
+    fn an_overlay_is_a_size_and_an_offset_and_none_says_so() {
+        let p = parse(sample()).expect("parse");
+        assert_eq!(p.overlay_line(), "no bytes after the last section");
+        let mut b = sample();
+        b.extend(std::iter::repeat(0x41u8).take(0x100));
+        let p = parse(b).expect("parse");
+        let line = p.overlay_line();
+        assert!(
+            line.starts_with("256 bytes after the last section, starting at file offset 0x400"),
+            "{line}"
+        );
     }
 
     #[test]
