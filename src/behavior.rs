@@ -540,3 +540,31 @@ pub fn scan_parsed(p: &Parsed, strings: &[String]) -> Vec<Behavior> {
     v.extend(crate::evasion::scan(p));
     v
 }
+
+/// Every behaviour category a detector can emit, so technique coverage and the
+/// scoring table can be checked without running a file.
+pub fn categories() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = DETS.iter().map(|d| d.category).collect();
+    v.extend_from_slice(&HAND_CATEGORIES);
+    v.sort();
+    v.dedup();
+    v
+}
+
+pub const HAND_CATEGORIES: &[&str] = &[
+    "anti-VM / anti-sandbox",
+    "anti-debug",
+    "collection",
+    "credential access",
+    "execution",
+    "exfiltration",
+    "impact",
+    "keylogging",
+    "lateral movement",
+    "network",
+    "persistence",
+    "privilege escalation",
+    "process injection",
+    "screen capture",
+    "surveillance",
+];
