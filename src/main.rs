@@ -352,6 +352,19 @@ enum Cmd {
         /// max instructions to execute
         #[arg(long, default_value_t = 1_000_000)]
         steps: u64,
+        /// print the last 256 instructions before the stop, with disassembly and
+        /// registers, to stderr
+        #[arg(long)]
+        trace: bool,
+        /// print the last executions of one address instead of the last steps
+        #[arg(long, value_name = "VA")]
+        trace_at: Option<String>,
+        /// disassemble COUNT instructions at VA in the live image when the run stops
+        #[arg(long, value_name = "VA:COUNT")]
+        asm: Option<String>,
+        /// dump LEN bytes at VA from the live image when the run stops
+        #[arg(long, value_name = "VA:LEN")]
+        dump: Option<String>,
     },
     /// Try to decode an unknown payload automatically: compression (zlib, gzip,
     /// raw deflate, LZMA), base64/hex, single-byte and repeating-key XOR (including
@@ -409,6 +422,19 @@ enum Cmd {
 fn parse_addr(s: &str) -> Option<u64> {
     let t = s.trim_start_matches("0x").trim_start_matches("sub_");
     u64::from_str_radix(t, 16).ok()
+}
+
+fn parse_span(spec: &str, flag: &str) -> Result<(u64, usize)> {
+    let (a, b) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("{flag} needs VA:COUNT, got {spec}"))?;
+    let va = parse_addr(a).ok_or_else(|| anyhow::anyhow!("{flag} needs a hex address, got {a}"))?;
+    let n: usize = b
+        .trim()
+        .parse()
+        .or_else(|_| usize::from_str_radix(b.trim().trim_start_matches("0x"), 16))
+        .map_err(|_| anyhow::anyhow!("{flag} needs a decimal or hex count, got {b}"))?;
+    Ok((va, n))
 }
 
 fn pick<'a>(d: &disasm::Disassembler, funcs: &'a [disasm::Function], sel: &Option<String>) -> Result<&'a disasm::Function> {
@@ -2077,8 +2103,29 @@ fn main() -> Result<()> {
                 Err(e) => { println!("{e}"); std::process::exit(1); }
             }
         }
-        Cmd::Emulate { steps } => {
-            let e = emu::Emu::load(&p, steps).map_err(|e| anyhow::anyhow!("emulator: {e}"))?;
+        Cmd::Emulate { steps, trace, trace_at, asm, dump } => {
+            let at = match trace_at.as_deref() {
+                Some(spec) => Some(parse_addr(spec).ok_or_else(|| anyhow::anyhow!("--trace-at needs a hex address, got {spec}"))?),
+                None => None,
+            };
+            let asm = match asm.as_deref() {
+                Some(spec) => Some(parse_span(spec, "--asm")?),
+                None => None,
+            };
+            let dump = match dump.as_deref() {
+                Some(spec) => Some(parse_span(spec, "--dump")?),
+                None => None,
+            };
+            let mut e = emu::Emu::load(&p, steps).map_err(|e| anyhow::anyhow!("emulator: {e}"))?;
+            if trace || at.is_some() {
+                e = e.with_trace(true, None).with_trace_max(256).with_trace_at(at);
+            }
+            if asm.is_some() {
+                e = e.with_asm(asm);
+            }
+            if dump.is_some() {
+                e = e.with_debug(0, dump);
+            }
             let r = e.run();
             if cli.json { println!("{}", serde_json::to_string_pretty(&r)?) } else { emu::print_human(&r) }
         }
