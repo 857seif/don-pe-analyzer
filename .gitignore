@@ -9,3 +9,5 @@ target/
 __pycache__/
 *.pyc
 !tests/fixtures/*.pyc
+*.memimage.bin
+*.recovered.bin
