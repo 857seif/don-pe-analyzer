@@ -8,3 +8,4 @@ target/
 *.unpacked/*
 __pycache__/
 *.pyc
+!tests/fixtures/*.pyc
