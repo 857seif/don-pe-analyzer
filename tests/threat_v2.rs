@@ -377,7 +377,9 @@ fn a_quiet_verdict_says_what_came_back_clean() {
         behaviors: &[],
         import_names: &names(&["GetProcAddress", "CreateFileW", "RegOpenKeyExW"]),
         strings: &found(&["hello world", "an ordinary updater"]),
+        sections: 4,
         rule_points: 0,
+        rules_ran: true,
         structure_alerts: 0,
         writable_executable_section: false,
         entry_in_code: true,
@@ -397,7 +399,9 @@ fn a_quiet_verdict_says_what_came_back_clean() {
         behaviors: &[b("credential access", "LSASS memory read", "high")],
         import_names: &names(&["WriteProcessMemory", "ReadProcessMemory", "CryptEncrypt", "CreateService"]),
         strings: &found(&["powershell -enc SQBFAFgA"]),
+        sections: 4,
         rule_points: 8,
+        rules_ran: true,
         structure_alerts: 2,
         writable_executable_section: true,
         entry_in_code: false,
@@ -409,6 +413,49 @@ fn a_quiet_verdict_says_what_came_back_clean() {
     for bad in ["injection", "encryption", "structural anomaly", "signature rules", "compressed"] {
         assert!(!loud_names.iter().any(|n| n.contains(bad)), "{bad} claimed clean: {loud_names:?}");
     }
+}
+
+#[test]
+fn a_check_that_inspected_nothing_reports_nothing() {
+    let empty = verdict::CheckInputs {
+        behaviors: &[],
+        import_names: &[],
+        strings: &[],
+        sections: 0,
+        rule_points: 0,
+        rules_ran: false,
+        structure_alerts: 0,
+        writable_executable_section: false,
+        entry_in_code: false,
+        max_section_entropy: 0.0,
+    };
+    let checks = verdict::clean_evidence(&empty);
+    assert!(
+        checks.is_empty(),
+        "a file the parser could not read must not read as checked clean: {:?}",
+        checks.iter().map(|c| c.name).collect::<Vec<_>>()
+    );
+
+    // a stub with no imports and almost no strings is not a clean import table
+    let thin = verdict::CheckInputs {
+        behaviors: &[],
+        import_names: &[],
+        strings: &found(&["tiny"]),
+        sections: 2,
+        rule_points: 0,
+        rules_ran: false,
+        structure_alerts: 0,
+        writable_executable_section: false,
+        entry_in_code: true,
+        max_section_entropy: 5.0,
+    };
+    let thin_checks = verdict::clean_evidence(&thin);
+    let names: Vec<&str> = thin_checks.iter().map(|c| c.name).collect();
+    assert!(!names.iter().any(|n| n.contains("import")), "no import table was read: {names:?}");
+    assert!(!names.iter().any(|n| n.contains("signature rules")), "the rules never ran: {names:?}");
+    assert!(!names.iter().any(|n| n.contains("command line")), "too few strings to judge: {names:?}");
+    // what it did inspect, it can speak about
+    assert!(names.iter().any(|n| n.contains("compressed or encrypted")), "{names:?}");
 }
 
 #[test]
