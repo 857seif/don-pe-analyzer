@@ -730,7 +730,7 @@ pub struct EmuReport {
 
 // ---------------------------------------------------------------- emulator
 
-const QUIET_STEPS: u64 = 20_000;
+const QUIET_STEPS: u64 = 2_000_000;
 
 pub struct Emu {
     pub mem: Memory,
@@ -1807,17 +1807,18 @@ impl Emu {
                 }
             }
             if self.unpack_armed && self.steps >= os + QUIET_STEPS {
-                let quiet = self.steps.saturating_sub(self.last_write_step.max(os));
-                let steady = self.steps.saturating_sub(self.last_write_step) < 200_000;
-                let ceiling = os + if steady { 100_000_000 } else { 5_000_000 };
+                let quiet = self.steps.saturating_sub(self.last_heap_write.max(os));
                 if quiet >= QUIET_STEPS {
                     self.stop = Some(format!(
                         "unpacking heuristic: stopped {QUIET_STEPS} steps after the last memory write (OEP candidate {}, {} steps total, last rip {:#x}, decryption window extended while writes continued)",
                         self.oep_label(), self.steps, self.cpu.rip));
                     return;
                 }
-                if self.steps >= ceiling {
-                    self.stop = Some(format!("unpacking heuristic: hard step ceiling ({ceiling}) reached while memory was still being written - decryption did not finish"));
+                if self.steps >= self.step_ceiling {
+                    self.stop = Some(format!(
+                        "unpacking heuristic: step ceiling ({}) reached while memory was still being written - decryption did not finish",
+                        self.step_ceiling
+                    ));
                     return;
                 }
             }
