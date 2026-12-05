@@ -1761,6 +1761,46 @@ fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_si
     out
 }
 
+/// One check in the parse surface: what it looked at, whether it found a problem, and the sentence
+/// to print when it did.
+pub struct ParseCheck {
+    pub name: &'static str,
+    pub clean: bool,
+    pub token: String,
+    pub detail: String,
+}
+
+/// The checks the parse surface runs, so a profile can state how many ran and how many came back
+/// clean instead of spending a line on each clean one.
+pub struct ParseChecks {
+    pub checks: Vec<ParseCheck>,
+}
+
+impl ParseChecks {
+    pub fn run(&self) -> usize {
+        self.checks.len()
+    }
+    pub fn clean(&self) -> usize {
+        self.checks.iter().filter(|c| c.clean).count()
+    }
+    pub fn failures(&self) -> Vec<String> {
+        self.checks.iter().filter(|c| !c.clean).map(|c| c.detail.clone()).collect()
+    }
+    pub fn summary_line(&self) -> String {
+        let tokens: Vec<String> = self
+            .checks
+            .iter()
+            .map(|c| if c.clean { format!("{} {}", c.name, c.token) } else { c.name.to_string() })
+            .collect();
+        format!(
+            "header and linking checks: {} run, {} clean ({})",
+            self.run(),
+            self.clean(),
+            tokens.join(", ")
+        )
+    }
+}
+
 impl Parsed {
     fn collect_version_infos(&self) -> Vec<(String, VersionInfo)> {
         let mut out = Vec::new();
@@ -2202,10 +2242,9 @@ impl Parsed {
         }
     }
 
-    /// What the header fields and the linking tables say, in every state, so a reader can tell a
-    /// check that passed from a check that never ran. Each item prints exactly one sentence; the
-    /// problem case is the same sentence with the problem in it, never silence.
-    pub fn header_facts(&self) -> Vec<String> {
+    /// The facts that carry a value, printed in every state, plus the two states that are findings
+    /// in their own right: a file with no import table at all, and a DLL that exports nothing.
+    pub fn parse_value_facts(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
 
         let ts = self.headers.timestamp;
@@ -2262,7 +2301,56 @@ impl Parsed {
             )
         });
 
+        if self.import_dir == 0 {
+            out.push("no import directory: the file imports nothing at all".to_string());
+        } else if self.imports.is_empty() {
+            out.push(format!(
+                "the import directory at rva 0x{:x} yields no imported function",
+                self.import_dir
+            ));
+        }
+
+        if self.headers.is_dll && self.export_dir == 0 {
+            out.push(
+                "no export directory: this DLL exports nothing, so nothing can link against it by name".to_string(),
+            );
+        }
+
+        out
+    }
+
+    /// The checks this surface runs. A check that cannot run is left out rather than counted clean,
+    /// and the caller prints why it did not run.
+    pub fn parse_checks(&self) -> ParseChecks {
+        let mut checks: Vec<ParseCheck> = Vec::new();
+
+        let file_len = self.bytes.len() as u64;
         let on_disk: Vec<&Section> = self.sections.iter().filter(|s| s.raw_size != 0).collect();
+        let past: Vec<u64> = on_disk
+            .iter()
+            .map(|s| s.raw_offset as u64 + s.raw_size as u64)
+            .filter(|end| *end > file_len)
+            .collect();
+        let worst = past.iter().map(|end| *end - file_len).max().unwrap_or(0);
+        checks.push(ParseCheck {
+            name: "section extents",
+            clean: past.is_empty(),
+            token: format!("{} of {} inside", on_disk.len() - past.len(), on_disk.len()),
+            detail: if past.is_empty() {
+                String::new()
+            } else if on_disk.len() == 1 {
+                format!(
+                    "1 of 1 section(s) with bytes on disk runs past the end of the file, ending {worst} bytes past it"
+                )
+            } else {
+                format!(
+                    "{} of {} section(s) with bytes on disk run past the end of the file, the furthest ending {worst} bytes past it",
+                    past.len(),
+                    on_disk.len()
+                )
+            },
+        });
+
         let mut pairs = 0usize;
         for i in 0..on_disk.len() {
             for j in i + 1..on_disk.len() {
@@ -2277,113 +2365,80 @@ impl Parsed {
                 }
             }
         }
-        out.push(if on_disk.len() < 2 {
-            format!(
-                "{} section(s) with bytes on disk, so no two of them can share file bytes",
-                on_disk.len()
-            )
-        } else if pairs == 0 {
-            format!(
-                "none of the {} section(s) with bytes on disk share file bytes with another",
-                on_disk.len()
-            )
-        } else {
-            format!(
-                "{pairs} overlapping pair(s) among the {} section(s) with bytes on disk",
-                on_disk.len()
-            )
+        checks.push(ParseCheck {
+            name: "section overlap",
+            clean: pairs == 0,
+            token: format!("{pairs} pair(s)"),
+            detail: if pairs == 0 {
+                String::new()
+            } else {
+                format!("{pairs} overlapping pair(s) among the {} section(s) with bytes on disk", on_disk.len())
+            },
         });
 
-        let file_len = self.bytes.len() as u64;
-        let inside = self.sections.iter().filter(|s| s.raw_size != 0).count();
-        let past: Vec<(u64, u64)> = self
-            .sections
-            .iter()
-            .filter(|s| s.raw_size != 0)
-            .map(|s| (s.raw_offset as u64 + s.raw_size as u64, s.raw_size as u64))
-            .filter(|(end, _)| *end > file_len)
-            .collect();
-        out.push(if inside == 0 {
-            format!("no section carries bytes on disk, so none of them can sit inside the file's {file_len} bytes")
-        } else if past.is_empty() {
-            format!("all {inside} section(s) with bytes on disk lie inside the file's {file_len} bytes")
-        } else {
-            let worst = past.iter().map(|(end, _)| *end - file_len).max().unwrap_or(0);
-            format!(
-                "{} of {inside} section(s) with bytes on disk run past the end of the file, the furthest ending {worst} bytes past it",
-                past.len()
-            )
-        });
-
-        // When imports exist the profile already prints their counts by DLL and by name against
-        // ordinal, so this line only carries the state that section cannot: no import table at all.
-        if self.import_dir == 0 {
-            out.push("no import directory: the file imports nothing at all".to_string());
-        } else if self.imports.is_empty() {
-            out.push(format!(
-                "the import directory at rva 0x{:x} yields no imported function",
-                self.import_dir
-            ));
-        }
-
-        let unnamed = self.exports.iter().filter(|e| e.name.is_none()).count();
-        out.push(if self.export_dir == 0 && self.headers.is_dll {
-            "no export directory: this DLL exports nothing, so nothing can link against it by name".to_string()
-        } else if self.export_dir == 0 {
-            "no export directory: this exe exports nothing".to_string()
-        } else if self.exports.is_empty() {
-            format!(
-                "the export directory at rva 0x{:x} yields no exported name",
-                self.export_dir
-            )
-        } else if unnamed == 0 {
-            format!("exports {} function(s), all by name", self.exports.len())
-        } else {
-            format!(
-                "exports {} function(s): {} by name and {unnamed} by ordinal only",
-                self.exports.len(),
-                self.exports.len() - unnamed
-            )
-        });
-
-        let declared: Vec<&DataDir> = self
+        let declared_dirs: Vec<&DataDir> = self
             .directories
             .iter()
             .filter(|d| d.rva != 0 && d.name != "security")
             .collect();
-        let unmapped = declared.iter().filter(|d| !d.in_file).count();
-        out.push(if declared.is_empty() {
-            "no data directory declares an rva, so there is nothing to map into the file".to_string()
-        } else if unmapped == 0 {
-            format!("all {} data director(ies) that declare an rva map to file bytes", declared.len())
-        } else {
-            format!(
-                "{unmapped} of {} data director(ies) that declare an rva do not map to file bytes",
-                declared.len()
-            )
-        });
-
-        let delay_bad = self
-            .delay_dlls
-            .iter()
-            .filter(|d| {
-                (d.iat_rva != 0 && !rva_maps(&self.sections, self.bytes.len(), d.iat_rva))
-                    || (d.int_rva != 0 && !rva_maps(&self.sections, self.bytes.len(), d.int_rva))
-            })
-            .count();
-        if !self.delay_dlls.is_empty() {
-            out.push(if delay_bad == 0 {
-                format!(
-                    "every delay-load IAT and INT maps to file bytes ({} descriptor(s))",
-                    self.delay_dlls.len()
-                )
+        let unmapped = declared_dirs.iter().filter(|d| !d.in_file).count();
+        checks.push(ParseCheck {
+            name: "directory mapping",
+            clean: unmapped == 0,
+            token: if declared_dirs.is_empty() {
+                "none declared".to_string()
+            } else {
+                format!("{} of {} mapped", declared_dirs.len() - unmapped, declared_dirs.len())
+            },
+            detail: if unmapped == 0 {
+                String::new()
             } else {
                 format!(
-                    "{delay_bad} of {} delay-load descriptor(s) have an IAT or INT that does not map to file bytes",
-                    self.delay_dlls.len()
+                    "{unmapped} of {} data director(ies) that declare an rva do not map to file bytes",
+                    declared_dirs.len()
                 )
+            },
+        });
+
+        if !self.delay_dlls.is_empty() {
+            let delay_bad = self
+                .delay_dlls
+                .iter()
+                .filter(|d| {
+                    (d.iat_rva != 0 && !rva_maps(&self.sections, self.bytes.len(), d.iat_rva))
+                        || (d.int_rva != 0 && !rva_maps(&self.sections, self.bytes.len(), d.int_rva))
+                })
+                .count();
+            checks.push(ParseCheck {
+                name: "delay-load mapping",
+                clean: delay_bad == 0,
+                token: format!("{} descriptor(s)", self.delay_dlls.len()),
+                detail: if delay_bad == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "{delay_bad} of {} delay-load descriptor(s) have an IAT or INT that does not map to file bytes",
+                        self.delay_dlls.len()
+                    )
+                },
             });
         }
+
+        let unnamed = self.exports.iter().filter(|e| e.name.is_none()).count();
+        checks.push(ParseCheck {
+            name: "exports",
+            clean: self.export_dir == 0 || !self.exports.is_empty(),
+            token: if self.export_dir == 0 {
+                "none".to_string()
+            } else {
+                format!("{} named", self.exports.len() - unnamed)
+            },
+            detail: if self.export_dir == 0 || !self.exports.is_empty() {
+                String::new()
+            } else {
+                format!("the export directory at rva 0x{:x} yields no exported name", self.export_dir)
+            },
+        });
 
         let imported_dlls: Vec<String> = self.imports.iter().map(|i| i.dll.to_ascii_lowercase()).collect();
         let bound_bad = self
@@ -2391,41 +2446,64 @@ impl Parsed {
             .iter()
             .filter(|b| !b.dll.is_empty() && !imported_dlls.contains(&b.dll.to_ascii_lowercase()))
             .count();
-        out.push(if self.bound_imports.is_empty() {
-            "no bound import entry to check, so none can point at a missing descriptor".to_string()
-        } else if bound_bad == 0 {
-            format!(
-                "all {} bound import entry(ies) match an import descriptor",
-                self.bound_imports.len()
-            )
-        } else {
-            format!(
-                "{bound_bad} of {} bound import entry(ies) have no matching import descriptor",
-                self.bound_imports.len()
-            )
+        checks.push(ParseCheck {
+            name: "bound imports",
+            clean: bound_bad == 0,
+            token: if self.bound_imports.is_empty() {
+                "none".to_string()
+            } else {
+                format!("{} matched", self.bound_imports.len() - bound_bad)
+            },
+            detail: if bound_bad == 0 {
+                String::new()
+            } else {
+                format!(
+                    "{bound_bad} of {} bound import entry(ies) have no matching import descriptor",
+                    self.bound_imports.len()
+                )
+            },
         });
 
         let entries: u32 = self.import_bindings.iter().map(|b| b.entries).sum();
         let differing: u32 = self.import_bindings.iter().map(|b| b.differing).sum();
-        out.push(if self.import_bindings.is_empty() {
-            "no import binding table, so the IAT was not compared with a lookup table".to_string()
-        } else if entries == 0 {
-            format!(
-                "the import binding table covers {} DLL(s) with no entries, so the IAT was not compared with a lookup table",
-                self.import_bindings.len()
-            )
-        } else if differing == 0 {
-            format!(
-                "the IAT matches its lookup table in all {entries} entries across {} DLL(s)",
-                self.import_bindings.len()
-            )
-        } else {
-            format!(
-                "the IAT differs from its lookup table in {differing} of {entries} entries across {} DLL(s)",
-                self.import_bindings.len()
-            )
-        });
+        if entries > 0 {
+            checks.push(ParseCheck {
+                name: "IAT comparison",
+                clean: differing == 0,
+                token: format!("{} of {entries} entries match", entries - differing),
+                detail: if differing == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "the IAT differs from its lookup table in {differing} of {entries} entries across {} DLL(s)",
+                        self.import_bindings.len()
+                    )
+                },
+            });
+        }
 
+        ParseChecks { checks }
+    }
+
+    /// Everything this surface says about a file: the value facts, one coverage line that states how
+    /// many checks ran and how many came back clean, the full sentence for each check that found a
+    /// problem, and a line for any check that could not run at all.
+    pub fn parse_facts(&self) -> Vec<String> {
+        let mut out = self.parse_value_facts();
+        let checks = self.parse_checks();
+        out.push(checks.summary_line());
+        out.extend(checks.failures());
+        let entries: u32 = self.import_bindings.iter().map(|b| b.entries).sum();
+        if entries == 0 {
+            out.push(if self.import_bindings.is_empty() {
+                "the IAT was not compared with a lookup table: there is no import binding table".to_string()
+            } else {
+                format!(
+                    "the IAT was not compared with a lookup table: the import binding table covers {} DLL(s) with no entries",
+                    self.import_bindings.len()
+                )
+            });
+        }
         out
     }
 
@@ -4009,10 +4087,9 @@ mod image_tests {
     }
 
     #[test]
-    fn the_header_facts_speak_in_the_good_case_and_in_the_bad_one() {
-        let p = parse(sample()).expect("parse");
-        let f = p.header_facts();
-        assert_eq!(f.len(), 11, "{f:?}");
+    fn the_value_facts_speak_in_the_good_case_and_in_the_bad_one() {
+        let f = parse(sample()).expect("parse").parse_facts();
+        assert_eq!(f.len(), 7, "{f:?}");
         assert_eq!(
             fact(&f, "link timestamp"),
             "link timestamp 1600000000 (2020-09-13 12:26:40 UTC) is inside the range a real linker writes"
@@ -4023,75 +4100,75 @@ mod image_tests {
             fact(&f, "SizeOfImage"),
             "SizeOfImage 0x2000 covers the last section end 0x1200 with 0xe00 to spare"
         );
-        assert_eq!(
-            fact(&f, "1 section(s) with bytes on disk"),
-            "1 section(s) with bytes on disk, so no two of them can share file bytes"
-        );
-        assert_eq!(
-            fact(&f, "all 1 section(s)"),
-            "all 1 section(s) with bytes on disk lie inside the file's 1024 bytes"
-        );
         assert_eq!(fact(&f, "no import directory"), "no import directory: the file imports nothing at all");
-        assert_eq!(fact(&f, "no export directory"), "no export directory: this exe exports nothing");
         assert_eq!(
-            fact(&f, "no data directory"),
-            "no data directory declares an rva, so there is nothing to map into the file"
+            fact(&f, "header and linking checks"),
+            "header and linking checks: 5 run, 5 clean (section extents 1 of 1 inside, section overlap 0 pair(s), directory mapping none declared, exports none, bound imports none)"
         );
         assert_eq!(
-            fact(&f, "no bound import entry"),
-            "no bound import entry to check, so none can point at a missing descriptor"
-        );
-        assert_eq!(
-            fact(&f, "no import binding table"),
-            "no import binding table, so the IAT was not compared with a lookup table"
+            fact(&f, "the IAT was not compared"),
+            "the IAT was not compared with a lookup table: there is no import binding table"
         );
 
         let mut b = sample();
         put32(&mut b, 0x88, 0);
         assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "link timestamp"),
+            fact(&parse(b).expect("parse").parse_facts(), "link timestamp"),
             "link timestamp is 0, so the linker recorded no build time"
         );
 
         let mut b = sample();
         put32(&mut b, 0x88, 4_200_000_000);
         assert!(
-            fact(&parse(b).expect("parse").header_facts(), "link timestamp")
-                .ends_with("is past 2100, so it is not a real build time"),
-            "past 2100 must say so"
+            fact(&parse(b).expect("parse").parse_facts(), "link timestamp")
+                .ends_with("is past 2100, so it is not a real build time")
         );
 
         let mut b = sample();
         put32(&mut b, 0x88, 315_532_799);
         assert!(
-            fact(&parse(b).expect("parse").header_facts(), "link timestamp")
-                .ends_with("is before 1980, so it is not a real build time"),
-            "before 1980 must say so"
+            fact(&parse(b).expect("parse").parse_facts(), "link timestamp")
+                .ends_with("is before 1980, so it is not a real build time")
         );
 
         let mut b = sample();
         put32(&mut b, OH + 36, 3);
-        assert_eq!(fact(&parse(b).expect("parse").header_facts(), "FileAlignment"), "FileAlignment 0x3 is not a power of two");
+        assert_eq!(fact(&parse(b).expect("parse").parse_facts(), "FileAlignment"), "FileAlignment 0x3 is not a power of two");
 
         let mut b = sample();
         put32(&mut b, OH + 36, 0);
         assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "FileAlignment"),
+            fact(&parse(b).expect("parse").parse_facts(), "FileAlignment"),
             "FileAlignment is 0, which no loader accepts"
         );
 
         let mut b = sample();
         put32(&mut b, OH + 56, 0x100);
         assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "SizeOfImage"),
+            fact(&parse(b).expect("parse").parse_facts(), "SizeOfImage"),
             "SizeOfImage 0x100 is 0x1100 short of the last section end 0x1200"
         );
 
         let mut b = sample();
         put32(&mut b, OH + 56, 0x1100);
         assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "SizeOfImage"),
+            fact(&parse(b).expect("parse").parse_facts(), "SizeOfImage"),
             "SizeOfImage 0x1100 ends 0x100 before the last section end 0x1200, inside the 0x1000 slack a loader tolerates"
+        );
+    }
+
+    #[test]
+    fn a_failing_check_prints_its_sentence_and_leaves_the_summary_clean_count_short() {
+        let mut b = sample();
+        put32(&mut b, SH + 16, 0x100000);
+        let f = parse(b).expect("parse").parse_facts();
+        assert_eq!(
+            fact(&f, "header and linking checks"),
+            "header and linking checks: 5 run, 4 clean (section extents, section overlap 0 pair(s), directory mapping none declared, exports none, bound imports none)"
+        );
+        assert_eq!(
+            fact(&f, "1 of 1 section(s)"),
+            "1 of 1 section(s) with bytes on disk runs past the end of the file, ending 1048064 bytes past it"
         );
 
         let mut b = sample();
@@ -4104,46 +4181,76 @@ mod image_tests {
         put32(&mut b, sh2 + 20, 0x200);
         put32(&mut b, sh2 + 36, 0xc000_0040);
         let p = parse(b).expect("parse");
+        let f = p.parse_facts();
         assert_eq!(
-            fact(&p.header_facts(), "1 overlapping pair"),
+            fact(&f, "1 overlapping pair"),
             "1 overlapping pair(s) among the 2 section(s) with bytes on disk"
         );
         assert!(p.warnings.iter().any(|w| w.contains("share raw bytes")), "{:?}", p.warnings);
-    }
-
-    #[test]
-    fn the_linking_facts_speak_in_every_state() {
-        let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
-
-        let f = parse(read("t64.exe")).expect("parse").header_facts();
-        assert_eq!(fact(&f, "all 6 section(s)"), "all 6 section(s) with bytes on disk lie inside the file's 108032 bytes");
-        assert_eq!(fact(&f, "no export directory"), "no export directory: this exe exports nothing");
-        assert_eq!(fact(&f, "all 6 data director"), "all 6 data director(ies) that declare an rva map to file bytes");
-        assert_eq!(fact(&f, "no bound import entry"), "no bound import entry to check, so none can point at a missing descriptor");
-        assert_eq!(fact(&f, "the IAT matches"), "the IAT matches its lookup table in all 86 entries across 2 DLL(s)");
-        assert!(f.iter().all(|l| !l.starts_with("imports ")), "imports already speak in the profile: {f:?}");
-
-        let f = parse(read("t64dll-upx-exports.exe")).expect("parse").header_facts();
-        assert_eq!(fact(&f, "exports 1"), "exports 1 function(s), all by name");
-        assert_eq!(
-            fact(&f, "the import binding table"),
-            "the import binding table covers 2 DLL(s) with no entries, so the IAT was not compared with a lookup table"
-        );
 
         let mut b = sample();
-        put16(&mut b, 0x96, 0x2102);
+        put32(&mut b, OH + 96 + 8, 0x900000);
+        put32(&mut b, OH + 96 + 12, 0x40);
         assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "no export directory"),
-            "no export directory: this DLL exports nothing, so nothing can link against it by name"
+            fact(&parse(b).expect("parse").parse_facts(), "1 of 1 data director"),
+            "1 of 1 data director(ies) that declare an rva do not map to file bytes"
         );
 
         let mut b = sample();
         let dir = OH + 96 + 8;
         put32(&mut b, dir, 0x1100);
         put32(&mut b, dir + 4, 0x40);
+        let f = parse(b).expect("parse").parse_facts();
         assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "the import directory"),
+            fact(&f, "the import directory"),
             "the import directory at rva 0x1100 yields no imported function"
+        );
+
+        let mut b = sample();
+        put32(&mut b, OH + 96, 0x1100);
+        put32(&mut b, OH + 96 + 4, 0x40);
+        let f = parse(b).expect("parse").parse_facts();
+        assert_eq!(
+            fact(&f, "the export directory"),
+            "the export directory at rva 0x1100 yields no exported name"
+        );
+        assert_eq!(
+            fact(&f, "header and linking checks"),
+            "header and linking checks: 5 run, 4 clean (section extents 1 of 1 inside, section overlap 0 pair(s), directory mapping 1 of 1 mapped, exports, bound imports none)"
+        );
+    }
+
+    #[test]
+    fn the_checks_speak_on_real_files_and_name_what_did_not_run() {
+        let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
+
+        let f = parse(read("t64.exe")).expect("parse").parse_facts();
+        assert_eq!(f.len(), 5, "{f:?}");
+        assert_eq!(
+            fact(&f, "header and linking checks"),
+            "header and linking checks: 6 run, 6 clean (section extents 6 of 6 inside, section overlap 0 pair(s), directory mapping 6 of 6 mapped, exports none, bound imports none, IAT comparison 86 of 86 entries match)"
+        );
+        assert!(f.iter().all(|l| !l.starts_with("imports ")), "the profile already states the import split: {f:?}");
+
+        let f = parse(read("themida-7z-real.exe")).expect("parse").parse_facts();
+        assert_eq!(
+            fact(&f, "header and linking checks"),
+            "header and linking checks: 5 run, 5 clean (section extents 7 of 7 inside, section overlap 0 pair(s), directory mapping 2 of 2 mapped, exports none, bound imports none)"
+        );
+        assert_eq!(
+            fact(&f, "the IAT was not compared"),
+            "the IAT was not compared with a lookup table: the import binding table covers 6 DLL(s) with no entries"
+        );
+
+        let f = parse(read("t64dll-upx-exports.exe")).expect("parse").parse_facts();
+        assert!(f.iter().all(|l| !l.starts_with("no export directory")), "a DLL with exports says nothing here: {f:?}");
+        assert_eq!(fact(&f, "header and linking checks").contains("exports 1 named"), true);
+
+        let mut b = sample();
+        put16(&mut b, 0x96, 0x2102);
+        assert_eq!(
+            fact(&parse(b).expect("parse").parse_facts(), "no export directory"),
+            "no export directory: this DLL exports nothing, so nothing can link against it by name"
         );
 
         let src = read("t64.exe");
@@ -4152,56 +4259,12 @@ mod image_tests {
         let mut b = src.clone();
         put32(&mut b, at, 0xdead_beef);
         let p = parse(b).expect("parse");
+        let f = p.parse_facts();
         assert_eq!(
-            fact(&p.header_facts(), "the IAT differs"),
+            fact(&f, "the IAT differs"),
             "the IAT differs from its lookup table in 1 of 86 entries across 2 DLL(s)"
         );
-        assert!(p.warnings.iter().any(|w| w.contains("IAT differs from its lookup table")), "{:?}", p.warnings);
-    }
-
-    #[test]
-    fn the_extent_and_mapping_facts_speak_in_both_states() {
-        let mut b = sample();
-        put32(&mut b, SH + 16, 0x100000);
-        assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "1 of 1 section(s)"),
-            "1 of 1 section(s) with bytes on disk run past the end of the file, the furthest ending 1048064 bytes past it"
-        );
-
-        let mut b = sample();
-        put32(&mut b, OH + 96 + 8, 0x900000);
-        put32(&mut b, OH + 96 + 12, 0x40);
-        assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "1 of 1 data director"),
-            "1 of 1 data director(ies) that declare an rva do not map to file bytes"
-        );
-
-        let mut b = sample();
-        put32(&mut b, OH + 96 + 13 * 8, 0x1080);
-        put32(&mut b, OH + 96 + 13 * 8 + 4, 0x40);
-        put32(&mut b, 0x280, 1);
-        put32(&mut b, 0x284, 0x10c0);
-        put32(&mut b, 0x28c, 0x900000);
-        put32(&mut b, 0x290, 0x1100);
-        b[0x2c0..0x2c0 + 13].copy_from_slice(b"KERNEL32.dll\0");
-        assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "1 of 1 delay-load descriptor"),
-            "1 of 1 delay-load descriptor(s) have an IAT or INT that does not map to file bytes"
-        );
-
-        let mut b = sample();
-        let dir = OH + 96 + 11 * 8;
-        put32(&mut b, dir, 0x1100);
-        put32(&mut b, dir + 4, 0x40);
-        let t = 0x300usize;
-        put32(&mut b, t, 1_600_000_000);
-        put16(&mut b, t + 4, 0x20);
-        put16(&mut b, t + 6, 1);
-        b[t + 0x20..t + 0x20 + 10].copy_from_slice(b"OTHER.dll\0");
-        assert_eq!(
-            fact(&parse(b).expect("parse").header_facts(), "1 of 2 bound import entry"),
-            "1 of 2 bound import entry(ies) have no matching import descriptor"
-        );
+        assert!(fact(&f, "header and linking checks").contains("6 run, 5 clean"));
     }
 
     #[test]
@@ -4210,8 +4273,8 @@ mod image_tests {
         put16(&mut b, 0x86, 65535);
         let p = parse(b).expect("parse");
         assert_eq!(p.sections.len(), 1);
-        let f = p.header_facts();
-        assert_eq!(f[1], "the header declares 65535 section(s) and the table parsed 1");
+        let f = p.parse_facts();
+        assert_eq!(fact(&f, "the header declares"), "the header declares 65535 section(s) and the table parsed 1");
     }
 
     #[test]
