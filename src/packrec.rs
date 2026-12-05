@@ -754,6 +754,27 @@ fn copy_match(output: &mut Vec<u8>, offset: usize, length: usize, limit: usize) 
 
 /// Decode a raw aPLib stream, requiring an explicit end marker.
 pub fn aplib_decompress(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> {
+    aplib_decode(data, max_size, None)
+}
+
+/// Decode an aPLib stream whose output length the caller already knows.
+///
+/// PECompact stores the compressed *length of an object*, not the length of
+/// its aPLib stream, so the end marker is followed by bytes that belong to the
+/// next object in the same buffer. The strict decoder above refuses that
+/// ("trailing aPLib data") and throws away a complete output. This variant
+/// stops as soon as `expected` bytes are written and accepts a source stream
+/// that is not consumed to the last byte only in that case. Any other length
+/// ends the same way the strict path ends, so a stream that decodes short is
+/// still a failure and is never reported as success.
+pub fn aplib_decompress_exact(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    if expected == 0 || expected > 1024 * 1024 * 1024 {
+        return Err("invalid aPLib expected length".into());
+    }
+    aplib_decode(data, expected, Some(expected))
+}
+
+fn aplib_decode(data: &[u8], max_size: usize, expected: Option<usize>) -> Result<Vec<u8>, String> {
     if max_size == 0 || max_size > 1024 * 1024 * 1024 {
         return Err("invalid aPLib output limit".into());
     }
@@ -762,6 +783,19 @@ pub fn aplib_decompress(data: &[u8], max_size: usize) -> Result<Vec<u8>, String>
     output.push(bits.byte()?);
     let (mut last_offset, mut was_match) = (0usize, false);
     loop {
+        // With a known output length the decode ends the moment that many
+        // bytes exist; the source is not required to be consumed, because the
+        // bytes behind the end marker belong to the next object. Overshooting
+        // is an error, not a trim: a stream that decodes longer than the
+        // length the caller declared is a stream we do not understand.
+        if let Some(n) = expected {
+            if output.len() == n {
+                return Ok(output);
+            }
+            if output.len() > n {
+                return Err("aPLib output exceeds the expected length".into());
+            }
+        }
         if bits.bit()? == 0 {
             if output.len() >= max_size {
                 return Err("aPLib output exceeds size limit".into());
