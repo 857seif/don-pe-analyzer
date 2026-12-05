@@ -262,3 +262,12 @@ mod tests {
         assert!(!h.contains("High-entropy regions"));
     }
 }
+
+/// Write the two-file comparison into a case folder as its own file, so a case
+/// judged next to another build keeps that comparison with it.
+pub fn write_comparison(dir: &std::path::Path, cmp: &crate::diff::Diff) -> std::io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let name = "comparison.md";
+    std::fs::write(dir.join(name), crate::diff::to_markdown(cmp))?;
+    Ok(name.to_string())
+}

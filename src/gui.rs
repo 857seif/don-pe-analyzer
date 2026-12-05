@@ -1519,7 +1519,15 @@ impl eframe::App for App {
                                         if let Some(dir) = rfd::FileDialog::new().set_title("choose a parent folder for the case").pick_folder() {
                                             let out = dir.join(format!("{stem}-case"));
                                             self.report_msg = Some(match std::fs::read(&src) {
-                                                Ok(bytes) => match crate::export::case(&bytes, &out, &stem) { Ok(w) => format!("case folder written: {} ({} files)", out.display(), w.len()), Err(e) => format!("case export failed: {e}") },
+                                                Ok(bytes) => match crate::export::case(&bytes, &out, &stem) {
+                                                    Ok(mut w) => {
+                                                        if let Some(Ok(dd)) = &self.diff_out {
+                                                            if crate::casereport::write_comparison(&out, dd).is_ok() { w.push("comparison.md".into()); }
+                                                        }
+                                                        format!("case folder written: {} ({} files)", out.display(), w.len())
+                                                    }
+                                                    Err(e) => format!("case export failed: {e}"),
+                                                },
                                                 Err(e) => format!("cannot read {}: {e}", src.display()),
                                             });
                                         }
@@ -1568,6 +1576,12 @@ impl eframe::App for App {
                                     let vtr = match &self.vt_out { Some(Ok(r)) => Some(r.clone()), _ => None };
                                     let rr = crate::ransom::analyze(&a.parsed, &a.strings_all);
                                     let body = if is_md { let t = report::markdown(&d); let t = dynr.as_ref().map(|x| crate::cape_client::append_markdown(&t, x)).unwrap_or(t); crate::die_js::append_markdown(&crate::profile::append_markdown(&t, &a.profile, &rr, vtr.as_ref()), &a.die_db) } else if out.extension().map(|e| e == "json").unwrap_or(false) { let t = report::json(&d); let t = dynr.as_ref().map(|x| crate::cape_client::merge_json(&t, x)).unwrap_or(t); crate::die_js::merge_json(&crate::profile::merge_json(&t, &a.profile, &rr, vtr.as_ref()), &a.die_db) } else { let t = report::html(&d); let t = dynr.as_ref().map(|x| crate::cape_client::append_html(&t, x)).unwrap_or(t); crate::die_js::append_html(&crate::profile::append_html(&t, &a.profile, &rr, vtr.as_ref()), &a.die_db) };
+                                    let body = match &self.diff_out {
+                                        Some(Ok(dd)) if is_md => report::append_comparison_md(&body, dd),
+                                        Some(Ok(dd)) if out.extension().map(|e| e == "json").unwrap_or(false) => report::merge_comparison_json(&body, dd),
+                                        Some(Ok(dd)) => report::append_comparison_html(&body, dd),
+                                        _ => body,
+                                    };
                                     self.report_msg = Some(match std::fs::write(&out, body) {
                                         Ok(()) => format!("wrote {}", out.display()),
                                         Err(e) => format!("export failed: {e}"),
@@ -4042,6 +4056,22 @@ impl App {
                         ui.label(RichText::new(&dd.verdict_line).size(14.5).strong().color(ACCENT));
                         if dd.same_file {
                             ui.label(RichText::new("identical files (same SHA-256)").color(GOOD).size(12.0));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    // every axis the comparison covers, one readable line each,
+                    // so nothing the diff found stays out of sight
+                    card(ui, |ui| {
+                        card_title(ui, "bars", "Every axis", None);
+                        for line in diff::human_lines(dd) {
+                            if line.starts_with("What changed") || line.starts_with("changed:") {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(line).size(12.0).color(ACCENT).strong());
+                            } else if line.contains("CHANGED") || line.contains("added") || line.contains("removed") {
+                                wrap_mono(ui, &line, 12.0, WARN);
+                            } else {
+                                wrap_mono(ui, &line, 12.0, fg());
+                            }
                         }
                     });
                     ui.add_space(6.0);
