@@ -2893,7 +2893,7 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
             std::fs::write(&out_path, &u.pe)?;
             // sanity: the rebuilt dump must parse as PE
             let parse_note = match crate::pe_info::parse(u.pe) {
-                Ok(_) => "the rebuilt image re-parses as a PE (structure only - no claim is made here about the decoded code)".to_string(),
+                Ok(_) => "the rebuilt image re-parses as a PE (structure only; the decode is all-or-nothing - a block that decodes short is an error, not a partial image)".to_string(),
                 Err(e) => format!("warning: rebuilt dump does not fully parse as PE ({e}); raw sections are still in the file for carving"),
             };
             return Ok(format!("{out_path}: {}. {parse_note}", u.summary));
@@ -3079,6 +3079,25 @@ fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
     o
 }
 
+/// The word the families line uses for an unpack report.
+///
+/// This lives beside the messages that produce it on purpose: the report text
+/// and its outcome are written in the same file, so a copy edit and the outcome
+/// it implies move together. main does not decide the word from the string.
+pub fn unpack_outcome(text: &str) -> &'static str {
+    if text.contains("no static recovery possible") {
+        "detected, not recovered"
+    } else if text.contains("PECompact stage 1 decoded") {
+        "stage 1 decoded, payload not recovered"
+    } else if text.contains("ASPack static unpack recovered") {
+        "extracted, call targets unresolved"
+    } else if text.contains("partially recovered") {
+        "partially recovered, sections only"
+    } else {
+        "statically extracted"
+    }
+}
+
 /// Non-UPX packer path: static recovery via src/packrec.rs (ported from
 /// orcastor/unpack, MIT). Full decode only where a public codec exists
 /// (ASPack legacy block layouts today); otherwise OEP + imports are restored
@@ -3183,7 +3202,7 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
             Ok(r) => {
                 std::fs::write(&out_path, &r.pe)?;
                 let parse_note = match crate::pe_info::parse(r.pe.clone()) {
-                    Ok(_) => "the unpacked file re-parses as a PE (structure only - no containment check runs on this path)".to_string(),
+                    Ok(_) => "the unpacked file re-parses as a PE (structure only; the decode is all-or-nothing - a block that decodes short is an error, not a partial image)".to_string(),
                     Err(e) => format!("warning: unpacked file does not fully parse as PE ({e})"),
                 };
                 let imps: usize = r.imports.iter().map(|(_, f)| f.len()).sum();
@@ -3254,6 +3273,32 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
                 );
                 aspack_refusal = Some(e);
             }
+        }
+    }
+    // PECompact 2.x: stage 1 decodes, the payload does not. src/pecompact.rs
+    // has the measurements and the reason; this branch reports the decode and
+    // says plainly that no image came out of it. It never writes a file and the
+    // word "unpacked" is not used about this family.
+    if engine == "PECompact" {
+        if let Ok(s) = crate::pecompact::analyse(bytes) {
+            let why = if s.table_in_file {
+                format!(
+                    "the stage-2 record table sits at RVA {:#x}, inside its section's raw data, but no walker for it is implemented",
+                    s.table_rva
+                )
+            } else {
+                format!(
+                    "the stage-2 record table sits at RVA {:#x}, past the raw data of its section, so it is materialised at run time and the writer could not be named",
+                    s.table_rva
+                )
+            };
+            return Ok(format!(
+                "{path}: PECompact stage 1 decoded, payload NOT recovered ({stage1:#x} bytes of aPLib from the handler's stream, stage-2 stub at +{entry:#x} inside that blob, stage-2 header {hdr:#x} bytes, {objs} object record(s) declared). {why}. No image was produced, so this file is not unpacked; `unpack --emu` runs the stub in Don's own CPU interpreter",
+                stage1 = s.stage1_len,
+                entry = s.stage2_entry,
+                hdr = s.header_len,
+                objs = s.objects,
+            ));
         }
     }
     match crate::packrec::recover(bytes, engine, version, 256 * 1024 * 1024) {
