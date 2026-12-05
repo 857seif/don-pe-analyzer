@@ -284,6 +284,41 @@ fn probe_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(s)
 }
 
+pub fn static_unpack_json(path: &str, output: Option<&str>) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(path).ok()?;
+    let p = crate::pe_info::parse(bytes).ok()?;
+    if !crate::vmp_static::applicable(&p) {
+        return None;
+    }
+    let out_path = match output {
+        Some(o) => o.to_string(),
+        None => format!("{path}.unpacked.bin"),
+    };
+    match crate::vmp_static::unpack(&p) {
+        Ok(st) => {
+            let _ = std::fs::write(&out_path, &st.image);
+            Some(serde_json::json!({
+                "path": path,
+                "output_path": out_path,
+                "output_bytes": st.image.len(),
+                "blocks": st.blocks,
+                "lzma_properties": format!(
+                    "{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4]
+                ),
+                "dictionary": st.dict_size,
+                "clipped": st
+                    .clipped
+                    .iter()
+                    .map(|(rva, was, kept)| serde_json::json!({"rva": rva, "decoded_bytes": was, "kept_bytes": kept}))
+                    .collect::<Vec<_>>(),
+                "report": vmp_static_report(&st, &out_path),
+            }))
+        }
+        Err(e) => Some(serde_json::json!({"path": path, "error": e.to_string()})),
+    }
+}
+
 fn vmp_entry_note(image: &[u8]) -> String {
     let Ok(q) = crate::pe_info::parse(image.to_vec()) else {
         return String::new();
