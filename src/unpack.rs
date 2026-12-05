@@ -344,19 +344,45 @@ pub fn is_refusal(err: &str) -> bool {
 }
 
 pub fn families_line_with(path: &str, outcome: Option<&str>) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let p = crate::pe_info::parse(bytes).ok()?;
-    sigrules_line(&p, outcome)
+    families_line_with_known(path, outcome, None)
 }
 
-fn sigrules_line(p: &crate::pe_info::Parsed, outcome: Option<&str>) -> Option<String> {
+pub fn vmp_static_family(report: &str) -> Option<(&'static str, &'static str)> {
+    if report.contains("rebuilt by the static VMProtect unpacker") {
+        Some(("VMProtect", "PACKER_INFO table"))
+    } else {
+        None
+    }
+}
+
+pub fn families_line_with_known(
+    path: &str,
+    outcome: Option<&str>,
+    known: Option<(&str, &str)>,
+) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let p = crate::pe_info::parse(bytes).ok()?;
+    sigrules_line(&p, outcome, known)
+}
+
+fn sigrules_line(p: &crate::pe_info::Parsed, outcome: Option<&str>, known: Option<(&str, &str)>) -> Option<String> {
     let text = match std::env::var("DON_SIGRULES") {
         Ok(path) => std::fs::read_to_string(&path).ok()?,
         Err(_) => include_str!("../data/sigrules.json").to_string(),
     };
     let set = crate::sigrules::RuleSet::load(&text).ok()?;
     let names: Vec<String> = p.sections.iter().map(|s| s.name.clone()).collect();
-    let hits = set.match_pe(&p.bytes, &names);
+    let mut hits = set.match_pe(&p.bytes, &names);
+    if let Some((kname, kreason)) = known {
+        match hits.iter_mut().find(|h| h.name.eq_ignore_ascii_case(kname)) {
+            Some(h) => h.reason = format!("{} + {kreason}", h.reason),
+            None => hits.push(crate::sigrules::Hit {
+                name: kname.to_string(),
+                kind: "packer".to_string(),
+                reason: kreason.to_string(),
+            }),
+        }
+    }
     if hits.is_empty() {
         return Some("\nfamilies recognised in this file: none of the loaded signature rules matched".to_string());
     }
@@ -1639,7 +1665,7 @@ pub fn unpack_emu_facts(
                         Some(_) if entry_sec_packed => "unchanged",
                         Some(_) => "changed",
                     };
-                    if let Some(line) = sigrules_line(&p, None) {
+                    if let Some(line) = sigrules_line(&p, None, None) {
                         out.push_str(&line);
                     }
                     out.push_str(&gates_block(
