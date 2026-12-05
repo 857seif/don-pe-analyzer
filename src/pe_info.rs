@@ -331,14 +331,26 @@ pub struct SectionFact {
     pub writable: bool,
     pub executable: bool,
     pub code: bool,
-    pub unusual: Vec<String>,
+    pub flag_words: Vec<String>,
+}
+
+/// Whether an optional structure is missing from the file, present but not
+/// readable, or read. Absent and unreadable are different claims.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Presence {
+    #[default]
+    Absent,
+    Unreadable,
+    Present,
 }
 
 /// The Rich header as a whole: the entries, the stored key and whether the key
 /// recomputes from the DOS header and the entries (the linker's own check).
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct RichFacts {
-    pub present: bool,
+    pub state: Presence,
+    pub reason: Option<String>,
     pub dans_offset: usize,
     pub key: u32,
     pub computed_key: u32,
@@ -346,17 +358,132 @@ pub struct RichFacts {
     pub entries: Vec<RichEntry>,
 }
 
-/// The debug directory and the PDB path it carries, with the parts of that path
-/// that say where the build ran. Facts about the string, not a verdict on it.
+impl RichFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!("no Rich header: {}", self.reason.clone().unwrap_or_default())],
+            Presence::Unreadable => vec![format!(
+                "the Rich header could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let mut out = vec![format!(
+                    "Rich header: {} build tool entries at file offset 0x{:x}",
+                    self.entries.len(),
+                    self.dans_offset
+                )];
+                for e in &self.entries {
+                    out.push(format!(
+                        "rich entry: {} build {} (product 0x{:04x}), used {} time(s)",
+                        e.tool, e.build, e.product_id, e.count
+                    ));
+                }
+                if self.checksum_match {
+                    out.push(format!("Rich header checksum matches the stored key (0x{:08x})", self.key));
+                } else {
+                    out.push(format!(
+                        "Rich header checksum does not match: stored key 0x{:08x}, computed 0x{:08x}",
+                        self.key, self.computed_key
+                    ));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// The debug directory itself, before any PDB path inside it is looked at.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct DebugFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub entries: usize,
+}
+
+impl DebugFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!("no debug directory: {}", self.reason.clone().unwrap_or_default())],
+            Presence::Unreadable => vec![format!(
+                "the debug directory could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => vec![format!("the debug directory has {} entries", self.entries)],
+        }
+    }
+}
+
+/// The PDB path the debug directory carries, with the parts of that path that
+/// name a build folder. Facts about the string, not a verdict on the file.
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct PdbFact {
-    pub present: bool,
+    pub state: Presence,
+    pub reason: Option<String>,
     pub path: Option<String>,
     pub guid: Option<String>,
     pub age: Option<u32>,
-    pub debug_entries: usize,
     pub path_names_a_local_folder: bool,
     pub local_build_signals: Vec<String>,
+}
+
+impl PdbFact {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!("no PDB path: {}", self.reason.clone().unwrap_or_default())],
+            Presence::Unreadable => vec![format!(
+                "the PDB path could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let mut out = vec![format!("PDB path: {}", self.path.clone().unwrap_or_default())];
+                if self.local_build_signals.is_empty() {
+                    out.push("the PDB path matched none of the build-folder signals we look for".to_string());
+                } else {
+                    out.push(format!("the PDB path names {}", self.local_build_signals.join(", ")));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Delay-loaded imports, counted apart from the real ones.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct DelayImportFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub dlls: Vec<DllImportStats>,
+}
+
+impl DelayImportFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!(
+                "no delay-loaded imports: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Unreadable => vec![format!(
+                "delay-load imports could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let named: usize = self.dlls.iter().map(|d| d.by_name).sum();
+                let ord: usize = self.dlls.iter().map(|d| d.by_ordinal).sum();
+                let names: Vec<String> = self
+                    .dlls
+                    .iter()
+                    .map(|d| format!("{} ({} by name, {} by ordinal)", d.dll, d.by_name, d.by_ordinal))
+                    .collect();
+                vec![
+                    format!(
+                        "delay-loaded imports: {named} by name, {ord} by ordinal across {} DLL(s)",
+                        self.dlls.len()
+                    ),
+                    format!("delay-loaded DLLs: {}", names.join(", ")),
+                ]
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -395,6 +522,7 @@ pub struct ResourceFact {
     pub name: String,
     pub language: String,
     pub size: u32,
+    pub size_limit: u64,
     pub flags: Vec<String>,
 }
 
@@ -1435,12 +1563,12 @@ impl Parsed {
             .iter()
             .map(|s| {
                 let code = s.characteristics & 0x20 != 0;
-                let mut unusual = Vec::new();
+                let mut flag_words = Vec::new();
                 if s.writable && s.executable {
-                    unusual.push("writable and executable".to_string());
+                    flag_words.push("writable and executable".to_string());
                 }
                 if s.executable && !code {
-                    unusual.push("executable with no code flag".to_string());
+                    flag_words.push("executable with no code flag".to_string());
                 }
                 SectionFact {
                     name: s.name.clone(),
@@ -1453,7 +1581,7 @@ impl Parsed {
                     writable: s.writable,
                     executable: s.executable,
                     code,
-                    unusual,
+                    flag_words,
                 }
             })
             .collect()
@@ -1468,7 +1596,13 @@ impl Parsed {
     /// The Rich header, with the linker key recomputed from the DOS header
     /// (e_lfanew zeroed) and the entries themselves.
     pub fn rich_facts(&self) -> RichFacts {
-        let Some(key) = self.rich_key else { return RichFacts::default() };
+        let Some(key) = self.rich_key else {
+            return RichFacts {
+                state: Presence::Absent,
+                reason: Some("no Rich signature was found in the DOS stub".to_string()),
+                ..Default::default()
+            };
+        };
         let dans = self.rich_dans.unwrap_or(0);
         let mut computed = dans as u32;
         for i in 0..dans.min(self.bytes.len()) {
@@ -1482,7 +1616,8 @@ impl Parsed {
             computed = computed.wrapping_add(compid.rotate_left(e.count % 32));
         }
         RichFacts {
-            present: true,
+            state: Presence::Present,
+            reason: None,
             dans_offset: dans,
             key,
             computed_key: computed,
@@ -1492,10 +1627,81 @@ impl Parsed {
     }
 
     /// The PDB path and the parts of it that name a build machine.
+    fn dir(&self, index: usize) -> (u32, u32) {
+        self.directories.get(index).map(|d| (d.rva, d.size)).unwrap_or((0, 0))
+    }
+
+    /// The debug directory on its own: absent, unreadable, or present with its
+    /// entry count.
+    pub fn debug_facts(&self) -> DebugFacts {
+        let (rva, size) = self.dir(6);
+        if rva == 0 {
+            return DebugFacts {
+                state: Presence::Absent,
+                reason: Some("the debug data directory entry is zero".to_string()),
+                entries: 0,
+            };
+        }
+        if self.debug_entries.is_empty() {
+            let reason = if size < 28 {
+                format!("the debug directory at rva 0x{rva:x} is {size} bytes, less than one 28-byte entry")
+            } else if self.rva_to_offset(rva).is_none() {
+                format!("the debug directory at rva 0x{rva:x} does not map to file bytes")
+            } else {
+                format!("no debug directory entry could be read at rva 0x{rva:x}")
+            };
+            return DebugFacts { state: Presence::Unreadable, reason: Some(reason), entries: 0 };
+        }
+        DebugFacts { state: Presence::Present, reason: None, entries: self.debug_entries.len() }
+    }
+
+    pub fn delay_import_facts(&self) -> DelayImportFacts {
+        let (rva, size) = self.dir(13);
+        if rva == 0 {
+            return DelayImportFacts {
+                state: Presence::Absent,
+                reason: Some("the delay-load import data directory entry is zero".to_string()),
+                dlls: Vec::new(),
+            };
+        }
+        if self.delay_dlls.is_empty() {
+            let reason = if size == 0 {
+                format!("the delay-load directory entry at rva 0x{rva:x} has a size of zero")
+            } else if self.rva_to_offset(rva).is_none() {
+                format!("the delay-load directory at rva 0x{rva:x} does not map to file bytes")
+            } else {
+                format!("no delay-load descriptor could be read at rva 0x{rva:x}")
+            };
+            return DelayImportFacts { state: Presence::Unreadable, reason: Some(reason), dlls: Vec::new() };
+        }
+        DelayImportFacts { state: Presence::Present, reason: None, dlls: self.delay_import_stats() }
+    }
+
     pub fn pdb_facts(&self) -> PdbFact {
-        let mut f = PdbFact { debug_entries: self.debug_entries.len(), ..Default::default() };
-        let Some(p) = &self.pdb else { return f };
-        f.present = true;
+        let debug = self.debug_facts();
+        if debug.state != Presence::Present {
+            return PdbFact { state: debug.state, reason: debug.reason, ..Default::default() };
+        }
+        let mut f = PdbFact::default();
+        let Some(p) = &self.pdb else {
+            let codeview = self.debug_entries.iter().find(|e| e.type_name == "CodeView");
+            return match codeview {
+                Some(e) => PdbFact {
+                    state: Presence::Unreadable,
+                    reason: Some(format!(
+                        "a CodeView entry points at rva 0x{:x}, where no RSDS record could be read",
+                        e.rva
+                    )),
+                    ..Default::default()
+                },
+                None => PdbFact {
+                    state: Presence::Absent,
+                    reason: Some("the debug directory carries no CodeView entry".to_string()),
+                    ..Default::default()
+                },
+            };
+        };
+        f.state = Presence::Present;
         f.path = Some(p.path.clone());
         f.guid = Some(p.guid.clone());
         f.age = Some(p.age);
@@ -1525,7 +1731,8 @@ impl Parsed {
 
     pub fn overlay_line(&self) -> String {
         match &self.overlay {
-            None => "no bytes after the last section".to_string(),
+            None if self.certs.is_empty() => "no bytes after the last section".to_string(),
+            None => "no bytes after the last section beyond the certificate table".to_string(),
             Some(o) => format!(
                 "{} bytes after the last section, starting at file offset 0x{:x} (entropy {:.2} bits/byte)",
                 o.size, o.offset, o.entropy
@@ -1552,13 +1759,13 @@ impl Parsed {
                 _ => 64 << 20,
             };
             if r.size as u64 > limit {
-                flags.push("far above the usual size for that resource type".to_string());
+                flags.push("above the size mark for that resource type".to_string());
             }
             if r.size == 0 {
                 flags.push("empty resource entry".to_string());
             }
             if r.lang_name.starts_with("lang 0x") {
-                flags.push("language id no normal build ships".to_string());
+                flags.push("language id with no name in the language table".to_string());
             }
             let key = format!("{kind}/{name}/{}", r.lang_name);
             if keys.contains(&key) {
@@ -1566,7 +1773,7 @@ impl Parsed {
             } else {
                 keys.push(key);
             }
-            out.push(ResourceFact { kind, name, language: r.lang_name.clone(), size: r.size, flags });
+            out.push(ResourceFact { kind, name, language: r.lang_name.clone(), size: r.size, size_limit: limit, flags });
         }
         out
     }
@@ -1591,12 +1798,12 @@ impl Parsed {
             }
             for flag in &f.flags {
                 match flag.as_str() {
-                    "far above the usual size for that resource type" => out.push(format!(
-                        "{}/{} is {} bytes, far above the usual size for that resource type",
-                        f.kind, f.name, f.size
+                    "above the size mark for that resource type" => out.push(format!(
+                        "{}/{} is {} bytes, above the {}-byte mark we treat as large for that resource type",
+                        f.kind, f.name, f.size, f.size_limit
                     )),
                     "empty resource entry" => out.push(format!("{}/{}/{} is an empty resource entry", f.kind, f.name, f.language)),
-                    "language id no normal build ships" => {
+                    "language id with no name in the language table" => {
                         if !odd_langs.contains(&f.language) {
                             odd_langs.push(f.language.clone());
                         }
@@ -1617,7 +1824,7 @@ impl Parsed {
         }
         if !odd_langs.is_empty() {
             out.push(format!(
-                "language ids no normal build ships: {} (either a custom locale or an edited file)",
+                "language ids with no name in the language table: {} (either a custom locale or an edited file)",
                 odd_langs.join(", ")
             ));
         }
@@ -2887,6 +3094,7 @@ mod image_tests {
 mod depth_tests {
     use super::image_tests::{put16, put32, sample, OH};
     use super::parse;
+    use super::Presence;
 
     #[test]
     fn the_tls_directory_yields_its_index_and_callback_targets() {
@@ -2981,7 +3189,7 @@ mod depth_tests {
             .expect("fixture");
         let p = parse(bytes).expect("parse");
         let f = p.rich_facts();
-        assert!(f.present);
+        assert_eq!(f.state, Presence::Present);
         assert_eq!(f.entries.len(), 9);
         assert!(f.key != 0);
         assert_eq!(f.computed_key, f.key);
@@ -2996,7 +3204,7 @@ mod depth_tests {
         let mut b = bytes.clone();
         b[0x90] ^= 0x01;
         let f = parse(b).expect("parse").rich_facts();
-        assert!(f.present);
+        assert_eq!(f.state, Presence::Present);
         assert!(!f.checksum_match);
         assert_ne!(f.computed_key, f.key);
     }
@@ -3020,6 +3228,7 @@ mod depth_tests {
         let p = parse(b).expect("parse");
         assert_eq!(p.delay_imports.len(), 2);
         assert!(p.import_stats().is_empty(), "real imports must stay empty");
+        assert_eq!(p.delay_import_facts().state, Presence::Present);
         let d = p.delay_import_stats();
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].dll, "KERNEL32.dll");
@@ -3035,6 +3244,124 @@ mod depth_tests {
         assert!(text.contains("delay-loaded DLLs: KERNEL32.dll (1 by name, 1 by ordinal)"), "{text}");
     }
 
+    fn with_dir(b: &mut [u8], index: usize, rva: u32, size: u32) {
+        put32(b, OH + 96 + index * 8, rva);
+        put32(b, OH + 96 + index * 8 + 4, size);
+    }
+
+    #[test]
+    fn delay_imports_absent_says_the_directory_entry_is_zero() {
+        let p = parse(sample()).expect("parse");
+        let f = p.delay_import_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(
+            f.lines(),
+            vec!["no delay-loaded imports: the delay-load import data directory entry is zero".to_string()]
+        );
+    }
+
+    #[test]
+    fn delay_imports_unreadable_says_why() {
+        let mut b = sample();
+        with_dir(&mut b, 13, 0x5000, 0x40);
+        let f = parse(b).expect("parse").delay_import_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "delay-load imports could not be read: the delay-load directory at rva 0x5000 does not map to file bytes"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_directory_absent_says_the_directory_entry_is_zero() {
+        let f = parse(sample()).expect("parse").debug_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no debug directory: the debug data directory entry is zero".to_string()]);
+    }
+
+    #[test]
+    fn debug_directory_unreadable_says_why() {
+        let mut b = sample();
+        with_dir(&mut b, 6, 0x1080, 0x10);
+        let f = parse(b).expect("parse").debug_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the debug directory could not be read: the debug directory at rva 0x1080 is 16 bytes, less than one 28-byte entry"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_directory_present_counts_its_entries() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).expect("fixture");
+        let f = parse(bytes).expect("parse").debug_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert!(f.entries >= 1);
+        assert!(f.lines()[0].starts_with("the debug directory has "), "{:?}", f.lines());
+    }
+
+    #[test]
+    fn pdb_absent_says_the_debug_directory_has_no_codeview_entry() {
+        let mut b = sample();
+        with_dir(&mut b, 6, 0x1080, 28);
+        put32(&mut b, 0x28c, 1);
+        let f = parse(b).expect("parse").pdb_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no PDB path: the debug directory carries no CodeView entry".to_string()]);
+    }
+
+    #[test]
+    fn pdb_unreadable_says_the_codeview_entry_points_at_nothing() {
+        let mut b = sample();
+        with_dir(&mut b, 6, 0x1080, 28);
+        put32(&mut b, 0x28c, 2);
+        put32(&mut b, 0x294, 0x3ff0);
+        let f = parse(b).expect("parse").pdb_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the PDB path could not be read: a CodeView entry points at rva 0x3ff0, where no RSDS record could be read"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_absent_says_no_signature_was_found() {
+        let f = parse(sample()).expect("parse").rich_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no Rich header: no Rich signature was found in the DOS stub".to_string()]);
+    }
+
+    #[test]
+    fn a_rich_header_without_dans_never_reaches_the_facts() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).expect("fixture");
+        let mut b = bytes.clone();
+        b[0x80] ^= 0x01;
+        let err = match parse(b) {
+            Ok(_) => panic!("a Rich header without DanS must be refused"),
+            Err(e) => format!("{e}"),
+        };
+        assert!(err.contains("Rich header does not contain the DanS marker"), "{err}");
+    }
+
+    #[test]
+    fn an_overlay_that_is_only_a_certificate_table_says_so() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64-signed-real.exe"))
+            .expect("fixture");
+        let p = parse(bytes).expect("parse");
+        assert!(p.overlay.is_none());
+        assert!(!p.certs.is_empty());
+        assert_eq!(p.overlay_line(), "no bytes after the last section beyond the certificate table");
+    }
+
     #[test]
     fn section_flags_are_named_in_words() {
         let mut b = sample();
@@ -3043,11 +3370,11 @@ mod depth_tests {
         let f = p.section_facts();
         assert!(f[0].writable && f[0].executable && !f[0].code);
         assert_eq!(
-            f[0].unusual,
+            f[0].flag_words,
             vec!["writable and executable".to_string(), "executable with no code flag".to_string()]
         );
         let plain = parse(sample()).expect("parse").section_facts();
-        assert!(plain[0].unusual.is_empty(), "{:?}", plain[0].unusual);
+        assert!(plain[0].flag_words.is_empty(), "{:?}", plain[0].flag_words);
     }
 
     #[test]
@@ -3224,7 +3551,7 @@ mod depth_tests {
         let p = parse(b).expect("parse");
         let lines = p.resource_summary();
         assert!(lines[0].contains("en-US"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("far above the usual size")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("above the 1048576-byte mark")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("MANIFEST: 1 entry")), "{lines:?}");
     }
 
