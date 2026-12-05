@@ -5084,6 +5084,9 @@ mod tests {
             oep_window: 0,
             last_heap_write: 0,
             step_ceiling: 500_000,
+            exec_counts: HashMap::new(),
+            same_rip_max: 0,
+            same_rip_run: 0,
             report: EmuReport {
                 img_trace: Vec::new(),
                 writes: 0,
