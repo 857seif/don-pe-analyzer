@@ -226,3 +226,22 @@ fn a_setcc_becomes_an_assignment_of_the_condition() {
     assert!(c.contains("al = (eax == 0);"), "{c}");
 }
 
+#[test]
+fn a_three_operand_multiply_names_its_source_and_scale() {
+    let code: &[u8] = &[
+        0x48, 0x6b, 0xc9, 0x58, // imul rcx,rcx,0x58
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rcx = rcx * 0x58;"), "{c}");
+}
+
+#[test]
+fn a_one_operand_multiply_is_not_a_simple_update() {
+    let code: &[u8] = &[
+        0x48, 0xf7, 0xe9, // imul rcx: rdx:rax = rax * rcx
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("/* imul rcx */"), "{c}");
+}
