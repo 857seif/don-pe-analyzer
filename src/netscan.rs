@@ -125,7 +125,19 @@ pub struct Endpoint {
     pub encoding: String,
 }
 
-#[derive(Serialize, Debug)]
+impl Endpoint {
+    /// The label a reader sees. Produced where the line is rendered, so the
+    /// value itself stays clean for matching and for machine output.
+    pub fn encoding_label(&self) -> &'static str {
+        match self.encoding.as_str() {
+            "utf16le" => " (utf16le)",
+            "ascii+utf16le" => " (ascii+utf16le)",
+            _ => "",
+        }
+    }
+}
+
+#[derive(Serialize, Debug, Clone)]
 pub struct EndpointScan {
     pub endpoints: Vec<Endpoint>,
     /// what was actually read: (name, bytes, executable)
@@ -152,13 +164,16 @@ pub fn family_of(v: &str) -> &'static str {
 }
 
 fn region_name(name: &str, exec: bool) -> String {
-    if name.is_empty() { return "<unnamed>".into(); }
-    if exec { format!("{name} (executable)") } else { name.to_string() }
+    if name.is_empty() {
+        return if exec { "an executable section".into() } else { "an unnamed section".into() };
+    }
+    if exec { format!("an executable section ({name})") } else { name.to_string() }
 }
 
 /// Endpoints from strings, each attributed to the regions that carry it. The
-/// region matters: a host:port in .rdata is a configuration value, the same pair
-/// inside .text is written into the code path. Nothing is executed.
+/// region matters: a host:port in .rdata and the same pair inside .text sit in
+/// different kinds of bytes, and the scan reports which kind each one is in.
+/// Nothing is executed.
 pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize, usize), found: &[Found]) -> EndpointScan {
     let io = crate::strings::find_iocs(found);
     let mut values: Vec<String> = vec![];
@@ -250,12 +265,7 @@ pub fn report_text(s: &EndpointScan, max: usize) -> String {
     } else {
         o.push_str(&format!("Endpoints ({} of {} families):\n", s.endpoints.len(), s.families.len()));
         for e in s.endpoints.iter().take(max) {
-            let enc = match e.encoding.as_str() {
-                "utf16le" => " (utf16le)",
-                "ascii+utf16le" => " (ascii+utf16le)",
-                _ => "",
-            };
-            o.push_str(&format!("  {:<20} {:<48} [{}]{}\n", e.family, e.value.chars().take(48).collect::<String>(), e.regions, enc));
+            o.push_str(&format!("  {:<20} {:<48} [{}]{}\n", e.family, e.value.chars().take(48).collect::<String>(), e.regions, e.encoding_label()));
         }
         if s.endpoints.len() > max { o.push_str(&format!("  ... {} more\n", s.endpoints.len() - max)); }
     }
