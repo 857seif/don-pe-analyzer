@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Static VMProtect unpacker: finds the PACKER_INFO table, decodes its raw LZMA1 blocks into a SizeOfImage-sized image, and names the path that produced every image.
+- Emulator: xadd and xchg resolve their memory operand before they write a register, so a base register the instruction changes no longer moves the write.
+- Emulator: bit indexes are masked to the operand width and rotates leave the flags they do not define alone.
+- Auditor: every emulated step can be re-derived independently against x86-64 semantics.
+
+
 ## 2026-12-04 - loop, jecxz, salc and MMX operands no longer stop the interpreter
 
 The kkrunchy sample stopped three times on instructions the interpreter did not have. `loop`/`loope`/`loopne` and `jecxz`/`jrcxz` now count the register down and branch the way x86 does, `salc` sets al from the carry flag, and instructions with an MMX operand are skipped and counted with the SSE ones instead of ending the run.
