@@ -374,13 +374,15 @@ pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
         let c = &r.certs[i];
         let coverage = match (r.signing_time.as_deref(), c.not_before.as_str(), c.not_after.as_str()) {
             (Some(signed), before, after) if r.signing_time_ts != 0 && before != "?" && after != "?" => {
-                if before <= signed && signed <= after {
-                    ", covers the signing time"
+                if after < signed {
+                    format!(", expired {after} before the file was signed on {signed}")
+                } else if before > signed {
+                    format!(", was not yet valid when the file was signed on {signed}")
                 } else {
-                    ", does not cover the signing time"
+                    ", covers the signing time".to_string()
                 }
             }
-            _ => "",
+            _ => String::new(),
         };
         let link = match r.certs.get(i + 1) {
             Some(next) => {
@@ -459,6 +461,121 @@ mod tests {
         assert_eq!(got.0, "2024-01-01 00:00:00 UTC");
         assert_eq!(got.1, 1_704_067_200);
         assert!(signing_time(&[0x30, 0x00]).is_none());
+    }
+
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        let n = body.len();
+        if n < 0x80 {
+            v.push(n as u8);
+        } else if n < 0x100 {
+            v.push(0x81);
+            v.push(n as u8);
+        } else {
+            v.push(0x82);
+            v.push((n >> 8) as u8);
+            v.push(n as u8);
+        }
+        v.extend_from_slice(body);
+        v
+    }
+    fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for p in parts {
+            b.extend_from_slice(p);
+        }
+        b
+    }
+    fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        der(0x30, &cat(parts))
+    }
+    fn set(parts: &[Vec<u8>]) -> Vec<u8> {
+        der(0x31, &cat(parts))
+    }
+    fn oid(bytes: &[u8]) -> Vec<u8> {
+        der(0x06, bytes)
+    }
+    fn utc(s: &str) -> Vec<u8> {
+        der(0x17, s.as_bytes())
+    }
+    fn name(cn: &str) -> Vec<u8> {
+        seq(&[set(&[seq(&[oid(&[0x55, 0x04, 0x03]), der(0x0c, cn.as_bytes())])])])
+    }
+    fn sha256_alg() -> Vec<u8> {
+        seq(&[oid(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]), der(0x05, &[])])
+    }
+    fn cert(subject: &str, issuer: &str, nb: &str, na: &str) -> Vec<u8> {
+        let sig_alg = seq(&[oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]), der(0x05, &[])]);
+        let spki = seq(&[
+            seq(&[oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]), der(0x05, &[])]),
+            der(0x03, &[0, 0x30, 0x00]),
+        ]);
+        let tbs = seq(&[
+            der(0x02, &[1]),
+            sig_alg.clone(),
+            name(issuer),
+            seq(&[utc(nb), utc(na)]),
+            name(subject),
+            spki,
+        ]);
+        seq(&[tbs, sig_alg, der(0x03, &[0, 0x01])])
+    }
+    fn signed_data(certs: &[Vec<u8>], signing: &str) -> Vec<u8> {
+        let certs_body = cat(certs);
+        let signed_attrs = set(&[seq(&[
+            oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05]),
+            set(&[utc(signing)]),
+        ])]);
+        let signer_info = seq(&[
+            der(0x02, &[1]),
+            sha256_alg(),
+            signed_attrs,
+            seq(&[oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]), der(0x05, &[])]),
+            der(0x04, &[0]),
+        ]);
+        let sd = seq(&[
+            der(0x02, &[1]),
+            set(&[sha256_alg()]),
+            seq(&[oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01])]),
+            der(0xa0, &certs_body),
+            set(&[signer_info]),
+        ]);
+        seq(&[oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]), der(0xa0, &sd)])
+    }
+
+    #[test]
+    fn a_certificate_that_expired_before_the_signature_says_so_with_both_dates() {
+        let blob = signed_data(&[cert("CN=Leaf", "CN=Root", "200101000000Z", "210101000000Z")], "240101000000Z");
+        let r = parse_pkcs7(&blob);
+        assert_eq!(r.certs.len(), 1, "{:?}", r.chain);
+        assert_eq!(r.signing_time.as_deref(), Some("2024-01-01 00:00:00 UTC"));
+        assert!(
+            r.chain[0].contains("expired 2021-01-01 00:00:00 UTC before the file was signed on 2024-01-01 00:00:00 UTC"),
+            "{:?}",
+            r.chain
+        );
+        assert!(r.chain[0].contains("last certificate in the blob"), "{:?}", r.chain);
+        assert!(r.root_trust.contains("does not end at a self-signed certificate"), "{}", r.root_trust);
+    }
+
+    #[test]
+    fn a_certificate_not_yet_valid_at_the_signature_says_so() {
+        let blob = signed_data(&[cert("CN=Leaf", "CN=Root", "250101000000Z", "260101000000Z")], "240101000000Z");
+        let r = parse_pkcs7(&blob);
+        assert_eq!(r.certs.len(), 1, "{:?}", r.chain);
+        assert!(
+            r.chain[0].contains("was not yet valid when the file was signed on 2024-01-01 00:00:00 UTC"),
+            "{:?}",
+            r.chain
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_covers_the_signature_says_so() {
+        let blob = signed_data(&[cert("CN=Leaf", "CN=Root", "230101000000Z", "250101000000Z")], "240101000000Z");
+        let r = parse_pkcs7(&blob);
+        assert!(r.chain[0].contains("covers the signing time"), "{:?}", r.chain);
+        assert!(!r.chain[0].contains("expired"), "{:?}", r.chain);
     }
 
     #[test]
