@@ -145,6 +145,14 @@ The static path above only applies to a build that packed the original sections 
 
 What this does not change: the block path still needs a build whose original sections have no raw data, and neither of these has one. Detection, the mode sentence and the refusal are the whole claim for these two files.
 
+### 4.2 Compression mode, checked against three real samples, and the rounding rule
+
+Three VMProtect builds in compression mode were available and all three are managed assemblies: 404,992, 141,312 and 149,504 bytes, two large sections each with a virtual size and no raw data, and a PACKER_INFO table pointing two LZMA blocks at them. Don finds the table in all three and decodes every block. The written images were compared against a second implementation written from the format, a separate PE parse, a separate table search and a separate raw LZMA1 decoder with the properties read from the file: the two agree byte for byte on all three. That is proof of the decompression and the write-out, not of self-consistency.
+
+What it does not prove: the destinations hold managed code and metadata, not native instructions. A pass on these files says nothing about recovering original machine code, and no output may read as if it does. The native compression case is still untested.
+
+The rounding rule, which every consumer of this path has to apply: a block's decoded length is rounded up to a page by the format, while the section it lands in declares a smaller virtual size. On the three samples the blocks decode to 83,968 bytes into a .text that declares 83,900, and to 98,816 into a section that declares 98,338; all six blocks overshoot. Section data is copied into the image before the blocks are applied, so a rounded length that reached the next section's virtual address would overwrite that section's first bytes with the previous block's tail. Don clips each block to the smaller of the destination section's virtual size and the gap to the next section, leaves the bytes past the declared end zero, and names every clipped block in the output with its decoded and kept lengths. A clipped block is recoverable information; a silently overwritten neighbour is not.
+
 ## 5. Themida: what a genuine packed sample looks like, and what to build
 
 What the aegis themida-free file is: the original code is still there. About 81% of sampled 8-byte chunks of plain's .text appear in this .text (shifted). The second function begins with `e9 ff f9 0b 00`, a jmp into the high-entropy `.vlizer` section. So some functions were virtualised and replaced by jump stubs, and the rest was left alone. That is a virtualisation-only protection, with no packing and no import hiding (78 KERNEL32 imports intact, strings visible). I cannot name the exact Oreans product or option from the file alone.
