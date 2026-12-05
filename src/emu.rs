@@ -1535,12 +1535,15 @@ impl Emu {
             // what decryption looks like), and stop 2000 quiet steps after the last
             // write - with a hard ceiling so a write loop cannot run forever.
             if self.unpack_armed && self.oep_va.is_some() && self.steps >= os + 100_000 {
-                self.stop = Some(format!(
-                    "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
-                    self.oep_label(),
-                    self.steps - os
-                ));
-                return;
+                let still_writing = self.steps.saturating_sub(self.last_write_step) < QUIET_STEPS;
+                if !still_writing || self.steps >= os + 2_000_000 {
+                    self.stop = Some(format!(
+                        "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
+                        self.oep_label(),
+                        self.steps - os
+                    ));
+                    return;
+                }
             }
             if self.unpack_armed && self.steps >= os + QUIET_STEPS {
                 let quiet = self.steps.saturating_sub(self.last_write_step.max(os));
