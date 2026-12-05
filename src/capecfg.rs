@@ -365,7 +365,8 @@ mod tests {
 
     #[test]
     fn base64_url_alphabet_decodes() {
-        assert_eq!(b64decode("aHR0cDovL3gu").unwrap(), b"http://x");
+        assert_eq!(b64decode("aHR0cDovL3g").unwrap(), b"http://x");
+        assert_eq!(b64decode("aHR0cDovL3gu").unwrap(), b"http://x.");
         assert!(b64decode("_-8").is_some());
     }
 
