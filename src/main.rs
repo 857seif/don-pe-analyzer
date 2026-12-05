@@ -822,6 +822,14 @@ fn print_apis(hits: &[apis::ApiHit]) {
     }
 }
 
+fn looks_like_pe(b: &[u8]) -> bool {
+    if b.len() < 0x40 || !b.starts_with(b"MZ") {
+        return false;
+    }
+    let off = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+    b.len() >= off.saturating_add(4) && &b[off..off + 4] == b"PE\0\0"
+}
+
 fn print_net(p: &pe_info::Parsed, ni: &[netscan::NetImport], io: &strings::Iocs, ep: &netscan::EndpointScan) {
     println!("Network-related imports ({}):", ni.len());
     for n in ni {
@@ -952,7 +960,15 @@ fn main() -> Result<()> {
         Some(Cmd::Decompile { raw }) => { print!("{}", don::java_dis::render(&bytes, *raw)); return Ok(()); }
         Some(Cmd::Py { raw }) => { print!("{}", don::python_scan::report(&bytes, *raw)); return Ok(()); }
         Some(Cmd::Elf) => { print!("{}", don::elf_scan::report(&bytes)); return Ok(()); }
-        Some(Cmd::Deobf) => { print!("{}", don::script_deobf::layers_text(&bytes)); return Ok(()); }
+        Some(Cmd::Deobf) => {
+            if looks_like_pe(&bytes) {
+                println!("deobf: this is a Windows PE file, not a script. The script deobfuscator does not apply here and nothing was attempted.");
+                println!("for a PE, the commands that read it are: profile, packed, unpack, pseudo, sections.");
+                return Ok(());
+            }
+            print!("{}", don::script_deobf::layers_text(&bytes));
+            return Ok(());
+        }
         Some(Cmd::Case { out, single, unpack }) => {
             let label = std::path::Path::new(&cli.file).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             if let Some(target) = single {
@@ -1870,17 +1886,28 @@ fn main() -> Result<()> {
             } else { None };
             let mut pr = don::profile::build(&p, &strs, er.as_ref());
             // If a payload can be decoded, say so here: the profile is where a
-            // reader looks for "what does this file actually do".
-            let dec = don::autodecode::decode_file(&p.bytes, Some(&p));
-            if let Some(a) = &dec.artifact {
-                let chain: Vec<String> = dec
-                    .layers
-                    .iter()
-                    .map(|l| if l.key.is_empty() { l.method.clone() } else { format!("{} key {}", l.method, l.key) })
-                    .collect();
-                pr.does.push(format!("decodes its payload: {} -> {} ({} bytes)", chain.join(" -> "), a.kind, a.size));
-                for i in a.indicators.iter().take(4) {
-                    pr.does.push(format!("recovered indicator: {i}"));
+            // reader looks for "what does this file actually do". The decode pass
+            // has a fixed time budget, so it is not spent on a file whose sections
+            // already say the code is not in it: that attempt cannot succeed, and
+            // the skip is stated rather than left as silence.
+            let dec = match pr.packing.clone() {
+                Some(fact) => {
+                    eprintln!("decode pass: not attempted - {fact}. Nothing was tried, so nothing is reported as undecoded.");
+                    None
+                }
+                None => Some(don::autodecode::decode_file(&p.bytes, Some(&p))),
+            };
+            if let Some(dec) = &dec {
+                if let Some(a) = &dec.artifact {
+                    let chain: Vec<String> = dec
+                        .layers
+                        .iter()
+                        .map(|l| if l.key.is_empty() { l.method.clone() } else { format!("{} key {}", l.method, l.key) })
+                        .collect();
+                    pr.does.push(format!("decodes its payload: {} -> {} ({} bytes)", chain.join(" -> "), a.kind, a.size));
+                    for i in a.indicators.iter().take(4) {
+                        pr.does.push(format!("recovered indicator: {i}"));
+                    }
                 }
             }
             if cli.json { println!("{}", serde_json::to_string_pretty(&pr)?) } else { don::profile::print_human(&pr) }
@@ -1907,9 +1934,10 @@ fn main() -> Result<()> {
             if cli.json { println!("{}", serde_json::to_string_pretty(&c)?) } else { classify::print_human(&c) }
         }
         Cmd::Loadconfig => {
-            match &p.load_config {
-                Some(lc) => if cli.json { println!("{}", serde_json::to_string_pretty(lc)?) } else { print_loadconfig(lc) },
-                None => println!("{}", if cli.json { "null" } else { "no load config directory" }),
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&json!({"load_config": p.load_config, "facts": p.load_config_facts()}))?);
+            } else {
+                print_loadconfig(&p);
             }
         }
         Cmd::Exceptions => {
@@ -2043,16 +2071,15 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn print_loadconfig(lc: &pe_info::LoadConfig) {
-    println!("load config directory ({} bytes)", lc.size);
-    if let Some(sc) = lc.security_cookie { println!("  security cookie (__security_cookie): {sc:#x}"); }
-    if let Some(t) = lc.se_handler_table { println!("  SEH handler table: {t:#x} ({} handlers)", lc.se_handler_count); }
-    if let Some(p) = lc.guard_cf_check { println!("  Guard CF check function ptr: {p:#x}"); }
-    if let Some(p) = lc.guard_cf_dispatch { println!("  Guard CF dispatch function ptr: {p:#x}"); }
-    if let Some(t) = lc.guard_cf_function_table { println!("  Guard CF function table: {t:#x} ({} functions)", lc.guard_cf_function_count); }
-    if !lc.guard_flags.is_empty() { println!("  guard flags: {}", lc.guard_flags.join(" | ")); }
-    if lc.security_cookie.is_none() && lc.guard_flags.is_empty() && lc.se_handler_table.is_none() {
-        println!("  (present but no security cookie / CFG / SEH fields set)");
+fn print_loadconfig(p: &pe_info::Parsed) {
+    for line in p.load_config_facts().lines() {
+        println!("{line}");
+    }
+    if let Some(lc) = &p.load_config {
+        if let Some(x) = lc.guard_cf_check { println!("  Guard CF check function ptr: {x:#x}"); }
+        if let Some(x) = lc.guard_cf_dispatch { println!("  Guard CF dispatch function ptr: {x:#x}"); }
+        if let Some(t) = lc.guard_cf_function_table { println!("  Guard CF function table: {t:#x} ({} functions)", lc.guard_cf_function_count); }
+        if !lc.guard_flags.is_empty() { println!("  guard flags: {}", lc.guard_flags.join(" | ")); }
     }
 }
 
