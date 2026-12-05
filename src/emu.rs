@@ -22,6 +22,28 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register}
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+/// The thread environment block's fixed fields, in the layout of the process
+/// width. 32-bit keeps StackBase at fs:[4], StackLimit at fs:[8] and the PEB at
+/// fs:[0x30]; 64-bit keeps them at gs:[8], gs:[0x10] and gs:[0x60]; both carry
+/// the self pointer at +0x18. Writing the 64-bit offsets into a 32-bit TEB left
+/// fs:[4] and fs:[0x18] at zero and put the stack base where the limit belongs,
+/// which reads to a stub as a thread with no stack and no TEB.
+fn build_teb(mem: &mut Memory, bits: u8) -> Result<(), String> {
+    let wide = bits != 32;
+    let (base_at, limit_at, peb_at) = if wide { (0x08, 0x10, 0x60) } else { (0x04, 0x08, 0x30) };
+    let put = |mem: &mut Memory, at: u64, v: u64| -> Result<(), String> {
+        if wide {
+            mem.write_at_load(TEB_VA + at, &v.to_le_bytes())
+        } else {
+            mem.write_at_load(TEB_VA + at, &(v as u32).to_le_bytes())
+        }
+    };
+    put(mem, base_at, STACK_TOP - 0x1000)?;
+    put(mem, limit_at, STACK_BASE)?;
+    put(mem, 0x18, TEB_VA)?;
+    put(mem, peb_at, PEB_VA)
+}
+
 const PAGE: u64 = 0x1000;
 
 /// EncodePointer's fake. Windows promises only that EncodePointer and
@@ -1096,9 +1118,7 @@ impl Emu {
         mem.map(STACK_BASE, STACK_SIZE);
         mem.map(TEB_VA, PAGE * 4);
         mem.map(PEB_VA, PAGE);
-        mem.write_at_load(TEB_VA + 0x08, &(STACK_TOP - 0x1000).to_le_bytes())?; // stack base
-        mem.write_at_load(TEB_VA + 0x10, &STACK_BASE.to_le_bytes())?; // stack limit
-        mem.write_at_load(TEB_VA + 0x30, &PEB_VA.to_le_bytes())?; // PEB*
+        build_teb(&mut mem, p.headers.bits as u8)?;
         // the thread's own top-level exception frame, the one a real loader
         // installs before the program runs: next = end of chain, handler = ours.
         // fs:[0] points at it, so a program that walks the chain finds a frame
@@ -5054,6 +5074,20 @@ mod tests {
         let line = regs_line(&r);
         assert!(line.starts_with("rax=0x1 rcx=0x2 rdx=0x3 rbx=0x4 rsp=0x5 rbp=0x6 rsi=0x7 rdi=0x8 "), "{line}");
         assert!(line.ends_with("r15=0x10"), "{line}");
+    }
+
+    #[test]
+    fn the_teb_has_the_layout_of_the_process_width() {
+        for (bits, w, base_at, limit_at, peb_at) in [(32u8, 4usize, 0x04u64, 0x08u64, 0x30u64), (64, 8, 0x08, 0x10, 0x60)] {
+            let mut mem = Memory::default();
+            mem.map(TEB_VA, PAGE * 4);
+            mem.map(PEB_VA, PAGE);
+            build_teb(&mut mem, bits).unwrap();
+            assert_eq!(mem.read_int(TEB_VA + base_at, w).unwrap(), STACK_TOP - 0x1000, "StackBase at {bits} bits");
+            assert_eq!(mem.read_int(TEB_VA + limit_at, w).unwrap(), STACK_BASE, "StackLimit at {bits} bits");
+            assert_eq!(mem.read_int(TEB_VA + 0x18, w).unwrap(), TEB_VA, "Self at {bits} bits");
+            assert_eq!(mem.read_int(TEB_VA + peb_at, w).unwrap(), PEB_VA, "PEB at {bits} bits");
+        }
     }
 
     fn blob_emu(code: &[u8]) -> Emu {
