@@ -299,3 +299,19 @@ fn a_borrow_chain_without_a_known_carry_stays_raw() {
     let c = render(code, &[]);
     assert!(c.contains("/* sbb rax, rax */"), "{c}");
 }
+
+#[test]
+fn a_structured_loop_does_not_jump_back_to_its_own_header() {
+    let code: &[u8] = &[
+        0x85, 0xc9, // test ecx,ecx
+        0x74, 0x05, // je done
+        0x83, 0xc0, 0x03, // add eax,3
+        0xeb, 0xf7, // goto header
+        0xc3, // done: ret
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("while (ecx != 0) {"), "{c}");
+    assert!(!c.contains("goto loc_140001000;"), "{c}");
+    assert!(!c.contains("loc_140001000:"), "{c}");
+}
+
