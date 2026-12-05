@@ -315,3 +315,16 @@ fn a_structured_loop_does_not_jump_back_to_its_own_header() {
     assert!(!c.contains("loc_140001000:"), "{c}");
 }
 
+#[test]
+fn a_frame_register_that_is_just_saved_is_named() {
+    let code: &[u8] = &[
+        0x55, // push rbp
+        0x48, 0x8d, 0x6c, 0x24, 0x10, // lea rbp,[rsp+0x10]
+        0x5d, // pop rbp
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("saved_rbp = rbp;"), "{c}");
+    assert!(c.contains("rbp = saved_rbp;"), "{c}");
+    assert!(!c.contains("push(rbp);"), "{c}");
+}
