@@ -653,6 +653,30 @@ fn stub_input_line(base: u64, report: &crate::emu::EmuReport) -> Option<String> 
 /// point; when the first candidate sits in bytes the packed file already had,
 /// the first address the run executed past those bytes is the better answer,
 /// and the reason travels with the value.
+fn handover_line(p: &crate::pe_info::Parsed, bytes: &[u8]) -> Option<String> {
+    let entry_off = p.rva_to_offset(p.headers.entry_rva)?;
+    let (target, after) = pop_handover(bytes, entry_off)?;
+    let to_rva = |off: usize| -> Option<u32> {
+        p.sections.iter().find_map(|s| {
+            let lo = s.raw_offset as usize;
+            let hi = lo + s.raw_size as usize;
+            if off >= lo && off < hi {
+                Some(s.virtual_address + (off - lo) as u32)
+            } else {
+                None
+            }
+        })
+    };
+    let entry_rva = to_rva(after)?;
+    if entry_rva >= p.headers.size_of_image {
+        return None;
+    }
+    Some(format!(
+        "the entry calls its own routine at RVA {:#x} (first instruction a POP, so it learns its own address) and that routine's final jump lands on RVA {entry_rva:#x}: the stub hands the original code its entry by returning into it",
+        to_rva(target).unwrap_or(0)
+    ))
+}
+
 fn pick_entry(
     oep: Option<u64>,
     handoff: Option<u64>,
@@ -1140,6 +1164,9 @@ pub fn unpack_emu_facts(
     facts: &mut UnpackFacts,
 ) -> Result<String> {
     let bytes = std::fs::read(path)?;
+    let handover = crate::pe_info::parse(bytes.clone())
+        .ok()
+        .and_then(|parsed| handover_line(&parsed, &bytes));
     let p = crate::pe_info::parse(bytes)?;
     if p.headers.bits != 64 && p.headers.bits != 32 {
         let found = crate::carve::carve(&p.bytes);
@@ -1355,6 +1382,9 @@ pub fn unpack_emu_facts(
             ));
         }
         out.push_str(&format!("\n  write-then-execute events: {}", report.unpack_events.len()));
+        if let Some(line) = &handover {
+            out.push_str(&format!("\n{line}"));
+        }
         if let Some(line) = sec_exec_line(&report) {
             out.push_str(&line);
         }
@@ -3433,4 +3463,42 @@ mod emu32_tests {
         assert!(out.contains("re-parses as a PE: true"), "{out}");
         assert!(facts.recovered.iter().any(|(p, _, _)| p.ends_with(".recovered1.exe")), "{:?}", facts.recovered);
     }
+}
+
+fn pop_handover(bytes: &[u8], entry_off: usize) -> Option<(usize, usize)> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    if bytes.get(entry_off) != Some(&0xE8) {
+        return None;
+    }
+    let rel = bytes.get(entry_off + 1..entry_off + 5)?;
+    let rel = i32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]) as i64;
+    let target = (entry_off as i64 + 5 + rel) as usize;
+    if target >= bytes.len() {
+        return None;
+    }
+    let tail = bytes.get(target..)?;
+    let mut dec = Decoder::with_ip(32, tail, target as u64, DecoderOptions::NONE);
+    let first = dec.decode();
+    if first.is_invalid() || first.mnemonic() != Mnemonic::Pop {
+        return None;
+    }
+    let mut at = target + first.len();
+    for _ in 0..64 {
+        let ins = dec.decode();
+        if ins.is_invalid() {
+            return None;
+        }
+        at += ins.len();
+        match ins.mnemonic() {
+            Mnemonic::Jmp => {
+                if at <= bytes.len() {
+                    return Some((target, at));
+                }
+                return None;
+            }
+            Mnemonic::Ret | Mnemonic::Call | Mnemonic::Int3 | Mnemonic::Nop => return None,
+            _ => {}
+        }
+    }
+    None
 }
