@@ -23,6 +23,7 @@ pub struct Profile {
     pub network: Vec<String>,
     pub persistence: Vec<String>,
     pub does: Vec<String>,
+    pub structure: Vec<String>,
 }
 
 /// Well-known family or tool markers. A marker string match is a lead (strings can be copied,
@@ -245,6 +246,54 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             });
         }
     }
+    for w in &p.warnings {
+        push_unique(&mut pr.structure, w.clone());
+    }
+    if !p.resources.is_empty() {
+        let mut langs: Vec<String> = Vec::new();
+        for r in &p.resources {
+            if !langs.contains(&r.lang_name) {
+                langs.push(r.lang_name.clone());
+            }
+        }
+        pr.structure.push(format!(
+            "{} resource entries in {} language(s): {}",
+            p.resources.len(),
+            langs.len(),
+            langs.join(", ")
+        ));
+        if !p.string_tables.is_empty() {
+            pr.structure.push(format!("{} string-table strings decoded", p.string_tables.len()));
+        }
+        for g in &p.icon_groups {
+            pr.structure.push(format!("{} group {} lists {} image(s)", g.kind, g.name, g.count));
+        }
+        if !p.version_infos.is_empty() {
+            let langs: Vec<String> = p.version_infos.iter().map(|(l, _)| l.clone()).collect();
+            pr.structure.push(format!("version information present for: {}", langs.join(", ")));
+        }
+    }
+    if let Some(t) = &p.tls {
+        if !t.callbacks.is_empty() {
+            pr.structure.push(format!(
+                "{} TLS callback(s) run before the entry point: {}",
+                t.callbacks.len(),
+                t.callbacks.iter().map(|v| format!("0x{v:x}")).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    if let Some(o) = &p.overlay {
+        pr.structure.push(format!("{} bytes of overlay after the last section (entropy {:.2})", o.size, o.entropy));
+    }
+    if !p.delay_dlls.is_empty() {
+        pr.structure.push(format!("{} delay-loaded DLL(s)", p.delay_dlls.len()));
+    }
+    if !p.bound_imports.is_empty() {
+        pr.structure.push(format!("{} bound import entries", p.bound_imports.len()));
+    }
+    if !p.certs.is_empty() {
+        pr.structure.push(format!("{} embedded certificate(s)", p.certs.len()));
+    }
     pr
 }
 
@@ -271,6 +320,7 @@ pub fn print_human(pr: &Profile) {
     sect("Where it writes", &pr.writes);
     sect("Network", &pr.network);
     sect("Persistence", &pr.persistence);
+    sect("Structure and integrity", &pr.structure);
 }
 
 pub fn to_markdown(pr: &Profile) -> String {
@@ -284,7 +334,7 @@ pub fn to_markdown(pr: &Profile) -> String {
     for g in &pr.family_guesses {
         s.push_str(&format!("- {} ({} confidence): {}\n", g.label, g.confidence, g.evidence.join("; ")));
     }
-    for (t, v) in [("What it does", &pr.does), ("How it encrypts", &pr.encryption), ("Where it writes", &pr.writes), ("Network", &pr.network), ("Persistence", &pr.persistence)] {
+    for (t, v) in [("What it does", &pr.does), ("How it encrypts", &pr.encryption), ("Where it writes", &pr.writes), ("Network", &pr.network), ("Persistence", &pr.persistence), ("Structure and integrity", &pr.structure)] {
         s.push_str(&format!("\n**{t}:**\n"));
         if v.is_empty() { s.push_str("- nothing found\n"); }
         for x in v { s.push_str(&format!("- {x}\n")); }
@@ -339,4 +389,30 @@ pub fn merge_json(json: &str, pr: &Profile, rr: &crate::ransom::RansomReport, vt
     j["ransomware_variant"] = serde_json::to_value(rr).unwrap_or_default();
     if let Some(v) = vt { j["virustotal"] = serde_json::to_value(v).unwrap_or_default(); }
     serde_json::to_string_pretty(&j).unwrap_or_else(|_| json.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_structure_section_reaches_the_markdown() {
+        let pr = Profile {
+            structure: vec![
+                "entry point is 0".to_string(),
+                "2 TLS callback(s) run before the entry point: 0x401000".to_string(),
+            ],
+            ..Default::default()
+        };
+        let md = to_markdown(&pr);
+        assert!(md.contains("Structure and integrity"), "{md}");
+        assert!(md.contains("entry point is 0"));
+        assert!(md.contains("0x401000"));
+    }
+
+    #[test]
+    fn an_empty_structure_says_nothing_found() {
+        let pr = Profile::default();
+        assert!(to_markdown(&pr).contains("nothing found"));
+    }
 }
