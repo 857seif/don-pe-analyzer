@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::{DllImportStats, Parsed, ResourceFact, SectionFact};
+use crate::pe_info::{DllImportStats, Parsed, PdbFact, ResourceFact, RichFacts, SectionFact};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -18,7 +18,13 @@ pub struct OverlayFact {
     pub offset: usize,
     pub size: usize,
     pub entropy: f64,
-    pub embedded: Vec<String>,
+    pub embedded: Vec<OverlayEmbedded>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct OverlayEmbedded {
+    pub offset: usize,
+    pub kind: String,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -54,9 +60,12 @@ pub struct Profile {
     pub structure: Vec<String>,
     pub resources: Vec<ResourceFact>,
     pub imports: Vec<DllImportStats>,
+    pub delay_imports: Vec<DllImportStats>,
     pub sections: Vec<SectionFact>,
     pub overlay: Option<OverlayFact>,
     pub signing: Option<SigningFacts>,
+    pub pdb: PdbFact,
+    pub rich: RichFacts,
 }
 
 /// Well-known family or tool markers. A marker string match is a lead (strings can be copied,
@@ -306,9 +315,6 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     if let Some(o) = &p.overlay {
         pr.structure.push(format!("{} bytes of overlay after the last section (entropy {:.2})", o.size, o.entropy));
     }
-    if !p.delay_dlls.is_empty() {
-        pr.structure.push(format!("{} delay-loaded DLL(s)", p.delay_dlls.len()));
-    }
     if !p.bound_imports.is_empty() {
         pr.structure.push(format!("{} bound import entries", p.bound_imports.len()));
     }
@@ -333,6 +339,9 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
                 s.name, s.virtual_not_on_disk
             ));
         }
+        for u in &s.unusual {
+            pr.structure.push(format!("section {} is {}", s.name, u));
+        }
     }
     let hot = pr.sections.iter().filter(|s| s.high_entropy).count();
     pr.structure.push(format!(
@@ -341,12 +350,30 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
         pr.sections.len()
     ));
     pr.structure.push(p.overlay_line());
+    if let Some(o) = &pr.overlay {
+        if !o.embedded.is_empty() {
+            let hits: Vec<String> = o
+                .embedded
+                .iter()
+                .map(|e| format!("{} at file offset 0x{:x}", e.kind, e.offset))
+                .collect();
+            pr.structure.push(format!(
+                "the bytes after the last section carry {} embedded file signature(s): {}",
+                hits.len(),
+                hits.join(", ")
+            ));
+        }
+    }
     if let Some(o) = &p.overlay {
         pr.overlay = Some(OverlayFact {
             offset: o.offset,
             size: o.size,
             entropy: o.entropy,
-            embedded: o.embedded.iter().map(|(_, kind)| kind.clone()).collect(),
+            embedded: o
+                .embedded
+                .iter()
+                .map(|(offset, kind)| OverlayEmbedded { offset: *offset, kind: kind.clone() })
+                .collect(),
         });
     }
     pr.resources = p.resource_facts();
@@ -366,6 +393,65 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
                 s.dll, s.by_ordinal
             ));
         }
+    }
+    pr.delay_imports = p.delay_import_stats();
+    if !pr.delay_imports.is_empty() {
+        let named: usize = pr.delay_imports.iter().map(|s| s.by_name).sum();
+        let ord: usize = pr.delay_imports.iter().map(|s| s.by_ordinal).sum();
+        pr.structure.push(format!(
+            "delay-loaded imports: {} by name, {} by ordinal across {} DLL(s)",
+            named,
+            ord,
+            pr.delay_imports.len()
+        ));
+        let names: Vec<String> = pr
+            .delay_imports
+            .iter()
+            .map(|s| format!("{} ({} by name, {} by ordinal)", s.dll, s.by_name, s.by_ordinal))
+            .collect();
+        pr.structure.push(format!("delay-loaded DLLs: {}", names.join(", ")));
+    } else {
+        pr.structure.push("no delay-loaded imports".to_string());
+    }
+    pr.pdb = p.pdb_facts();
+    if let Some(path) = &pr.pdb.path {
+        pr.structure.push(format!("PDB path: {path}"));
+        if pr.pdb.local_build_signals.is_empty() {
+            pr.structure.push("the PDB path names no local build folder".to_string());
+        } else {
+            pr.structure.push(format!("the PDB path names {}", pr.pdb.local_build_signals.join(", ")));
+        }
+    } else if pr.pdb.debug_entries > 0 {
+        pr.structure.push(format!(
+            "the debug directory has {} entries and none carries a PDB path",
+            pr.pdb.debug_entries
+        ));
+    } else {
+        pr.structure.push("no debug directory".to_string());
+    }
+    pr.rich = p.rich_facts();
+    if pr.rich.present {
+        pr.structure.push(format!(
+            "Rich header: {} build tool entries at file offset 0x{:x}",
+            pr.rich.entries.len(),
+            pr.rich.dans_offset
+        ));
+        for e in &pr.rich.entries {
+            pr.structure.push(format!(
+                "rich entry: {} build {} (product 0x{:04x}), used {} time(s)",
+                e.tool, e.build, e.product_id, e.count
+            ));
+        }
+        if pr.rich.checksum_match {
+            pr.structure.push(format!("Rich header checksum matches the stored key (0x{:08x})", pr.rich.key));
+        } else {
+            pr.structure.push(format!(
+                "Rich header checksum does not match: stored key 0x{:08x}, computed 0x{:08x}",
+                pr.rich.key, pr.rich.computed_key
+            ));
+        }
+    } else {
+        pr.structure.push("no Rich header".to_string());
     }
     if let Some(c) = p.certs.iter().find(|c| c.cert_type.starts_with("PKCS#7")) {
         let start = c.file_offset as usize + 8;
@@ -529,8 +615,14 @@ mod tests {
                 high_entropy: true,
                 disk_beyond_virtual: 1024,
                 virtual_not_on_disk: 0,
+                ..Default::default()
             }],
-            overlay: Some(OverlayFact { offset: 0x1e000, size: 20480, entropy: 7.4, embedded: vec!["PE executable (MZ)".to_string()] }),
+            overlay: Some(OverlayFact {
+                offset: 0x1e000,
+                size: 20480,
+                entropy: 7.4,
+                embedded: vec![OverlayEmbedded { offset: 0x1e000, kind: "PE executable (MZ)".to_string() }],
+            }),
             structure: vec![
                 "section .rsrc: 7.90 bits/byte over 2048 bytes on disk (virtual size 1024)".to_string(),
                 "section .rsrc: 1024 bytes on disk beyond its virtual size".to_string(),
@@ -543,10 +635,56 @@ mod tests {
         assert_eq!(v["sections"][0]["entropy"], 7.9);
         assert_eq!(v["sections"][0]["disk_beyond_virtual"], 1024);
         assert_eq!(v["overlay"]["size"], 20480);
-        assert_eq!(v["overlay"]["embedded"][0], "PE executable (MZ)");
+        assert_eq!(v["overlay"]["embedded"][0]["kind"], "PE executable (MZ)");
+        assert_eq!(v["overlay"]["embedded"][0]["offset"], 0x1e000);
         let md = to_markdown(&pr);
         assert!(md.contains("7.90 bits/byte"), "{md}");
         assert!(md.contains("0x1e000"));
+    }
+
+    #[test]
+    fn the_pdb_path_and_the_rich_header_reach_the_prose() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe"))
+            .expect("fixture");
+        let p = crate::pe_info::parse(bytes).expect("parse");
+        let pr = build(&p, &[], None);
+        let text = pr.structure.join("\n");
+        assert!(
+            text.contains("PDB path: C:\\Users\\Vinay\\Projects\\simple_launcher\\dist\\t64.pdb"),
+            "{text}"
+        );
+        assert!(text.contains("the PDB path names a user profile folder, a project folder"), "{text}");
+        assert!(text.contains("Rich header: 9 build tool entries at file offset 0x80"), "{text}");
+        assert!(text.contains("Rich header checksum matches the stored key"), "{text}");
+        assert!(text.contains("no delay-loaded imports"), "{text}");
+        let v = serde_json::to_value(&pr).expect("json");
+        assert_eq!(v["rich"]["checksum_match"], true);
+        assert_eq!(v["rich"]["entries"].as_array().map(|a| a.len()), Some(9));
+        assert_eq!(v["pdb"]["local_build"], true);
+        assert_eq!(v["pdb"]["age"], 1);
+    }
+
+    #[test]
+    fn an_overlay_with_an_embedded_file_says_so_in_a_sentence() {
+        let pr = Profile {
+            structure: vec![
+                "20480 bytes after the last section, starting at file offset 0x1e000 (entropy 7.40 bits/byte)"
+                    .to_string(),
+                "the bytes after the last section carry 1 embedded file signature(s): PE executable (MZ) at file offset 0x1e000"
+                    .to_string(),
+            ],
+            overlay: Some(OverlayFact {
+                offset: 0x1e000,
+                size: 20480,
+                entropy: 7.4,
+                embedded: vec![OverlayEmbedded { offset: 0x1e000, kind: "PE executable (MZ)".to_string() }],
+            }),
+            ..Default::default()
+        };
+        let md = to_markdown(&pr);
+        assert!(md.contains("embedded file signature"), "{md}");
+        let v = serde_json::to_value(&pr).expect("json");
+        assert_eq!(v["overlay"]["embedded"][0]["offset"], 0x1e000);
     }
 
     #[test]
