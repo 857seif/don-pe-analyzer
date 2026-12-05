@@ -55,6 +55,8 @@ fn every_reachable_block_reaches_the_pseudo_c() {
     let mut blocks = 0usize;
     let mut bad: Vec<String> = Vec::new();
     let mut missing = 0usize;
+    let mut jumps = 0usize;
+    let mut unlabelled: Vec<String> = Vec::new();
     for path in fixtures() {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let Ok(p) = pe_info::parse(bytes) else { continue };
@@ -69,7 +71,29 @@ fn every_reachable_block_reaches_the_pseudo_c() {
             funcs += 1;
             let want = reachable(f);
             blocks += want.len();
-            let (_, emitted) = pseudo::render_coverage(&d, f);
+            let (text, emitted) = pseudo::render_coverage(&d, f);
+            // the text pass that runs after rendering drops jumps it thinks are implied and
+            // labels nothing refers to. A jump left without its label is a broken branch, and
+            // this is the only place it can be seen: the recorder runs before the text pass.
+            let labels: BTreeSet<&str> = text
+                .lines()
+                .filter_map(|l| l.trim().strip_suffix(':'))
+                .filter(|w| w.starts_with("loc_"))
+                .collect();
+            for (i, l) in text.lines().enumerate() {
+                if !l.contains("goto ") && !l.contains("case ") && !l.contains("default:") {
+                    continue;
+                }
+                for w in l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if !w.starts_with("loc_") || w.len() < 6 {
+                        continue;
+                    }
+                    jumps += 1;
+                    if !labels.contains(w) {
+                        unlabelled.push(format!("{name} {} @ 0x{:x} line {}: jump to {w} with no label", f.name, f.start, i + 1));
+                    }
+                }
+            }
             let lost: Vec<u64> = want.difference(&emitted).copied().collect();
             if lost.is_empty() {
                 continue;
@@ -91,8 +115,15 @@ fn every_reachable_block_reaches_the_pseudo_c() {
         }
     }
     println!(
-        "{files} files, {funcs} functions, {blocks} reachable blocks, {} functions losing a block ({missing} blocks)",
-        bad.len()
+        "{files} files, {funcs} functions, {blocks} reachable blocks, {} functions losing a block ({missing} blocks), {jumps} jumps, {} without a label",
+        bad.len(),
+        unlabelled.len()
+    );
+    assert!(
+        unlabelled.is_empty(),
+        "{} jumps have no label in the final text:\n{}",
+        unlabelled.len(),
+        unlabelled.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
     );
     assert!(
         bad.is_empty(),
