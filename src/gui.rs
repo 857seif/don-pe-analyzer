@@ -4301,6 +4301,40 @@ impl App {
                             }
                         });
                     }
+                    if !r.watchdog.is_empty() {
+                        card(ui, |ui| {
+                            card_title(ui, "shield", "Watchdog - everything the program asked the OS for, in order", Some(r.watchdog.len()));
+                            for e in r.watchdog.iter().take(200) {
+                                let col = match e.kind {
+                                    crate::watchdog::Kind::File => Color32::from_rgb(0x58, 0xa6, 0xff),
+                                    crate::watchdog::Kind::Registry => ACCENT2,
+                                    crate::watchdog::Kind::Network => ACCENT,
+                                    crate::watchdog::Kind::Process | crate::watchdog::Kind::Thread => BAD,
+                                    crate::watchdog::Kind::Memory => WARN,
+                                    _ => GOOD,
+                                };
+                                ui.horizontal(|ui| {
+                                    wrap_mono(ui, &format!("{:<8}", e.kind.label()), 11.0, col);
+                                    let mut line = format!("[{}] {}", e.step, e.op);
+                                    if !e.target.is_empty() {
+                                        line.push_str("  ");
+                                        line.push_str(&e.target);
+                                    }
+                                    if !e.detail.is_empty() {
+                                        line.push_str("  ");
+                                        line.push_str(&e.detail);
+                                    }
+                                    ui.label(RichText::new(line).monospace().size(11.5));
+                                });
+                            }
+                            if r.watchdog.len() > 200 {
+                                ui.label(RichText::new(format!("\u{2026} {} more", r.watchdog.len() - 200)).color(muted()));
+                            }
+                            if r.watchdog_dropped > 0 {
+                                ui.label(RichText::new(format!("{} events dropped past the cap", r.watchdog_dropped)).color(muted()));
+                            }
+                        });
+                    }
                     if !r.unpack_events.is_empty() {
                         card(ui, |ui| {
                             card_title(ui, "warn", "Unpacking / decoding in memory", Some(r.unpack_events.len()));
