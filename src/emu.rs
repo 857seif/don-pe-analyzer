@@ -916,6 +916,9 @@ pub struct Emu {
     veh_pending: bool,
     seh_last: Option<(u64, u64)>,
     seh_context: u64,
+    /// the frame the last fault was dispatched from, so a handler that declines
+    /// can unlink it from the chain the way __except_handler3 does
+    seh_frame: u64,
     seh_fault_rip: u64,
     seh_tried: Vec<u64>,
     oep_own_section: Option<u64>,
@@ -1077,8 +1080,14 @@ impl Emu {
         // fs:[0] points at it, so a program that walks the chain finds a frame
         // instead of a null.
         mem.map(SEH_BASE_FRAME, PAGE);
-        mem.write_at_load(SEH_BASE_FRAME, &[0xFF, 0xFF, 0xFF, 0xFF])?;
-        mem.write_at_load(SEH_BASE_FRAME + 4, &(SEH_BASE_HANDLER as u32).to_le_bytes())?;
+        mem.write_at_load(SEH_BASE_FRAME, &[0xFF, 0xFF, 0xFF, 0xFF])?; // next: end of chain
+        mem.write_at_load(SEH_BASE_FRAME + 4, &(SEH_BASE_HANDLER as u32).to_le_bytes())?; // handler
+        // the rest of the record: a walker reads the enclosing frame's EBP at +8
+        // (and MSVC keeps its scope table at +8 and EBP at +0xc), so a record
+        // that stops at 8 bytes lies about its own shape. Both slots get a stack
+        // address, because a walker that reads either one expects a frame.
+        mem.write_at_load(SEH_BASE_FRAME + 8, &((STACK_TOP - 0x100) as u32).to_le_bytes())?;
+        mem.write_at_load(SEH_BASE_FRAME + 0xC, &((STACK_TOP - 0x100) as u32).to_le_bytes())?;
         mem.map(SEH_BASE_HANDLER, PAGE);
         mem.write_at_load(SEH_BASE_HANDLER, &[0xC3])?;
         if p.headers.bits == 32 {
@@ -1209,6 +1218,7 @@ impl Emu {
             veh_pending: false,
             seh_last: None,
             seh_context: 0,
+            seh_frame: 0,
             seh_fault_rip: 0,
             seh_tried: Vec::new(),
             oep_own_section: None,
@@ -3447,6 +3457,7 @@ impl Emu {
         self.handler_faults = 0;
         self.seh_used += 1;
         self.seh_last = Some((fault, handler));
+        self.seh_frame = frame;
         self.seh_tried.push(handler);
         self.seh_context = context;
         self.seh_fault_rip = rip;
@@ -3571,6 +3582,15 @@ impl Emu {
                 "the handler returned {eax} (CONTINUE_SEARCH) after {ran} step(s), {} fault(s) inside itself, {calls}: the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
                 self.handler_faults, self.seh_fault_rip
             ));
+            // __except_handler3 unlinks its own frame before returning
+            // CONTINUE_SEARCH: fs:[0] becomes that frame's prev. Doing it here
+            // too means a hand-written handler - packers write them by hand -
+            // cannot leave the chain pointing at a frame already unwound.
+            if self.seh_frame != 0 {
+                if let Ok(prev) = self.mem.read_int(self.seh_frame, 4) {
+                    let _ = self.mem.write_int(self.cpu.fs_base, prev, 4);
+                }
+            }
             self.cpu.rip = self.seh_fault_rip;
         }
     }
@@ -4975,6 +4995,7 @@ mod tests {
             veh_pending: false,
             seh_last: None,
             seh_context: 0,
+            seh_frame: 0,
             seh_fault_rip: 0,
             seh_tried: Vec::new(),
             oep_own_section: None,
@@ -5077,6 +5098,33 @@ mod tests {
             e.step();
         }
         e
+    }
+
+    #[test]
+    fn a_handler_that_declines_unlinks_its_frame_from_the_chain() {
+        // A 32-bit handler returns CONTINUE_SEARCH: the frame it was called for
+        // is unwound, so fs:[0] must become that frame's prev. Leaving the chain
+        // pointing at a frame that has already been unwound is the second way to
+        // reach a null, which is what the petite stub hit.
+        let mut e = blob_emu32(&[0xC7, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]); // mov dword [0],1
+        e.mem.map(TEB_VA, PAGE * 4);
+        e.cpu.fs_base = TEB_VA;
+        let frame = 0x1400_3000u64;
+        let handler = 0x1400_4000u64;
+        e.mem.map(frame, PAGE);
+        e.mem.map(handler, PAGE);
+        e.mem.write_at_load(frame, &0xFFFF_FFFFu32.to_le_bytes()).unwrap(); // prev: end of chain
+        e.mem.write_at_load(frame + 4, &(handler as u32).to_le_bytes()).unwrap();
+        e.mem.write_at_load(handler, &[0x31, 0xC0, 0xC3]).unwrap(); // xor eax,eax; ret -> CONTINUE_SEARCH
+        e.mem.write_at_load(TEB_VA, &(frame as u32).to_le_bytes()).unwrap();
+        for _ in 0..60 {
+            if e.stop.is_some() || e.cpu.rip == EXIT_SENTINEL {
+                break;
+            }
+            e.step();
+        }
+        let head = e.mem.read_int(TEB_VA, 4).unwrap();
+        assert_eq!(head, 0xFFFF_FFFF, "a handler that declines must leave fs:[0] at the frame's prev");
     }
 
     #[test]
