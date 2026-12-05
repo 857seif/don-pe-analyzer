@@ -55,6 +55,9 @@ pub struct Memory {
     /// how many write calls happened since load: the unpacking window uses this
     /// to tell "still decrypting" from "finished writing"
     writes: u64,
+    /// the same count, without writes that only touch the emulated stack: a loop
+    /// that pushes its own return address is not decrypting anything
+    writes_heap: u64,
     /// rip of the instruction being executed, so a map can say who asked for it
     cur_rip: u64,
     /// pages mapped after load, with the instruction that mapped them
@@ -113,6 +116,9 @@ impl Memory {
             self.dirty.insert(a / PAGE);
         }
         self.writes += 1;
+        if !is_stack_region(va) {
+            self.writes_heap += 1;
+        }
         self.record_written(va, data.len() as u64);
         Ok(())
     }
@@ -717,6 +723,7 @@ pub struct EmuReport {
     pub reg_last: Vec<(usize, u64, u64)>,
     /// live memory at the end of the run, when DON_EMU_DUMP asked for it
     pub dump: Option<(u64, Vec<u8>)>,
+    pub alloc_dump: Option<(u64, Vec<u8>)>,
     /// live instructions decoded at the end of the run, when DON_EMU_ASM asked
     pub disasm: Vec<String>,
 }
@@ -744,6 +751,9 @@ pub struct Emu {
     files: HashMap<u64, (String, Vec<u8>, usize)>,
     steps: u64,
     max_steps: u64,
+    oep_window: u64,
+    last_heap_write: u64,
+    step_ceiling: u64,
     report: EmuReport,
     executed_dirty: HashSet<u64>,
     fake_fs: Vec<(String, Vec<u8>)>,
@@ -964,6 +974,9 @@ impl Emu {
             files: HashMap::new(),
             steps: 0,
             max_steps,
+            oep_window: 0,
+            last_heap_write: 0,
+            step_ceiling: max_steps.saturating_mul(5).min(100_000_000),
             report: EmuReport {
                 writes: 0,
                 watch_hits: Vec::new(),
@@ -1005,6 +1018,7 @@ impl Emu {
                 write_log: Vec::new(),
                 reg_last: Vec::new(),
                 dump: None,
+                alloc_dump: None,
                 disasm: Vec::new(),
             },
             executed_dirty: HashSet::new(),
@@ -1351,10 +1365,10 @@ impl Emu {
                 }
             }
             if self.steps >= self.max_steps {
-                let still_writing = self.mem.writes > 0 && self.steps.saturating_sub(self.last_write_step) < 2_000_000;
-                if still_writing && self.max_steps < 100_000_000 {
+                let still_writing = self.mem.writes_heap > 0 && self.steps.saturating_sub(self.last_heap_write) < 2_000_000;
+                if still_writing && self.max_steps < self.step_ceiling {
                     let before = self.max_steps;
-                    self.max_steps = (self.max_steps * 2).min(100_000_000);
+                    self.max_steps = (self.max_steps * 2).min(self.step_ceiling);
                     self.report.unpack_events.push(format!(
                         "step budget raised from {before} to {} while the stub was still writing memory (last write at step {}, {} writes so far)",
                         self.max_steps, self.last_write_step, self.mem.writes
@@ -1423,6 +1437,13 @@ impl Emu {
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
+        r.alloc_dump = self
+            .oep_va
+            .filter(|t| !self.sec_ranges.iter().any(|(_, lo, hi)| *t >= *lo && *t < *hi))
+            .and_then(|t| {
+                let lo = t & !0xFFF;
+                self.mem.read(lo, 0x10000).ok().map(|b| (lo, b))
+            });
         let ds = self.disasm_now();
         r.disasm = ds;
         r.reg_last = self
@@ -1513,6 +1534,13 @@ impl Emu {
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
+        r.alloc_dump = self
+            .oep_va
+            .filter(|t| !self.sec_ranges.iter().any(|(_, lo, hi)| *t >= *lo && *t < *hi))
+            .and_then(|t| {
+                let lo = t & !0xFFF;
+                self.mem.read(lo, 0x10000).ok().map(|b| (lo, b))
+            });
         r.reg_last = self
             .reg_last
             .iter()
@@ -1748,15 +1776,34 @@ impl Emu {
             // what decryption looks like), and stop 2000 quiet steps after the last
             // write - with a hard ceiling so a write loop cannot run forever.
             if self.unpack_armed && self.oep_va.is_some() && self.steps >= os + 100_000 {
-                let still_writing = self.steps.saturating_sub(self.last_write_step) < QUIET_STEPS;
-                let cap = (self.max_steps / 10).max(2_000_000);
-                if !still_writing || self.steps >= os + cap {
+                if self.oep_window == 0 {
+                    self.oep_window = (self.max_steps / 10).max(2_000_000);
+                }
+                let still_writing = self.steps.saturating_sub(self.last_heap_write) < QUIET_STEPS;
+                if !still_writing {
                     self.stop = Some(format!(
                         "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
                         self.oep_label(),
                         self.steps - os
                     ));
                     return;
+                }
+                if self.steps >= os + self.oep_window {
+                    if self.oep_window < self.step_ceiling {
+                        let before = self.oep_window;
+                        self.oep_window = (self.oep_window * 2).min(self.step_ceiling);
+                        self.report.unpack_events.push(format!(
+                            "step window after the entry candidate extended from {before} to {} steps: the code there was still writing memory at step {} (a decoder still running, not a finished handoff)",
+                            self.oep_window, self.last_write_step
+                        ));
+                    } else {
+                        self.stop = Some(format!(
+                            "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program, which was still writing memory when the window closed",
+                            self.oep_label(),
+                            self.steps - os
+                        ));
+                        return;
+                    }
                 }
             }
             if self.unpack_armed && self.steps >= os + QUIET_STEPS {
@@ -1815,6 +1862,7 @@ impl Emu {
             | ((self.cpu.df as u8) << 5);
         let mut exec_ok = true;
         let writes_before = self.mem.writes;
+        let heap_before = self.mem.writes_heap;
         if let Err(e) = self.exec(&ins) {
             let text = fmt_insn(&ins);
             if self.recover_synthetic(&e, rip, &text) {
@@ -1870,6 +1918,9 @@ impl Emu {
         }
         if self.mem.writes != writes_before {
             self.last_write_step = self.steps;
+        }
+        if self.mem.writes_heap != heap_before {
+            self.last_heap_write = self.steps;
         }
     }
 
@@ -4706,6 +4757,9 @@ mod tests {
             watch_log: Vec::new(),
             steps: 0,
             max_steps: 100_000,
+            oep_window: 0,
+            last_heap_write: 0,
+            step_ceiling: 500_000,
             report: EmuReport {
                 writes: 0,
                 packer_shapes: Vec::new(),
@@ -4730,6 +4784,7 @@ mod tests {
                 write_log: Vec::new(),
                 reg_last: Vec::new(),
                 dump: None,
+                alloc_dump: None,
                 step_states: Vec::new(),
                 disasm: Vec::new(),
             },
