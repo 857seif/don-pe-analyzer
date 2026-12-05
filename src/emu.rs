@@ -38,9 +38,10 @@ fn build_teb(mem: &mut Memory, bits: u8) -> Result<(), String> {
             mem.write_at_load(TEB_VA + at, &(v as u32).to_le_bytes())
         }
     };
-    put(mem, base_at, STACK_TOP - 0x1000)?;
+    put(mem, base_at, STACK_TOP)?;
     put(mem, limit_at, STACK_BASE)?;
     put(mem, 0x18, TEB_VA)?;
+    put(mem, if wide { 0x58 } else { 0x2C }, TEB_VA + 0x2000)?;
     put(mem, peb_at, PEB_VA)
 }
 
@@ -492,6 +493,10 @@ const INVERTED_TABLE_RVA: u64 = 0x108F0;
 
 fn fake_module_bases(wide: bool) -> (u64, u64) {
     if wide { (0x7FEF_F000_0000, 0x7FEF_F100_0000) } else { (0x7E00_0000, 0x7E10_0000) }
+}
+
+fn entry_return(wide: bool) -> u64 {
+    fake_module_bases(wide).1 + 0x1200
 }
 
 fn write_fake_pe_header(mem: &mut Memory, base: u64, wide: bool) -> Result<(), String> {
@@ -1342,7 +1347,8 @@ impl Emu {
         }
         // entry: push sentinel so a top-level ret exits cleanly
         emu.cpu.regs[RSP] = INITIAL_SP;
-        let sentinel = if p.headers.bits == 32 { (EXIT_SENTINEL as u32).to_le_bytes().to_vec() } else { EXIT_SENTINEL.to_le_bytes().to_vec() };
+        let ret_to = entry_return(p.headers.bits != 32);
+        let sentinel = if p.headers.bits == 32 { (ret_to as u32).to_le_bytes().to_vec() } else { ret_to.to_le_bytes().to_vec() };
         emu.mem.write_at_load(emu.cpu.regs[RSP], &sentinel)?;
         if p.headers.is_dll {
             if p.headers.bits == 32 {
@@ -1971,7 +1977,7 @@ impl Emu {
             self.finish_veh();
             return;
         }
-        if rip == EXIT_SENTINEL {
+        if rip == EXIT_SENTINEL || rip == entry_return(self.bits != 32) {
             self.stop = Some("returned from entry point (clean exit)".into());
             return;
         }
@@ -5181,9 +5187,11 @@ mod tests {
             mem.map(TEB_VA, PAGE * 4);
             mem.map(PEB_VA, PAGE);
             build_teb(&mut mem, bits).unwrap();
-            assert_eq!(mem.read_int(TEB_VA + base_at, w).unwrap(), STACK_TOP - 0x1000, "StackBase at {bits} bits");
+            assert_eq!(mem.read_int(TEB_VA + base_at, w).unwrap(), STACK_TOP, "StackBase at {bits} bits");
             assert_eq!(mem.read_int(TEB_VA + limit_at, w).unwrap(), STACK_BASE, "StackLimit at {bits} bits");
             assert_eq!(mem.read_int(TEB_VA + 0x18, w).unwrap(), TEB_VA, "Self at {bits} bits");
+            let tls_at = if bits == 32 { 0x2C } else { 0x58 };
+            assert_eq!(mem.read_int(TEB_VA + tls_at, w).unwrap(), TEB_VA + 0x2000, "ThreadLocalStoragePointer at {bits} bits");
             assert_eq!(mem.read_int(TEB_VA + peb_at, w).unwrap(), PEB_VA, "PEB at {bits} bits");
         }
     }
