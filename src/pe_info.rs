@@ -242,6 +242,13 @@ pub fn scan_embedded_magic(data: &[u8], base: usize) -> Vec<(usize, String)> {
     out
 }
 
+#[derive(Default)]
+struct RichParsed {
+    entries: Vec<RichEntry>,
+    key: Option<u32>,
+    dans: Option<usize>,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct RichEntry {
     pub product_id: u16,
@@ -312,7 +319,7 @@ pub struct IconGroup {
     pub icons: Vec<IconEntry>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default)]
 pub struct SectionFact {
     pub name: String,
     pub raw_size: u32,
@@ -321,6 +328,35 @@ pub struct SectionFact {
     pub high_entropy: bool,
     pub disk_beyond_virtual: u32,
     pub virtual_not_on_disk: u32,
+    pub writable: bool,
+    pub executable: bool,
+    pub code: bool,
+    pub unusual: Vec<String>,
+}
+
+/// The Rich header as a whole: the entries, the stored key and whether the key
+/// recomputes from the DOS header and the entries (the linker's own check).
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct RichFacts {
+    pub present: bool,
+    pub dans_offset: usize,
+    pub key: u32,
+    pub computed_key: u32,
+    pub checksum_match: bool,
+    pub entries: Vec<RichEntry>,
+}
+
+/// The debug directory and the PDB path it carries, with the parts of that path
+/// that say where the build ran. Facts about the string, not a verdict on it.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct PdbFact {
+    pub present: bool,
+    pub path: Option<String>,
+    pub guid: Option<String>,
+    pub age: Option<u32>,
+    pub debug_entries: usize,
+    pub local_build: bool,
+    pub local_build_signals: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -410,6 +446,8 @@ pub struct Parsed {
     pub certs: Vec<CertInfo>,
     pub overlay: Option<Overlay>,
     pub rich: Vec<RichEntry>,
+    pub rich_key: Option<u32>,
+    pub rich_dans: Option<usize>,
     pub import_dir: u32,
     pub load_config: Option<LoadConfig>,
     pub exceptions: Vec<RuntimeFunction>,
@@ -937,6 +975,8 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         checksum_computed: None,
         entry_section: None,
         rich_marker: false,
+        rich_key: None,
+        rich_dans: None,
         warnings: Vec::new(),
     };
     let file_len = p.bytes.len();
@@ -994,7 +1034,10 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         p.certs = p.parse_certs(cert_off, cert_size);
     }
     p.overlay = p.find_overlay();
-    p.rich = p.parse_rich();
+    let rh = p.parse_rich();
+    p.rich = rh.entries;
+    p.rich_key = rh.key;
+    p.rich_dans = rh.dans;
     if loadcfg_dir.0 != 0 {
         p.load_config = p.parse_load_config(loadcfg_dir.0);
     }
@@ -1390,16 +1433,94 @@ impl Parsed {
     pub fn section_facts(&self) -> Vec<SectionFact> {
         self.sections
             .iter()
-            .map(|s| SectionFact {
-                name: s.name.clone(),
-                raw_size: s.raw_size,
-                virtual_size: s.virtual_size,
-                entropy: s.entropy,
-                high_entropy: s.entropy >= 7.0,
-                disk_beyond_virtual: s.raw_size.saturating_sub(s.virtual_size),
-                virtual_not_on_disk: s.virtual_size.saturating_sub(s.raw_size),
+            .map(|s| {
+                let code = s.characteristics & 0x20 != 0;
+                let mut unusual = Vec::new();
+                if s.writable && s.executable {
+                    unusual.push("writable and executable".to_string());
+                }
+                if s.executable && !code {
+                    unusual.push("executable with no code flag".to_string());
+                }
+                SectionFact {
+                    name: s.name.clone(),
+                    raw_size: s.raw_size,
+                    virtual_size: s.virtual_size,
+                    entropy: s.entropy,
+                    high_entropy: s.entropy >= 7.0,
+                    disk_beyond_virtual: s.raw_size.saturating_sub(s.virtual_size),
+                    virtual_not_on_disk: s.virtual_size.saturating_sub(s.raw_size),
+                    writable: s.writable,
+                    executable: s.executable,
+                    code,
+                    unusual,
+                }
             })
             .collect()
+    }
+
+    /// Delay-loaded imports counted on their own, so a reader can see which
+    /// DLLs the file does not touch until it needs them.
+    pub fn delay_import_stats(&self) -> Vec<DllImportStats> {
+        import_stats(&self.delay_imports, &[])
+    }
+
+    /// The Rich header, with the linker key recomputed from the DOS header
+    /// (e_lfanew zeroed) and the entries themselves.
+    pub fn rich_facts(&self) -> RichFacts {
+        let Some(key) = self.rich_key else { return RichFacts::default() };
+        let dans = self.rich_dans.unwrap_or(0);
+        let mut computed = dans as u32;
+        for i in 0..dans.min(self.bytes.len()) {
+            if (0x3c..=0x3f).contains(&i) {
+                continue;
+            }
+            computed = computed.wrapping_add((self.bytes[i] as u32).rotate_left((i % 32) as u32));
+        }
+        for e in &self.rich {
+            let compid = ((e.product_id as u32) << 16) | e.build as u32;
+            computed = computed.wrapping_add(compid.rotate_left(e.count % 32));
+        }
+        RichFacts {
+            present: true,
+            dans_offset: dans,
+            key,
+            computed_key: computed,
+            checksum_match: computed == key,
+            entries: self.rich.clone(),
+        }
+    }
+
+    /// The PDB path and the parts of it that name a build machine.
+    pub fn pdb_facts(&self) -> PdbFact {
+        let mut f = PdbFact { debug_entries: self.debug_entries.len(), ..Default::default() };
+        let Some(p) = &self.pdb else { return f };
+        f.present = true;
+        f.path = Some(p.path.clone());
+        f.guid = Some(p.guid.clone());
+        f.age = Some(p.age);
+        let low = p.path.to_ascii_lowercase();
+        let mut sig: Vec<String> = Vec::new();
+        if low.contains("\\users\\") || low.contains("\\documents and settings\\") {
+            sig.push("a user profile folder".to_string());
+        }
+        if low.contains("\\projects\\") || low.contains("\\repos\\") || low.contains("\\src\\") {
+            sig.push("a project folder".to_string());
+        }
+        if low.contains("\\obj\\") || low.contains("\\debug\\") || low.contains("\\release\\") {
+            sig.push("a build output folder".to_string());
+        }
+        if low.starts_with("/home/") || low.starts_with("/users/") {
+            sig.push("a home folder".to_string());
+        }
+        if low.len() >= 3 && low.as_bytes()[1] == b':' && (low.as_bytes()[2] == b'\\' || low.as_bytes()[2] == b'/') {
+            sig.push("a drive-letter path".to_string());
+        }
+        f.local_build = sig.iter().any(|s| {
+            s == "a user profile folder" || s == "a project folder" || s == "a home folder"
+        });
+        f.local_build_signals = sig;
+        f
     }
 
     pub fn overlay_line(&self) -> String {
@@ -1413,7 +1534,7 @@ impl Parsed {
     }
 
     pub fn import_stats(&self) -> Vec<DllImportStats> {
-        import_stats(&self.imports, &self.delay_imports)
+        import_stats(&self.imports, &[])
     }
 
     pub fn resource_facts(&self) -> Vec<ResourceFact> {
@@ -2145,8 +2266,7 @@ impl Parsed {
         Some(ClrHeader { runtime_version: format!("{major}.{minor}"), metadata_rva, metadata_size, flags, entry_point })
     }
 
-    fn parse_rich(&self) -> Vec<RichEntry> {
-        let mut out = Vec::new();
+    fn parse_rich(&self) -> RichParsed {
         let pe_off = self.u32_off(0x3c).unwrap_or(0) as usize;
         let limit = pe_off.min(self.bytes.len());
         let mut rich_at = None;
@@ -2158,25 +2278,34 @@ impl Parsed {
             }
             i += 4;
         }
-        let Some(r) = rich_at else { return out };
-        let Some(key) = self.u32_off(r + 4) else { return out };
+        let Some(r) = rich_at else { return RichParsed::default() };
+        let Some(key) = self.u32_off(r + 4) else { return RichParsed::default() };
         let mut j = r;
+        let mut placed: Vec<(usize, RichEntry)> = Vec::new();
+        let mut dans = None;
         while j >= 8 {
             j -= 8;
             let a = self.u32_off(j).unwrap_or(0) ^ key;
             let b = self.u32_off(j + 4).unwrap_or(0) ^ key;
             if a == 0x536e_6144 {
+                dans = Some(j);
                 break; // "DanS"
             }
             let prod = (a >> 16) as u16;
             let build = (a & 0xffff) as u16;
-            out.push(RichEntry { product_id: prod, build, count: b, tool: rich_tool_name(prod) });
-            if out.len() > 64 {
+            placed.push((j, RichEntry { product_id: prod, build, count: b, tool: rich_tool_name(prod) }));
+            if placed.len() > 64 {
                 break;
             }
         }
+        // the three dwords after "DanS" are padding, not an entry: one of them
+        // pairs with the last padding dword and would read as a zero entry
+        if let Some(d) = dans {
+            placed.retain(|(pos, _)| *pos >= d + 16);
+        }
+        let mut out: Vec<RichEntry> = placed.into_iter().map(|(_, e)| e).collect();
         out.reverse();
-        out
+        RichParsed { entries: out, key: Some(key), dans }
     }
 
     pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
@@ -2844,6 +2973,81 @@ mod depth_tests {
             line.starts_with("256 bytes after the last section, starting at file offset 0x400"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn a_real_linker_rich_header_recomputes_to_its_key() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe"))
+            .expect("fixture");
+        let p = parse(bytes).expect("parse");
+        let f = p.rich_facts();
+        assert!(f.present);
+        assert_eq!(f.entries.len(), 9);
+        assert!(f.key != 0);
+        assert_eq!(f.computed_key, f.key);
+        assert!(f.checksum_match);
+        assert_eq!(f.dans_offset, 0x80);
+    }
+
+    #[test]
+    fn a_changed_rich_entry_breaks_the_checksum() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe"))
+            .expect("fixture");
+        let mut b = bytes.clone();
+        b[0x90] ^= 0x01;
+        let f = parse(b).expect("parse").rich_facts();
+        assert!(f.present);
+        assert!(!f.checksum_match);
+        assert_ne!(f.computed_key, f.key);
+    }
+
+    #[test]
+    fn delay_imports_are_counted_apart_from_the_real_imports() {
+        let mut b = sample();
+        put32(&mut b, OH + 96 + 13 * 8, 0x1080);
+        put32(&mut b, OH + 96 + 13 * 8 + 4, 0x40);
+        put32(&mut b, 0x280, 1);
+        put32(&mut b, 0x284, 0x10c0);
+        put32(&mut b, 0x28c, 0x10e0);
+        put32(&mut b, 0x290, 0x1100);
+        b[0x2c0..0x2c0 + 13].copy_from_slice(b"KERNEL32.dll\0");
+        for (at, first) in [(0x2e0usize, 0x1120u32), (0x300, 0x1120)] {
+            put32(&mut b, at, first);
+            put32(&mut b, at + 4, 0x8000_000a);
+            put32(&mut b, at + 8, 0);
+        }
+        b[0x322..0x328].copy_from_slice(b"Sleep\0");
+        let p = parse(b).expect("parse");
+        assert_eq!(p.delay_imports.len(), 2);
+        assert!(p.import_stats().is_empty(), "real imports must stay empty");
+        let d = p.delay_import_stats();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].dll, "KERNEL32.dll");
+        assert_eq!(d[0].by_name, 1);
+        assert_eq!(d[0].by_ordinal, 1);
+        assert!(!d[0].ordinal_only);
+        let pr = crate::profile::build(&p, &[], None);
+        let text = pr.structure.join("\n");
+        assert!(
+            text.contains("delay-loaded imports: 1 by name, 1 by ordinal across 1 DLL(s)"),
+            "{text}"
+        );
+        assert!(text.contains("delay-loaded DLLs: KERNEL32.dll (1 by name, 1 by ordinal)"), "{text}");
+    }
+
+    #[test]
+    fn section_flags_are_named_in_words() {
+        let mut b = sample();
+        put32(&mut b, 0x178 + 36, 0xe000_0040);
+        let p = parse(b).expect("parse");
+        let f = p.section_facts();
+        assert!(f[0].writable && f[0].executable && !f[0].code);
+        assert_eq!(
+            f[0].unusual,
+            vec!["writable and executable".to_string(), "executable with no code flag".to_string()]
+        );
+        let plain = parse(sample()).expect("parse").section_facts();
+        assert!(plain[0].unusual.is_empty(), "{:?}", plain[0].unusual);
     }
 
     #[test]
