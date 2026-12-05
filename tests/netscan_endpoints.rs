@@ -22,9 +22,9 @@ fn the_same_endpoint_in_code_and_in_data_says_both() {
     assert_eq!(s.endpoints.len(), 1, "{:?}", s.endpoints);
     let e = &s.endpoints[0];
     assert_eq!(e.family, "URL");
-    assert!(e.regions.contains(".text (code)"), "{}", e.regions);
-    assert!(e.regions.contains(".rdata (data)"), "{}", e.regions);
-    assert!(e.note.contains("executable section"), "{}", e.note);
+    assert!(e.regions.contains(".text (executable)"), "{}", e.regions);
+    assert!(e.regions.contains(".rdata"), "{}", e.regions);
+    assert!(e.note.contains("at least one of those regions is executable"), "{}", e.note);
 }
 
 #[test]
@@ -33,8 +33,8 @@ fn a_data_only_endpoint_does_not_claim_code() {
     let s = endpoint_scan(&sections(), (0, 0), &found);
     let e = s.endpoints.iter().find(|x| x.value.contains("beacon")).expect("domain");
     assert_eq!(e.family, "domain");
-    assert_eq!(e.regions, ".rdata (data)");
-    assert!(e.note.contains("file data only"), "{}", e.note);
+    assert_eq!(e.regions, ".rdata");
+    assert!(e.note.contains("none of those regions is executable"), "{}", e.note);
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn an_empty_scan_names_the_regions_it_read() {
     assert!(s.endpoints.is_empty(), "{:?}", s.endpoints);
     let t = report_text(&s, 20);
     assert!(t.contains("none found in the bytes that were read"), "{t}");
-    assert!(t.contains(".text 512 bytes (code)"), "{t}");
+    assert!(t.contains(".text 512 bytes (executable)"), "{t}");
     assert!(t.contains(".rdata 1024 bytes"), "{t}");
     assert!(t.contains("overlay 128 bytes"), "{t}");
     assert!(t.contains("static only"), "{t}");
@@ -80,7 +80,7 @@ fn a_real_pe_reports_the_regions_it_read() {
     assert!(s.regions.iter().any(|r| r.1 > 0), "{:?}", s.regions);
     for e in &s.endpoints {
         assert!(!e.regions.is_empty(), "{e:?}");
-        assert!(e.regions.contains('(') || e.regions.contains("outside"), "{}", e.regions);
+        assert!(!e.regions.is_empty(), "{}", e.regions);
     }
     let t = don::netscan::report_text(&s, 40);
     assert!(t.contains("regions read:"), "{t}");
