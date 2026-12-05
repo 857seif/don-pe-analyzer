@@ -483,7 +483,13 @@ enum Tail {
     Fall(u64),
     Goto(u64),
     Indirect(String),
-    Switch { index: String, jt: crate::switch::JumpTable, default: Option<u64> },
+    Switch {
+        index: String,
+        jt: crate::switch::JumpTable,
+        default: Option<u64>,
+        bodies: Vec<Option<Vec<String>>>,
+        default_body: Option<Vec<String>>,
+    },
     Cond { cc: ConditionCode, cmp: Option<CmpState>, t: u64, f: u64 },
 }
 
@@ -519,7 +525,7 @@ fn in_data_va(d: &Disassembler, t: u64) -> bool {
 
 /// Recognise a switch dispatch in this block: the table it reads and the index
 /// expression the cases are selected with.
-fn switch_shape(d: &Disassembler, b: &crate::disasm::Block, ctx: &Ctx) -> Option<(String, crate::switch::JumpTable, Option<u64>)> {
+fn switch_shape(d: &Disassembler, f: &Function, b: &crate::disasm::Block, ctx: &Ctx) -> Option<(String, crate::switch::JumpTable, Option<u64>)> {
     let mut rel_base: Option<u64> = None;
     let mut data_lea: Option<u64> = None;
     let mut loaded_index: Option<Register> = None;
@@ -568,6 +574,62 @@ fn switch_shape(d: &Disassembler, b: &crate::disasm::Block, ctx: &Ctx) -> Option
             }
         }
     }
+    // the dispatch often sits in its own block (the range check splits it off), so a
+    // table label loaded just before the branch belongs to the block above this one
+    if data_lea.is_none() || rel_base.is_none() {
+        let mut last_data: Option<(u64, u64)> = None;
+        let mut last_code: Option<(u64, u64)> = None;
+        for bb in &f.blocks {
+            for ins in &bb.insns {
+                if ins.ip() >= b.start || ins.mnemonic() != Mnemonic::Lea || ins.op1_kind() != OpKind::Memory || !ins.is_ip_rel_memory_operand() {
+                    continue;
+                }
+                let t = ins.ip_rel_memory_address();
+                if in_data_va(d, t) {
+                    if last_data.map(|(ip, _)| ins.ip() > ip).unwrap_or(true) {
+                        last_data = Some((ins.ip(), t));
+                    }
+                } else if d.is_exec(t) && last_code.map(|(ip, _)| ins.ip() > ip).unwrap_or(true) {
+                    last_code = Some((ins.ip(), t));
+                }
+            }
+        }
+        if data_lea.is_none() {
+            data_lea = last_data.map(|(_, t)| t);
+        }
+        if rel_base.is_none() {
+            rel_base = last_code.map(|(_, t)| t);
+        }
+    }
+    // the range check also splits off: the compare and the out-of-range branch end the
+    // block that falls through into the dispatch
+    if bound.is_none() || default.is_none() {
+        let prev = f.blocks.iter().find(|bb| {
+            let end = bb.insns.iter().map(|i| i.len() as u64).sum::<u64>();
+            bb.start + end == b.start
+        });
+        if let Some(bb) = prev {
+            for ins in &bb.insns {
+                if ins.mnemonic() == Mnemonic::Cmp && ins.op0_kind() == OpKind::Register {
+                    if let Some(v) = (0..ins.op_count()).filter(|&k| k > 0).find_map(|k| match ins.op_kind(k) {
+                        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => Some(ins.immediate(k)),
+                        _ => None,
+                    }) {
+                        bound = Some((ins.op0_register().full_register(), v));
+                    }
+                }
+                if ins.flow_control() == FlowControl::ConditionalBranch && bound.is_some() {
+                    let cc = ins.condition_code();
+                    if matches!(cc, ConditionCode::a | ConditionCode::ae | ConditionCode::b | ConditionCode::be | ConditionCode::g | ConditionCode::ge | ConditionCode::l | ConditionCode::le) {
+                        let t = ins.near_branch_target();
+                        if d.is_exec(t) {
+                            default = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let (table, idx) = match direct {
         Some((t, i)) => (t, i),
         None => (data_lea?, loaded_index),
@@ -611,8 +673,8 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
                         Tail::Ret(format!("return {}(/* tail call through the import table */);", d.import_target(insn).unwrap_or_default()))
                     }
                     FlowControl::IndirectBranch if matches!(insn.mnemonic(), Mnemonic::Jmp) => {
-                        match switch_shape(d, b, &ctx) {
-                            Some((index, jt, default)) => Tail::Switch { index, jt, default },
+                        match switch_shape(d, f, b, &ctx) {
+                            Some((index, jt, default)) => Tail::Switch { index, jt, default, bodies: Vec::new(), default_body: None },
                             None => {
                                 let target = op(&mut fm, insn, 0, &mut ctx);
                                 Tail::Indirect(format!("goto *{target};  // indirect (no jump table found in this block)"))
@@ -1171,11 +1233,11 @@ fn collect_labels(r: &Region, out: &mut BTreeSet<u64>) {
     }
 }
 
-fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, out: &mut String) {
+fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, out: &mut String) {
     let pad = "    ".repeat(ind);
     match r {
         Region::Block(b) => {
-            render_block(b, ind, labels, present, out, false);
+            render_block(b, ind, labels, present, skip, out, false);
         }
         Region::Seq(v) => {
             for (k, x) in v.iter().enumerate() {
@@ -1185,9 +1247,9 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                         (Some(next), Tail::Cond { f, .. }) => first_addr(next) == *f,
                         _ => false,
                     };
-                    render_block(b, ind, labels, present, out, suppress);
+                    render_block(b, ind, labels, present, skip, out, suppress);
                 } else {
-                    render_region(x, ind, labels, present, out);
+                    render_region(x, ind, labels, present, skip, out);
                 }
             }
         }
@@ -1196,10 +1258,10 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
             out.push_str(&format!("{pad}if ({cond}) {{\n"));
-            render_region(then, ind + 1, labels, present, out);
+            render_region(then, ind + 1, labels, present, skip, out);
             if let Some(e) = els {
                 out.push_str(&format!("{pad}}} else {{\n"));
-                render_region(e, ind + 1, labels, present, out);
+                render_region(e, ind + 1, labels, present, skip, out);
             }
             out.push_str(&format!("{pad}}}\n"));
         }
@@ -1212,7 +1274,7 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
             } else {
                 out.push_str(&format!("{pad}while ({cond}) {{\n"));
             }
-            render_region(body, ind + 1, labels, present, out);
+            render_region(body, ind + 1, labels, present, skip, out);
             out.push_str(&format!("{pad}}}\n"));
         }
         Region::DoWhile { addr, cond, body } => {
@@ -1220,13 +1282,16 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
             out.push_str(&format!("{pad}do {{\n"));
-            render_region(body, ind + 1, labels, present, out);
+            render_region(body, ind + 1, labels, present, skip, out);
             out.push_str(&format!("{pad}}} while ({cond});\n"));
         }
     }
 }
 
-fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, out: &mut String, suppress_tail: bool) {
+fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, out: &mut String, suppress_tail: bool) {
+    if skip.contains(&b.start) {
+        return;
+    }
     let pad = "    ".repeat(ind);
     if labels.contains(&b.start) {
         out.push_str(&format!("{pad}loc_{:x}:\n", b.start));
@@ -1240,9 +1305,16 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
     match &b.tail {
         Tail::None => {}
         Tail::Ret(r) => out.push_str(&format!("{pad}{r}\n")),
-        Tail::Switch { index, jt, default } => {
+        Tail::Switch { index, jt, default, bodies, default_body } => {
             out.push_str(&format!("{pad}switch ({index}) {{  // jump table @ {:#x}: {} cases, {}\n", jt.table_va, jt.entries, jt.kind));
             for (i, t) in jt.targets.iter().enumerate() {
+                if let Some(lines) = bodies.get(i).and_then(|b| b.as_ref()) {
+                    out.push_str(&format!("{pad}    case {i}:\n"));
+                    for l in lines {
+                        out.push_str(&format!("{pad}        {l}\n"));
+                    }
+                    continue;
+                }
                 let note = if present.contains(t) { "" } else { "  /* outside decoded code */" };
                 out.push_str(&format!("{pad}    case {i}: goto loc_{t:x};{note}\n"));
             }
@@ -1250,7 +1322,12 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
                 out.push_str(&format!("{pad}    /* ... +{} more cases */\n", jt.entries - jt.targets.len()));
             }
             if let Some(df) = default {
-                if present.contains(df) {
+                if let Some(lines) = default_body {
+                    out.push_str(&format!("{pad}    default:\n"));
+                    for l in lines {
+                        out.push_str(&format!("{pad}        {l}\n"));
+                    }
+                } else if present.contains(df) {
                     out.push_str(&format!("{pad}    default: goto loc_{df:x};\n"));
                 }
             }
@@ -1327,6 +1404,84 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     let frame = detect_frame(f, d.bits);
     let mut pblocks = build_pblocks(d, f, &frame);
     let saved = rewrite_saved(&mut pblocks, f.start);
+    // a case target that only the switch reaches and that ends by returning is the
+    // case body: print it under its `case N:` instead of a goto to a label below
+    let mut inline_skip: BTreeSet<u64> = BTreeSet::new();
+    {
+        let mut preds: HashMap<u64, Vec<u64>> = HashMap::new();
+        for b in &f.blocks {
+            for s in &b.succ {
+                preds.entry(*s).or_default().push(b.start);
+            }
+        }
+        let mut starts: Vec<u64> = pblocks.keys().copied().collect();
+        starts.sort_unstable();
+        let block_of = |addr: u64| -> Option<u64> {
+            match starts.binary_search(&addr) {
+                Ok(_) => Some(addr),
+                Err(0) => None,
+                Err(k) => Some(starts[k - 1]),
+            }
+        };
+        let guard_of = |a: u64| -> Option<u64> {
+            f.blocks.iter().find(|bb| {
+                let end = bb.insns.iter().map(|i| i.len() as u64).sum::<u64>();
+                bb.start + end == a
+            }).map(|bb| bb.start)
+        };
+        let body_at = |a: u64, t: u64, preds: &HashMap<u64, Vec<u64>>| -> Option<Vec<String>> {
+            // only the switch reaches it: no predecessor at all (an indirect edge is
+            // not in the CFG), the switch block itself, or the range-check block that
+            // branches to the default arm and falls through into the dispatch
+            let guard = guard_of(a);
+            let only = preds.get(&t)
+                .map(|p| p.iter().all(|x| *x == a || Some(*x) == guard))
+                .unwrap_or(true);
+            if !only || t == f.start {
+                return None;
+            }
+            let body = pblocks.get(&t)?;
+            let Tail::Ret(r) = &body.tail else { return None };
+            let mut lines = body.stmts.clone();
+            lines.push(r.clone());
+            Some(lines)
+        };
+        let mut found: Vec<(u64, Option<usize>, u64, Vec<String>)> = Vec::new();
+        for (&a, pb) in pblocks.iter() {
+            let Tail::Switch { jt, default, .. } = &pb.tail else { continue };
+            for (i, t) in jt.targets.iter().enumerate() {
+                let Some(t) = block_of(*t) else { continue };
+                if let Some(lines) = body_at(a, t, &preds) {
+                    found.push((a, Some(i), t, lines));
+                }
+            }
+            if let Some(d) = default {
+                if let Some(d) = block_of(*d) {
+                    if let Some(lines) = body_at(a, d, &preds) {
+                        found.push((a, None, d, lines));
+                    }
+                }
+            }
+        }
+        for (a, slot, t, lines) in found {
+            if let Some(pb) = pblocks.get_mut(&a) {
+                if let Tail::Switch { jt, bodies, default_body, .. } = &mut pb.tail {
+                    match slot {
+                        Some(i) => {
+                            if bodies.is_empty() {
+                                *bodies = vec![None; jt.targets.len()];
+                            }
+                            if let Some(s) = bodies.get_mut(i) {
+                                *s = Some(lines);
+                            }
+                        }
+                        None => *default_body = Some(lines),
+                    }
+                }
+            }
+            inline_skip.insert(t);
+        }
+    }
     let mut regions: HashMap<u64, Region> = HashMap::new();
     let mut succ: HashMap<u64, Vec<u64>> = HashMap::new();
     let present: BTreeSet<u64> = pblocks.keys().copied().collect();
@@ -1377,7 +1532,7 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     if !matches!(frame, Frame::None) {
         out.push_str("    // stack variables named from the frame layout; args are incoming stack args\n");
     }
-    render_region(&tree, 1, &labels, &present, &mut out);
+    render_region(&tree, 1, &labels, &present, &inline_skip, &mut out);
     out.push_str("}\n");
     let tidy = tidy_gotos(&out);
     tidy.lines().map(|l| name_globals(d, l.to_string())).collect::<Vec<_>>().join("\n") + "\n"

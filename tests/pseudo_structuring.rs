@@ -120,3 +120,32 @@ fn saved_registers_are_named_not_pushed() {
     assert!(c.contains("rbx = saved_rbx;"), "{c}");
     assert!(!c.contains("push(rbx);"), "{c}");
 }
+
+#[test]
+fn switch_cases_that_return_are_inlined_under_their_case() {
+    let code: &[u8] = &[
+        0x48, 0x8d, 0x15, 0xf9, 0x0f, 0x00, 0x00, // lea rdx,[rip+0xff9] -> table 0x140002000
+        0x83, 0xf9, 0x03, // cmp ecx,3
+        0x77, 0x23, // ja 0x14000102f (default)
+        0xff, 0x24, 0xca, // jmp [rdx+rcx*8]
+        0xb8, 0x11, 0x00, 0x00, 0x00, 0xc3, // case 0: mov eax,0x11; ret
+        0xb8, 0x22, 0x00, 0x00, 0x00, 0xc3, // case 1
+        0xb8, 0x33, 0x00, 0x00, 0x00, 0xc3, // case 2
+        0xb8, 0x44, 0x00, 0x00, 0x00, 0xc3, // case 3
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0xb8, 0xff, 0x00, 0x00, 0x00, 0xc3, // default
+    ];
+    let mut data = vec![0u8; 0x20];
+    for (i, t) in [0x100fu64, 0x1015, 0x101b, 0x1021].iter().enumerate() {
+        let o = 8 * i;
+        data[o..o + 8].copy_from_slice(&(0x140000000u64 + t).to_le_bytes());
+    }
+    let c = render(code, &data);
+    assert!(c.contains("switch (rcx) {"), "{c}");
+    assert!(c.contains("case 0:"), "{c}");
+    assert!(c.contains("eax = 0x11;"), "{c}");
+    assert!(c.contains("return rax;"), "{c}");
+    assert!(!c.contains("goto loc_14000100f"), "{c}");
+    assert!(c.contains("default:"), "{c}");
+    assert!(c.contains("eax = 0xff;"), "{c}");
+}
