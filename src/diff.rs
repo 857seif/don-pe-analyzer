@@ -37,6 +37,156 @@ pub struct Diff {
     pub shared_blocks_pct: f64,
     pub section_detail: Vec<String>,
     pub summary: Vec<String>,
+    pub section_rows: Vec<SectionRow>,
+    pub header_rows: Vec<HeaderRow>,
+    pub verdict_line: String,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum RowState {
+    Same,
+    Changed,
+    Added,
+    Removed,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SectionRow {
+    pub name: String,
+    pub state: RowState,
+    pub virtual_address: (u32, u32),
+    pub virtual_size: (u32, u32),
+    pub raw_size: (u32, u32),
+    pub entropy: (f64, f64),
+    pub flags: (String, String),
+}
+
+#[derive(Serialize, Clone)]
+pub struct HeaderRow {
+    pub label: String,
+    pub a: String,
+    pub b: String,
+    pub same: bool,
+}
+
+#[derive(Clone)]
+struct SecSig {
+    name: String,
+    hash: [u8; 16],
+    virtual_size: u32,
+    flags: String,
+}
+
+fn sec_sigs(p: &Parsed) -> Vec<SecSig> {
+    p.sections
+        .iter()
+        .map(|s| {
+            let start = (s.raw_offset as usize).min(p.bytes.len());
+            let end = start.saturating_add(s.raw_size as usize).min(p.bytes.len());
+            SecSig {
+                name: s.name.clone(),
+                hash: hashes::md5(&p.bytes[start..end]),
+                virtual_size: s.virtual_size,
+                flags: s.flags.clone(),
+            }
+        })
+        .collect()
+}
+
+fn pair_up(a: &[SecSig], b: &[SecSig]) -> Vec<(Option<usize>, Option<usize>, RowState)> {
+    let mut out = Vec::new();
+    let mut used = vec![false; b.len()];
+    for (i, sa) in a.iter().enumerate() {
+        let mut hit = None;
+        for (j, sb) in b.iter().enumerate() {
+            if !used[j] && sb.name == sa.name {
+                hit = Some(j);
+                break;
+            }
+        }
+        match hit {
+            Some(j) => {
+                used[j] = true;
+                let sb = &b[j];
+                let same = sb.hash == sa.hash && sb.virtual_size == sa.virtual_size && sb.flags == sa.flags;
+                out.push((Some(i), Some(j), if same { RowState::Same } else { RowState::Changed }));
+            }
+            None => out.push((Some(i), None, RowState::Removed)),
+        }
+    }
+    for (j, _) in b.iter().enumerate() {
+        if !used[j] {
+            out.push((None, Some(j), RowState::Added));
+        }
+    }
+    out
+}
+
+fn section_rows(a: &Parsed, b: &Parsed) -> Vec<SectionRow> {
+    let sa = sec_sigs(a);
+    let sb = sec_sigs(b);
+    pair_up(&sa, &sb)
+        .into_iter()
+        .map(|(i, j, state)| {
+            let x = i.map(|k| &a.sections[k]);
+            let y = j.map(|k| &b.sections[k]);
+            SectionRow {
+                name: x.or(y).map(|s| s.name.clone()).unwrap_or_default(),
+                state,
+                virtual_address: (x.map(|s| s.virtual_address).unwrap_or(0), y.map(|s| s.virtual_address).unwrap_or(0)),
+                virtual_size: (x.map(|s| s.virtual_size).unwrap_or(0), y.map(|s| s.virtual_size).unwrap_or(0)),
+                raw_size: (x.map(|s| s.raw_size).unwrap_or(0), y.map(|s| s.raw_size).unwrap_or(0)),
+                entropy: (x.map(|s| s.entropy).unwrap_or(0.0), y.map(|s| s.entropy).unwrap_or(0.0)),
+                flags: (x.map(|s| s.flags.clone()).unwrap_or_default(), y.map(|s| s.flags.clone()).unwrap_or_default()),
+            }
+        })
+        .collect()
+}
+
+fn header_rows(a: &Parsed, b: &Parsed) -> Vec<HeaderRow> {
+    let rows = [
+        ("machine", a.headers.machine.clone(), b.headers.machine.clone()),
+        ("bits", a.headers.bits.to_string(), b.headers.bits.to_string()),
+        ("entry RVA", format!("{:#x}", a.headers.entry_rva), format!("{:#x}", b.headers.entry_rva)),
+        ("image base", format!("{:#x}", a.headers.image_base), format!("{:#x}", b.headers.image_base)),
+        ("subsystem", a.headers.subsystem.clone(), b.headers.subsystem.clone()),
+        ("size of image", a.headers.size_of_image.to_string(), b.headers.size_of_image.to_string()),
+        ("checksum", format!("{:#x}", a.headers.checksum), format!("{:#x}", b.headers.checksum)),
+        ("sections", a.headers.num_sections.to_string(), b.headers.num_sections.to_string()),
+        ("timestamp (UTC)", a.headers.timestamp_utc.clone(), b.headers.timestamp_utc.clone()),
+        ("linker", a.headers.linker_version.clone(), b.headers.linker_version.clone()),
+        ("file size", a.headers.file_size.to_string(), b.headers.file_size.to_string()),
+        ("file entropy", format!("{:.2}", a.headers.file_entropy), format!("{:.2}", b.headers.file_entropy)),
+    ];
+    rows.into_iter()
+        .map(|(label, x, y)| HeaderRow { label: label.to_string(), same: x == y, a: x, b: y })
+        .collect()
+}
+
+fn verdict_line(a: &Parsed, b: &Parsed, rows: &[SectionRow]) -> String {
+    let changed = rows.iter().filter(|r| r.state == RowState::Changed).count();
+    let added = rows.iter().filter(|r| r.state == RowState::Added).count();
+    let removed = rows.iter().filter(|r| r.state == RowState::Removed).count();
+    let mut parts = vec![if a.headers.entry_rva != b.headers.entry_rva {
+        format!("entry RVA {:#x} -> {:#x}", a.headers.entry_rva, b.headers.entry_rva)
+    } else {
+        format!("entry RVA {:#x} unchanged", a.headers.entry_rva)
+    }];
+    if changed > 0 {
+        parts.push(format!("{changed} section(s) rewritten"));
+    }
+    if added > 0 {
+        parts.push(format!("{added} section(s) added"));
+    }
+    if removed > 0 {
+        parts.push(format!("{removed} section(s) removed"));
+    }
+    if changed + added + removed == 0 {
+        parts.push("section table identical".to_string());
+    }
+    parts.push(format!("{} -> {} bytes", a.headers.file_size, b.headers.file_size));
+    parts.join("; ")
 }
 
 fn block_hashes(b: &[u8]) -> BTreeSet<[u8; 16]> {
@@ -138,6 +288,9 @@ pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
     if !sections_changed.is_empty() && sections_added.is_empty() && sections_removed.is_empty() {
         summary.push(format!("section layout is the same; {} section(s) carry different bytes", sections_changed.len()));
     }
+    let section_rows = section_rows(a, b);
+    let verdict_line = verdict_line(a, b, &section_rows);
+    let header_rows = header_rows(a, b);
     Diff {
         file_a: path_a.into(),
         file_b: path_b.into(),
@@ -170,6 +323,9 @@ pub fn diff(path_a: &str, a: &Parsed, path_b: &str, b: &Parsed) -> Diff {
         shared_blocks_pct,
         section_detail,
         summary,
+        section_rows,
+        header_rows,
+        verdict_line,
     }
 }
 
@@ -243,6 +399,47 @@ pub fn print_human(d: &Diff) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_rows_mark_rewritten_added_and_removed_sections() {
+        let sig = |name: &str, byte: u8, vsize: u32| SecSig {
+            name: name.to_string(),
+            hash: [byte; 16],
+            virtual_size: vsize,
+            flags: "r-x".into(),
+        };
+        let a = vec![sig(".text", 1, 0x1000), sig(".data", 2, 0x200), sig(".gone", 3, 0x100)];
+        let b = vec![sig(".text", 9, 0x1000), sig(".data", 2, 0x200), sig(".new", 4, 0x400)];
+        let rows = pair_up(&a, &b);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].2, RowState::Changed);
+        assert_eq!(rows[1].2, RowState::Same);
+        assert_eq!(rows[2].2, RowState::Removed);
+        assert_eq!(rows[3].2, RowState::Added);
+        assert_eq!(rows[3].1, Some(2));
+    }
+
+    #[test]
+    fn a_rewritten_section_shows_as_a_changed_row_and_the_verdict_says_so() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mpress-real.exe");
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let original = std::fs::read(path).unwrap();
+        let pa = crate::pe_info::parse(original.clone()).unwrap();
+        let mut changed = original;
+        changed[0x1000] ^= 0xFF;
+        let pb = crate::pe_info::parse(changed).unwrap();
+        let d = diff("a", &pa, "b", &pb);
+        let row = d.section_rows.iter().find(|r| r.name == ".MPRESS1").expect("row");
+        assert_eq!(row.state, RowState::Changed);
+        assert_eq!(row.raw_size.0, row.raw_size.1);
+        assert!(d.section_rows.iter().any(|r| r.state == RowState::Same), "{:?}", d.section_rows.iter().map(|r| (r.name.clone(), r.state)).collect::<Vec<_>>());
+        assert!(d.verdict_line.contains("1 section(s) rewritten"), "{}", d.verdict_line);
+        assert!(d.verdict_line.contains("entry RVA"));
+        assert!(d.header_rows.iter().any(|r| r.label == "entry RVA" && r.same));
+        assert!(d.header_rows.iter().any(|r| r.label == "machine"));
+    }
 
     #[test]
     fn a_one_byte_change_shows_up_as_a_shared_block_ratio_and_a_named_section() {
