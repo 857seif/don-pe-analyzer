@@ -181,3 +181,67 @@ fn privilege_names_and_token_calls_fire_the_detector() {
     let bs = behavior::scan(&names(&["LookupPrivilegeValueW", "AdjustTokenPrivileges"]), &["SeDebugPrivilege".into()], Default::default());
     assert!(hit(&bs, "token privilege adjustment"), "{:?}", bs.iter().map(|b| b.name).collect::<Vec<_>>());
 }
+
+#[test]
+fn every_table_detector_is_reachable_and_carries_evidence() {
+    let specs = behavior::detectors();
+    assert!(specs.len() >= 20, "the detector table looks truncated: {}", specs.len());
+    for d in specs {
+        let imports: Vec<String> = d.groups.iter().filter_map(|g| g.first().map(|a| a.to_string())).collect();
+        let take = if d.needles.is_empty() { 0 } else { d.min_needles.max(1) };
+        let strs: Vec<String> = d.needles.iter().take(take).map(|n| n.to_string()).collect();
+        let bs = behavior::scan(&imports, &strs, Default::default());
+        let hit = bs.iter().find(|b| b.name == d.name).unwrap_or_else(|| {
+            panic!("detector '{}' did not fire for its own trigger (imports {imports:?}, strings {strs:?}); got {:?}", d.name, bs.iter().map(|b| b.name).collect::<Vec<_>>())
+        });
+        assert_eq!(hit.category, d.category, "{}", d.name);
+        assert_eq!(hit.confidence, d.confidence, "{}", d.name);
+        assert!(!hit.evidence.is_empty(), "detector '{}' produced no evidence", d.name);
+        assert!(!hit.explanation.is_empty(), "detector '{}' has no reason", d.name);
+        assert!(
+            mitre::category_technique(d.category).is_some() || mitre::NO_TECHNIQUE.contains(&d.category),
+            "category '{}' has neither a technique nor an explicit none",
+            d.category
+        );
+    }
+}
+
+#[test]
+fn every_hand_written_detector_is_reachable_and_carries_evidence() {
+    let ops = |cpuid: usize, hv: usize, rdtsc: usize| behavior::OpcodeCounts { cpuid, cpuid_hv: hv, rdtsc };
+    let cases: Vec<(&str, Vec<&str>, Vec<&str>, behavior::OpcodeCounts)> = vec![
+        ("classic remote-thread injection", vec!["OpenProcess", "VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread"], vec![], ops(0, 0, 0)),
+        ("APC injection", vec!["QueueUserAPC", "WriteProcessMemory"], vec![], ops(0, 0, 0)),
+        ("process hollowing", vec!["NtUnmapViewOfSection", "SetThreadContext"], vec![], ops(0, 0, 0)),
+        ("section-mapping injection", vec!["NtCreateSection", "NtMapViewOfSection"], vec![], ops(0, 0, 0)),
+        ("registry Run key autostart", vec!["RegSetValueExA"], vec!["software\\microsoft\\windows\\currentversion\\run"], ops(0, 0, 0)),
+        ("Windows service install", vec!["CreateService", "StartService"], vec![], ops(0, 0, 0)),
+        ("scheduled task", vec![], vec!["schtasks"], ops(0, 0, 0)),
+        ("debugger detection", vec!["IsDebuggerPresent"], vec![], ops(0, 0, 0)),
+        ("VM and sandbox artifact checks", vec![], vec!["vmtoolsd"], ops(0, 0, 0)),
+        ("CPUID hypervisor fingerprinting", vec![], vec![], ops(2, 2, 0)),
+        ("CPUID feature detection (no hypervisor leaf)", vec![], vec![], ops(2, 0, 0)),
+        ("timing checks", vec!["GetTickCount"], vec![], ops(0, 0, 0)),
+        ("keylogger pattern", vec!["SetWindowsHookExA", "GetAsyncKeyState"], vec![], ops(0, 0, 0)),
+        ("key-state polling", vec!["GetKeyState"], vec![], ops(0, 0, 0)),
+        ("screenshot capture", vec!["BitBlt", "GetDC"], vec![], ops(0, 0, 0)),
+    ];
+    let mut produced: Vec<&str> = Vec::new();
+    for (name, imports, strs, o) in &cases {
+        let bs = behavior::scan(&names(imports), &strs.iter().map(|s| s.to_string()).collect::<Vec<_>>(), *o);
+        let hit = bs.iter().find(|b| b.name == *name).unwrap_or_else(|| {
+            panic!("hand-written detector '{name}' did not fire; got {:?}", bs.iter().map(|b| b.name).collect::<Vec<_>>())
+        });
+        assert!(!hit.evidence.is_empty(), "'{name}' produced no evidence");
+        assert!(!hit.explanation.is_empty(), "'{name}' has no reason");
+        assert!(
+            mitre::category_technique(hit.category).is_some() || mitre::NO_TECHNIQUE.contains(&hit.category),
+            "category '{}' has neither a technique nor an explicit none",
+            hit.category
+        );
+        produced.push(name);
+    }
+    let mut missing: Vec<&&str> = behavior::HAND_NAMES.iter().filter(|n| !produced.contains(*n)).collect();
+    missing.sort();
+    assert!(missing.is_empty(), "hand-written detectors with no test case: {missing:?}");
+}
