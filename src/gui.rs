@@ -2977,7 +2977,8 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                     ui.horizontal(|ui| {
                         let col = if f.role == "likely stub/loader" { WARN } else if f.role == "likely packed payload" { BAD } else { muted() };
                         chip(ui, &f.role, col);
-                        wrap_mono(ui, &&f.section, 12.5, fg());
+                        let label = stub::section_label(&f.section);
+                        wrap_mono(ui, &label, 12.5, fg());
                     });
                     for e in &f.evidence {
                         wrap_mono(ui, &format!("    - {e}"), 12.0, muted());
