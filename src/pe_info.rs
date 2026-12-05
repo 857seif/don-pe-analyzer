@@ -1337,6 +1337,84 @@ impl Parsed {
         w
     }
 
+    pub fn resource_summary(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.resources.is_empty() {
+            return out;
+        }
+        let mut langs: Vec<String> = Vec::new();
+        let mut odd_langs: Vec<String> = Vec::new();
+        let mut types: std::collections::BTreeMap<String, (usize, u32)> = std::collections::BTreeMap::new();
+        let mut keys: Vec<String> = Vec::new();
+        let mut dups: Vec<String> = Vec::new();
+        for r in &self.resources {
+            if !langs.contains(&r.lang_name) {
+                langs.push(r.lang_name.clone());
+            }
+            if r.lang_name.starts_with("lang 0x") && !odd_langs.contains(&r.lang_name) {
+                odd_langs.push(r.lang_name.clone());
+            }
+            let ty = r.type_label.clone().unwrap_or_else(|| r.type_name.clone());
+            let e = types.entry(ty.clone()).or_insert((0, 0));
+            e.0 += 1;
+            if r.size > e.1 {
+                e.1 = r.size;
+            }
+            let name = r.name_label.clone().unwrap_or_else(|| r.id.to_string());
+            let key = format!("{ty}/{name}/{}", r.lang_name);
+            if keys.contains(&key) {
+                if !dups.contains(&key) {
+                    dups.push(key);
+                }
+            } else {
+                keys.push(key);
+            }
+            let limit: u64 = match r.type_id {
+                1 | 3 | 12 | 14 => 4 << 20,
+                16 => 128 << 10,
+                24 => 1 << 20,
+                6 => 1 << 20,
+                _ => 64 << 20,
+            };
+            if r.size as u64 > limit {
+                out.push(format!(
+                    "{}/{} is {} bytes, far above the usual size for that resource type",
+                    ty, name, r.size
+                ));
+            }
+            if r.size == 0 {
+                out.push(format!("{}/{}/{} is an empty resource entry", ty, name, r.lang_name));
+            }
+        }
+        out.insert(
+            0,
+            format!("{} resource entries in {} language(s): {}", self.resources.len(), langs.len(), langs.join(", ")),
+        );
+        for (ty, (count, max)) in &types {
+            out.push(format!("{ty}: {count} entr{}, largest {max} bytes", if *count == 1 { "y" } else { "ies" }));
+        }
+        if !odd_langs.is_empty() {
+            out.push(format!(
+                "language ids no normal build ships: {} (either a custom locale or an edited file)",
+                odd_langs.join(", ")
+            ));
+        }
+        for d in &dups {
+            out.push(format!("{d} appears more than once with the same identity"));
+        }
+        if !self.icon_groups.is_empty() {
+            let images: usize = self.icon_groups.iter().map(|g| g.icons.len()).sum();
+            let hashed = self.icon_groups.iter().flat_map(|g| g.icons.iter()).filter(|i| i.image_sha256.is_some()).count();
+            out.push(format!(
+                "{} icon group(s) covering {} image(s), {} of them matched to their image bytes",
+                self.icon_groups.len(),
+                images,
+                hashed
+            ));
+        }
+        out
+    }
+
     pub fn rva_valid(&self, rva: u32) -> bool {
         rva_maps(&self.sections, self.bytes.len(), rva)
     }
@@ -2749,6 +2827,74 @@ mod depth_tests {
         assert_eq!(g.icons[0].bytes, 0x2e8);
         assert_eq!(g.icons[0].id, 1);
         assert_eq!(g.icons[1].width, 32);
+    }
+
+    #[test]
+    fn a_bound_import_table_with_forwarders_stays_aligned() {
+        let mut b = sample();
+        let dir = OH + 96 + 11 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x80);
+        let t = 0x300usize;
+        put32(&mut b, t, 1_600_000_000);
+        put16(&mut b, t + 4, 0x40);
+        put16(&mut b, t + 6, 2);
+        put32(&mut b, t + 8, 1_600_000_001);
+        put16(&mut b, t + 12, 0x60);
+        put32(&mut b, t + 16, 1_600_000_002);
+        put16(&mut b, t + 20, 0x70);
+        put32(&mut b, t + 24, 1_600_000_003);
+        put16(&mut b, t + 28, 0x80);
+        put16(&mut b, t + 30, 0);
+        b[t + 0x40..t + 0x46].copy_from_slice(b"A.dll\0");
+        b[t + 0x60..t + 0x67].copy_from_slice(b"f1.dll\0");
+        b[t + 0x70..t + 0x77].copy_from_slice(b"f2.dll\0");
+        b[t + 0x80..t + 0x86].copy_from_slice(b"B.dll\0");
+        let p = parse(b).expect("parse");
+        let got: Vec<(String, String)> = p.bound_imports.iter().map(|x| (x.kind.clone(), x.dll.clone())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("module".to_string(), "A.dll".to_string()),
+                ("forwarder".to_string(), "f1.dll".to_string()),
+                ("forwarder".to_string(), "f2.dll".to_string()),
+                ("module".to_string(), "B.dll".to_string()),
+            ],
+            "the 0x400-byte synthetic image bound_import_forwarder_sample must keep one entry per descriptor and per forwarder reference"
+        );
+        assert_eq!(p.bound_imports[0].forwarders, 2);
+        assert_eq!(p.bound_imports[3].timestamp, 1_600_000_003);
+    }
+
+    #[test]
+    fn a_resource_far_larger_than_its_type_is_named_with_its_language() {
+        let mut b = sample();
+        let dir = OH + 96 + 2 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x100);
+        let base = 0x300usize;
+        put16(&mut b, base + 12, 0);
+        put16(&mut b, base + 14, 1);
+        put32(&mut b, base + 16, 24);
+        put32(&mut b, base + 20, 0x8000_0060);
+        let sub1 = base + 0x60;
+        put16(&mut b, sub1 + 12, 0);
+        put16(&mut b, sub1 + 14, 1);
+        put32(&mut b, sub1 + 16, 1);
+        put32(&mut b, sub1 + 20, 0x8000_0080);
+        let sub2 = base + 0x80;
+        put16(&mut b, sub2 + 12, 0);
+        put16(&mut b, sub2 + 14, 1);
+        put32(&mut b, sub2 + 16, 0x409);
+        put32(&mut b, sub2 + 20, 0xc0);
+        let leaf = base + 0xc0;
+        put32(&mut b, leaf, 0x1000);
+        put32(&mut b, leaf + 4, 0x20_0000);
+        let p = parse(b).expect("parse");
+        let lines = p.resource_summary();
+        assert!(lines[0].contains("en-US"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("far above the usual size")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("MANIFEST: 1 entry")), "{lines:?}");
     }
 
     #[test]
