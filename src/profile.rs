@@ -397,6 +397,9 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             ));
         }
     }
+    for n in &p.parse_notes {
+        pr.structure.push(format!("file: {n}"));
+    }
     pr.delay_imports = p.delay_import_facts();
     pr.structure.extend(pr.delay_imports.lines());
     pr.debug = p.debug_facts();

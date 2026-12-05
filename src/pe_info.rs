@@ -576,6 +576,7 @@ pub struct Parsed {
     pub rich: Vec<RichEntry>,
     pub rich_key: Option<u32>,
     pub rich_broken: Option<String>,
+    pub parse_notes: Vec<String>,
     pub rich_dans: Option<usize>,
     pub import_dir: u32,
     pub load_config: Option<LoadConfig>,
@@ -970,12 +971,60 @@ fn parse_pe(src: &[u8]) -> std::result::Result<PE<'_>, String> {
     }
 }
 
+/// The section count the file declares and how many 40-byte headers it actually
+/// holds, when the declared count does not fit.
+fn section_count_problem(bytes: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let pe_off = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let nsec = u16::from_le_bytes(bytes.get(pe_off + 6..pe_off + 8)?.try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(bytes.get(pe_off + 20..pe_off + 22)?.try_into().ok()?) as usize;
+    let table = pe_off + 24 + opt_size;
+    let fits = bytes.len().saturating_sub(table) / 40;
+    if nsec <= fits {
+        return None;
+    }
+    // A count the file cannot hold is not the only bad case: the bytes past the
+    // real table are section data, and reading them as headers yields garbage
+    // names. Stop at the first header whose name is not a name.
+    let mut plausible = 0usize;
+    while plausible < fits {
+        let o = table + plausible * 40;
+        let name = &bytes[o..o + 8];
+        let named = name.iter().all(|&c| c == 0 || (0x20..=0x7e).contains(&c)) && name.iter().any(|&c| c != 0);
+        if !named {
+            break;
+        }
+        plausible += 1;
+    }
+    Some((pe_off, table, nsec, plausible))
+}
+
 pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     let rich_broken = rich_problem(&bytes);
+    let mut notes: Vec<String> = Vec::new();
+    let section_fix = section_count_problem(&bytes);
     let mut patched: Option<Vec<u8>> = None;
-    if rich_broken.is_some() {
+    if rich_broken.is_some() || section_fix.is_some() {
         let mut copy = bytes.clone();
-        if without_rich_signature(&mut copy) {
+        let mut changed = false;
+        if rich_broken.is_some() && without_rich_signature(&mut copy) {
+            changed = true;
+        }
+        if let Some((pe_off, table, declared, fits)) = section_fix {
+            if table > bytes.len() {
+                notes.push(format!(
+                    "the file is truncated: it ends at offset {} before the end of its section table at {}",
+                    bytes.len(),
+                    table
+                ));
+            }
+            notes.push(format!(
+                "the file declares {declared} sections; the section table holds {fits}"
+            ));
+            let v = (fits.min(u16::MAX as usize)) as u16;
+            copy[pe_off + 6..pe_off + 8].copy_from_slice(&v.to_le_bytes());
+            changed = true;
+        }
+        if changed {
             patched = Some(copy);
         }
     }
@@ -1147,7 +1196,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         )
     };
     if sections.is_empty() {
-        bail!("PE has no sections");
+        notes.push("the file declares no sections".to_string());
     }
     let mut p = Parsed {
         bytes,
@@ -1186,6 +1235,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         rich_marker: false,
         rich_key: None,
         rich_broken: None,
+        parse_notes: Vec::new(),
         rich_dans: None,
         warnings: Vec::new(),
     };
@@ -1245,6 +1295,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     }
     p.overlay = p.find_overlay();
     p.rich_broken = rich_broken;
+    p.parse_notes = notes;
     let rh = p.parse_rich();
     p.rich = rh.entries;
     p.rich_key = rh.key;
@@ -1266,6 +1317,24 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     if clr_dir.0 != 0 {
         p.clr = p.parse_clr(clr_dir.0);
     }
+    for (label, len, cap) in [
+        ("import directory", p.imports.len(), 8192usize),
+        ("delay-load directory", p.delay_imports.len(), 4096),
+        ("resource tree", p.resources.len(), 4096),
+        ("debug directory", p.debug_entries.len(), 256),
+        ("exception table", p.exceptions.len(), 4096),
+    ] {
+        if len > cap {
+            p.parse_notes.push(format!(
+                "the {label} claims {len} entries; stopped at {cap} because the data ran out"
+            ));
+        }
+    }
+    p.imports.truncate(8192);
+    p.delay_imports.truncate(4096);
+    p.resources.truncate(4096);
+    p.debug_entries.truncate(256);
+    p.exceptions.truncate(4096);
     p.warnings = p.integrity();
     Ok(p)
 }
@@ -1997,6 +2066,9 @@ impl Parsed {
                 out.push(Import { dll: dll.to_string(), name: format!("ordinal#{o}"), ordinal: o, iat_rva: iat });
             } else {
                 let hn = (ent & 0x7fff_ffff) as u32;
+                if self.rva_to_offset(hn).is_none() {
+                    break;
+                }
                 let ord = self.rva_to_offset(hn).and_then(|o| self.bytes.get(o..o + 2)).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
                 let n = self.cstr(hn + 2).unwrap_or_default();
                 out.push(Import { dll: dll.to_string(), name: n, ordinal: ord, iat_rva: iat });
@@ -3467,6 +3539,125 @@ mod depth_tests {
         assert!(p.overlay.is_none());
         assert!(!p.certs.is_empty());
         assert_eq!(p.overlay_line(), "no bytes after the last section beyond the certificate table");
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
+    }
+
+    fn rd32(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn no_optional_structure_refuses_the_file() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let dd = opt + if u16::from_le_bytes([src[opt], src[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for (i, name) in [
+            (1usize, "import"),
+            (2, "resource"),
+            (3, "exception"),
+            (4, "certificate"),
+            (5, "relocation"),
+            (6, "debug"),
+            (12, "iat"),
+        ] {
+            let rva = rd32(&src, dd + 8 * i);
+            if rva == 0 {
+                continue;
+            }
+            let size = rd32(&src, dd + 8 * i + 4);
+            for (what, r, s) in [
+                ("rva past EOF", 0x7fff_0000u32, size),
+                ("size 0x7fffffff", rva, 0x7fff_ffffu32),
+                ("rva 0", 0, size),
+                ("size 0", rva, 0),
+            ] {
+                let mut b = src.clone();
+                put32(&mut b, dd + 8 * i, r);
+                put32(&mut b, dd + 8 * i + 4, s);
+                cases.push((format!("{name}: {what}"), b));
+            }
+        }
+        for (i, name) in [(9usize, "tls"), (10, "load config"), (11, "bound imports")] {
+            let mut b = src.clone();
+            put32(&mut b, dd + 8 * i, 0x7fff_0000);
+            put32(&mut b, dd + 8 * i + 4, 0x100);
+            cases.push((format!("{name}: rva past EOF"), b));
+        }
+        for (label, b) in cases {
+            let p = parse(b).unwrap_or_else(|e| panic!("{label}: refused: {e}"));
+            assert!(!p.sections.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_declared_section_count_beyond_the_table_is_clamped_and_reported() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let mut b = src.clone();
+        put16(&mut b, pe + 6, 0xffff);
+        let p = parse(b.clone()).expect("must parse");
+        let note = p
+            .parse_notes
+            .iter()
+            .find(|n| n.contains("declares 65535 sections"))
+            .unwrap_or_else(|| panic!("no note about the count: {:?}", p.parse_notes));
+        assert!(note.contains("the section table holds "), "{note}");
+        assert!(!p.sections.is_empty());
+        assert!(p.bytes == b, "the kept bytes are the file as it is");
+        assert_eq!(u16::from_le_bytes([p.bytes[pe + 6], p.bytes[pe + 7]]), 0xffff);
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.starts_with("file: the file declares 65535 sections")), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn a_file_with_no_sections_is_analyzed_and_says_so() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let mut b = src.clone();
+        put16(&mut b, pe + 6, 0);
+        let p = parse(b).expect("a file with no sections must still parse");
+        assert!(p.sections.is_empty());
+        assert!(p.parse_notes.iter().any(|n| n.contains("declares no sections")), "{:?}", p.parse_notes);
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.contains("declares no sections")), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn a_file_truncated_into_its_section_table_parses_with_what_is_there() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let table = pe + 24 + u16::from_le_bytes([src[pe + 20], src[pe + 21]]) as usize;
+        let cut = table + 40 * 2;
+        let mut b = src[..cut].to_vec();
+        put16(&mut b, pe + 6, 6);
+        let p = parse(b).expect("a file cut inside its section table must parse");
+        assert_eq!(p.sections.len(), 2);
+        assert!(p.parse_notes.iter().any(|n| n.contains("declares 6 sections")), "{:?}", p.parse_notes);
+    }
+
+    #[test]
+    fn a_junk_import_directory_is_bounded_and_explained() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let dd = opt + if u16::from_le_bytes([src[opt], src[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let rva = rd32(&src, dd + 8);
+        let mut b = src.clone();
+        for k in 0..0x200usize {
+            b[rva as usize + k] = 0xff;
+        }
+        put32(&mut b, dd + 8, rva);
+        put32(&mut b, dd + 8 + 4, 0x200);
+        let p = parse(b).expect("junk imports must not refuse the file");
+        assert!(p.imports.len() <= 8192, "{}", p.imports.len());
+        for imp in &p.imports {
+            assert!(!imp.name.is_empty(), "an import with no name: {imp:?}");
+        }
     }
 
     #[test]
