@@ -3216,7 +3216,14 @@ fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Op
                 ));
             }
             Err(e) => {
-                eprintln!("note: full ASPack unpack unavailable ({e}); falling back to structural recovery");
+                // A refusal is a result, not a crash: say which file, that the
+                // decode was attempted, and that nothing was written as an
+                // image. The reason carries the counts when the gate is what
+                // stopped it ("resolves only N of M call targets"), so a reader
+                // can tell an honest refusal from a broken unpacker.
+                eprintln!(
+                    "note: {path}: ASPack static unpack attempted and refused - {e}. No unpacked image was written from it; the structural recovery below restores the entry point and imports only, and is reported as a structural recovery, not an unpack"
+                );
             }
         }
     }
