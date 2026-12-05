@@ -905,9 +905,20 @@ pub struct Emu {
     sec_steps: Vec<u64>,
     sec_first: Vec<Option<u64>>,
     exec_rips: HashSet<u64>,
+    /// how many times each address ran, for the report: distinct addresses alone
+    /// cannot tell a stub walking its decrypt loop from one hopping between a
+    /// few addresses. Capped like exec_rips so a long run cannot eat memory.
+    exec_counts: HashMap<u64, u64>,
     last_rip: u64,
     last_regs: [u64; 8],
     spin_streak: u64,
+    /// the longest run of one address with identical registers, kept for the
+    /// report so a run that ends at the step budget can say what it was doing
+    spin_max: u64,
+    /// the longest run of one address whatever the registers were: a tight loop
+    /// whose state advances every pass shows up here and not in spin_max
+    same_rip_max: u64,
+    same_rip_run: u64,
     zero_api: Option<(u64, String)>,
     synthetic_used: usize,
     seh_used: usize,
@@ -1207,9 +1218,13 @@ impl Emu {
             sec_steps: vec![0; p.sections.len()],
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
+            exec_counts: HashMap::new(),
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            spin_max: 0,
+            same_rip_max: 0,
+            same_rip_run: 0,
             zero_api: None,
             synthetic_used: 0,
             seh_used: 0,
@@ -1593,6 +1608,10 @@ impl Emu {
             .collect();
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
+        // A run that ends at the step budget says what it did with the steps.
+        if let Some(note) = self.step_budget_note(&r.stop_reason) {
+            r.stop_reason.push_str(&note);
+        }
         detect_chains(&mut r);
         r.summary = summarize(&r);
         // Regions the program wrote that are not part of the loaded image: this is
@@ -1631,6 +1650,48 @@ impl Emu {
         (r, if any { Some(buf) } else { None }, oep_va, extra)
     }
 
+    /// What a run that ended at the step budget did with the steps. The numbers,
+    /// not a verdict: how many distinct addresses the steps touched, where the
+    /// steps went by section, and the longest run at one address with identical
+    /// registers. A stub decrypting 40 KB and a stub going round in circles look
+    /// different here and only here, and on some samples these numbers do not
+    /// separate the two at all - then the run is ambiguous and the numbers say so.
+    fn step_budget_note(&self, reason: &str) -> Option<String> {
+        if !reason.starts_with("step limit reached") {
+            return None;
+        }
+        let mut s = String::new();
+        if self.steps > 0 && !self.exec_counts.is_empty() {
+            let distinct = self.exec_counts.len();
+            let repeat = 100.0 * (1.0 - distinct as f64 / self.steps as f64);
+            s.push_str(&format!(
+                "; {} distinct instruction addresses over {} steps, so {:.1}% of the steps were repeat visits",
+                distinct, self.steps, repeat
+            ));
+            if let Some((addr, n)) = self.exec_counts.iter().max_by_key(|(_, n)| **n) {
+                s.push_str(&format!("; the busiest address {addr:#x} ran {n} times"));
+            }
+        }
+        let top = self
+            .sec_ranges
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| (n, self.sec_steps[i], self.sec_first[i]))
+            .max_by_key(|(_, steps, _)| *steps);
+        if let Some((name, steps, first)) = top {
+            if steps > 0 {
+                let label = if name.is_empty() { "(unnamed section)".to_string() } else { name.clone() };
+                let entered = match first { Some(f) if f > 0 => format!(", first entered at {f:#x}"), _ => String::new() };
+                s.push_str(&format!("; most of the steps in {label}: {steps} steps{entered}"));
+            }
+        }
+        s.push_str(&format!(
+            "; longest run of one address: {} step(s), {} of them with identical registers",
+            self.same_rip_max, self.spin_max
+        ));
+        Some(s)
+    }
+
     pub fn run(mut self) -> EmuReport {
         while self.stop.is_none() {
             if let Some(c) = &self.cancel {
@@ -1656,6 +1717,7 @@ impl Emu {
             }
             self.steps += 1;
         }
+        let budget_note = self.stop.as_deref().and_then(|s| self.step_budget_note(s));
         let ds = self.disasm_now();
         let mut r = self.report;
         r.disasm = ds;
@@ -1682,6 +1744,9 @@ impl Emu {
             .flat_map(|(i, hist)| hist.iter().map(move |(rip, val)| (i, *rip, *val)))
             .collect();
         r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
+        if let Some(note) = budget_note {
+            r.stop_reason.push_str(&note);
+        }
         detect_chains(&mut r);
         r.summary = summarize(&r);
         r
@@ -1689,6 +1754,11 @@ impl Emu {
 
     fn step(&mut self) {
         let rip = self.cpu.rip;
+        if let Some(c) = self.exec_counts.get_mut(&rip) {
+            *c += 1;
+        } else if self.exec_counts.len() < 4_000_000 {
+            self.exec_counts.insert(rip, 1);
+        }
         let mut cur_sec: Option<usize> = None;
         for i in 0..self.sec_ranges.len() {
             let (_, lo, hi) = &self.sec_ranges[i];
@@ -1766,8 +1836,19 @@ impl Emu {
             self.cpu.regs[RBP],
             self.cpu.regs[RSP],
         ];
+        if rip == self.last_rip {
+            self.same_rip_run += 1;
+            if self.same_rip_run > self.same_rip_max {
+                self.same_rip_max = self.same_rip_run;
+            }
+        } else {
+            self.same_rip_run = 0;
+        }
         if rip == self.last_rip && regs == self.last_regs {
             self.spin_streak += 1;
+            if self.spin_streak > self.spin_max {
+                self.spin_max = self.spin_streak;
+            }
             if self.spin_streak >= 500 {
                 self.stop = Some(format!(
                     "the instruction at {rip:#x} repeated {} times with identical registers - a handler that does not advance the pointer, so the run stops here instead of burning the step budget",
@@ -4994,6 +5075,7 @@ mod tests {
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            spin_max: 0,
             zero_api: None,
             synthetic_used: 0,
             seh_used: 0,
