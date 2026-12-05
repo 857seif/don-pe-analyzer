@@ -5635,16 +5635,16 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
 
         slot!(cols, |ui| {
             card_title(ui, "gear", "Load Config", None);
-            match &p.load_config {
-                Some(lc) => {
-                    kv(ui, "security cookie", lc.security_cookie.map(|c| format!("present ({c:#x})")).unwrap_or_else(|| "none".into()));
-                    kv(ui, "SEH handlers", lc.se_handler_count.to_string());
+            for line in p.load_config_facts().lines() {
+                ui.label(RichText::new(&line).size(12.0));
+            }
+            if let Some(lc) = &p.load_config {
+                if lc.guard_cf_function_count > 0 {
                     kv(ui, "CFG functions", lc.guard_cf_function_count.to_string());
-                    if !lc.guard_flags.is_empty() {
-                        kv(ui, "guard flags", lc.guard_flags.join(", "));
-                    }
                 }
-                None => { ui.label(RichText::new("no load config directory").color(muted()).size(12.0)); }
+                if !lc.guard_flags.is_empty() {
+                    kv(ui, "guard flags", lc.guard_flags.join(", "));
+                }
             }
         });
 
