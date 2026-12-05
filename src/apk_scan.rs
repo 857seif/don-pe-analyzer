@@ -33,7 +33,7 @@ fn read_pool(b: &[u8], base: usize) -> Vec<String> {
 }
 
 #[derive(Debug, Default)]
-pub struct Manifest { pub package: String, pub permissions: Vec<String>, pub components: Vec<(String, String)>, pub debuggable: bool, pub allow_backup: bool }
+pub struct Manifest { pub package: String, pub permissions: Vec<String>, pub components: Vec<(String, String)>, pub debuggable: bool, pub allow_backup: bool, pub cleartext: bool, pub target_sdk: String, pub min_sdk: String, pub exported: usize }
 
 pub fn parse_manifest(b: &[u8]) -> Option<Manifest> {
     if u16le(b, 0) != 0x0003 { return None; }
@@ -56,8 +56,16 @@ pub fn parse_manifest(b: &[u8]) -> Option<Manifest> {
             match name.as_str() {
                 "manifest" => m.package = get("package"),
                 "uses-permission" | "uses-permission-sdk-23" => m.permissions.push(get("name")),
-                "application" => { m.debuggable = get("debuggable") == "true"; m.allow_backup = get("allowBackup") == "true"; }
-                "activity" | "service" | "receiver" | "provider" | "activity-alias" => m.components.push((name.clone(), get("name"))),
+                "application" => {
+                    m.debuggable = get("debuggable") == "true";
+                    m.allow_backup = get("allowBackup") == "true";
+                    m.cleartext = get("usesCleartextTraffic") == "true";
+                }
+                "uses-sdk" => { m.target_sdk = get("targetSdkVersion"); m.min_sdk = get("minSdkVersion"); }
+                "activity" | "service" | "receiver" | "provider" | "activity-alias" => {
+                    if get("exported") == "true" { m.exported += 1; }
+                    m.components.push((name.clone(), get("name")));
+                }
                 _ => {}
             }
         }
@@ -226,7 +234,7 @@ pub fn scan(bytes: &[u8]) -> ScriptReport {
         let has = |n: &str| m.permissions.iter().any(|p| p.ends_with(n));
         if has("SEND_SMS") && has("INTERNET") && (has("READ_SMS") || has("RECEIVE_SMS")) { push(&mut f, "high", "SMS stealer shape", "SMS read + send + INTERNET".into(), "typical of SMS-stealing / OTP-forwarding malware".into()); }
         if has("BIND_ACCESSIBILITY_SERVICE") && has("SYSTEM_ALERT_WINDOW") { push(&mut f, "high", "overlay + accessibility", "accessibility + draw-over-apps".into(), "banking-trojan shape: fake overlays plus automated clicks".into()); }
-        if m.debuggable { push(&mut f, "info", "debuggable", "android:debuggable=true".into(), "release builds are normally not debuggable".into()); }
+        for (sev, kind, value, note) in manifest_notes(m) { push(&mut f, sev, kind, value, note); }
         let services = m.components.iter().filter(|c| c.0 == "service").count();
         if services > 0 { push(&mut f, "info", "services", services.to_string(), "background services declared".into()); }
     }
@@ -259,6 +267,18 @@ pub fn scan(bytes: &[u8]) -> ScriptReport {
     if dexes.len() > 1 { push(&mut f, "info", "multidex", dexes.len().to_string(), "several DEX files".into()); }
     let score = f.iter().map(|x| match x.severity.as_str() { "high" => 20, "warn" => 8, _ => 0 }).sum::<u32>().min(100);
     ScriptReport { file_kind: kind, layers: 0, score, findings: f }
+}
+
+pub fn manifest_notes(m: &Manifest) -> Vec<(&'static str, &'static str, String, String)> {
+    let mut out: Vec<(&'static str, &'static str, String, String)> = vec![];
+    if m.debuggable { out.push(("info", "debuggable", "android:debuggable=true".into(), "release builds are normally not debuggable".into())); }
+    if m.allow_backup { out.push(("warn", "backup allowed", "android:allowBackup=true".into(), "adb backup can pull the app's private data off the device".into())); }
+    if m.cleartext { out.push(("warn", "cleartext traffic", "android:usesCleartextTraffic=true".into(), "plain HTTP is allowed, so traffic can be read or rewritten on the network".into())); }
+    if let Ok(t) = m.target_sdk.trim().parse::<u32>() {
+        if t < 28 { out.push(("info", "old target SDK", format!("targetSdkVersion {t}"), "an app targeting API below 28 runs with weaker platform protections".into())); }
+    }
+    if m.exported > 0 { out.push(("info", "exported components", m.exported.to_string(), "components any other app on the device can reach".into())); }
+    out
 }
 
 pub fn unpacked(bytes: &[u8]) -> Vec<u8> { crate::java_scan::unpacked(bytes) }
