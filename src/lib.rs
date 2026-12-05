@@ -1,3 +1,4 @@
+pub mod secrecov;
 pub mod gpl;
 pub mod wallclock;
 pub mod anomaly;
