@@ -119,13 +119,17 @@ def zero_header_sizes(d):
     return bytes(d)
 
 
+out_dir = os.path.join(here, 'upx-variants')
+
+
 def variants_for(src_path, prefix):
+    os.makedirs(out_dir, exist_ok=True)
     src = open(os.path.join(here, src_path), 'rb').read()
     for name, steps in variant_steps.items():
         d = src
         for s in steps:
             d = s(d)
-        open(os.path.join(here, prefix + '-' + name + '.exe'), 'wb').write(d)
+        open(os.path.join(out_dir, prefix + '-' + name + '.exe'), 'wb').write(d)
 
 
 variant_steps = {
