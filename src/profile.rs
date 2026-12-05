@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::{DllImportStats, Parsed, ResourceFact};
+use crate::pe_info::{DllImportStats, Parsed, ResourceFact, SectionFact};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -11,6 +11,14 @@ pub struct Guess {
     /// "high" | "medium" | "low" - confidence in the heuristic, not in maliciousness
     pub confidence: &'static str,
     pub evidence: Vec<String>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct OverlayFact {
+    pub offset: usize,
+    pub size: usize,
+    pub entropy: f64,
+    pub embedded: Vec<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -46,6 +54,8 @@ pub struct Profile {
     pub structure: Vec<String>,
     pub resources: Vec<ResourceFact>,
     pub imports: Vec<DllImportStats>,
+    pub sections: Vec<SectionFact>,
+    pub overlay: Option<OverlayFact>,
     pub signing: Option<SigningFacts>,
 }
 
@@ -305,6 +315,40 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     if !p.certs.is_empty() {
         pr.structure.push(format!("{} embedded certificate(s)", p.certs.len()));
     }
+    pr.sections = p.section_facts();
+    for s in &pr.sections {
+        pr.structure.push(format!(
+            "section {}: {:.2} bits/byte over {} bytes on disk (virtual size {})",
+            s.name, s.entropy, s.raw_size, s.virtual_size
+        ));
+        if s.disk_beyond_virtual > 0 {
+            pr.structure.push(format!(
+                "section {}: {} bytes on disk beyond its virtual size",
+                s.name, s.disk_beyond_virtual
+            ));
+        }
+        if s.virtual_not_on_disk > 0 {
+            pr.structure.push(format!(
+                "section {}: {} bytes of virtual space with nothing on disk",
+                s.name, s.virtual_not_on_disk
+            ));
+        }
+    }
+    let hot = pr.sections.iter().filter(|s| s.high_entropy).count();
+    pr.structure.push(format!(
+        "{} of {} section(s) sit at or above 7.0 bits per byte",
+        hot,
+        pr.sections.len()
+    ));
+    pr.structure.push(p.overlay_line());
+    if let Some(o) = &p.overlay {
+        pr.overlay = Some(OverlayFact {
+            offset: o.offset,
+            size: o.size,
+            entropy: o.entropy,
+            embedded: o.embedded.iter().map(|(_, kind)| kind.clone()).collect(),
+        });
+    }
     pr.resources = p.resource_facts();
     pr.imports = p.import_stats();
     if !pr.imports.is_empty() {
@@ -472,6 +516,37 @@ mod tests {
         assert!(md.contains("Structure and integrity"), "{md}");
         assert!(md.contains("entry point is 0"));
         assert!(md.contains("0x401000"));
+    }
+
+    #[test]
+    fn sections_and_overlay_reach_the_json_and_the_prose() {
+        let pr = Profile {
+            sections: vec![SectionFact {
+                name: ".rsrc".to_string(),
+                raw_size: 2048,
+                virtual_size: 1024,
+                entropy: 7.9,
+                high_entropy: true,
+                disk_beyond_virtual: 1024,
+                virtual_not_on_disk: 0,
+            }],
+            overlay: Some(OverlayFact { offset: 0x1e000, size: 20480, entropy: 7.4, embedded: vec!["PE executable (MZ)".to_string()] }),
+            structure: vec![
+                "section .rsrc: 7.90 bits/byte over 2048 bytes on disk (virtual size 1024)".to_string(),
+                "section .rsrc: 1024 bytes on disk beyond its virtual size".to_string(),
+                "20480 bytes after the last section, starting at file offset 0x1e000 (entropy 7.40 bits/byte)".to_string(),
+            ],
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&pr).expect("json");
+        assert_eq!(v["sections"][0]["name"], ".rsrc");
+        assert_eq!(v["sections"][0]["entropy"], 7.9);
+        assert_eq!(v["sections"][0]["disk_beyond_virtual"], 1024);
+        assert_eq!(v["overlay"]["size"], 20480);
+        assert_eq!(v["overlay"]["embedded"][0], "PE executable (MZ)");
+        let md = to_markdown(&pr);
+        assert!(md.contains("7.90 bits/byte"), "{md}");
+        assert!(md.contains("0x1e000"));
     }
 
     #[test]
