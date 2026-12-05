@@ -76,9 +76,9 @@ fn bands_hold_at_the_edges() {
     assert_eq!(verdict::band(10, false), "low suspicion");
     assert_eq!(verdict::band(29, true), "low suspicion");
     assert_eq!(verdict::band(30, false), "suspicious");
-    assert_eq!(verdict::band(59, true), "suspicious");
-    assert_eq!(verdict::band(55, false), "suspicious");
     assert_eq!(verdict::band(54, true), "suspicious");
+    assert_eq!(verdict::band(55, false), "suspicious");
+    assert_eq!(verdict::band(59, true), "malicious");
     assert_eq!(verdict::band(55, true), "malicious");
     assert_eq!(verdict::band(100, true), "malicious");
 }

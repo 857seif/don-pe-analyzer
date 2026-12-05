@@ -295,6 +295,7 @@ const DETS: &[Det] = &[
 ];
 
 fn extra(imports: &[String], hay: &str) -> Vec<Behavior> {
+    let hay = &hay.to_ascii_lowercase();
     let mut out = Vec::new();
     for d in DETS {
         let mut ev: Vec<String> = Vec::new();
