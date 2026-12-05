@@ -23,6 +23,40 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 const PAGE: u64 = 0x1000;
+
+/// EncodePointer's fake. Windows promises only that EncodePointer and
+/// DecodePointer are inverses: the encoded value is opaque and nothing may be
+/// assumed about it, but decode(encode(p)) must be p for every p.
+fn encode_pointer(p: u64) -> u64 {
+    p.rotate_left(13) ^ 0x5A5A_0000_0000
+}
+
+/// DecodePointer's fake, and it must invert encode_pointer exactly: undo the
+/// XOR first, then undo the rotation. A pair that shares one transform is not a
+/// pair - it encodes twice, hands the program a fabricated pointer, and the
+/// program then trusts it (t64.exe used it as a buffer end and faulted).
+fn decode_pointer(e: u64) -> u64 {
+    (e ^ 0x5A5A_0000_0000).rotate_right(13)
+}
+
+/// Per-page access flags. A page with no entry is read/write, which is what a
+/// mapping nobody described gets.
+pub const P_READ: u8 = 1;
+pub const P_WRITE: u8 = 2;
+pub const P_EXEC: u8 = 4;
+
+/// Windows page protection constants, mapped onto the three flags above.
+pub fn prot_from_win(p: u64) -> u8 {
+    match p & 0xFF {
+        0x01 => 0,
+        0x02 => P_READ,
+        0x04 | 0x08 => P_READ | P_WRITE,
+        0x10 => P_EXEC,
+        0x20 => P_READ | P_EXEC,
+        0x40 | 0x80 => P_READ | P_WRITE | P_EXEC,
+        _ => P_READ | P_WRITE,
+    }
+}
 const STACK_BASE: u64 = 0x10_0000;
 const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
@@ -36,6 +70,13 @@ const EXIT_SENTINEL: u64 = 0xDEAD_0000;
 const SEH_RETURN: u64 = 0xDEAD_1000;
 const INITTERM_RETURN: u64 = 0xDEAD_2000;
 const VEH_RETURN: u64 = 0xDEAD_3000;
+/// The exception frame a real thread already has installed when it starts: the
+/// one the loader puts there to end the thread. It belongs to the emulator, not
+/// to the program. Programs walk the chain from fs:[0] to find their caller's
+/// frame - packer stubs do it constantly - and a zero there is the one value
+/// that cannot be right, because it makes the walk land on null.
+const SEH_BASE_FRAME: u64 = 0x7F00_4000;
+const SEH_BASE_HANDLER: u64 = 0x7F00_5000;
 const VEH_SCRATCH: u64 = 0xDEAD_4000;
 
 pub fn is_stack_region(va: u64) -> bool {
@@ -44,9 +85,17 @@ pub fn is_stack_region(va: u64) -> bool {
 
 // ---------------------------------------------------------------- memory
 
-#[derive(Default)]
 pub struct Memory {
     pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
+    /// access flags per page: read, write, execute
+    prot: HashMap<u64, u8>,
+    /// when true a write to a page without write access faults inside the
+    /// emulated program; when false the write is allowed and counted, which is
+    /// how a fixture is measured before enforcement is turned on for it
+    pub enforce: bool,
+    /// accesses that would have faulted under the flags, and the first sites
+    pub perm_hits: u64,
+    pub perm_sites: Vec<(u64, u64, String)>,
     /// pages written after load (for write-then-execute detection)
     dirty: HashSet<u64>,
     /// byte ranges the program wrote after load, merged; used to tell "this is
@@ -70,8 +119,29 @@ pub struct Memory {
     cur_step: u64,
 }
 
+impl Default for Memory {
+    /// A fresh memory enforces page protection: a write to a page without write
+    /// access is a fault in the emulated program, which is what a real loader
+    /// gives it. `soft()` gives the same memory with the check recorded only.
+    fn default() -> Self {
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0 }
+    }
+}
+
 impl Memory {
+    /// The same memory with protection recorded but not enforced, for measuring
+    /// what a fixture would do on a machine that does enforce it.
+    pub fn soft() -> Self {
+        Memory { enforce: false, ..Memory::default() }
+    }
     pub fn map(&mut self, va: u64, size: u64) {
+        self.map_with(va, size, P_READ | P_WRITE);
+    }
+
+    /// Map pages with an explicit protection. A page already mapped keeps its
+    /// protection: the loader maps the whole image first and then narrows each
+    /// section, and narrowing must not be undone by a later map of the same page.
+    pub fn map_with(&mut self, va: u64, size: u64, prot: u8) {
         let first = va / PAGE;
         let last = (va + size.saturating_sub(1)) / PAGE;
         for pg in first..=last {
@@ -79,8 +149,33 @@ impl Memory {
                 self.map_log.push((pg * PAGE, self.cur_rip));
             }
             self.pages.entry(pg).or_insert_with(|| Box::new([0; PAGE as usize]));
+            self.prot.entry(pg).or_insert(prot);
         }
     }
+
+    /// Change the protection of pages that are already mapped.
+    pub fn set_prot(&mut self, va: u64, size: u64, prot: u8) {
+        let first = va / PAGE;
+        let last = (va + size.saturating_sub(1)) / PAGE;
+        for pg in first..=last {
+            if self.pages.contains_key(&pg) {
+                self.prot.insert(pg, prot);
+            }
+        }
+    }
+
+    pub fn prot_of(&self, va: u64) -> u8 {
+        self.prot.get(&(va / PAGE)).copied().unwrap_or(P_READ | P_WRITE)
+    }
+
+    /// Record an access the flags forbid, without stopping the run.
+    fn note_perm(&mut self, addr: u64, what: &str) {
+        self.perm_hits += 1;
+        if self.perm_sites.len() < 64 && !self.perm_sites.iter().any(|(_, a, _)| *a == addr) {
+            self.perm_sites.push((self.cur_rip, addr, what.to_string()));
+        }
+    }
+
     pub fn is_mapped(&self, va: u64) -> bool {
         self.pages.contains_key(&(va / PAGE))
     }
@@ -109,11 +204,24 @@ impl Memory {
                 self.watch_hits.push((self.cur_step, self.cur_rip, va, v, data.len() as u64));
             }
         }
-        for (i, b) in data.iter().enumerate() {
+        let mut i = 0usize;
+        while i < data.len() {
             let a = va + i as u64;
-            let pg = self.page(a).ok_or_else(|| format!("write to unmapped {a:#x}"))?;
-            pg[(a % PAGE) as usize] = *b;
-            self.dirty.insert(a / PAGE);
+            let pgno = a / PAGE;
+            let off = (a % PAGE) as usize;
+            let take = (PAGE as usize - off).min(data.len() - i);
+            let prot = self.prot.get(&pgno).copied().unwrap_or(P_READ | P_WRITE);
+            if prot & P_WRITE == 0 {
+                if self.enforce {
+                    self.note_perm(a, "write to a read-only page (faulted)");
+                    return Err(format!("write to read-only 0x{a:x}"));
+                }
+                self.note_perm(a, "write to a read-only page (allowed: not enforced)");
+            }
+            let pg = self.pages.get_mut(&pgno).ok_or_else(|| format!("write to unmapped {a:#x}"))?;
+            pg[off..off + take].copy_from_slice(&data[i..i + take]);
+            self.dirty.insert(pgno);
+            i += take;
         }
         self.writes += 1;
         if !is_stack_region(va) {
@@ -194,7 +302,12 @@ impl Memory {
         let mut out = Vec::with_capacity(n);
         for i in 0..n as u64 {
             let a = va + i;
-            let pg = self.pages.get(&(a / PAGE)).ok_or_else(|| format!("read from unmapped {a:#x}"))?;
+            let pgno = a / PAGE;
+            let pg = self.pages.get(&pgno).ok_or_else(|| format!("read from unmapped {a:#x}"))?;
+            let prot = self.prot.get(&pgno).copied().unwrap_or(P_READ | P_WRITE);
+            if prot & P_READ == 0 {
+                return Err(format!("read from no-access 0x{a:x}"));
+            }
             out.push(pg[(a % PAGE) as usize]);
         }
         Ok(out)
@@ -720,6 +833,11 @@ pub struct EmuReport {
     pub step_states: Vec<crate::audit::Step>,
     /// every store the run attempted, including the ones the log dropped
     pub writes: u64,
+    /// accesses the page flags forbid: with enforcement on this is a fault the
+    /// program saw, with it off it is a write a real loader would have refused
+    pub perm_faults: u64,
+    /// the first sites that would fault: (rip, address, what)
+    pub perm_sites: Vec<(u64, u64, String)>,
     /// the last few instructions that changed each register: (index, rip, value)
     pub reg_last: Vec<(usize, u64, u64)>,
     /// live memory at the end of the run, when DON_EMU_DUMP asked for it
@@ -800,9 +918,20 @@ pub struct Emu {
     sec_steps: Vec<u64>,
     sec_first: Vec<Option<u64>>,
     exec_rips: HashSet<u64>,
+    /// how many times each address ran, for the report: distinct addresses alone
+    /// cannot tell a stub walking its decrypt loop from one hopping between a
+    /// few addresses. Capped like exec_rips so a long run cannot eat memory.
+    exec_counts: HashMap<u64, u64>,
     last_rip: u64,
     last_regs: [u64; 8],
     spin_streak: u64,
+    /// the longest run of one address with identical registers, kept for the
+    /// report so a run that ends at the step budget can say what it was doing
+    spin_max: u64,
+    /// the longest run of one address whatever the registers were: a tight loop
+    /// whose state advances every pass shows up here and not in spin_max
+    same_rip_max: u64,
+    same_rip_run: u64,
     zero_api: Option<(u64, String)>,
     synthetic_used: usize,
     seh_used: usize,
@@ -811,6 +940,9 @@ pub struct Emu {
     veh_pending: bool,
     seh_last: Option<(u64, u64)>,
     seh_context: u64,
+    /// the frame the last fault was dispatched from, so a handler that declines
+    /// can unlink it from the chain the way __except_handler3 does
+    seh_frame: u64,
     seh_fault_rip: u64,
     seh_tried: Vec<u64>,
     oep_own_section: Option<u64>,
@@ -931,8 +1063,11 @@ impl Emu {
         let mut mem = Memory::default();
         let base = p.headers.image_base;
         mem.map(base, p.headers.size_of_image as u64);
-        // headers
-        let hdr_end = p.bytes.len().min(0x400);
+        // headers: the loader maps the whole first page from the file, not just
+        // SizeOfHeaders, so whatever the file has between the end of the headers
+        // and the page boundary is visible to the program. Petite stores the
+        // original headers in that gap and reads them back from 0xffc in the page.
+        let hdr_end = p.bytes.len().min(PAGE as usize);
         mem.write_at_load(base, &p.bytes[..hdr_end])?;
         for s in &p.sections {
             let dst = base + s.virtual_address as u64;
@@ -943,7 +1078,20 @@ impl Emu {
             if (src as usize) <= raw_end {
                 mem.write_at_load(dst, &p.bytes[src as usize..raw_end])?;
             }
+            // the section's own flags, the way the loader applies them: code is
+            // readable and executable, data is writable, resources are read-only
+            let mut prot = P_READ;
+            if s.writable {
+                prot |= P_WRITE;
+            }
+            if s.executable {
+                prot |= P_EXEC;
+            }
+            mem.set_prot(dst, size, prot);
         }
+        // the header pages are read-only once the loader has copied them
+        let first_sec = p.sections.iter().map(|s| s.virtual_address as u64).min().unwrap_or(PAGE).max(PAGE);
+        mem.set_prot(base, first_sec.min(p.headers.size_of_image as u64), P_READ);
         // stack + TEB/PEB
         mem.map(STACK_BASE, STACK_SIZE);
         mem.map(TEB_VA, PAGE * 4);
@@ -951,6 +1099,26 @@ impl Emu {
         mem.write_at_load(TEB_VA + 0x08, &(STACK_TOP - 0x1000).to_le_bytes())?; // stack base
         mem.write_at_load(TEB_VA + 0x10, &STACK_BASE.to_le_bytes())?; // stack limit
         mem.write_at_load(TEB_VA + 0x30, &PEB_VA.to_le_bytes())?; // PEB*
+        // the thread's own top-level exception frame, the one a real loader
+        // installs before the program runs: next = end of chain, handler = ours.
+        // fs:[0] points at it, so a program that walks the chain finds a frame
+        // instead of a null.
+        mem.map(SEH_BASE_FRAME, PAGE);
+        mem.write_at_load(SEH_BASE_FRAME, &[0xFF, 0xFF, 0xFF, 0xFF])?; // next: end of chain
+        mem.write_at_load(SEH_BASE_FRAME + 4, &(SEH_BASE_HANDLER as u32).to_le_bytes())?; // handler
+        // the rest of the record: a walker reads the enclosing frame's EBP at +8
+        // (and MSVC keeps its scope table at +8 and EBP at +0xc), so a record
+        // that stops at 8 bytes lies about its own shape. Both slots get a stack
+        // address, because a walker that reads either one expects a frame.
+        mem.write_at_load(SEH_BASE_FRAME + 8, &((STACK_TOP - 0x100) as u32).to_le_bytes())?;
+        mem.write_at_load(SEH_BASE_FRAME + 0xC, &((STACK_TOP - 0x100) as u32).to_le_bytes())?;
+        mem.map(SEH_BASE_HANDLER, PAGE);
+        mem.write_at_load(SEH_BASE_HANDLER, &[0xC3])?;
+        if p.headers.bits == 32 {
+            mem.write_at_load(TEB_VA, &(SEH_BASE_FRAME as u32).to_le_bytes())?;
+        } else {
+            mem.write_at_load(TEB_VA, &SEH_BASE_FRAME.to_le_bytes())?;
+        }
         mem.map(EXIT_SENTINEL, PAGE * 4);
         build_peb_ldr(&mut mem, p.headers.bits as u8, base, p.headers.size_of_image as u64)?;
 
@@ -982,6 +1150,8 @@ impl Emu {
             step_ceiling: max_steps.saturating_mul(5).min(100_000_000),
             report: EmuReport {
                 writes: 0,
+                perm_faults: 0,
+                perm_sites: Vec::new(),
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
                 probe_hits: Vec::new(),
@@ -1068,9 +1238,13 @@ impl Emu {
             sec_steps: vec![0; p.sections.len()],
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
+            exec_counts: HashMap::new(),
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            spin_max: 0,
+            same_rip_max: 0,
+            same_rip_run: 0,
             zero_api: None,
             synthetic_used: 0,
             seh_used: 0,
@@ -1079,6 +1253,7 @@ impl Emu {
             veh_pending: false,
             seh_last: None,
             seh_context: 0,
+            seh_frame: 0,
             seh_fault_rip: 0,
             seh_tried: Vec::new(),
             oep_own_section: None,
@@ -1461,6 +1636,10 @@ impl Emu {
             .collect();
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
+        // A run that ends at the step budget says what it did with the steps.
+        if let Some(note) = self.step_budget_note(&r.stop_reason) {
+            r.stop_reason.push_str(&note);
+        }
         detect_chains(&mut r);
         r.summary = summarize(&r);
         // Regions the program wrote that are not part of the loaded image: this is
@@ -1499,6 +1678,48 @@ impl Emu {
         (r, if any { Some(buf) } else { None }, oep_va, extra)
     }
 
+    /// What a run that ended at the step budget did with the steps. The numbers,
+    /// not a verdict: how many distinct addresses the steps touched, where the
+    /// steps went by section, and the longest run at one address with identical
+    /// registers. A stub decrypting 40 KB and a stub going round in circles look
+    /// different here and only here, and on some samples these numbers do not
+    /// separate the two at all - then the run is ambiguous and the numbers say so.
+    fn step_budget_note(&self, reason: &str) -> Option<String> {
+        if !reason.starts_with("step limit reached") {
+            return None;
+        }
+        let mut s = String::new();
+        if self.steps > 0 && !self.exec_counts.is_empty() {
+            let distinct = self.exec_counts.len();
+            let repeat = 100.0 * (1.0 - distinct as f64 / self.steps as f64);
+            s.push_str(&format!(
+                "; {} distinct instruction addresses over {} steps, so {:.1}% of the steps were repeat visits",
+                distinct, self.steps, repeat
+            ));
+            if let Some((addr, n)) = self.exec_counts.iter().max_by_key(|(_, n)| **n) {
+                s.push_str(&format!("; the busiest address {addr:#x} ran {n} times"));
+            }
+        }
+        let top = self
+            .sec_ranges
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| (n, self.sec_steps[i], self.sec_first[i]))
+            .max_by_key(|(_, steps, _)| *steps);
+        if let Some((name, steps, first)) = top {
+            if steps > 0 {
+                let label = if name.is_empty() { "(unnamed section)".to_string() } else { name.clone() };
+                let entered = match first { Some(f) if f > 0 => format!(", first entered at {f:#x}"), _ => String::new() };
+                s.push_str(&format!("; most of the steps in {label}: {steps} steps{entered}"));
+            }
+        }
+        s.push_str(&format!(
+            "; longest run of one address: {} step(s), {} of them with identical registers",
+            self.same_rip_max, self.spin_max
+        ));
+        Some(s)
+    }
+
     pub fn run(mut self) -> EmuReport {
         while self.stop.is_none() {
             if let Some(c) = &self.cancel {
@@ -1524,6 +1745,7 @@ impl Emu {
             }
             self.steps += 1;
         }
+        let budget_note = self.stop.as_deref().and_then(|s| self.step_budget_note(s));
         let ds = self.disasm_now();
         let mut r = self.report;
         r.disasm = ds;
@@ -1540,6 +1762,8 @@ impl Emu {
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
+        r.perm_faults = self.mem.perm_hits;
+        r.perm_sites = self.mem.perm_sites.clone();
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         r.alloc_dump = self
             .oep_va
@@ -1555,6 +1779,9 @@ impl Emu {
             .flat_map(|(i, hist)| hist.iter().map(move |(rip, val)| (i, *rip, *val)))
             .collect();
         r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
+        if let Some(note) = budget_note {
+            r.stop_reason.push_str(&note);
+        }
         detect_chains(&mut r);
         r.summary = summarize(&r);
         r
@@ -1562,6 +1789,11 @@ impl Emu {
 
     fn step(&mut self) {
         let rip = self.cpu.rip;
+        if let Some(c) = self.exec_counts.get_mut(&rip) {
+            *c += 1;
+        } else if self.exec_counts.len() < 4_000_000 {
+            self.exec_counts.insert(rip, 1);
+        }
         let mut cur_sec: Option<usize> = None;
         for i in 0..self.sec_ranges.len() {
             let (_, lo, hi) = &self.sec_ranges[i];
@@ -1639,8 +1871,19 @@ impl Emu {
             self.cpu.regs[RBP],
             self.cpu.regs[RSP],
         ];
+        if rip == self.last_rip {
+            self.same_rip_run += 1;
+            if self.same_rip_run > self.same_rip_max {
+                self.same_rip_max = self.same_rip_run;
+            }
+        } else {
+            self.same_rip_run = 0;
+        }
         if rip == self.last_rip && regs == self.last_regs {
             self.spin_streak += 1;
+            if self.spin_streak > self.spin_max {
+                self.spin_max = self.spin_streak;
+            }
             if self.spin_streak >= 500 {
                 self.stop = Some(format!(
                     "the instruction at {rip:#x} repeated {} times with identical registers - a handler that does not advance the pointer, so the run stops here instead of burning the step budget",
@@ -2252,22 +2495,41 @@ impl Emu {
                 let bits = 8 * size as u32;
                 let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
                 let a = self.op_value(ins, 0)? & mask;
-                let n = (self.op_value(ins, 1)? & 63) as u32 % (bits + 1);
+                // The count is masked to five bits (8/16/32-bit operands) or six
+                // (64-bit), and only then reduced mod (width + 1), because the
+                // rotate runs through CF and so spans width + 1 positions. Doing
+                // it the other way round makes a count of 32 rotate a 32-bit
+                // operand by 32 instead of by 0.
+                let n = (self.op_value(ins, 1)? & if size >= 8 { 63 } else { 31 }) as u32 % (bits + 1);
                 if n != 0 {
                     let total = bits + 1;
-                    let wide = a | ((if self.cpu.cf { 1u64 } else { 0 }) << bits);
+                    // width + 1 is 65 for a 64-bit operand and does not fit a u64,
+                    // so the window is held in u128 with CF at bit `bits`. In u64
+                    // every shift here overflows for that size.
+                    let wide = (a as u128) | ((if self.cpu.cf { 1u128 } else { 0 }) << bits);
+                    let win = (1u128 << total) - 1;
                     let r = if m == Mnemonic::Rcl {
-                        ((wide << n) | (wide >> (total - n))) & ((1u64 << total) - 1)
+                        ((wide << n) | (wide >> (total - n))) & win
                     } else {
-                        ((wide >> n) | (wide << (total - n))) & ((1u64 << total) - 1)
+                        ((wide >> n) | (wide << (total - n))) & win
                     };
                     self.cpu.cf = if m == Mnemonic::Rcl {
                         (wide >> (bits - n)) & 1 == 1
                     } else {
                         (wide >> (n - 1)) & 1 == 1
                     };
-                    let out = r & mask;
-                    self.set_szp(out, size);
+                    let out = r as u64 & mask;
+                    // RCL/RCR set CF always and OF only for a count of one; SF,
+                    // ZF, PF and AF are left exactly as they were. Calling
+                    // set_szp here invented flags the instruction never writes.
+                    if n == 1 {
+                        let msb = (out >> (bits - 1)) & 1 == 1;
+                        self.cpu.of = if m == Mnemonic::Rcl {
+                            msb ^ self.cpu.cf
+                        } else {
+                            msb ^ ((out >> (bits - 2)) & 1 == 1)
+                        };
+                    }
                     self.set_op(ins, 0, out)?;
                 }
             }
@@ -2649,6 +2911,10 @@ impl Emu {
                 let dst = self.op_value(ins, 0)? & mask;
                 let src = self.op_value(ins, 1)? & mask;
                 let n = (self.op_value(ins, 2)? & 63) as u32 % bits;
+                // Safe at every width, though it reads like the count-masking bug
+                // RCL/RCR had: (arg & 63) mod 2^k equals arg mod 2^k for every
+                // k <= 5, so masking to six bits and reducing mod width is the
+                // same as masking to five bits first. bits is 8, 16, 32 or 64.
                 if n != 0 {
                     let r = if m == Mnemonic::Shld {
                         ((dst << n) | (src >> (bits - n))) & mask
@@ -3247,8 +3513,14 @@ impl Emu {
 }
 
 fn fault_addr(err: &str) -> Option<u64> {
-    let rest = err.split("unmapped 0x").nth(1)?;
-    u64::from_str_radix(rest.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16).ok()
+    for pat in ["unmapped 0x", "read-only 0x", "no-access 0x"] {
+        if let Some(rest) = err.split(pat).nth(1) {
+            if let Ok(v) = u64::from_str_radix(rest.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 impl Emu {
@@ -3280,10 +3552,30 @@ impl Emu {
             return false;
         }
         let walked = frames.len();
+        // The emulator's own top-level frame is the end of the chain: when the
+        // walk reaches it, the program has no handler left. Continuing past an
+        // unhandled exception would be inventing execution, so the run stops
+        // and says which frame ended it.
+        if frames.iter().any(|(_, h)| *h == SEH_BASE_HANDLER) {
+            frames.retain(|(_, h)| *h != SEH_BASE_HANDLER);
+            if frames.is_empty() {
+                self.stop = Some(format!(
+                    "the program's own exception chain is exhausted: the fault at {fault:#x} reached the thread's top-level frame, which ends the thread - the run stops here"
+                ));
+                return true;
+            }
+        }
         frames.retain(|(_, h)| !self.seh_tried.contains(h));
         if frames.is_empty() {
             self.stop = Some(format!(
-                "every handler in the chain ({walked} frame(s)) was tried for the fault at {fault:#x} and none of them continued execution - the emulated 32-bit dispatch stops here"
+                "every handler in the chain ({walked} frame(s)) was tried for the fault at {fault:#x} and none of them continued execution - the emulated 32-bit dispatch stops here{}",
+                if self.in_handler || self.handler_faults > 0 {
+                    format!(
+                        "; it faulted inside the program's own exception handler, at an address that handler computed - the usual way that happens is a handler walking the exception chain to recover saved registers, and the chain's head is modelled here while the thread start-up frames below it are not, so state a handler recovers from there is not there to find"
+                    )
+                } else {
+                    String::new()
+                }
             ));
             return true;
         }
@@ -3321,6 +3613,7 @@ impl Emu {
         self.handler_faults = 0;
         self.seh_used += 1;
         self.seh_last = Some((fault, handler));
+        self.seh_frame = frame;
         self.seh_tried.push(handler);
         self.seh_context = context;
         self.seh_fault_rip = rip;
@@ -3445,6 +3738,15 @@ impl Emu {
                 "the handler returned {eax} (CONTINUE_SEARCH) after {ran} step(s), {} fault(s) inside itself, {calls}: the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
                 self.handler_faults, self.seh_fault_rip
             ));
+            // __except_handler3 unlinks its own frame before returning
+            // CONTINUE_SEARCH: fs:[0] becomes that frame's prev. Doing it here
+            // too means a hand-written handler - packers write them by hand -
+            // cannot leave the chain pointing at a frame already unwound.
+            if self.seh_frame != 0 {
+                if let Ok(prev) = self.mem.read_int(self.seh_frame, 4) {
+                    let _ = self.mem.write_int(self.cpu.fs_base, prev, 4);
+                }
+            }
             self.cpu.rip = self.seh_fault_rip;
         }
     }
@@ -3621,12 +3923,13 @@ impl Emu {
             (_, "VirtualAlloc") => {
                 let (addr, size, _typ, prot) = (self.arg(0), self.arg(1), self.arg(2), self.arg(3));
                 let a = if addr == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { addr };
-                self.mem.map(a, size.max(1));
+                self.mem.map_with(a, size.max(1), prot_from_win(prot));
                 self.report.mem_events.push(MemEvent { op: "VirtualAlloc".into(), addr: a, size, detail: format!("prot {prot:#x}") });
                 self.log_api(dll, n, format!("addr {addr:#x}, size {size:#x}, prot {prot:#x}"), format!("{a:#x}"));
                 self.ret(a);
             }
             (_, "VirtualProtect") => {
+                self.mem.set_prot(self.arg(0), self.arg(1), prot_from_win(self.arg(2)));
                 self.report.mem_events.push(MemEvent { op: "VirtualProtect".into(), addr: self.arg(0), size: self.arg(1), detail: format!("new prot {:#x} (often: make unpacked code executable)", self.arg(2)) });
                 self.log_api(dll, n, format!("addr {:#x}, size {:#x}, new-prot {:#x} (often: make unpacked code executable)", self.arg(0), self.arg(1), self.arg(2)), "1".into());
                 self.ret(1);
@@ -3644,7 +3947,7 @@ impl Emu {
                     return;
                 }
                 let a = if want == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { first };
-                self.mem.map(a, size);
+                self.mem.map_with(a, size, prot_from_win(self.arg(5)));
                 let _ = self.mem.write_int(pbase, a, pw);
                 let _ = self.mem.write_int(psize, (size + PAGE - 1) / PAGE * PAGE, pw);
                 self.report.mem_events.push(MemEvent { op: n.to_string(), addr: a, size, detail: format!("prot {:#x}", self.arg(5)) });
@@ -3655,6 +3958,7 @@ impl Emu {
                 let pw = (self.bits / 8) as usize;
                 let addr = self.mem.read_int(self.arg(1), pw).unwrap_or(0);
                 let size = self.mem.read_int(self.arg(2), pw).unwrap_or(0);
+                self.mem.set_prot(addr, size, prot_from_win(self.arg(3)));
                 self.report.mem_events.push(MemEvent { op: n.to_string(), addr, size, detail: format!("new prot {:#x}", self.arg(3)) });
                 self.log_api(dll, n, format!("addr {addr:#x}, size {size:#x}, new-prot {:#x}", self.arg(3)), "0".into());
                 if self.arg(4) != 0 { let _ = self.mem.write_int(self.arg(4), 0x04, 4); }
@@ -4080,7 +4384,8 @@ impl Emu {
                     self.ret(1);
                 }
             }
-            (_, "EncodePointer") | (_, "DecodePointer") => { let p = self.arg(0); self.ret(p.rotate_left(13) ^ 0x5A5A_0000_0000); }
+            (_, "EncodePointer") => { let p = self.arg(0); self.ret(encode_pointer(p)); }
+            (_, "DecodePointer") => { let p = self.arg(0); self.ret(decode_pointer(p)); }
             (_, "InitializeCriticalSection") | (_, "InitializeCriticalSectionAndSpinCount") | (_, "InitializeCriticalSectionEx")
             | (_, "DeleteCriticalSection") | (_, "SetEvent") | (_, "ResetEvent") | (_, "CreateEventA") | (_, "CreateEventW") => {
                 if n.starts_with("CreateEvent") { let h = self.handle(); self.ret(h); } else { self.ret(1); }
@@ -4782,6 +5087,8 @@ mod tests {
             report: EmuReport {
                 img_trace: Vec::new(),
                 writes: 0,
+                perm_faults: 0,
+                perm_sites: Vec::new(),
                 packer_shapes: Vec::new(),
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
@@ -4843,6 +5150,7 @@ mod tests {
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
+            spin_max: 0,
             zero_api: None,
             synthetic_used: 0,
             seh_used: 0,
@@ -4851,6 +5159,7 @@ mod tests {
             veh_pending: false,
             seh_last: None,
             seh_context: 0,
+            seh_frame: 0,
             seh_fault_rip: 0,
             seh_tried: Vec::new(),
             oep_own_section: None,
@@ -4956,6 +5265,33 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_that_declines_unlinks_its_frame_from_the_chain() {
+        // A 32-bit handler returns CONTINUE_SEARCH: the frame it was called for
+        // is unwound, so fs:[0] must become that frame's prev. Leaving the chain
+        // pointing at a frame that has already been unwound is the second way to
+        // reach a null, which is what the petite stub hit.
+        let mut e = blob_emu32(&[0xC7, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]); // mov dword [0],1
+        e.mem.map(TEB_VA, PAGE * 4);
+        e.cpu.fs_base = TEB_VA;
+        let frame = 0x1400_3000u64;
+        let handler = 0x1400_4000u64;
+        e.mem.map(frame, PAGE);
+        e.mem.map(handler, PAGE);
+        e.mem.write_at_load(frame, &0xFFFF_FFFFu32.to_le_bytes()).unwrap(); // prev: end of chain
+        e.mem.write_at_load(frame + 4, &(handler as u32).to_le_bytes()).unwrap();
+        e.mem.write_at_load(handler, &[0x31, 0xC0, 0xC3]).unwrap(); // xor eax,eax; ret -> CONTINUE_SEARCH
+        e.mem.write_at_load(TEB_VA, &(frame as u32).to_le_bytes()).unwrap();
+        for _ in 0..60 {
+            if e.stop.is_some() || e.cpu.rip == EXIT_SENTINEL {
+                break;
+            }
+            e.step();
+        }
+        let head = e.mem.read_int(TEB_VA, 4).unwrap();
+        assert_eq!(head, 0xFFFF_FFFF, "a handler that declines must leave fs:[0] at the frame's prev");
+    }
+
+    #[test]
     fn a_vectored_handler_can_resume_after_an_unmapped_write() {
         let mut e = blob_emu(&[0x48, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x30, 0xC3]);
         e.mem.map(VEH_RETURN, PAGE);
@@ -5047,6 +5383,61 @@ mod tests {
         assert_eq!(e.cpu.regs[RAX] & 0xFFFF, 0xFFFF, "sar ax by 20 fills with the sign");
         let e = run32(&[0xB0, 0x81, 0xC0, 0xC0, 0x09, 0xC3], 2);
         assert_eq!(e.cpu.regs[RAX] & 0xFF, 0x03, "rol al by 9 rotates by one bit");
+    }
+
+    #[test]
+    fn a_64_bit_rotate_through_carry_does_not_overflow_and_takes_the_top_bit_into_cf() {
+        // rcl rax,1 with CF clear. A 64-bit operand spans 65 positions through CF,
+        // which does not fit a u64: this used to panic in debug and would have
+        // produced a wrong value in release.
+        let mut e = blob_emu(&[0x48, 0xD1, 0xD0]);
+        e.cpu.regs[RAX] = 0x8000_0000_0000_0001;
+        e.cpu.cf = false;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x0000_0000_0000_0002, "the carry must come in at the bottom");
+        assert!(e.cpu.cf, "the bit rotated out of the top must land in CF");
+    }
+
+    #[test]
+    fn a_64_bit_rotate_right_through_carry_puts_cf_in_the_top_bit() {
+        // rcr rax,1 with CF set: CF becomes bit 63 and bit 0 leaves into CF.
+        let mut e = blob_emu(&[0x48, 0xD1, 0xD8]);
+        e.cpu.regs[RAX] = 1;
+        e.cpu.cf = true;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x8000_0000_0000_0000, "CF must come in at the top");
+        assert!(e.cpu.cf, "bit 0 must rotate out into CF");
+    }
+
+    #[test]
+    fn a_rotate_count_is_masked_before_it_is_reduced_mod_width_plus_one() {
+        // rcl eax,32 is a count of zero on a 32-bit operand, because the count is
+        // masked to five bits first; reducing before masking made it rotate by 32.
+        let mut e = blob_emu(&[0xC1, 0xD0, 0x20]);
+        e.cpu.regs[RAX] = 0x1234_5678;
+        e.cpu.cf = false;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x1234_5678, "a count of 32 must be a count of 0 here");
+        // rcl eax,33 is a count of one.
+        let mut e = blob_emu(&[0xC1, 0xD0, 0x21]);
+        e.cpu.regs[RAX] = 0x8000_0001;
+        e.cpu.cf = false;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0x0000_0002, "a count of 33 must rotate by one: the top bit goes into CF and the rest shifts up");
+        assert!(e.cpu.cf, "the top bit must rotate into CF");
+    }
+
+    #[test]
+    fn a_rotate_through_carry_leaves_szp_alone() {
+        let mut e = blob_emu(&[0x48, 0xD1, 0xD0]);
+        e.cpu.regs[RAX] = 0x8000_0000_0000_0000;
+        e.cpu.cf = false;
+        e.cpu.zf = true;
+        e.cpu.sf = true;
+        e.cpu.pf = true;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX], 0, "the top bit rotates into CF and leaves zero behind");
+        assert!(e.cpu.zf && e.cpu.sf && e.cpu.pf, "RCL writes CF and OF only; SF, ZF and PF keep their values");
     }
 
     #[test]
@@ -5212,6 +5603,31 @@ mod tests {
     }
 
     #[test]
+    fn encode_and_decode_pointer_are_inverses_for_any_pointer() {
+        // Arbitrary pointers, plus the two values t64.exe produced: the encoded
+        // pointer it stored, and the garbage the shared transform returned.
+        let vals = [0u64, 1, u64::MAX, 0x1400_102e8, 0x500_0000, 0x5afa_1668_0000, 0x0b5f_1897_0000_0000, 0x7fff_ffff_ffff_ffff];
+        for p in vals {
+            assert_eq!(decode_pointer(encode_pointer(p)), p, "decode must undo encode for {p:#x}");
+            assert_eq!(encode_pointer(decode_pointer(p)), p, "encode must undo decode for {p:#x}");
+        }
+    }
+
+    #[test]
+    fn decoding_a_pointer_the_program_encoded_gives_back_a_real_address() {
+        // 0x5afa16680000 is what t64.exe had in memory at 0x1400170f0; the CRT
+        // encoded a real pointer, stored it, and decoded it later. Decoding must
+        // land back in the image or the fake heap, never in a fabricated range:
+        // the shared transform returned 0xb5f189700000000 here and the program
+        // used it as a buffer end.
+        let decoded = decode_pointer(0x5afa_1668_0000);
+        let in_image = (0x1400_0000..0x1400_20000).contains(&decoded);
+        let in_heap = (0x500_0000..0x600_0000).contains(&decoded);
+        assert!(in_image || in_heap, "decoded pointer {decoded:#x} is not an address the program could have encoded");
+        assert_ne!(decoded, encode_pointer(0x5afa_1668_0000), "decode must not be the encode transform again");
+    }
+
+    #[test]
     fn loop_and_salc_follow_the_real_rules() {
         // mov ecx,3; loop_target: inc eax; loop loop_target; salc; ret
         let code: &[u8] = &[
@@ -5279,6 +5695,85 @@ mod tests {
         assert!(r.seh[0].contains("handed to the handler at 0x401100"), "{:?}", r.seh);
         assert!(r.seh[1].contains("CONTINUE_EXECUTION"), "{:?}", r.seh);
         assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_write_to_a_read_only_page_faults_into_the_handler_and_the_run_continues() {
+        let mut code: Vec<u8> = vec![
+            0x68, 0x00, 0x11, 0x40, 0x00, // push 0x401100
+            0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00, // push dword [fs:0]
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // mov [fs:0], esp
+            0xC7, 0x05, 0x00, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, // mov dword [0x402000], 1
+        ];
+        code.resize(0x100, 0x90);
+        code.extend_from_slice(&[
+            0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0xc] (context)
+            0xC7, 0x80, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x12, 0x40, 0x00, // mov dword [eax+0xb8], 0x401200
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // mov eax, -1 (CONTINUE_EXECUTION)
+            0xC3, // ret
+        ]);
+        code.resize(0x200, 0x90);
+        code.extend_from_slice(&[
+            0xC7, 0x05, 0x00, 0x30, 0x40, 0x00, 0x34, 0x12, 0x00, 0x00, // mov dword [0x403000], 0x1234
+            0x68, 0x00, 0x00, 0xAD, 0xDE, // push EXIT_SENTINEL
+            0xC3, // ret
+        ]);
+        let mut e = blob_emu32(&code);
+        e.mem.set_prot(0x0040_2000, PAGE, P_READ);
+        let r = e.run();
+        assert_eq!(r.perm_faults, 1, "one write the page flags forbid: {:?}", r.perm_sites);
+        assert_eq!(r.seh.len(), 2, "{:?}", r.seh);
+        assert!(r.seh[0].contains("handed to the handler at 0x401100"), "{:?}", r.seh);
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+        assert!(r.write_log.iter().any(|(rip, va, v, _)| *rip == 0x0040_1200 && *va == 0x0040_3000 && *v == 0x1234), "the handler's continuation must run: {:?}", r.write_log.iter().take(4).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_write_to_a_writable_page_does_not_fault() {
+        let code: &[u8] = &[
+            0xC7, 0x05, 0x00, 0x30, 0x40, 0x00, 0x34, 0x12, 0x00, 0x00,
+            0x68, 0x00, 0x00, 0xAD, 0xDE,
+            0xC3,
+        ];
+        let mut e = blob_emu32(code);
+        e.mem.set_prot(0x0040_3000, PAGE, P_READ | P_WRITE);
+        let r = e.run();
+        assert_eq!(r.perm_faults, 0, "{:?}", r.perm_sites);
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn soft_mode_counts_a_write_that_would_fault_and_keeps_going() {
+        let code: &[u8] = &[
+            0xC7, 0x05, 0x00, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x68, 0x00, 0x00, 0xAD, 0xDE,
+            0xC3,
+        ];
+        let mut e = blob_emu32(code);
+        e.mem.enforce = false;
+        e.mem.set_prot(0x0040_2000, PAGE, P_READ);
+        let r = e.run();
+        assert_eq!(r.perm_faults, 1, "the write is counted, not refused");
+        assert!(r.perm_sites[0].2.contains("read-only"), "{:?}", r.perm_sites);
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn windows_protections_map_onto_the_three_flags() {
+        assert_eq!(prot_from_win(0x02), P_READ);
+        assert_eq!(prot_from_win(0x04), P_READ | P_WRITE);
+        assert_eq!(prot_from_win(0x20), P_READ | P_EXEC);
+        assert_eq!(prot_from_win(0x40), P_READ | P_WRITE | P_EXEC);
+        assert_eq!(prot_from_win(0x01), 0);
+        let mut m = Memory::default();
+        m.map_with(0x1000, 0x2000, P_READ);
+        assert_eq!(m.prot_of(0x1000), P_READ);
+        assert_eq!(m.prot_of(0x2fff), P_READ);
+        m.set_prot(0x2000, PAGE, P_READ | P_WRITE);
+        assert_eq!(m.prot_of(0x2000), P_READ | P_WRITE);
+        assert_eq!(m.prot_of(0x1000), P_READ);
+        assert!(m.write(0x1000, &[1]).is_err(), "a read-only page must refuse a write");
+        assert!(m.write(0x2000, &[1]).is_ok());
     }
 
     #[test]
