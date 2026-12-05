@@ -1,0 +1,122 @@
+use don::{disasm, pe_info, pseudo};
+
+fn w16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn w32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn build(code: &[u8], data: &[u8]) -> Vec<u8> {
+    let base: u64 = 0x140000000;
+    let mut b = vec![0u8; 0x800];
+    b[0..2].copy_from_slice(b"MZ");
+    b[0x3c] = 0x80;
+    let pe = 0x80;
+    b[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    w16(&mut b, pe + 4, 0x8664);
+    w16(&mut b, pe + 6, 2);
+    w16(&mut b, pe + 20, 240);
+    w16(&mut b, pe + 22, 0x0022);
+    let o = pe + 24;
+    w16(&mut b, o, 0x20b);
+    w32(&mut b, o + 16, 0x1000);
+    b[o + 24..o + 32].copy_from_slice(&base.to_le_bytes());
+    w32(&mut b, o + 32, 0x1000);
+    w32(&mut b, o + 36, 0x200);
+    w16(&mut b, o + 48, 6);
+    w32(&mut b, o + 56, 0x3000);
+    w32(&mut b, o + 60, 0x400);
+    w16(&mut b, o + 68, 3);
+    w32(&mut b, o + 108, 16);
+    let s = o + 240;
+    for (i, (name, va, raw, ch)) in [
+        (".text", 0x1000u32, 0x400u32, 0x60000020u32),
+        (".rdata", 0x2000, 0x600, 0x40000040),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let h = s + i * 40;
+        b[h..h + name.len()].copy_from_slice(name.as_bytes());
+        w32(&mut b, h + 8, 0x200);
+        w32(&mut b, h + 12, *va);
+        w32(&mut b, h + 16, 0x200);
+        w32(&mut b, h + 20, *raw);
+        w32(&mut b, h + 36, *ch);
+    }
+    b[0x400..0x400 + code.len()].copy_from_slice(code);
+    b[0x600..0x600 + data.len()].copy_from_slice(data);
+    b
+}
+
+fn render(code: &[u8], data: &[u8]) -> String {
+    let p = pe_info::parse(build(code, data)).expect("synthetic PE parses");
+    let mut d = disasm::Disassembler::new(&p);
+    let funcs = d.discover(50);
+    let f = funcs.iter().find(|f| f.start == 0x140001000).expect("entry function");
+    pseudo::render(&d, f)
+}
+
+#[test]
+fn jump_table_dispatch_becomes_a_switch_on_the_index() {
+    let code: &[u8] = &[
+        0x48, 0x8d, 0x15, 0xf9, 0x0f, 0x00, 0x00, // lea rdx,[rip+0xff9] -> table 0x140002000
+        0xff, 0x24, 0xca, // jmp [rdx+rcx*8]
+    ];
+    let mut data = vec![0u8; 0x20];
+    for i in 0..4u64 {
+        let v = 0x140000000u64 + 0x1010 + i;
+        let o = 8 * i as usize;
+        data[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let c = render(code, &data);
+    assert!(c.contains("jump table @ 0x140002000: 4 cases"), "{c}");
+    assert!(c.contains("switch (rcx) {"), "{c}");
+    assert!(c.contains("case 3: goto loc_140001013;"), "{c}");
+    assert!(!c.contains("switch_jump("), "{c}");
+}
+
+#[test]
+fn bottom_tested_loop_becomes_a_do_while() {
+    let code: &[u8] = &[
+        0xb9, 0x03, 0x00, 0x00, 0x00, // mov ecx,3
+        0xff, 0xc0, // inc eax
+        0xff, 0xc9, // dec ecx
+        0x75, 0xfa, // jnz 0x140001005
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("do {"), "{c}");
+    assert!(c.contains("} while (ecx != 0);"), "{c}");
+}
+
+#[test]
+fn do_while_with_a_two_block_body() {
+    let code: &[u8] = &[
+        0xb9, 0x03, 0x00, 0x00, 0x00, // mov ecx,3
+        0xff, 0xc0, // inc eax
+        0xeb, 0x00, // jmp 0x140001009
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf8, // jnz 0x140001005
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("do {"), "{c}");
+    assert!(c.contains("} while (ecx != 0);"), "{c}");
+}
+
+#[test]
+fn saved_registers_are_named_not_pushed() {
+    let code: &[u8] = &[
+        0x53, // push rbx
+        0x48, 0x8b, 0xd8, // mov rbx,rax
+        0x5b, // pop rbx
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("u64 saved_rbx;"), "{c}");
+    assert!(c.contains("saved_rbx = rbx;"), "{c}");
+    assert!(c.contains("rbx = saved_rbx;"), "{c}");
+    assert!(!c.contains("push(rbx);"), "{c}");
+}

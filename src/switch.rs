@@ -12,7 +12,7 @@ use iced_x86::{Mnemonic, OpKind, Register};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 pub struct JumpTable {
     pub table_va: u64,
     pub entries: usize,
@@ -295,5 +295,12 @@ pub fn print_human(tables: &[JumpTable]) {
 /// one (same tests as `find`, but for one address; used by the pseudo-C printer).
 pub fn table_at(p: &Parsed, t: u64) -> Option<JumpTable> {
     let (entries, kind, targets, relative_to) = classify(p, t, None)?;
+    Some(JumpTable { table_va: t, entries, kind: kind.into(), targets, referenced_from: vec![], relative_to })
+}
+
+/// Same as `table_at`, but told which code address a relative-offset table is
+/// measured from (the `lea` target the dispatcher loaded).
+pub fn table_at_with(p: &Parsed, t: u64, rel_base: Option<u64>) -> Option<JumpTable> {
+    let (entries, kind, targets, relative_to) = classify(p, t, rel_base)?;
     Some(JumpTable { table_va: t, entries, kind: kind.into(), targets, referenced_from: vec![], relative_to })
 }
