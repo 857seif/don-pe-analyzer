@@ -634,6 +634,7 @@ pub struct FakeNetEvent {
 
 #[derive(Serialize, Debug, Default)]
 pub struct EmuReport {
+    pub packer_shapes: Vec<String>,
     pub stop_reason: String,
     pub steps: u64,
     pub api_calls: Vec<ApiCall>,
@@ -749,6 +750,7 @@ pub struct Emu {
     dump_spec: Option<(u64, usize)>,
     asm_spec: Option<(u64, usize)>,
     ring: Vec<(u64, [u64; 16], u8, String)>,
+    shape: crate::packer_tail::Window,
     watch_reg: Option<usize>,
     watch_log: Vec<(u64, u64, u64, u64)>,
     /// the entry point's own section, as (lo, hi) virtual addresses
@@ -939,6 +941,7 @@ impl Emu {
                 vector_skipped: 0,
                 syscalls: Vec::new(),
                 processes: Vec::new(),
+                packer_shapes: Vec::new(),
                 unpack_events: Vec::new(),
                 mem_events: Vec::new(),
                 unsupported: Vec::new(),
@@ -990,6 +993,7 @@ impl Emu {
             dump_spec: None,
             asm_spec: None,
             ring: Vec::new(),
+            shape: Default::default(),
             watch_reg: None,
             watch_log: Vec::new(),
             entry_span,
@@ -1727,6 +1731,15 @@ impl Emu {
         if ins.is_invalid() {
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
             return;
+        }
+        let (kind, imm) = crate::packer_tail::classify(&ins);
+        if let Some(finding) = self.shape.observe(rip, kind, imm) {
+            if self.report.packer_shapes.len() < 8 {
+                let line = crate::packer_tail::line(finding);
+                if !self.report.packer_shapes.contains(&line) {
+                    self.report.packer_shapes.push(line);
+                }
+            }
         }
         let pre_regs = self.cpu.regs;
         let pre_flags = (self.cpu.cf as u8)
@@ -4477,6 +4490,16 @@ mod tests {
     }
 
     #[test]
+    fn a_stub_with_the_two_shapes_reports_them() {
+        let mut code = vec![0x90u8; 64];
+        code[0..12].copy_from_slice(&[0xb3, 0x00, 0x80, 0xfb, 0x00, 0x75, 0x10, 0x68, 0x00, 0x10, 0x40, 0x00]);
+        code[12] = 0xc3;
+        let e = blob_emu32(&code);
+        let (report, _, _, _) = e.run_and_dump(&[(0x140001000, 0x140001000 + code.len() as u64)]);
+        assert!(!report.packer_shapes.is_empty(), "shapes: {:?} stop: {}", report.packer_shapes, report.stop_reason);
+    }
+
+    #[test]
     fn register_names_follow_the_register_file() {
         assert_eq!(reg_index("rax"), Some(RAX));
         assert_eq!(reg_index("rcx"), Some(RCX));
@@ -4517,12 +4540,14 @@ mod tests {
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
             files: HashMap::new(),
+            shape: Default::default(),
             watch_reg: None,
             watch_log: Vec::new(),
             steps: 0,
             max_steps: 100_000,
             report: EmuReport {
                 writes: 0,
+                packer_shapes: Vec::new(),
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],

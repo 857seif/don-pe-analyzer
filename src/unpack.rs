@@ -261,6 +261,17 @@ fn watch_span_line(report: &crate::emu::EmuReport, base: u64) -> Option<String> 
     ))
 }
 
+fn packer_line(r: &crate::emu::EmuReport) -> Option<String> {
+    if r.packer_shapes.is_empty() {
+        return None;
+    }
+    let mut s = String::from("\nstub shapes recognised in the last executed instructions:");
+    for line in &r.packer_shapes {
+        s.push_str(&format!("\n  {line}"));
+    }
+    Some(s)
+}
+
 fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
     let spec = std::env::var("DON_EMU_WATCH").ok()?;
     let want = u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()?;
@@ -728,6 +739,9 @@ fn recovered_without_oep(
         "\nwrote {out_path} ({} bytes) - what the stub produced, structurally read, never run",
         bytes.len()
     ));
+    if let Some(line) = packer_line(report) {
+        out.push_str(&line);
+    }
     if let Some((va, live)) = &report.dump {
         let mem_path = format!("{out_path}.mem");
         std::fs::write(&mem_path, live)?;
@@ -1103,6 +1117,9 @@ pub fn unpack_emu_facts(
         if let Some(line) = watch_line(&report) {
             out.push_str(&line);
         }
+    }
+    if let Some(line) = packer_line(&report) {
+        out.push_str(&line);
     }
     // Say which OEP pattern the run actually matched, so a reader can judge the
     // result instead of trusting one generic sentence.
