@@ -2728,6 +2728,10 @@ impl Emu {
                 let dst = self.op_value(ins, 0)? & mask;
                 let src = self.op_value(ins, 1)? & mask;
                 let n = (self.op_value(ins, 2)? & 63) as u32 % bits;
+                // Safe at every width, though it reads like the count-masking bug
+                // RCL/RCR had: (arg & 63) mod 2^k equals arg mod 2^k for every
+                // k <= 5, so masking to six bits and reducing mod width is the
+                // same as masking to five bits first. bits is 8, 16, 32 or 64.
                 if n != 0 {
                     let r = if m == Mnemonic::Shld {
                         ((dst << n) | (src >> (bits - n))) & mask
