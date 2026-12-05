@@ -133,7 +133,23 @@ fn op(fm: &mut IntelFormatter, i: &Instruction, n: u32, ctx: &mut Ctx) -> String
     if fm.format_operand(i, &mut s, n).is_err() {
         return "?".into();
     }
+    if s.starts_with('[') {
+        // the formatter drops the size prefix when the other operand is a register, so a
+        // store through a pointer would read as `*(rax) = edi` with no width at all
+        return format!("*({}*){}", ty_of(i.memory_size().size() as u32), paren(&s));
+    }
     deref(&s)
+}
+
+fn ty_of(size: u32) -> &'static str {
+    match size {
+        1 => "u8",
+        2 => "u16",
+        4 => "u32",
+        8 => "u64",
+        16 => "u128",
+        _ => "u32",
+    }
 }
 
 /// "&x" form for LEA when the memory operand is a named variable.
@@ -299,6 +315,7 @@ fn one(
         Mov if two && i.op0_register() == Register::RBP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::RSP => return None,
         Mov if two && i.op0_register() == Register::EBP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::ESP => return None,
         Push if matches!(i.op0_kind(), OpKind::Register) && matches!(i.op0_register(), Register::RBP | Register::EBP) && matches!(ctx.frame, Frame::Rbp) => return None,
+        Pop if matches!(i.op0_kind(), OpKind::Register) && matches!(i.op0_register(), Register::RBP | Register::EBP) && matches!(ctx.frame, Frame::Rbp) => return None,
         Mov | Movzx | Movsx | Movsxd if two => {
             let dst = op(fm, i, 0, ctx);
             let src = op(fm, i, 1, ctx);
