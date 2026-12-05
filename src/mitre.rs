@@ -293,3 +293,44 @@ mod tests {
         assert_eq!(s.score, 25 + 5);
     }
 }
+
+/// Behaviour category -> ATT&CK technique. Every category a detector can emit
+/// resolves here, so a new detector always lands on a technique; a category
+/// deliberately left without one goes in NO_TECHNIQUE and is asserted in tests.
+pub const NO_TECHNIQUE: &[&str] = &[];
+
+const CATEGORY_TECHNIQUE: &[(&str, &str, &str)] = &[
+    ("process injection", "T1055", "Process Injection"),
+    ("persistence", "T1547", "Boot or Logon Autostart Execution"),
+    ("anti-debug", "T1622", "Debugger Evasion"),
+    ("anti-VM / anti-sandbox", "T1497", "Virtualization/Sandbox Evasion"),
+    ("anti-vm", "T1497", "Virtualization/Sandbox Evasion"),
+    ("anti-sandbox", "T1497", "Virtualization/Sandbox Evasion"),
+    ("anti-analysis", "T1497", "Virtualization/Sandbox Evasion"),
+    ("keylogging", "T1056.001", "Input Capture: Keylogging"),
+    ("surveillance", "T1056", "Input Capture"),
+    ("screen capture", "T1113", "Screen Capture"),
+    ("credential access", "T1003", "OS Credential Dumping"),
+    ("collection", "T1005", "Data from Local System"),
+    ("exfiltration", "T1041", "Exfiltration Over C2 Channel"),
+    ("execution", "T1059", "Command and Scripting Interpreter"),
+    ("impact", "T1486", "Data Encrypted for Impact"),
+    ("privilege escalation", "T1068", "Exploitation for Privilege Escalation"),
+    ("network", "T1071", "Application Layer Protocol"),
+    ("lateral movement", "T1021", "Remote Services"),
+    ("syscall evasion", "T1106", "Native API"),
+    ("api hashing", "T1027.007", "Obfuscated Files or Information: Dynamic API Resolution"),
+    ("shellcode shape", "T1027", "Obfuscated Files or Information"),
+    ("obfuscation", "T1027", "Obfuscated Files or Information"),
+    ("defense evasion", "T1562", "Impair Defenses"),
+    ("encoding", "T1132", "Data Encoding"),
+    ("crypto", "T1486", "Data Encrypted for Impact"),
+];
+
+pub fn category_technique(cat: &str) -> Option<(&'static str, &'static str)> {
+    CATEGORY_TECHNIQUE.iter().find(|(c, _, _)| *c == cat).map(|(_, id, name)| (*id, *name))
+}
+
+pub fn category_techniques() -> &'static [(&'static str, &'static str, &'static str)] {
+    CATEGORY_TECHNIQUE
+}

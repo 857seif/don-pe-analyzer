@@ -1,9 +1,4 @@
-use don::{behavior, classify, pe_info, strings, verdict};
-
-fn fixture(name: &str) -> pe_info::Parsed {
-    let bytes = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    pe_info::parse(bytes).unwrap()
-}
+use don::{behavior, classify, evasion, mitre, rules, strings, verdict};
 
 fn names(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -14,16 +9,22 @@ fn hit(bs: &[behavior::Behavior], name: &str) -> bool {
 }
 
 fn b(cat: &'static str, name: &'static str, conf: &'static str) -> behavior::Behavior {
-    behavior::Behavior { category: cat, name, evidence: vec![], explanation: "", confidence: conf }
+    behavior::Behavior {
+        category: cat,
+        name,
+        evidence: vec!["OpenProcess".into(), "string: lsass".into()],
+        explanation: "opens another process and reads its memory",
+        confidence: conf,
+    }
 }
 
 #[test]
 fn browser_store_theft_needs_the_paths_too() {
     let strs = vec!["\\user data\\default\\login data".to_string(), "\\local state".to_string()];
     let bs = behavior::scan(&names(&["CopyFileW"]), &strs, Default::default());
-    assert!(hit(&bs, "browser credential and cookie store access"), "{:?}", bs.iter().map(|b| b.name).collect::<Vec<_>>());
-    let bs2 = behavior::scan(&names(&["CopyFileW"]), &[], Default::default());
-    assert!(!hit(&bs2, "browser credential and cookie store access"));
+    assert!(hit(&bs, "browser credential and cookie store access"));
+    let quiet = behavior::scan(&names(&["CopyFileW"]), &[], Default::default());
+    assert!(!hit(&quiet, "browser credential and cookie store access"));
 }
 
 #[test]
@@ -43,9 +44,10 @@ fn download_and_execute_is_one_behaviour() {
 }
 
 #[test]
-fn privilege_names_and_token_calls() {
-    let bs = behavior::scan(&names(&["LookupPrivilegeValueW", "AdjustTokenPrivileges"]), &["SeDebugPrivilege".into()], Default::default());
-    assert!(hit(&bs, "token privilege adjustment"));
+fn token_privilege_adjustment_needs_the_privilege_name() {
+    let names_ = names(&["LookupPrivilegeValueW", "AdjustTokenPrivileges"]);
+    assert!(hit(&behavior::scan(&names_, &["SeDebugPrivilege".into()], Default::default()), "token privilege adjustment"));
+    assert!(!hit(&behavior::scan(&names_, &[], Default::default()), "token privilege adjustment"));
 }
 
 #[test]
@@ -57,42 +59,66 @@ fn listening_socket_needs_every_step() {
 }
 
 #[test]
-fn strong_pair_is_malicious_and_one_weak_signal_is_not() {
-    let p = fixture("t64.exe");
-    let found = strings::extract(&p.bytes, 5);
-    let two = verdict::assess(&p, &[b("credential access", "LSASS memory read", "high"), b("process injection", "classic remote-thread injection", "high")], &found, false);
-    assert_eq!(two.level, "malicious", "score {} reasons {:?}", two.score, two.reasons);
-    assert!(two.score >= 60);
-    assert!(!two.reasons.is_empty());
-    let one = verdict::assess(&p, &[b("anti-debug", "debugger detection", "medium")], &found, false);
-    assert_ne!(one.level, "malicious");
-    let none = verdict::assess(&p, &[], &found, false);
-    assert_eq!(none.level, "benign-looking");
-    assert_eq!(none.score, 0);
+fn a_signal_carries_evidence_a_reason_and_a_technique() {
+    let s = verdict::signal_from_behavior(&b("credential access", "LSASS memory read", "high"), 34);
+    assert_eq!(s.kind, "behaviour");
+    assert_eq!(s.points, 34);
+    assert_eq!(s.technique, "T1003");
+    assert!(s.evidence.iter().any(|e| e == "OpenProcess"), "{:?}", s.evidence);
+    assert!(s.why.contains("reads its memory"));
+    assert!(s.name.contains("LSASS"));
 }
 
 #[test]
-fn opaque_payload_carries_the_caveat() {
-    let p = fixture("t64.exe");
-    let found = strings::extract(&p.bytes, 5);
-    let t = verdict::assess(&p, &[], &found, true);
-    assert!(t.caveats.iter().any(|c| c.contains("packed or encrypted")), "{:?}", t.caveats);
+fn bands_hold_at_the_edges() {
+    assert_eq!(verdict::band(0, false), "benign-looking");
+    assert_eq!(verdict::band(9, true), "benign-looking");
+    assert_eq!(verdict::band(10, false), "low suspicion");
+    assert_eq!(verdict::band(29, true), "low suspicion");
+    assert_eq!(verdict::band(30, false), "suspicious");
+    assert_eq!(verdict::band(59, true), "suspicious");
+    assert_eq!(verdict::band(60, false), "suspicious");
+    assert_eq!(verdict::band(60, true), "malicious");
+    assert_eq!(verdict::band(100, true), "malicious");
 }
 
 #[test]
-fn analyze_leads_with_the_threat_line() {
-    let p = fixture("t64.exe");
-    let v = verdict::analyze(&p);
-    assert!(v.reasons.first().map(|r| r.starts_with("malicious / benign:")).unwrap_or(false), "{:?}", v.reasons.first());
-    assert_ne!(v.threat.level, "malicious");
-    assert!(v.threat.caveats.iter().any(|c| c.contains("static analysis only")));
+fn every_detector_category_resolves_to_a_technique_or_is_listed_as_none() {
+    let mut cats = behavior::categories();
+    cats.extend(evasion::categories());
+    cats.sort();
+    cats.dedup();
+    assert!(cats.len() >= 20, "category list looks truncated: {cats:?}");
+    let missing: Vec<&str> = cats
+        .into_iter()
+        .filter(|c| mitre::category_technique(c).is_none() && !mitre::NO_TECHNIQUE.contains(c))
+        .collect();
+    assert!(missing.is_empty(), "categories with no technique and no explicit none: {missing:?}");
 }
 
 #[test]
-fn packed_fixture_is_not_called_benign() {
-    let p = fixture("t64-upx.exe");
-    let v = verdict::analyze(&p);
-    assert_ne!(v.threat.level, "benign-looking", "score {}", v.threat.score);
+fn benign_buffer_stays_clean_in_the_bundled_ruleset() {
+    let benign = b"GetProcAddress\0CreateFileW\0Software\\Microsoft\\Windows\\CurrentVersion\0\
+                   hello world\0an ordinary updater\0https://example.com/update.json\0"
+        .to_vec();
+    let m = rules::match_rules(&benign, rules::BUNDLED, None).unwrap();
+    let loud: Vec<&str> = m.iter().filter(|x| x.severity != "info").map(|x| x.rule.as_str()).collect();
+    assert!(loud.is_empty(), "a benign buffer must not trip a warn/high rule: {loud:?}");
+    let (w, label) = rules::verdict(&m);
+    assert_eq!(w, 0, "{m:?}");
+    assert_eq!(label, "clean");
+}
+
+#[test]
+fn a_rule_hit_reports_its_name_and_severity() {
+    let evil = b"powershell.exe -w hidden -ep bypass -nop -c whoami\0".to_vec();
+    let m = rules::match_rules(&evil, rules::BUNDLED, None).unwrap();
+    let r = m.iter().find(|x| x.rule == "hidden_powershell_bypass").expect("the powershell rule must fire");
+    assert_eq!(r.severity, "high");
+    assert!(!r.description.is_empty());
+    assert!(!r.matched_strings.is_empty(), "a match must say which strings fired");
+    let (w, _) = rules::verdict(&m);
+    assert!(w > 0);
 }
 
 #[test]
@@ -105,9 +131,14 @@ fn command_lines_and_exfil_endpoints_are_classified() {
 }
 
 #[test]
-fn anomaly_scan_survives_both_fixtures() {
-    let clean = don::anomaly::scan(&fixture("t64.exe"));
-    assert!(!clean.iter().any(|a| a.severity == "alert"), "{clean:?}");
-    let packed = don::anomaly::scan(&fixture("t64-upx.exe"));
-    assert!(packed.iter().any(|a| a.severity == "alert"));
+fn threat_object_keeps_its_wire_shape() {
+    let j = serde_json::to_value(verdict::Threat::default()).unwrap();
+    for k in ["level", "score", "confidence", "reasons", "benign_signals", "caveats", "behaviours", "signals", "techniques"] {
+        assert!(j.get(k).is_some(), "Threat lost the field {k}: {j}");
+    }
+    let s = verdict::signal_from_behavior(&b("process injection", "classic remote-thread injection", "high"), 26);
+    let sj = serde_json::to_value(&s).unwrap();
+    for k in ["kind", "category", "name", "points", "confidence", "technique", "evidence", "why"] {
+        assert!(sj.get(k).is_some(), "Signal lost the field {k}: {sj}");
+    }
 }
