@@ -74,16 +74,21 @@ fn f(sev: &str, kind: &str, value: String, note: &str) -> Finding { Finding { ki
 pub fn scan(b: &[u8]) -> ScriptReport {
     let mut findings: Vec<Finding> = Vec::new();
     let mut vba_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut saw_macro = false;
+    let mut saw_embed = false;
     let file_kind;
     if b.starts_with(b"PK") {
         file_kind = "Office Open XML document";
         for e in read_zip(b).unwrap_or_default() {
             let l = e.name.to_ascii_lowercase();
-            if l.ends_with("vbaproject.bin") { findings.push(f("warn", "VBA macros present", e.name.clone(), "document carries a VBA project")); vba_blobs.push((e.name.clone(), e.data.clone())); }
-            else if l.contains("/activex/") && l.ends_with(".bin") { findings.push(f("info", "ActiveX control", e.name.clone(), "embedded ActiveX data")); }
+            if l.ends_with("vbaproject.bin") { findings.push(f("warn", "VBA macros present", e.name.clone(), "document carries a VBA project")); vba_blobs.push((e.name.clone(), e.data.clone())); saw_macro = true; }
+            else if l.starts_with("xl/macrosheets/") { findings.push(f("high", "Excel 4.0 macro sheet", e.name.clone(), "XLM macros run from cells, not VBA, and are a current loader shape")); saw_macro = true; }
+            else if l.starts_with("xl/externallinks/") { findings.push(f("warn", "external workbook link", e.name.clone(), "the workbook points at another workbook outside the file")); }
+            else if l.contains("/activex/") && l.ends_with(".bin") { findings.push(f("info", "ActiveX control", e.name.clone(), "embedded ActiveX data")); saw_embed = true; }
             else if l.contains("embeddings/") {
-                let kind = if e.data.starts_with(b"MZ") { "embedded executable" } else { "embedded object" };
+                let kind = if e.data.starts_with(b"MZ") { "embedded executable" } else if e.data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) { "embedded OLE document" } else { "embedded object" };
                 findings.push(f(if e.data.starts_with(b"MZ") { "high" } else { "warn" }, kind, e.name.clone(), "object packed inside the document"));
+                saw_embed = true;
             } else if l.ends_with(".rels") {
                 let t = String::from_utf8_lossy(&e.data).into_owned();
                 let mut from = 0;
@@ -112,10 +117,10 @@ pub fn scan(b: &[u8]) -> ScriptReport {
     } else if b.starts_with(b"{\\rt") || b.starts_with(&[0x7b, 0x5c, 0x72]) {
         file_kind = "RTF document";
         let low = String::from_utf8_lossy(b).to_ascii_lowercase();
-        if low.contains("\\objdata") { findings.push(f("warn", "embedded OLE object", "objdata".into(), "RTF carries an embedded object (hex)")); }
-        if low.contains("\\objupdate") { findings.push(f("high", "auto-updating object", "objupdate".into(), "object is activated when the file opens")); }
-        if low.contains("equation.3") || low.contains("equation3") { findings.push(f("high", "Equation Editor object", "Equation.3".into(), "classic exploit target (CVE-2017-11882 family)")); }
-        if low.contains("\\objclass") { findings.push(f("info", "object class set", "objclass".into(), "check which class is embedded")); }
+        if low.contains("\\objdata") { findings.push(f("warn", "embedded OLE object", "objdata".into(), "RTF carries an embedded object (hex)")); saw_embed = true; }
+        if low.contains("\\objupdate") { findings.push(f("high", "auto-updating object", "objupdate".into(), "object is activated when the file opens")); saw_embed = true; }
+        if low.contains("equation.3") || low.contains("equation3") { findings.push(f("high", "Equation Editor object", "Equation.3".into(), "classic exploit target (CVE-2017-11882 family)")); saw_embed = true; }
+        if low.contains("\\objclass") { findings.push(f("info", "object class set", "objclass".into(), "check which class is embedded")); saw_embed = true; }
         let hexrun = b.windows(64).filter(|w| w.iter().all(|c| c.is_ascii_hexdigit())).count();
         if hexrun > 0 { findings.push(f("info", "large hex blob", format!("{hexrun}+ windows"), "hex-encoded payload data")); }
     } else {
@@ -125,6 +130,12 @@ pub fn scan(b: &[u8]) -> ScriptReport {
         if b.windows(u16s.len()).any(|w| w == &u16s[..]) || b.windows(macros.len()).any(|w| w == &macros[..]) {
             findings.push(f("warn", "VBA macros present", "_VBA_PROJECT".into(), "legacy document carries a VBA project"));
             vba_blobs.push(("ole".into(), b.to_vec()));
+            saw_macro = true;
+        }
+        let eq: Vec<u8> = "Equation Native".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        if b.windows(eq.len()).any(|w| w == &eq[..]) {
+            findings.push(f("high", "Equation Editor object", "Equation Native".into(), "classic exploit target (CVE-2017-11882 family)"));
+            saw_embed = true;
         }
     }
     // inspect VBA source
@@ -151,6 +162,9 @@ pub fn scan(b: &[u8]) -> ScriptReport {
         let inner = crate::script_scan::scan(src.as_bytes());
         for x in inner.findings { if x.kind == "url" && !findings.iter().any(|y| y.value == x.value) { findings.push(x); } }
         findings.push(f("info", "VBA source recovered", format!("{} chars", src.len()), "decompressed with MS-OVBA and scanned as text"));
+    }
+    if !saw_macro && !saw_embed {
+        findings.push(f("info", "no macros, no embedded objects", file_kind.to_string(), "nothing in this file runs code on open: no VBA project, no XLM macro sheet, no ActiveX and no embedded object"));
     }
     let mut score = 0u32;
     for x in &findings { score += match x.severity.as_str() { "high" => 25, "warn" => 10, _ => 1 }; }
