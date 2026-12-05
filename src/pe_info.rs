@@ -1287,6 +1287,22 @@ impl Parsed {
         if !self.rich.is_empty() && !self.rich_marker {
             w.push("Rich entries decoded without a Rich marker".to_string());
         }
+        for e in &self.exports {
+            if let Some(target) = &e.forwarded_to {
+                if !target.contains('.') || target.starts_with('.') || target.ends_with('.') {
+                    w.push(format!(
+                        "export {} forwards to \"{}\" which is not a dll.function target",
+                        e.name.clone().unwrap_or_else(|| "?".to_string()),
+                        target
+                    ));
+                }
+            }
+        }
+        for b in &self.bound_imports {
+            if b.kind == "forwarder" && b.dll.is_empty() {
+                w.push("a bound import forwarder reference carries no DLL name".to_string());
+            }
+        }
         for d in &self.delay_dlls {
             if d.iat_rva != 0 && !rva_maps(&self.sections, self.bytes.len(), d.iat_rva) {
                 w.push(format!("delay-load IAT for {} (rva 0x{:x}) does not map to file bytes", d.dll, d.iat_rva));
