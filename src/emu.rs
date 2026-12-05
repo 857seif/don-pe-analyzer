@@ -4557,6 +4557,33 @@ mod tests {
 
 
     #[test]
+    fn a_direct_call_writes_its_return_address_at_the_new_stack_top() {
+        // call +5 (target at 0x140001005) ; nop
+        let code = [0xE8, 0x00, 0x00, 0x00, 0x00, 0x90];
+        let mut e = blob_emu(&code);
+        let sp = STACK_TOP - 0x100;
+        e.cpu.regs[RSP] = sp;
+        e.step();
+        assert_eq!(e.cpu.regs[RSP], sp - 8, "a 64-bit call pushes an 8-byte return address");
+        assert_eq!(e.mem.read_int(sp - 8, 8).unwrap(), 0x140001005, "the pushed value is the address after the call");
+        assert_eq!(e.cpu.rip, 0x140001005, "control reaches the target");
+    }
+
+    #[test]
+    fn an_indirect_call_through_a_register_pushes_like_a_direct_one() {
+        // mov rax,0x14000100C ; call rax ; nop
+        let code = [0x48, 0xB8, 0x0C, 0x10, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xD0, 0x90];
+        let mut e = blob_emu(&code);
+        let sp = STACK_TOP - 0x100;
+        e.cpu.regs[RSP] = sp;
+        e.step();
+        e.step();
+        assert_eq!(e.cpu.regs[RSP], sp - 8, "an indirect call pushes the same eight bytes");
+        assert_eq!(e.mem.read_int(sp - 8, 8).unwrap(), 0x14000100C, "the return address is the instruction after the call");
+        assert_eq!(e.cpu.rip, 0x14000100C, "control reaches the register's target");
+    }
+
+    #[test]
     fn pop_esp_loads_the_value_and_loses_the_increment() {
         let code = [0x5C];
         let mut e = blob_emu(&code);
