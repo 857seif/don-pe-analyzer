@@ -245,3 +245,86 @@ fn a_one_operand_multiply_is_not_a_simple_update() {
     let c = render(code, &[]);
     assert!(c.contains("/* imul rcx */"), "{c}");
 }
+
+#[test]
+fn a_bit_test_feeds_the_condition_that_reads_it() {
+    let code: &[u8] = &[
+        0x0f, 0xba, 0xe0, 0x0c, // bt eax,0xc
+        0x0f, 0x92, 0xc0, // setb al
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("al = (((eax >> 0xc) & 1) != 0);"), "{c}");
+    assert!(!c.contains("/* bt "), "{c}");
+}
+
+#[test]
+fn a_bit_set_keeps_the_bit_operation() {
+    let code: &[u8] = &[
+        0x0f, 0xab, 0xc8, // bts eax,ecx
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("eax |= (1 << ecx);"), "{c}");
+}
+
+#[test]
+fn a_conditional_move_is_a_ternary() {
+    let code: &[u8] = &[
+        0x85, 0xc0, // test eax,eax
+        0x48, 0x0f, 0x44, 0xc3, // cmove rax,rbx
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rax = (eax == 0) ? rbx : rax;"), "{c}");
+}
+
+#[test]
+fn a_self_subtract_that_only_materialises_the_carry() {
+    let code: &[u8] = &[
+        0xf7, 0xdf, // neg edi: CF is set when edi was not zero
+        0x48, 0x19, 0xc0, // sbb rax,rax
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("rax = (edi != 0) ? 0xffffffffffffffff : 0;"), "{c}");
+}
+
+#[test]
+fn a_borrow_chain_without_a_known_carry_stays_raw() {
+    let code: &[u8] = &[
+        0x48, 0x19, 0xc0, // sbb rax,rax with no flag-setting instruction before it
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("/* sbb rax, rax */"), "{c}");
+}
+
+#[test]
+fn a_structured_loop_does_not_jump_back_to_its_own_header() {
+    let code: &[u8] = &[
+        0x85, 0xc9, // test ecx,ecx
+        0x74, 0x05, // je done
+        0x83, 0xc0, 0x03, // add eax,3
+        0xeb, 0xf7, // goto header
+        0xc3, // done: ret
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("while (ecx != 0) {"), "{c}");
+    assert!(!c.contains("goto loc_140001000;"), "{c}");
+    assert!(!c.contains("loc_140001000:"), "{c}");
+}
+
+#[test]
+fn a_frame_register_that_is_just_saved_is_named() {
+    let code: &[u8] = &[
+        0x55, // push rbp
+        0x48, 0x8d, 0x6c, 0x24, 0x10, // lea rbp,[rsp+0x10]
+        0x5d, // pop rbp
+        0xc3,
+    ];
+    let c = render(code, &[]);
+    assert!(c.contains("saved_rbp = rbp;"), "{c}");
+    assert!(c.contains("rbp = saved_rbp;"), "{c}");
+    assert!(!c.contains("push(rbp);"), "{c}");
+}
