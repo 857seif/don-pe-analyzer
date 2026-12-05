@@ -55,6 +55,7 @@ pub mod ai;
 pub mod keyfile;
 pub mod aspack_lzx;
 pub mod packrec;
+pub mod sigrules;
 pub mod mpress;
 pub mod pe_info;
 pub mod pseudo;
