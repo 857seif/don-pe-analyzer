@@ -965,6 +965,10 @@ pub struct Emu {
     trace_identity: Option<String>,
     trace_at: Option<u64>,
     trace_step: u64,
+    /// print one line per string-copy (rep movs/stos): off by default, because a
+    /// protector copies by hand hundreds of thousands of times and drowns out the
+    /// trace it is printed into
+    trace_copy: bool,
     trace_max: usize,
     step_log: bool,
     step_states: Vec<crate::audit::Step>,
@@ -1121,6 +1125,12 @@ impl Emu {
     pub fn with_debug(mut self, trace_step: u64, dump: Option<(u64, usize)>) -> Self {
         self.trace_step = trace_step;
         self.dump_spec = dump;
+        self
+    }
+
+    /// also print one line per string-copy instruction
+    pub fn with_trace_copy(mut self, on: bool) -> Self {
+        self.trace_copy = on;
         self
     }
 
@@ -1291,6 +1301,7 @@ impl Emu {
             trace_identity: None,
             trace_at: None,
             trace_step: 0,
+            trace_copy: false,
             trace_max: 256,
             step_log: false,
             step_states: Vec::new(),
@@ -1651,32 +1662,7 @@ impl Emu {
             }
             self.steps += 1;
         }
-        if self.trace && !self.ring.is_empty() {
-            match self.trace_at {
-                Some(at) => eprintln!("[emu trace] the last {} execution(s) of {at:#x}:", self.ring.len()),
-                None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip),
-            }
-            let show = if self.trace_from.is_some() || self.trace_at.is_some() || self.trace_step > 0 { self.ring.len() } else { 40 };
-            for (a, r, f, t) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
-                eprintln!("  {a:#x}  {t}");
-                eprintln!(
-                    "  {a:#x}  {} cf={} zf={} sf={} of={} pf={} df={}",
-                    regs_line(r),
-                    f & 1, (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 4) & 1, (f >> 5) & 1
-                );
-            }
-            if let Some(i) = self.watch_reg {
-                eprintln!("[emu trace] register {i} changed {} time(s), newest last:", self.watch_log.len());
-                for (st, at, from, to) in self.watch_log.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
-                    eprintln!("  step {st} at {at:#x}: {from:#x} -> {to:#x}  {}", self.insn_text(*at));
-                }
-            }
-            let r = &self.cpu.regs;
-            eprintln!(
-                "[emu trace] registers: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
-                r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]
-            );
-        }
+        self.print_trace();
         let oep_va = self.oep_va;
         let mut r = std::mem::take(&mut self.report);
         r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
@@ -1836,6 +1822,36 @@ impl Emu {
         }
     }
 
+    fn print_trace(&self) {
+        if !self.trace || self.ring.is_empty() {
+            return;
+        }
+        match self.trace_at {
+            Some(at) => eprintln!("[emu trace] the last {} execution(s) of {at:#x}:", self.ring.len()),
+            None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip),
+        }
+        let show = self.ring.len();
+        for (a, r, f, t) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
+            eprintln!("  {a:#x}  {t}");
+            eprintln!(
+                "  {a:#x}  {} cf={} zf={} sf={} of={} pf={} df={}",
+                regs_line(r),
+                f & 1, (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 4) & 1, (f >> 5) & 1
+            );
+        }
+        if let Some(i) = self.watch_reg {
+            eprintln!("[emu trace] register {i} changed {} time(s), newest last:", self.watch_log.len());
+            for (st, at, from, to) in self.watch_log.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+                eprintln!("  step {st} at {at:#x}: {from:#x} -> {to:#x}  {}", self.insn_text(*at));
+            }
+        }
+        let r = &self.cpu.regs;
+        eprintln!(
+            "[emu trace] registers: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+            r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]
+        );
+    }
+
     pub fn run(mut self) -> EmuReport {
         while self.stop.is_none() {
             if let Some(c) = &self.cancel {
@@ -1867,6 +1883,7 @@ impl Emu {
                 }
             }
         }
+        self.print_trace();
         let budget_note = self.stop.as_deref().and_then(|s| self.step_budget_note(s));
         let ds = self.disasm_now();
         let mut r = self.report;
@@ -3102,7 +3119,7 @@ impl Emu {
                 };
                 let rep = ins.has_rep_prefix();
                 let mut count = if rep { self.cpu.regs[RCX] } else { 1 };
-                if self.trace {
+                if self.trace && self.trace_copy {
                     eprintln!(
                         "[emu copy] dst={:#x} src={:#x} count={count} at {:#x}",
                         self.cpu.regs[RDI], self.cpu.regs[RSI], self.cpu.rip
@@ -5577,6 +5594,7 @@ mod tests {
             trace_identity: None,
             trace_at: None,
             trace_step: 0,
+            trace_copy: false,
             trace_max: 256,
             step_log: false,
             step_states: Vec::new(),

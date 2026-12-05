@@ -359,6 +359,9 @@ enum Cmd {
         /// print the last executions of one address instead of the last steps
         #[arg(long, value_name = "VA")]
         trace_at: Option<String>,
+        /// with --trace, also print one line per string-copy instruction
+        #[arg(long)]
+        trace_copy: bool,
         /// disassemble COUNT instructions at VA in the live image when the run stops
         #[arg(long, value_name = "VA:COUNT")]
         asm: Option<String>,
@@ -2103,7 +2106,7 @@ fn main() -> Result<()> {
                 Err(e) => { println!("{e}"); std::process::exit(1); }
             }
         }
-        Cmd::Emulate { steps, trace, trace_at, asm, dump } => {
+        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump } => {
             let at = match trace_at.as_deref() {
                 Some(spec) => Some(parse_addr(spec).ok_or_else(|| anyhow::anyhow!("--trace-at needs a hex address, got {spec}"))?),
                 None => None,
@@ -2119,6 +2122,9 @@ fn main() -> Result<()> {
             let mut e = emu::Emu::load(&p, steps).map_err(|e| anyhow::anyhow!("emulator: {e}"))?;
             if trace || at.is_some() {
                 e = e.with_trace(true, None).with_trace_max(256).with_trace_at(at);
+            }
+            if trace_copy {
+                e = e.with_trace_copy(true);
             }
             if asm.is_some() {
                 e = e.with_asm(asm);
