@@ -14,6 +14,20 @@
 - Emulator: xadd and xchg resolve their memory operand before they write a register, so a base register the instruction changes no longer moves the write.
 - Emulator: bit indexes are masked to the operand width and rotates leave the flags they do not define alone.
 - Auditor: every emulated step can be re-derived independently against x86-64 semantics.
+- Unpacking: NSPack samples now unpack to an image with the original entry point restored. The stub copies an LZMA decoder into memory it allocated and calls it, and the step window after the entry candidate was closing mid-decode; the window now extends while that code is still writing, the extension is logged with the write count and the step, and the block the stub wrote into allocated memory is saved and re-analysed as data.
+- Emulator: a self-returning loop no longer runs to the step ceiling. Memory writes outside the stack region drive the budget extension, and the budget may grow to a bounded multiple instead of stopping at a fixed ceiling.
+- Emulator: control at an unmapped address ends the run and names the address.
+- Pseudo-code: switch case bodies and the default arm print under their case instead of a goto to a label below, and the dispatch is recognised when the table is reached through a lea.
+- Pseudo-code: do-while loops are recovered, including the shape where the escape leaves from the back-edge block.
+- Pseudo-code: stack slots are read and written by name instead of through a cast, and a store through a pointer prints its width from the instruction.
+- Pseudo-code: inc, dec, add, sub, and, or, xor, shift and neg keep their flags, so a condition after them reads `ecx != 0` instead of `flags(ne)`.
+- PE detail: named resource types and languages, string tables with their ids, icon groups with a hash per image, per-language version info, the full TLS directory, UNWIND_INFO for every runtime function, delay-load and IAT cross-checks, and a PE checksum check. Bound-import forwarders no longer produce garbage entries after the first module.
+- Certificates: signature and public key algorithms with the key size, the CA flag, the extended key usages, chain order, whether each certificate covers the signing time, and the signer digest.
+- Comparison: resources, TLS, the PDB path, certificates, the Rich header and section detail are compared between two files, with a hash per resource so a swapped icon or an edited manifest is named.
+- APK: allowBackup, cleartext traffic, exported components and an old target SDK are reported instead of parsed and discarded.
+- Dynamic: a collected result opens on one screen - the band with its reason, the five strongest signatures, the extracted config, the process-tree root and the activity - and every section says the sample ran in the guest VM of your own server.
+- Wallet and credential detection: values are validated rather than guessed - base58check, bech32, Monero and Tron address shape, plus checked token and key patterns.
+- Verdict: every contribution carries its detector, its technique, a one-line reason and the evidence it saw; a low-risk file lists the checks that came back clean and what each one inspected, and confidence is derived from the signals behind the score rather than a fixed ladder.
 
 
 ## 2026-12-04 - loop, jecxz, salc and MMX operands no longer stop the interpreter
