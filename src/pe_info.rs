@@ -1801,6 +1801,32 @@ impl ParseChecks {
     }
 }
 
+/// How many sections carry bytes that can be measured at all, and how many of those sit at or above
+/// 7.0 bits per byte. One counter for every place that wants these numbers, so two sentences about
+/// the same quantity cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntropyTally {
+    pub measurable: usize,
+    pub hot: usize,
+}
+
+impl EntropyTally {
+    pub fn sentence(&self) -> String {
+        format!(
+            "{} of {} section(s) with bytes on disk sit at or above 7.0 bits per byte",
+            self.hot, self.measurable
+        )
+    }
+}
+
+pub fn entropy_tally(sections: &[SectionFact]) -> EntropyTally {
+    let measurable: Vec<&SectionFact> = sections.iter().filter(|s| !s.no_bytes_on_disk).collect();
+    EntropyTally {
+        measurable: measurable.len(),
+        hot: measurable.iter().filter(|s| s.high_entropy).count(),
+    }
+}
+
 impl Parsed {
     fn collect_version_infos(&self) -> Vec<(String, VersionInfo)> {
         let mut out = Vec::new();
@@ -2317,6 +2343,11 @@ impl Parsed {
         }
 
         out
+    }
+
+    /// The entropy tally over this file's sections.
+    pub fn entropy_tally(&self) -> EntropyTally {
+        entropy_tally(&self.section_facts())
     }
 
     /// The checks this surface runs. A check that cannot run is left out rather than counted clean,
@@ -4265,6 +4296,33 @@ mod image_tests {
             "the IAT differs from its lookup table in 1 of 86 entries across 2 DLL(s)"
         );
         assert!(fact(&f, "header and linking checks").contains("6 run, 5 clean"));
+    }
+
+    #[test]
+    fn one_entropy_tally_feeds_every_sentence_about_it() {
+        let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
+
+        let p = parse(read("t64.exe")).expect("parse");
+        let t = p.entropy_tally();
+        assert_eq!(t.measurable, 6);
+        assert_eq!(t.sentence(), format!("{} of 6 section(s) with bytes on disk sit at or above 7.0 bits per byte", t.hot));
+        assert_eq!(t, entropy_tally(&p.section_facts()), "the two entry points must agree");
+
+        let p = parse(read("themida-7z-real.exe")).expect("parse");
+        let t = p.entropy_tally();
+        assert_eq!(t.measurable, 7, "the section with no bytes on disk is not measurable");
+        assert_eq!(t.hot, 2);
+        assert_eq!(t.sentence(), "2 of 7 section(s) with bytes on disk sit at or above 7.0 bits per byte");
+
+        let src = read("t64-signed-real.exe");
+        let pe = u32::from_le_bytes(src[0x3c..0x40].try_into().unwrap()) as usize;
+        let opt = pe + 24;
+        let sh = opt + u16::from_le_bytes([src[pe + 20], src[pe + 21]]) as usize;
+        let whole = parse(src.clone()).expect("parse").entropy_tally().measurable;
+        let mut b = src.clone();
+        put32(&mut b, sh + 16, 0);
+        let p = parse(b).expect("parse");
+        assert_eq!(p.entropy_tally().measurable + 1, whole, "a section with no bytes leaves the tally");
     }
 
     #[test]
