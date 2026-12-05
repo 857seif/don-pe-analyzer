@@ -23,7 +23,7 @@ fn check(orig: &str, prefix: &str) {
     let want = text_of(&std::fs::read(orig).unwrap());
     assert!(!want.is_empty());
     for v in ["names", "magic", "header", "all", "stub", "stuball"] {
-        let got = unpack_text(&format!("tests/fixtures/{prefix}-{v}.exe"));
+        let got = unpack_text(&format!("tests/fixtures/upx-variants/{prefix}-{v}.exe"));
         assert_eq!(got, want, "{prefix}-{v}");
     }
 }
@@ -51,7 +51,7 @@ fn thirty_two_bit_lzma_upx_variants_unpack_to_the_original_code_section() {
 #[test]
 fn zeroed_lengths_and_checksums_are_beyond_the_static_path() {
     for p in ["upxmod-sizes", "upxlz-sizes", "upx32-sizes", "upx32lz-sizes"] {
-        let bytes = std::fs::read(format!("tests/fixtures/{p}.exe")).unwrap();
+        let bytes = std::fs::read(format!("tests/fixtures/upx-variants/{p}.exe")).unwrap();
         assert!(don::gpl::upx::unpack_pe(&bytes).is_err(), "{p}");
     }
 }
