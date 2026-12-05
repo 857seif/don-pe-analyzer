@@ -961,6 +961,34 @@ pub fn unpack_emu_facts(
         out.push_str("\nthis is static carving, not decryption: a payload the stub decrypts at runtime is not in this list, and recovering that needs either a 32-bit interpreter or a run in an isolated VM");
         return Ok(out);
     }
+    if crate::vmp_static::applicable(&p) {
+        match crate::vmp_static::unpack(&p) {
+            Ok(st) => {
+                let out_path = match output {
+                    Some(o) => o.to_string(),
+                    None => format!("{path}.unpacked.bin"),
+                };
+                std::fs::write(&out_path, &st.image)?;
+                facts.file = path.to_string();
+                facts.output_path = out_path.clone();
+                facts.output_bytes = st.image.len();
+                let mut out = String::new();
+                out.push_str(&format!(
+                    "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})",
+                    st.image.len(),
+                    st.blocks,
+                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
+                    st.dict_size
+                ));
+                out.push_str("\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run");
+                out.push_str("\nsection headers in the new image point their raw data at the section's own virtual address, which is what a memory image looks like, not what a file on disk looks like");
+                return Ok(out);
+            }
+            Err(e) => {
+                bail!("the static VMProtect path recognised this file's section layout but stopped: {e}. It did not produce an image, and it will not guess at one or hand the file to the emulator after a partial decode");
+            }
+        }
+    }
     let header_note = sections_point_into_headers(&p);
     let base = p.headers.image_base;
     let spans: Vec<(u64, u64)> = std::iter::once((base, 0x400u64))
