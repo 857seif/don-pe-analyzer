@@ -681,7 +681,7 @@ enum Region {
     Block(PBlock),
     Seq(Vec<Region>),
     If { addr: u64, cond: String, then: Box<Region>, els: Option<Box<Region>> },
-    While { addr: u64, cond: String, forever: bool, body: Box<Region> },
+    While { addr: u64, cond: String, forever: bool, exits: Vec<u64>, body: Box<Region> },
     DoWhile { addr: u64, cond: String, body: Box<Region> },
 }
 
@@ -725,6 +725,7 @@ fn strip_tail_goto(r: &mut Region, target: u64) {
         _ => {}
     }
 }
+
 
 fn first_addr(r: &Region) -> u64 {
     match r {
@@ -923,6 +924,9 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
 }
 
 // ---------------------------------------------------------------- structurizer
+
+/// A stand-in node for a loop body with two entry points.
+const SYNTH: u64 = u64::MAX;
 
 struct Graph {
     regions: HashMap<u64, Region>,
@@ -1176,7 +1180,7 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
             }
             backedges.sort_unstable();
             'outer: for (s, h) in backedges {
-                if !matches!(g.regions.get(&h), Some(Region::Block(_))) {
+                if unfold_loop_header(&mut g, h).is_none() {
                     continue;
                 }
                 // natural loop of back edge s -> h
@@ -1210,7 +1214,45 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
                         }
                     }
                 }
-                let Some(Region::Block(hb)) = g.regions.get(&h).cloned() else { continue };
+                let Some(hb) = unfold_loop_header(&mut g, h) else { continue };
+                let body_set_early: BTreeSet<u64> = lset.iter().copied().filter(|&n| n != h).collect();
+                let mut exits_early: Vec<u64> = Vec::new();
+                for &n in &lset {
+                    for x in g.succ.get(&n).cloned().unwrap_or_default() {
+                        if !lset.contains(&x) && g.regions.contains_key(&x) && !exits_early.contains(&x) {
+                            exits_early.push(x);
+                        }
+                    }
+                }
+                // the header's test sends both edges back inside the loop, so it is not the
+                // loop condition: the loop runs until something breaks out of it, and the
+                // test is a diamond at the top of the body
+                if let Tail::Cond { cc, cmp, t, f } = &hb.tail {
+                    if lset.contains(t) && lset.contains(f) && !body_set_early.is_empty() {
+                        let mut h_only = hb.clone();
+                        h_only.tail = Tail::None;
+                        let mut set = body_set_early.clone();
+                        set.insert(SYNTH);
+                        g.regions.insert(
+                            SYNTH,
+                            Region::Block(PBlock {
+                                start: SYNTH,
+                                stmts: Vec::new(),
+                                tail: Tail::Cond { cc: *cc, cmp: cmp.clone(), t: *t, f: *f },
+                            }),
+                        );
+                        g.succ.insert(SYNTH, vec![*t, *f]);
+                        let inner = take_sub(&mut g, &set, SYNTH, depth);
+                        let body = Region::Seq(vec![Region::Block(h_only), inner]);
+                        g.regions.insert(
+                            h,
+                            Region::While { addr: h, cond: "1".into(), forever: true, exits: exits_early.clone(), body: Box::new(body) },
+                        );
+                        g.succ.insert(h, exits_early);
+                        changed = true;
+                        break;
+                    }
+                }
                 let (cond, forever, body_entry, header_exit) = match &hb.tail {
                     Tail::Cond { cc, cmp, t, f } => {
                         let t_in = lset.contains(t);
@@ -1332,7 +1374,7 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
                 } else {
                     Region::Seq(vec![])
                 };
-                g.regions.insert(h, Region::While { addr: h, cond, forever, body: Box::new(body) });
+                g.regions.insert(h, Region::While { addr: h, cond, forever, exits: exits.clone(), body: Box::new(body) });
                 g.succ.insert(h, exits);
                 changed = true;
                 break;
@@ -1347,6 +1389,44 @@ fn structurize(mut g: Graph, entry: u64, depth: u32) -> Region {
 }
 
 /// Move `set` out of g into a sub-graph, structurize it, return the region.
+/// Sequence collapse folds a block into the block before it, so a loop header can end up
+/// as the first element of a Seq. The header is identified by its address, so the same
+/// node is still there; split the Seq back so the loop pass can work on it.
+fn unfold_loop_header(g: &mut Graph, h: u64) -> Option<PBlock> {
+    for _ in 0..8 {
+        match g.regions.get(&h) {
+            Some(Region::Block(b)) => return Some(b.clone()),
+            Some(Region::Seq(_)) => {}
+            _ => return None,
+        }
+        let Some(Region::Seq(v)) = g.regions.remove(&h) else { return None };
+        let mut it = v.into_iter();
+        match it.next() {
+            Some(Region::Block(hb)) if hb.start == h => {
+                for r in it {
+                    let a = first_addr(&r);
+                    g.regions.insert(a, r);
+                }
+                g.regions.insert(h, Region::Block(hb.clone()));
+                return Some(hb);
+            }
+            Some(Region::Seq(inner)) => {
+                let mut flat = inner;
+                flat.extend(it);
+                g.regions.insert(h, Region::Seq(flat));
+            }
+            Some(other) => {
+                let mut back = vec![other];
+                back.extend(it);
+                g.regions.insert(h, Region::Seq(back));
+                return None;
+            }
+            None => return None,
+        }
+    }
+    None
+}
+
 fn take_sub(g: &mut Graph, set: &BTreeSet<u64>, entry: u64, depth: u32) -> Region {
     let mut regions = HashMap::new();
     let mut succ = HashMap::new();
@@ -1450,11 +1530,11 @@ fn collect_labels(r: &Region, out: &mut BTreeSet<u64>) {
     }
 }
 
-fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, out: &mut String) {
+fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, breaks: &BTreeSet<u64>, out: &mut String) {
     let pad = "    ".repeat(ind);
     match r {
         Region::Block(b) => {
-            render_block(b, ind, labels, present, skip, out, false);
+            render_block(b, ind, labels, present, skip, breaks, out, false);
         }
         Region::Seq(v) => {
             for (k, x) in v.iter().enumerate() {
@@ -1464,9 +1544,9 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                         (Some(next), Tail::Cond { f, .. }) => first_addr(next) == *f,
                         _ => false,
                     };
-                    render_block(b, ind, labels, present, skip, out, suppress);
+                    render_block(b, ind, labels, present, skip, breaks, out, suppress);
                 } else {
-                    render_region(x, ind, labels, present, skip, out);
+                    render_region(x, ind, labels, present, skip, breaks, out);
                 }
             }
         }
@@ -1475,23 +1555,24 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
             out.push_str(&format!("{pad}if ({cond}) {{\n"));
-            render_region(then, ind + 1, labels, present, skip, out);
+            render_region(then, ind + 1, labels, present, skip, breaks, out);
             if let Some(e) = els {
                 out.push_str(&format!("{pad}}} else {{\n"));
-                render_region(e, ind + 1, labels, present, skip, out);
+                render_region(e, ind + 1, labels, present, skip, breaks, out);
             }
             out.push_str(&format!("{pad}}}\n"));
         }
-        Region::While { addr, cond, forever, body, .. } => {
+        Region::While { addr, cond, forever, exits, body } => {
             if labels.contains(addr) {
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
             if *forever {
-                out.push_str(&format!("{pad}while (1) {{  // loop; exits below are gotos\n"));
+                out.push_str(&format!("{pad}while (1) {{\n"));
             } else {
                 out.push_str(&format!("{pad}while ({cond}) {{\n"));
             }
-            render_region(body, ind + 1, labels, present, skip, out);
+            let mine: BTreeSet<u64> = if *forever { exits.iter().copied().collect() } else { BTreeSet::new() };
+            render_region(body, ind + 1, labels, present, skip, &mine, out);
             out.push_str(&format!("{pad}}}\n"));
         }
         Region::DoWhile { addr, cond, body } => {
@@ -1499,13 +1580,13 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
             out.push_str(&format!("{pad}do {{\n"));
-            render_region(body, ind + 1, labels, present, skip, out);
+            render_region(body, ind + 1, labels, present, skip, &BTreeSet::new(), out);
             out.push_str(&format!("{pad}}} while ({cond});\n"));
         }
     }
 }
 
-fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, out: &mut String, suppress_tail: bool) {
+fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, breaks: &BTreeSet<u64>, out: &mut String, suppress_tail: bool) {
     if skip.contains(&b.start) {
         return;
     }
@@ -1549,7 +1630,9 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
         }
         Tail::Fall(t) | Tail::Goto(t) => {
             if !suppress_tail {
-                if present.contains(t) {
+                if breaks.contains(t) {
+                    out.push_str(&format!("{pad}break;\n"));
+                } else if present.contains(t) {
                     out.push_str(&format!("{pad}goto loc_{t:x};\n"));
                 } else {
                     out.push_str(&format!("{pad}/* branch to 0x{t:x}: outside decoded code (undecodable or data) */\n"));
@@ -1558,7 +1641,9 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
         }
         Tail::Indirect(s) => out.push_str(&format!("{pad}{s}\n")),
         Tail::Cond { cc, cmp, t, f } => {
-            if present.contains(t) {
+            if breaks.contains(t) {
+                out.push_str(&format!("{pad}if ({}) break;\n", cond_text(*cc, cmp)));
+            } else if present.contains(t) {
                 out.push_str(&format!("{pad}if ({}) goto loc_{t:x};\n", cond_text(*cc, cmp)));
             } else {
                 out.push_str(&format!("{pad}/* if ({}) goto 0x{t:x} (outside decoded code) */\n", cond_text(*cc, cmp)));
@@ -1757,7 +1842,7 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     if !matches!(frame, Frame::None) {
         out.push_str("    // stack variables named from the frame layout; args are incoming stack args\n");
     }
-    render_region(&tree, 1, &labels, &present, &inline_skip, &mut out);
+    render_region(&tree, 1, &labels, &present, &inline_skip, &BTreeSet::new(), &mut out);
     out.push_str("}\n");
     // a stack slot is declared with the width it is used at, so a cast that only
     // repeats the declaration adds noise: `*(u32*)var_8` reads better as `var_8`.
