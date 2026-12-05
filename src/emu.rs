@@ -607,6 +607,7 @@ pub struct EmuReport {
     pub seh: Vec<String>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
+    pub handoff_return: Option<u64>,
     /// multi-API behavior chains detected after the run (injection, hollowing, persistence)
     pub chains: Vec<String>,
     pub summary: Vec<String>,
@@ -676,6 +677,7 @@ pub struct Emu {
     pub unpack_armed: bool,
     oep_step: Option<u64>,
     oep_va: Option<u64>,
+    handoff_return: Option<u64>,
     last_write_step: u64,
     /// true once the OEP came from an executed byte the program wrote itself,
     /// which is more trustworthy than the dirty-page guess
@@ -858,6 +860,7 @@ impl Emu {
                 synthetic: Vec::new(),
                 seh: Vec::new(),
                 oep_own_section: None,
+                handoff_return: None,
                 chains: Vec::new(),
                 summary: Vec::new(),
                 trace_capped: false,
@@ -882,6 +885,7 @@ impl Emu {
             unpack_armed: false,
             oep_step: None,
             oep_va: None,
+            handoff_return: None,
             last_write_step: 0,
             oep_precise: false,
             // tracing is switched on by the caller (see with_trace): the emulation
@@ -1239,6 +1243,7 @@ impl Emu {
         r.api_stubs.sort_by_key(|(va, _, _)| *va);
         r.returned_after_oep = self.returned_after_oep;
         r.oep_own_section = self.oep_own_section;
+        r.handoff_return = self.handoff_return;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
         r.recent = self.recent.iter().copied().collect();
@@ -1559,6 +1564,14 @@ impl Emu {
                 if self.steps >= ceiling {
                     self.stop = Some(format!("unpacking heuristic: hard step ceiling ({ceiling}) reached while memory was still being written - decryption did not finish"));
                     return;
+                }
+            }
+        }
+        if self.handoff_return.is_none() {
+            if let Some(os) = self.oep_step {
+                let in_image = self.sec_ranges.iter().any(|(_, lo, hi)| rip >= *lo && rip < *hi);
+                if self.steps > os && in_image && self.mem.was_written(rip) {
+                    self.handoff_return = Some(rip);
                 }
             }
         }
@@ -4126,6 +4139,7 @@ mod tests {
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
                 oep_own_section: None,
+                handoff_return: None,
                 api_stubs: Vec::new(),
                 returned_after_oep: false,
                 sec_exec: Vec::new(),
@@ -4147,6 +4161,7 @@ mod tests {
             unpack_armed: false,
             oep_step: None,
             oep_va: None,
+            handoff_return: None,
             last_write_step: 0,
             oep_precise: false,
             trace: false,
