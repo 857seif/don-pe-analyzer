@@ -1,4 +1,4 @@
-use don::{behavior, classify, evasion, mitre, rules, strings, verdict};
+use don::{behavior, classify, evasion, mitre, pe_info, rules, strings, verdict};
 
 fn names(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -77,8 +77,9 @@ fn bands_hold_at_the_edges() {
     assert_eq!(verdict::band(29, true), "low suspicion");
     assert_eq!(verdict::band(30, false), "suspicious");
     assert_eq!(verdict::band(59, true), "suspicious");
-    assert_eq!(verdict::band(60, false), "suspicious");
-    assert_eq!(verdict::band(60, true), "malicious");
+    assert_eq!(verdict::band(55, false), "suspicious");
+    assert_eq!(verdict::band(54, true), "suspicious");
+    assert_eq!(verdict::band(55, true), "malicious");
     assert_eq!(verdict::band(100, true), "malicious");
 }
 
@@ -141,4 +142,42 @@ fn threat_object_keeps_its_wire_shape() {
     for k in ["kind", "category", "name", "points", "confidence", "technique", "evidence", "why"] {
         assert!(sj.get(k).is_some(), "Signal lost the field {k}: {sj}");
     }
+}
+
+fn fixture(name: &str) -> pe_info::Parsed {
+    let bytes = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    pe_info::parse(bytes).unwrap()
+}
+
+#[test]
+fn two_strong_signals_reach_the_malicious_band() {
+    let p = fixture("t64.exe");
+    let found = strings::extract(&p.bytes, 5);
+    let t = verdict::assess(
+        &p,
+        &[b("credential access", "LSASS memory read", "high"), b("process injection", "classic remote-thread injection", "high")],
+        &found,
+        false,
+        0,
+    );
+    assert_eq!(t.level, "malicious", "score {} signals {:?}", t.score, t.reasons);
+    assert!(t.score >= 55);
+    assert!(t.techniques.iter().any(|x| x == "T1003"), "{:?}", t.techniques);
+    assert!(t.techniques.iter().any(|x| x == "T1055"), "{:?}", t.techniques);
+    assert!(t.signals.iter().any(|s| s.kind == "behaviour" && !s.evidence.is_empty()), "a behaviour signal must carry evidence");
+    assert!(t.signals.iter().all(|s| !s.why.is_empty()), "every signal must carry its reason");
+}
+
+#[test]
+fn a_packed_fixture_is_never_benign_looking() {
+    let p = fixture("t64-upx.exe");
+    let v = verdict::analyze(&p);
+    assert!(v.score >= 5, "the packing score should see this fixture: {}", v.score);
+    assert_ne!(v.threat.level, "benign-looking", "threat {} score {}", v.threat.level, v.threat.score);
+}
+
+#[test]
+fn privilege_names_and_token_calls_fire_the_detector() {
+    let bs = behavior::scan(&names(&["LookupPrivilegeValueW", "AdjustTokenPrivileges"]), &["SeDebugPrivilege".into()], Default::default());
+    assert!(hit(&bs, "token privilege adjustment"), "{:?}", bs.iter().map(|b| b.name).collect::<Vec<_>>());
 }
