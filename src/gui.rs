@@ -427,6 +427,7 @@ struct Analysis {
     keys: Vec<keyscan::KeyCandidate>,
     previews: Vec<deobf::DecodePreview>,
     stack_strings: Vec<stackstr::StackString>,
+    stack_functions: usize,
     entropy_regions: Vec<entropy::EntropyRegion>,
     api_sites: Vec<(String, Vec<u64>)>,
     die: Option<Vec<die::DieHit>>,
@@ -466,7 +467,7 @@ fn analyze(path: &str) -> Result<Analysis, String> {
     let stbs = stub::identify(&p);
     let kcands = keyscan::scan(&p);
     let prevs = deobf::preview(&p, &kcands);
-    let stacks = stackstr::scan(&p);
+    let (stacks, stack_functions) = stackstr::scan_counted(&p);
     let er = entropy::scan(&p);
     let asites = xrefs::api_call_sites(&xrefs::build(&p, 2000), &hits);
     let die_hits = die::run(path);
@@ -521,6 +522,7 @@ fn analyze(path: &str) -> Result<Analysis, String> {
         keys: kcands,
         previews: prevs,
         stack_strings: stacks,
+        stack_functions,
         entropy_regions: er,
         api_sites: asites,
         die: die_hits,
@@ -1572,7 +1574,8 @@ impl eframe::App for App {
                                         path: &a.file, p: &a.parsed, hashes: &a.hashes, verdict: &a.verdict,
                                         compiler: &a.detections, packers: &a.packers, net_imports: &a.net_imports,
                                         iocs: &a.iocs, endpoints: &a.endpoints, mitre: &a.mitre, score: &a.score,
-                                        stack_strings: &a.stack_strings, previews: &a.previews, api_sites: &a.api_sites,
+                                        api_hits_checked: a.api_hits.len(), strings_examined: a.strings_all.len(),
+                                        stack_strings: &a.stack_strings, stack_functions: a.stack_functions, previews: &a.previews, api_sites: &a.api_sites,
                                     };
                                     let is_md = out.extension().map(|e| e == "md").unwrap_or(false);
                                     let dynr = match &self.dyn_out { Some(Ok(x)) if config::load().mode() != "static" => Some(x.clone()), _ => None };
