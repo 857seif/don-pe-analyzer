@@ -3151,9 +3151,31 @@ fn wrap_cell(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, width: f3
 }
 
 fn tab_profile(ui: &mut egui::Ui, a: &Analysis) {
+    let panel_w = ui.available_width();
+    // The scroll area's inner ui can report a strip wider than the panel it sits
+    // in, and every width on this page came from that number, so the rail's last
+    // card was drawn past the window edge however narrow the rail was made. Clamp
+    // to the panel's own right edge instead of trusting the inner width.
+    let panel_right = ui.ctx().available_rect().right();
     egui::ScrollArea::vertical().show(ui, |ui| {
         let p = &a.profile;
-        let cw = ui.available_width();
+        let cw = ui
+            .available_width()
+            .min(panel_w - 4.0)
+            .min((panel_right - ui.cursor().left() - 6.0).max(320.0))
+            .max(320.0);
+        if std::env::var_os("DON_GUI_DEBUG_LAYOUT").is_some() {
+            eprintln!(
+                "laydbg panel_w={:.1} inner_w={:.1} panel_right={:.1} cursor_x={:.1} cw={:.1} clip={:?} max={:?}",
+                panel_w,
+                ui.available_width(),
+                panel_right,
+                ui.cursor().left(),
+                cw,
+                ui.clip_rect(),
+                ui.max_rect()
+            );
+        }
         group_label(ui, "PACKING");
         let (title, kind) = match a.packers.first() {
             Some(h) => (h.name.clone(), h.kind.clone()),
@@ -3290,7 +3312,7 @@ fn profile_left(ui: &mut egui::Ui, a: &Analysis, rows: &[(String, pe_info::Prese
         }
     });
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("NEXT").size(9.5).color(muted()).strong());
         let base = a.file.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("FILE").to_string();
         for cmd in [format!("don {base} sections"), format!("don {base} imports"), format!("don {base} unpack --emu")] {
@@ -3329,6 +3351,9 @@ fn profile_left(ui: &mut egui::Ui, a: &Analysis, rows: &[(String, pe_info::Prese
 
 fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable: usize, n_absent: usize, w: f32) {
     let p = &a.profile;
+    // the rail has three cards to fit in the window's height at 940, so it runs
+    // on tighter spacing than the rest of the page
+    ui.spacing_mut().item_spacing.y = 2.0;
     card(ui, |ui| {
         ui.set_max_width((w - 40.0).max(120.0));
         ui.label(RichText::new("THIS FILE - FROM THE OLD OVERVIEW CARDS").size(9.5).color(muted()).strong());
@@ -3359,7 +3384,7 @@ fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable
         let comp = a.detections.first().map(|d| d.toolchain.clone()).unwrap_or_else(|| "unknown".into());
         wrap_cell(ui, &format!("{} sections, {} imports, {comp}", p.sections_total, a.parsed.imports.len()), 10.5, muted(), (w - 40.0).max(120.0));
     });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     card(ui, |ui| {
         ui.set_max_width((w - 40.0).max(120.0));
         card_title(ui, "vbars", "SECTION MAP", Some(p.sections.len()));
@@ -3385,7 +3410,7 @@ fn profile_right(ui: &mut egui::Ui, a: &Analysis, n_present: usize, n_unreadable
         ui.add_space(4.0);
         wrap_cell(ui, "bars are entropy over the bytes on disk; a section with nothing on disk has nothing to measure", 9.5, muted(), (w - 40.0).max(120.0));
     });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     card(ui, |ui| {
         ui.set_max_width((w - 40.0).max(120.0));
         card_title(ui, "info", "NOT ATTEMPTED", Some(p.not_attempted.len()));
