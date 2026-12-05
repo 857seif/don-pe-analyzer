@@ -414,6 +414,7 @@ struct Analysis {
     api_hits: Vec<apis::ApiHit>,
     net_imports: Vec<netscan::NetImport>,
     iocs: strings::Iocs,
+    endpoints: netscan::EndpointScan,
     classified: classify::Classified,
     packers: Vec<packers::PackerHit>,
     crypto: Vec<crypto::CryptoHit>,
@@ -450,6 +451,7 @@ fn analyze(path: &str) -> Result<Analysis, String> {
     let io = strings::find_iocs(&s);
     let cl = classify::classify(&s);
     let ni = netscan::net_imports(&all);
+    let ep = netscan::endpoints(&p, &s);
     let v = verdict::analyze(&p);
     let h = hashes::compute(&p.bytes, &all, &p.sections);
     let fz = fuzzy::hash(&p.bytes);
@@ -506,6 +508,7 @@ fn analyze(path: &str) -> Result<Analysis, String> {
         api_hits: hits,
         net_imports: ni,
         iocs: io,
+        endpoints: ep,
         classified: cl,
         packers: pk,
         crypto: cr,
@@ -1568,7 +1571,7 @@ impl eframe::App for App {
                                     let d = report::ReportData {
                                         path: &a.file, p: &a.parsed, hashes: &a.hashes, verdict: &a.verdict,
                                         compiler: &a.detections, packers: &a.packers, net_imports: &a.net_imports,
-                                        iocs: &a.iocs, mitre: &a.mitre, score: &a.score,
+                                        iocs: &a.iocs, endpoints: &a.endpoints, mitre: &a.mitre, score: &a.score,
                                         stack_strings: &a.stack_strings, previews: &a.previews, api_sites: &a.api_sites,
                                     };
                                     let is_md = out.extension().map(|e| e == "md").unwrap_or(false);
@@ -2807,6 +2810,18 @@ fn tab_network(ui: &mut egui::Ui, a: &Analysis) {
                 for n in &a.net_imports {
                     ui.label(RichText::new(format!("{} {} [{}]", n.dll, n.function, n.category)).monospace().size(11.5));
                 }
+            });
+            ui.add_space(4.0);
+            card(ui, |ui| {
+                heading(ui, &format!("Endpoints by region ({})", a.endpoints.endpoints.len()));
+                if a.endpoints.endpoints.is_empty() { ui.label(RichText::new("none found in the bytes that were read").color(muted())); }
+                for e in a.endpoints.endpoints.iter().take(40) {
+                    wrap_mono(ui, &format!("{}{}", e.value, e.encoding_label()), 11.5, BAD);
+                    ui.label(RichText::new(&e.regions).color(muted()).size(10.5));
+                }
+                let regs: Vec<String> = a.endpoints.regions.iter().map(|(n, sz, ex)| format!("{n} {sz} bytes{}", if *ex { " (executable)" } else { "" })).collect();
+                let line = if regs.is_empty() { "none (no section table)".to_string() } else { regs.join(", ") };
+                ui.label(RichText::new(format!("regions read: {line}")).color(muted()).size(10.5));
             });
             for (title, v) in [("IP addresses", &a.iocs.ips), ("Domains", &a.iocs.domains), ("Emails", &a.iocs.emails)] {
                 ui.add_space(4.0);
