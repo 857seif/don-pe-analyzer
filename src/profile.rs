@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::{DllImportStats, Parsed, PdbFact, ResourceFact, RichFacts, SectionFact};
+use crate::pe_info::{DebugFacts, DelayImportFacts, DllImportStats, Parsed, PdbFact, ResourceFact, RichFacts, SectionFact};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -60,7 +60,8 @@ pub struct Profile {
     pub structure: Vec<String>,
     pub resources: Vec<ResourceFact>,
     pub imports: Vec<DllImportStats>,
-    pub delay_imports: Vec<DllImportStats>,
+    pub delay_imports: DelayImportFacts,
+    pub debug: DebugFacts,
     pub sections: Vec<SectionFact>,
     pub overlay: Option<OverlayFact>,
     pub signing: Option<SigningFacts>,
@@ -339,7 +340,7 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
                 s.name, s.virtual_not_on_disk
             ));
         }
-        for u in &s.unusual {
+        for u in &s.flag_words {
             pr.structure.push(format!("section {} is {}", s.name, u));
         }
     }
@@ -351,14 +352,16 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     ));
     pr.structure.push(p.overlay_line());
     if let Some(o) = &pr.overlay {
-        if !o.embedded.is_empty() {
+        if o.embedded.is_empty() {
+            pr.structure.push("no file signature we look for appears in those bytes".to_string());
+        } else {
             let hits: Vec<String> = o
                 .embedded
                 .iter()
                 .map(|e| format!("{} at file offset 0x{:x}", e.kind, e.offset))
                 .collect();
             pr.structure.push(format!(
-                "the bytes after the last section carry {} embedded file signature(s): {}",
+                "the bytes after the last section carry {} recognised file signature(s): {}",
                 hits.len(),
                 hits.join(", ")
             ));
@@ -394,65 +397,17 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             ));
         }
     }
-    pr.delay_imports = p.delay_import_stats();
-    if !pr.delay_imports.is_empty() {
-        let named: usize = pr.delay_imports.iter().map(|s| s.by_name).sum();
-        let ord: usize = pr.delay_imports.iter().map(|s| s.by_ordinal).sum();
-        pr.structure.push(format!(
-            "delay-loaded imports: {} by name, {} by ordinal across {} DLL(s)",
-            named,
-            ord,
-            pr.delay_imports.len()
-        ));
-        let names: Vec<String> = pr
-            .delay_imports
-            .iter()
-            .map(|s| format!("{} ({} by name, {} by ordinal)", s.dll, s.by_name, s.by_ordinal))
-            .collect();
-        pr.structure.push(format!("delay-loaded DLLs: {}", names.join(", ")));
-    } else {
-        pr.structure.push("no delay-loaded imports".to_string());
+    for n in &p.parse_notes {
+        pr.structure.push(format!("file: {n}"));
     }
+    pr.delay_imports = p.delay_import_facts();
+    pr.structure.extend(pr.delay_imports.lines());
+    pr.debug = p.debug_facts();
+    pr.structure.extend(pr.debug.lines());
     pr.pdb = p.pdb_facts();
-    if let Some(path) = &pr.pdb.path {
-        pr.structure.push(format!("PDB path: {path}"));
-        if pr.pdb.local_build_signals.is_empty() {
-            pr.structure.push("the PDB path names no local build folder".to_string());
-        } else {
-            pr.structure.push(format!("the PDB path names {}", pr.pdb.local_build_signals.join(", ")));
-        }
-    } else if pr.pdb.debug_entries > 0 {
-        pr.structure.push(format!(
-            "the debug directory has {} entries and none carries a PDB path",
-            pr.pdb.debug_entries
-        ));
-    } else {
-        pr.structure.push("no debug directory".to_string());
-    }
+    pr.structure.extend(pr.pdb.lines());
     pr.rich = p.rich_facts();
-    if pr.rich.present {
-        pr.structure.push(format!(
-            "Rich header: {} build tool entries at file offset 0x{:x}",
-            pr.rich.entries.len(),
-            pr.rich.dans_offset
-        ));
-        for e in &pr.rich.entries {
-            pr.structure.push(format!(
-                "rich entry: {} build {} (product 0x{:04x}), used {} time(s)",
-                e.tool, e.build, e.product_id, e.count
-            ));
-        }
-        if pr.rich.checksum_match {
-            pr.structure.push(format!("Rich header checksum matches the stored key (0x{:08x})", pr.rich.key));
-        } else {
-            pr.structure.push(format!(
-                "Rich header checksum does not match: stored key 0x{:08x}, computed 0x{:08x}",
-                pr.rich.key, pr.rich.computed_key
-            ));
-        }
-    } else {
-        pr.structure.push("no Rich header".to_string());
-    }
+    pr.structure.extend(pr.rich.lines());
     if let Some(c) = p.certs.iter().find(|c| c.cert_type.starts_with("PKCS#7")) {
         let start = c.file_offset as usize + 8;
         let end = (c.file_offset as usize + c.length as usize).min(p.bytes.len());
@@ -656,11 +611,17 @@ mod tests {
         assert!(text.contains("the PDB path names a user profile folder, a project folder"), "{text}");
         assert!(text.contains("Rich header: 9 build tool entries at file offset 0x80"), "{text}");
         assert!(text.contains("Rich header checksum matches the stored key"), "{text}");
-        assert!(text.contains("no delay-loaded imports"), "{text}");
+        assert!(
+            text.contains("no delay-loaded imports: the delay-load import data directory entry is zero"),
+            "{text}"
+        );
         let v = serde_json::to_value(&pr).expect("json");
+        assert_eq!(v["rich"]["state"], "present");
         assert_eq!(v["rich"]["checksum_match"], true);
+        assert_eq!(v["pdb"]["state"], "present");
+        assert_eq!(v["debug"]["state"], "present");
         assert_eq!(v["rich"]["entries"].as_array().map(|a| a.len()), Some(9));
-        assert_eq!(v["pdb"]["local_build"], true);
+        assert_eq!(v["pdb"]["path_names_a_local_folder"], true);
         assert_eq!(v["pdb"]["age"], 1);
     }
 
@@ -670,7 +631,7 @@ mod tests {
             structure: vec![
                 "20480 bytes after the last section, starting at file offset 0x1e000 (entropy 7.40 bits/byte)"
                     .to_string(),
-                "the bytes after the last section carry 1 embedded file signature(s): PE executable (MZ) at file offset 0x1e000"
+                "the bytes after the last section carry 1 recognised file signature(s): PE executable (MZ) at file offset 0x1e000"
                     .to_string(),
             ],
             overlay: Some(OverlayFact {
@@ -682,7 +643,7 @@ mod tests {
             ..Default::default()
         };
         let md = to_markdown(&pr);
-        assert!(md.contains("embedded file signature"), "{md}");
+        assert!(md.contains("recognised file signature"), "{md}");
         let v = serde_json::to_value(&pr).expect("json");
         assert_eq!(v["overlay"]["embedded"][0]["offset"], 0x1e000);
     }
@@ -719,7 +680,8 @@ mod tests {
                 name: "1".to_string(),
                 language: "en-US".to_string(),
                 size: 2_097_152,
-                flags: vec!["far above the usual size for that resource type".to_string()],
+                size_limit: 1_048_576,
+                flags: vec!["above the size mark for that resource type".to_string()],
             }],
             signing: Some(SigningFacts {
                 signer_digest: "SHA-256".to_string(),
@@ -742,15 +704,19 @@ mod tests {
         assert_eq!(v["resources"][0]["kind"], "MANIFEST");
         assert_eq!(v["resources"][0]["language"], "en-US");
         assert_eq!(v["resources"][0]["size"], 2_097_152);
-        assert_eq!(v["resources"][0]["flags"][0], "far above the usual size for that resource type");
+        assert_eq!(v["resources"][0]["flags"][0], "above the size mark for that resource type");
+        assert_eq!(v["resources"][0]["size_limit"], 1_048_576);
         assert_eq!(v["signing"]["root_trust"], "the chain does not end at a self-signed certificate here");
         assert_eq!(v["signing"]["certificates"][0]["ekus"][0], "codeSigning");
         assert_eq!(v["signing"]["signing_time"], "2024-01-01 00:00:00 UTC");
         let md = to_markdown(&Profile {
-            structure: vec!["MANIFEST/1 is 2097152 bytes, far above the usual size for that resource type".to_string()],
+            structure: vec![
+                "MANIFEST/1 is 2097152 bytes, above the 1048576-byte mark we treat as large for that resource type"
+                    .to_string(),
+            ],
             ..Default::default()
         });
-        assert!(md.contains("far above the usual size"));
+        assert!(md.contains("above the 1048576-byte mark"));
         let html = append_html(
             "<html>",
             &Profile { structure: vec!["certificate 0: CN=Leaf [EKU: codeSigning]".to_string()], ..Default::default() },

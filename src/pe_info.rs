@@ -331,14 +331,26 @@ pub struct SectionFact {
     pub writable: bool,
     pub executable: bool,
     pub code: bool,
-    pub unusual: Vec<String>,
+    pub flag_words: Vec<String>,
+}
+
+/// Whether an optional structure is missing from the file, present but not
+/// readable, or read. Absent and unreadable are different claims.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Presence {
+    #[default]
+    Absent,
+    Unreadable,
+    Present,
 }
 
 /// The Rich header as a whole: the entries, the stored key and whether the key
 /// recomputes from the DOS header and the entries (the linker's own check).
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct RichFacts {
-    pub present: bool,
+    pub state: Presence,
+    pub reason: Option<String>,
     pub dans_offset: usize,
     pub key: u32,
     pub computed_key: u32,
@@ -346,17 +358,132 @@ pub struct RichFacts {
     pub entries: Vec<RichEntry>,
 }
 
-/// The debug directory and the PDB path it carries, with the parts of that path
-/// that say where the build ran. Facts about the string, not a verdict on it.
+impl RichFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!("no Rich header: {}", self.reason.clone().unwrap_or_default())],
+            Presence::Unreadable => vec![format!(
+                "the Rich header could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let mut out = vec![format!(
+                    "Rich header: {} build tool entries at file offset 0x{:x}",
+                    self.entries.len(),
+                    self.dans_offset
+                )];
+                for e in &self.entries {
+                    out.push(format!(
+                        "rich entry: {} build {} (product 0x{:04x}), used {} time(s)",
+                        e.tool, e.build, e.product_id, e.count
+                    ));
+                }
+                if self.checksum_match {
+                    out.push(format!("Rich header checksum matches the stored key (0x{:08x})", self.key));
+                } else {
+                    out.push(format!(
+                        "Rich header checksum does not match: stored key 0x{:08x}, computed 0x{:08x}",
+                        self.key, self.computed_key
+                    ));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// The debug directory itself, before any PDB path inside it is looked at.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct DebugFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub entries: usize,
+}
+
+impl DebugFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!("no debug directory: {}", self.reason.clone().unwrap_or_default())],
+            Presence::Unreadable => vec![format!(
+                "the debug directory could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => vec![format!("the debug directory has {} entries", self.entries)],
+        }
+    }
+}
+
+/// The PDB path the debug directory carries, with the parts of that path that
+/// name a build folder. Facts about the string, not a verdict on the file.
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct PdbFact {
-    pub present: bool,
+    pub state: Presence,
+    pub reason: Option<String>,
     pub path: Option<String>,
     pub guid: Option<String>,
     pub age: Option<u32>,
-    pub debug_entries: usize,
-    pub local_build: bool,
+    pub path_names_a_local_folder: bool,
     pub local_build_signals: Vec<String>,
+}
+
+impl PdbFact {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!("no PDB path: {}", self.reason.clone().unwrap_or_default())],
+            Presence::Unreadable => vec![format!(
+                "the PDB path could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let mut out = vec![format!("PDB path: {}", self.path.clone().unwrap_or_default())];
+                if self.local_build_signals.is_empty() {
+                    out.push("the PDB path matched none of the build-folder signals we look for".to_string());
+                } else {
+                    out.push(format!("the PDB path names {}", self.local_build_signals.join(", ")));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Delay-loaded imports, counted apart from the real ones.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct DelayImportFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub dlls: Vec<DllImportStats>,
+}
+
+impl DelayImportFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!(
+                "no delay-loaded imports: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Unreadable => vec![format!(
+                "delay-load imports could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let named: usize = self.dlls.iter().map(|d| d.by_name).sum();
+                let ord: usize = self.dlls.iter().map(|d| d.by_ordinal).sum();
+                let names: Vec<String> = self
+                    .dlls
+                    .iter()
+                    .map(|d| format!("{} ({} by name, {} by ordinal)", d.dll, d.by_name, d.by_ordinal))
+                    .collect();
+                vec![
+                    format!(
+                        "delay-loaded imports: {named} by name, {ord} by ordinal across {} DLL(s)",
+                        self.dlls.len()
+                    ),
+                    format!("delay-loaded DLLs: {}", names.join(", ")),
+                ]
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -395,6 +522,7 @@ pub struct ResourceFact {
     pub name: String,
     pub language: String,
     pub size: u32,
+    pub size_limit: u64,
     pub flags: Vec<String>,
 }
 
@@ -447,6 +575,8 @@ pub struct Parsed {
     pub overlay: Option<Overlay>,
     pub rich: Vec<RichEntry>,
     pub rich_key: Option<u32>,
+    pub rich_broken: Option<String>,
+    pub parse_notes: Vec<String>,
     pub rich_dans: Option<usize>,
     pub import_dir: u32,
     pub load_config: Option<LoadConfig>,
@@ -775,16 +905,144 @@ fn coff_long_name(bytes: &[u8], sym_ptr: u32, nsym: u32, raw: &str) -> Option<St
     }
 }
 
+/// Where the Rich header sits, its key, and where the DanS marker was found
+/// (if it was). Works on raw bytes, before any parse.
+fn rich_marker(bytes: &[u8]) -> Option<(usize, u32, Option<usize>)> {
+    let pe_off = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let limit = pe_off.min(bytes.len());
+    let mut at = None;
+    let mut i = 0x80.min(limit);
+    while i + 8 <= limit {
+        if &bytes[i..i + 4] == b"Rich" {
+            at = Some(i);
+            break;
+        }
+        i += 4;
+    }
+    let r = at?;
+    let key = u32::from_le_bytes(bytes.get(r + 4..r + 8)?.try_into().ok()?);
+    let mut j = r;
+    let mut dans = None;
+    while j >= 8 {
+        j -= 8;
+        let a = u32::from_le_bytes(bytes.get(j..j + 4)?.try_into().ok()?) ^ key;
+        if a == 0x536e_6144 {
+            dans = Some(j);
+            break;
+        }
+    }
+    Some((r, key, dans))
+}
+
+/// A Rich header the parser would refuse, named so the file can still be read.
+fn rich_problem(bytes: &[u8]) -> Option<String> {
+    let (r, _key, dans) = rich_marker(bytes)?;
+    if dans.is_none() {
+        return Some(format!(
+            "a Rich signature sits at file offset 0x{r:x} but the DanS marker was not found before it"
+        ));
+    }
+    None
+}
+
+/// Take the Rich signature out of a copy of the file so the parser skips a
+/// header it cannot read, without weakening the parser for anyone else.
+fn without_rich_signature(bytes: &mut [u8]) -> bool {
+    match rich_marker(bytes) {
+        Some((r, _, _)) => {
+            bytes[r + 3] = 0;
+            true
+        }
+        None => false,
+    }
+}
+
+fn parse_pe(src: &[u8]) -> std::result::Result<PE<'_>, String> {
+    match PE::parse(src) {
+        Ok(pe) => Ok(pe),
+        Err(strict) => {
+            let mut opts = goblin::pe::options::ParseOptions::default();
+            opts.parse_attribute_certificates = false;
+            opts.parse_mode = goblin::pe::options::ParseMode::Permissive;
+            PE::parse_with_opts(src, &opts).map_err(|perm| {
+                format!("not a valid PE file (strict parse: {strict}; permissive parse: {perm})")
+            })
+        }
+    }
+}
+
+/// The section count the file declares and how many 40-byte headers it actually
+/// holds, when the declared count does not fit.
+fn section_count_problem(bytes: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let pe_off = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let nsec = u16::from_le_bytes(bytes.get(pe_off + 6..pe_off + 8)?.try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(bytes.get(pe_off + 20..pe_off + 22)?.try_into().ok()?) as usize;
+    let table = pe_off + 24 + opt_size;
+    let fits = bytes.len().saturating_sub(table) / 40;
+    if nsec <= fits {
+        return None;
+    }
+    // A count the file cannot hold is not the only bad case: the bytes past the
+    // real table are section data, and reading them as headers yields garbage
+    // names. Stop at the first header whose name is not a name.
+    let mut plausible = 0usize;
+    while plausible < fits {
+        let o = table + plausible * 40;
+        let name = &bytes[o..o + 8];
+        let named = name.iter().all(|&c| c == 0 || (0x20..=0x7e).contains(&c)) && name.iter().any(|&c| c != 0);
+        if !named {
+            break;
+        }
+        plausible += 1;
+    }
+    Some((pe_off, table, nsec, plausible))
+}
+
 pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
+    let rich_broken = rich_problem(&bytes);
+    let mut notes: Vec<String> = Vec::new();
+    let section_fix = section_count_problem(&bytes);
+    let mut patched: Option<Vec<u8>> = None;
+    if rich_broken.is_some() || section_fix.is_some() {
+        let mut copy = bytes.clone();
+        let mut changed = false;
+        if rich_broken.is_some() && without_rich_signature(&mut copy) {
+            changed = true;
+        }
+        if let Some((pe_off, table, declared, fits)) = section_fix {
+            if table > bytes.len() {
+                notes.push(format!(
+                    "the file is truncated: it ends at offset {} before the end of its section table at {}",
+                    bytes.len(),
+                    table
+                ));
+            }
+            notes.push(format!(
+                "the file declares {declared} sections; the section table holds {fits}"
+            ));
+            let v = (fits.min(u16::MAX as usize)) as u16;
+            copy[pe_off + 6..pe_off + 8].copy_from_slice(&v.to_le_bytes());
+            changed = true;
+        }
+        if changed {
+            patched = Some(copy);
+        }
+    }
     let (headers, sections, imports, exports, export_dll_name, export_dir, pdb, import_dir, delay_dir, res_dir, tls_dir, reloc_dir, cert_dir, clr_dir, loadcfg_dir, exc_dir, debug_dir, bound_dir, dir_entries) = {
-        let pe = match PE::parse(&bytes) {
+        let pe = match parse_pe(patched.as_deref().unwrap_or(&bytes)) {
             Ok(pe) => pe,
-            Err(strict) => {
-                let mut opts = goblin::pe::options::ParseOptions::default();
-                opts.parse_attribute_certificates = false;
-                opts.parse_mode = goblin::pe::options::ParseMode::Permissive;
-                PE::parse_with_opts(&bytes, &opts)
-                    .with_context(|| format!("not a valid PE file (strict parse: {strict})"))?
+            Err(msg) => {
+                if patched.is_none() && msg.contains("Rich") {
+                    let mut copy = bytes.clone();
+                    if without_rich_signature(&mut copy) {
+                        patched = Some(copy);
+                        parse_pe(patched.as_deref().unwrap_or(&bytes)).map_err(anyhow::Error::msg)?
+                    } else {
+                        return Err(anyhow::anyhow!(msg));
+                    }
+                } else {
+                    return Err(anyhow::anyhow!(msg));
+                }
             }
         };
         let oh = pe
@@ -938,7 +1196,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         )
     };
     if sections.is_empty() {
-        bail!("PE has no sections");
+        notes.push("the file declares no sections".to_string());
     }
     let mut p = Parsed {
         bytes,
@@ -976,6 +1234,8 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         entry_section: None,
         rich_marker: false,
         rich_key: None,
+        rich_broken: None,
+        parse_notes: Vec::new(),
         rich_dans: None,
         warnings: Vec::new(),
     };
@@ -1034,10 +1294,17 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         p.certs = p.parse_certs(cert_off, cert_size);
     }
     p.overlay = p.find_overlay();
+    p.rich_broken = rich_broken;
+    p.parse_notes = notes;
     let rh = p.parse_rich();
     p.rich = rh.entries;
     p.rich_key = rh.key;
     p.rich_dans = rh.dans;
+    if p.rich_broken.is_some() {
+        p.rich.clear();
+        p.rich_key = None;
+        p.rich_dans = None;
+    }
     if loadcfg_dir.0 != 0 {
         p.load_config = p.parse_load_config(loadcfg_dir.0);
     }
@@ -1050,6 +1317,24 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
     if clr_dir.0 != 0 {
         p.clr = p.parse_clr(clr_dir.0);
     }
+    for (label, len, cap) in [
+        ("import directory", p.imports.len(), 8192usize),
+        ("delay-load directory", p.delay_imports.len(), 4096),
+        ("resource tree", p.resources.len(), 4096),
+        ("debug directory", p.debug_entries.len(), 256),
+        ("exception table", p.exceptions.len(), 4096),
+    ] {
+        if len > cap {
+            p.parse_notes.push(format!(
+                "the {label} claims {len} entries; stopped at {cap} because the data ran out"
+            ));
+        }
+    }
+    p.imports.truncate(8192);
+    p.delay_imports.truncate(4096);
+    p.resources.truncate(4096);
+    p.debug_entries.truncate(256);
+    p.exceptions.truncate(4096);
     p.warnings = p.integrity();
     Ok(p)
 }
@@ -1435,12 +1720,12 @@ impl Parsed {
             .iter()
             .map(|s| {
                 let code = s.characteristics & 0x20 != 0;
-                let mut unusual = Vec::new();
+                let mut flag_words = Vec::new();
                 if s.writable && s.executable {
-                    unusual.push("writable and executable".to_string());
+                    flag_words.push("writable and executable".to_string());
                 }
                 if s.executable && !code {
-                    unusual.push("executable with no code flag".to_string());
+                    flag_words.push("executable with no code flag".to_string());
                 }
                 SectionFact {
                     name: s.name.clone(),
@@ -1453,7 +1738,7 @@ impl Parsed {
                     writable: s.writable,
                     executable: s.executable,
                     code,
-                    unusual,
+                    flag_words,
                 }
             })
             .collect()
@@ -1468,7 +1753,20 @@ impl Parsed {
     /// The Rich header, with the linker key recomputed from the DOS header
     /// (e_lfanew zeroed) and the entries themselves.
     pub fn rich_facts(&self) -> RichFacts {
-        let Some(key) = self.rich_key else { return RichFacts::default() };
+        if let Some(reason) = &self.rich_broken {
+            return RichFacts {
+                state: Presence::Unreadable,
+                reason: Some(reason.clone()),
+                ..Default::default()
+            };
+        }
+        let Some(key) = self.rich_key else {
+            return RichFacts {
+                state: Presence::Absent,
+                reason: Some("no Rich signature was found in the DOS stub".to_string()),
+                ..Default::default()
+            };
+        };
         let dans = self.rich_dans.unwrap_or(0);
         let mut computed = dans as u32;
         for i in 0..dans.min(self.bytes.len()) {
@@ -1482,7 +1780,8 @@ impl Parsed {
             computed = computed.wrapping_add(compid.rotate_left(e.count % 32));
         }
         RichFacts {
-            present: true,
+            state: Presence::Present,
+            reason: None,
             dans_offset: dans,
             key,
             computed_key: computed,
@@ -1492,10 +1791,81 @@ impl Parsed {
     }
 
     /// The PDB path and the parts of it that name a build machine.
+    fn dir(&self, index: usize) -> (u32, u32) {
+        self.directories.get(index).map(|d| (d.rva, d.size)).unwrap_or((0, 0))
+    }
+
+    /// The debug directory on its own: absent, unreadable, or present with its
+    /// entry count.
+    pub fn debug_facts(&self) -> DebugFacts {
+        let (rva, size) = self.dir(6);
+        if rva == 0 {
+            return DebugFacts {
+                state: Presence::Absent,
+                reason: Some("the debug data directory entry is zero".to_string()),
+                entries: 0,
+            };
+        }
+        if self.debug_entries.is_empty() {
+            let reason = if size < 28 {
+                format!("the debug directory at rva 0x{rva:x} is {size} bytes, less than one 28-byte entry")
+            } else if self.rva_to_offset(rva).is_none() {
+                format!("the debug directory at rva 0x{rva:x} does not map to file bytes")
+            } else {
+                format!("no debug directory entry could be read at rva 0x{rva:x}")
+            };
+            return DebugFacts { state: Presence::Unreadable, reason: Some(reason), entries: 0 };
+        }
+        DebugFacts { state: Presence::Present, reason: None, entries: self.debug_entries.len() }
+    }
+
+    pub fn delay_import_facts(&self) -> DelayImportFacts {
+        let (rva, size) = self.dir(13);
+        if rva == 0 {
+            return DelayImportFacts {
+                state: Presence::Absent,
+                reason: Some("the delay-load import data directory entry is zero".to_string()),
+                dlls: Vec::new(),
+            };
+        }
+        if self.delay_dlls.is_empty() {
+            let reason = if size == 0 {
+                format!("the delay-load directory entry at rva 0x{rva:x} has a size of zero")
+            } else if self.rva_to_offset(rva).is_none() {
+                format!("the delay-load directory at rva 0x{rva:x} does not map to file bytes")
+            } else {
+                format!("no delay-load descriptor could be read at rva 0x{rva:x}")
+            };
+            return DelayImportFacts { state: Presence::Unreadable, reason: Some(reason), dlls: Vec::new() };
+        }
+        DelayImportFacts { state: Presence::Present, reason: None, dlls: self.delay_import_stats() }
+    }
+
     pub fn pdb_facts(&self) -> PdbFact {
-        let mut f = PdbFact { debug_entries: self.debug_entries.len(), ..Default::default() };
-        let Some(p) = &self.pdb else { return f };
-        f.present = true;
+        let debug = self.debug_facts();
+        if debug.state != Presence::Present {
+            return PdbFact { state: debug.state, reason: debug.reason, ..Default::default() };
+        }
+        let mut f = PdbFact::default();
+        let Some(p) = &self.pdb else {
+            let codeview = self.debug_entries.iter().find(|e| e.type_name == "CodeView");
+            return match codeview {
+                Some(e) => PdbFact {
+                    state: Presence::Unreadable,
+                    reason: Some(format!(
+                        "a CodeView entry points at rva 0x{:x}, where no RSDS record could be read",
+                        e.rva
+                    )),
+                    ..Default::default()
+                },
+                None => PdbFact {
+                    state: Presence::Absent,
+                    reason: Some("the debug directory carries no CodeView entry".to_string()),
+                    ..Default::default()
+                },
+            };
+        };
+        f.state = Presence::Present;
         f.path = Some(p.path.clone());
         f.guid = Some(p.guid.clone());
         f.age = Some(p.age);
@@ -1516,7 +1886,7 @@ impl Parsed {
         if low.len() >= 3 && low.as_bytes()[1] == b':' && (low.as_bytes()[2] == b'\\' || low.as_bytes()[2] == b'/') {
             sig.push("a drive-letter path".to_string());
         }
-        f.local_build = sig.iter().any(|s| {
+        f.path_names_a_local_folder = sig.iter().any(|s| {
             s == "a user profile folder" || s == "a project folder" || s == "a home folder"
         });
         f.local_build_signals = sig;
@@ -1525,7 +1895,8 @@ impl Parsed {
 
     pub fn overlay_line(&self) -> String {
         match &self.overlay {
-            None => "no bytes after the last section".to_string(),
+            None if self.certs.is_empty() => "no bytes after the last section".to_string(),
+            None => "no bytes after the last section beyond the certificate table".to_string(),
             Some(o) => format!(
                 "{} bytes after the last section, starting at file offset 0x{:x} (entropy {:.2} bits/byte)",
                 o.size, o.offset, o.entropy
@@ -1552,13 +1923,13 @@ impl Parsed {
                 _ => 64 << 20,
             };
             if r.size as u64 > limit {
-                flags.push("far above the usual size for that resource type".to_string());
+                flags.push("above the size mark for that resource type".to_string());
             }
             if r.size == 0 {
                 flags.push("empty resource entry".to_string());
             }
             if r.lang_name.starts_with("lang 0x") {
-                flags.push("language id no normal build ships".to_string());
+                flags.push("language id with no name in the language table".to_string());
             }
             let key = format!("{kind}/{name}/{}", r.lang_name);
             if keys.contains(&key) {
@@ -1566,7 +1937,7 @@ impl Parsed {
             } else {
                 keys.push(key);
             }
-            out.push(ResourceFact { kind, name, language: r.lang_name.clone(), size: r.size, flags });
+            out.push(ResourceFact { kind, name, language: r.lang_name.clone(), size: r.size, size_limit: limit, flags });
         }
         out
     }
@@ -1591,12 +1962,12 @@ impl Parsed {
             }
             for flag in &f.flags {
                 match flag.as_str() {
-                    "far above the usual size for that resource type" => out.push(format!(
-                        "{}/{} is {} bytes, far above the usual size for that resource type",
-                        f.kind, f.name, f.size
+                    "above the size mark for that resource type" => out.push(format!(
+                        "{}/{} is {} bytes, above the {}-byte mark we treat as large for that resource type",
+                        f.kind, f.name, f.size, f.size_limit
                     )),
                     "empty resource entry" => out.push(format!("{}/{}/{} is an empty resource entry", f.kind, f.name, f.language)),
-                    "language id no normal build ships" => {
+                    "language id with no name in the language table" => {
                         if !odd_langs.contains(&f.language) {
                             odd_langs.push(f.language.clone());
                         }
@@ -1617,7 +1988,7 @@ impl Parsed {
         }
         if !odd_langs.is_empty() {
             out.push(format!(
-                "language ids no normal build ships: {} (either a custom locale or an edited file)",
+                "language ids with no name in the language table: {} (either a custom locale or an edited file)",
                 odd_langs.join(", ")
             ));
         }
@@ -1695,6 +2066,9 @@ impl Parsed {
                 out.push(Import { dll: dll.to_string(), name: format!("ordinal#{o}"), ordinal: o, iat_rva: iat });
             } else {
                 let hn = (ent & 0x7fff_ffff) as u32;
+                if self.rva_to_offset(hn).is_none() {
+                    break;
+                }
                 let ord = self.rva_to_offset(hn).and_then(|o| self.bytes.get(o..o + 2)).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
                 let n = self.cstr(hn + 2).unwrap_or_default();
                 out.push(Import { dll: dll.to_string(), name: n, ordinal: ord, iat_rva: iat });
@@ -2887,6 +3261,7 @@ mod image_tests {
 mod depth_tests {
     use super::image_tests::{put16, put32, sample, OH};
     use super::parse;
+    use super::Presence;
 
     #[test]
     fn the_tls_directory_yields_its_index_and_callback_targets() {
@@ -2981,7 +3356,7 @@ mod depth_tests {
             .expect("fixture");
         let p = parse(bytes).expect("parse");
         let f = p.rich_facts();
-        assert!(f.present);
+        assert_eq!(f.state, Presence::Present);
         assert_eq!(f.entries.len(), 9);
         assert!(f.key != 0);
         assert_eq!(f.computed_key, f.key);
@@ -2996,7 +3371,7 @@ mod depth_tests {
         let mut b = bytes.clone();
         b[0x90] ^= 0x01;
         let f = parse(b).expect("parse").rich_facts();
-        assert!(f.present);
+        assert_eq!(f.state, Presence::Present);
         assert!(!f.checksum_match);
         assert_ne!(f.computed_key, f.key);
     }
@@ -3020,6 +3395,7 @@ mod depth_tests {
         let p = parse(b).expect("parse");
         assert_eq!(p.delay_imports.len(), 2);
         assert!(p.import_stats().is_empty(), "real imports must stay empty");
+        assert_eq!(p.delay_import_facts().state, Presence::Present);
         let d = p.delay_import_stats();
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].dll, "KERNEL32.dll");
@@ -3035,6 +3411,255 @@ mod depth_tests {
         assert!(text.contains("delay-loaded DLLs: KERNEL32.dll (1 by name, 1 by ordinal)"), "{text}");
     }
 
+    fn with_dir(b: &mut [u8], index: usize, rva: u32, size: u32) {
+        put32(b, OH + 96 + index * 8, rva);
+        put32(b, OH + 96 + index * 8 + 4, size);
+    }
+
+    #[test]
+    fn delay_imports_absent_says_the_directory_entry_is_zero() {
+        let p = parse(sample()).expect("parse");
+        let f = p.delay_import_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(
+            f.lines(),
+            vec!["no delay-loaded imports: the delay-load import data directory entry is zero".to_string()]
+        );
+    }
+
+    #[test]
+    fn delay_imports_unreadable_says_why() {
+        let mut b = sample();
+        with_dir(&mut b, 13, 0x5000, 0x40);
+        let f = parse(b).expect("parse").delay_import_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "delay-load imports could not be read: the delay-load directory at rva 0x5000 does not map to file bytes"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_directory_absent_says_the_directory_entry_is_zero() {
+        let f = parse(sample()).expect("parse").debug_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no debug directory: the debug data directory entry is zero".to_string()]);
+    }
+
+    #[test]
+    fn debug_directory_unreadable_says_why() {
+        let mut b = sample();
+        with_dir(&mut b, 6, 0x1080, 0x10);
+        let f = parse(b).expect("parse").debug_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the debug directory could not be read: the debug directory at rva 0x1080 is 16 bytes, less than one 28-byte entry"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_directory_present_counts_its_entries() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).expect("fixture");
+        let f = parse(bytes).expect("parse").debug_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert!(f.entries >= 1);
+        assert!(f.lines()[0].starts_with("the debug directory has "), "{:?}", f.lines());
+    }
+
+    #[test]
+    fn pdb_absent_says_the_debug_directory_has_no_codeview_entry() {
+        let mut b = sample();
+        with_dir(&mut b, 6, 0x1080, 28);
+        put32(&mut b, 0x28c, 1);
+        let f = parse(b).expect("parse").pdb_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no PDB path: the debug directory carries no CodeView entry".to_string()]);
+    }
+
+    #[test]
+    fn pdb_unreadable_says_the_codeview_entry_points_at_nothing() {
+        let mut b = sample();
+        with_dir(&mut b, 6, 0x1080, 28);
+        put32(&mut b, 0x28c, 2);
+        put32(&mut b, 0x294, 0x3ff0);
+        let f = parse(b).expect("parse").pdb_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the PDB path could not be read: a CodeView entry points at rva 0x3ff0, where no RSDS record could be read"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_absent_says_no_signature_was_found() {
+        let f = parse(sample()).expect("parse").rich_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no Rich header: no Rich signature was found in the DOS stub".to_string()]);
+    }
+
+    #[test]
+    fn a_corrupted_rich_header_does_not_stop_the_parse() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).expect("fixture");
+        let clean = parse(bytes.clone()).expect("clean parse");
+        let mut b = bytes.clone();
+        b[0x80] ^= 0x01;
+        let p = parse(b.clone()).expect("a corrupted Rich header must not refuse the file");
+        assert_eq!(p.sections.len(), clean.sections.len());
+        assert_eq!(p.imports.len(), clean.imports.len());
+        assert_eq!(p.resources.len(), clean.resources.len());
+        assert!(p.bytes == b, "the parsed bytes are the file as it is");
+        let f = p.rich_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the Rich header could not be read: a Rich signature sits at file offset 0xd8 but the DanS marker was not found before it"
+                    .to_string()
+            ]
+        );
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.join("\n").contains("the Rich header could not be read"), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn an_overlay_that_is_only_a_certificate_table_says_so() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64-signed-real.exe"))
+            .expect("fixture");
+        let p = parse(bytes).expect("parse");
+        assert!(p.overlay.is_none());
+        assert!(!p.certs.is_empty());
+        assert_eq!(p.overlay_line(), "no bytes after the last section beyond the certificate table");
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
+    }
+
+    fn rd32(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn no_optional_structure_refuses_the_file() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let dd = opt + if u16::from_le_bytes([src[opt], src[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for (i, name) in [
+            (1usize, "import"),
+            (2, "resource"),
+            (3, "exception"),
+            (4, "certificate"),
+            (5, "relocation"),
+            (6, "debug"),
+            (12, "iat"),
+        ] {
+            let rva = rd32(&src, dd + 8 * i);
+            if rva == 0 {
+                continue;
+            }
+            let size = rd32(&src, dd + 8 * i + 4);
+            for (what, r, s) in [
+                ("rva past EOF", 0x7fff_0000u32, size),
+                ("size 0x7fffffff", rva, 0x7fff_ffffu32),
+                ("rva 0", 0, size),
+                ("size 0", rva, 0),
+            ] {
+                let mut b = src.clone();
+                put32(&mut b, dd + 8 * i, r);
+                put32(&mut b, dd + 8 * i + 4, s);
+                cases.push((format!("{name}: {what}"), b));
+            }
+        }
+        for (i, name) in [(9usize, "tls"), (10, "load config"), (11, "bound imports")] {
+            let mut b = src.clone();
+            put32(&mut b, dd + 8 * i, 0x7fff_0000);
+            put32(&mut b, dd + 8 * i + 4, 0x100);
+            cases.push((format!("{name}: rva past EOF"), b));
+        }
+        for (label, b) in cases {
+            let p = parse(b).unwrap_or_else(|e| panic!("{label}: refused: {e}"));
+            assert!(!p.sections.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_declared_section_count_beyond_the_table_is_clamped_and_reported() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let mut b = src.clone();
+        put16(&mut b, pe + 6, 0xffff);
+        let p = parse(b.clone()).expect("must parse");
+        let note = p
+            .parse_notes
+            .iter()
+            .find(|n| n.contains("declares 65535 sections"))
+            .unwrap_or_else(|| panic!("no note about the count: {:?}", p.parse_notes));
+        assert!(note.contains("the section table holds "), "{note}");
+        assert!(!p.sections.is_empty());
+        assert!(p.bytes == b, "the kept bytes are the file as it is");
+        assert_eq!(u16::from_le_bytes([p.bytes[pe + 6], p.bytes[pe + 7]]), 0xffff);
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.starts_with("file: the file declares 65535 sections")), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn a_file_with_no_sections_is_analyzed_and_says_so() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let mut b = src.clone();
+        put16(&mut b, pe + 6, 0);
+        let p = parse(b).expect("a file with no sections must still parse");
+        assert!(p.sections.is_empty());
+        assert!(p.parse_notes.iter().any(|n| n.contains("declares no sections")), "{:?}", p.parse_notes);
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.contains("declares no sections")), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn a_file_truncated_into_its_section_table_parses_with_what_is_there() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let table = pe + 24 + u16::from_le_bytes([src[pe + 20], src[pe + 21]]) as usize;
+        let cut = table + 40 * 2;
+        let mut b = src[..cut].to_vec();
+        put16(&mut b, pe + 6, 6);
+        let p = parse(b).expect("a file cut inside its section table must parse");
+        assert_eq!(p.sections.len(), 2);
+        assert!(p.parse_notes.iter().any(|n| n.contains("declares 6 sections")), "{:?}", p.parse_notes);
+    }
+
+    #[test]
+    fn a_junk_import_directory_is_bounded_and_explained() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let dd = opt + if u16::from_le_bytes([src[opt], src[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let rva = rd32(&src, dd + 8);
+        let mut b = src.clone();
+        for k in 0..0x200usize {
+            b[rva as usize + k] = 0xff;
+        }
+        put32(&mut b, dd + 8, rva);
+        put32(&mut b, dd + 8 + 4, 0x200);
+        let p = parse(b).expect("junk imports must not refuse the file");
+        assert!(p.imports.len() <= 8192, "{}", p.imports.len());
+        for imp in &p.imports {
+            assert!(!imp.name.is_empty(), "an import with no name: {imp:?}");
+        }
+    }
+
     #[test]
     fn section_flags_are_named_in_words() {
         let mut b = sample();
@@ -3043,11 +3668,11 @@ mod depth_tests {
         let f = p.section_facts();
         assert!(f[0].writable && f[0].executable && !f[0].code);
         assert_eq!(
-            f[0].unusual,
+            f[0].flag_words,
             vec!["writable and executable".to_string(), "executable with no code flag".to_string()]
         );
         let plain = parse(sample()).expect("parse").section_facts();
-        assert!(plain[0].unusual.is_empty(), "{:?}", plain[0].unusual);
+        assert!(plain[0].flag_words.is_empty(), "{:?}", plain[0].flag_words);
     }
 
     #[test]
@@ -3224,7 +3849,7 @@ mod depth_tests {
         let p = parse(b).expect("parse");
         let lines = p.resource_summary();
         assert!(lines[0].contains("en-US"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("far above the usual size")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("above the 1048576-byte mark")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("MANIFEST: 1 entry")), "{lines:?}");
     }
 
