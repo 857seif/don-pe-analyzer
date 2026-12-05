@@ -565,6 +565,34 @@ fn one(
                 }
             }
         }
+        Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg if two => {
+            let dst = op(fm, i, 0, ctx);
+            let src = op(fm, i, 1, ctx);
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{dst} = ({}) ? {src} : {dst};", cond_text(i.condition_code(), cmp))
+        }
+        // sbb x, x gives 0 or all ones from the carry. That is certain only when the
+        // carry is one this pass derived (a compare, a negate or a bit test); a borrow
+        // chain out of a wider compare is not, and keeps the raw form.
+        Sbb if two && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register
+            && i.op0_register() == i.op1_register()
+            && cmp.as_ref().map(|c| c.carry.is_some()).unwrap_or(false) =>
+        {
+            let dst = op(fm, i, 0, ctx);
+            let cond = cond_text(ConditionCode::b, cmp);
+            let ones = match i.op0_register().size() {
+                8 => "0xffffffffffffffff",
+                4 => "0xffffffff",
+                2 => "0xffff",
+                _ => "0xff",
+            };
+            if is_reg0 {
+                env_kill(ctx, &reg0());
+            }
+            format!("{dst} = ({cond}) ? {ones} : 0;")
+        }
         Sete | Setne | Setl | Setle | Setg | Setge | Seta | Setae | Setb | Setbe | Sets | Setns | Seto | Setno | Setp | Setnp => {
             let dst = op(fm, i, 0, ctx);
             if is_reg0 {
@@ -588,7 +616,8 @@ fn one(
     // compares against zero instead of printing an opaque flags(...) expression
     if matches!(m, Inc | Dec | Add | Sub | And | Or | Xor | Shl | Shr | Sar | Neg) && !zeroing {
         let dst = op(fm, i, 0, ctx);
-        *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true, carry: None });
+        let carry = if m == Neg { Some(format!("{dst} != 0")) } else { None };
+        *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true, carry });
     }
     Some(stmt)
 }
