@@ -48,8 +48,8 @@ pub fn render_bytes(p: &Parsed, pv: &DecodePreview) -> Option<Vec<u8>> {
     }
     let name = pv.section.as_ref()?;
     let s = p.sections.iter().find(|s| &s.name == name)?;
-    let start = s.raw_offset as usize;
-    let end = ((s.raw_offset + s.raw_size) as usize).min(p.bytes.len());
+    let start = (s.raw_offset as u64).min(p.bytes.len() as u64) as usize;
+    let end = (s.raw_offset as u64 + s.raw_size as u64).min(p.bytes.len() as u64) as usize;
     if start >= end {
         return None;
     }
@@ -268,8 +268,8 @@ pub fn preview(p: &Parsed, cands: &[KeyCandidate]) -> Vec<DecodePreview> {
             if ln.starts_with(".debug") || ln == ".idata" || ln == ".rsrc" || ln == ".reloc" || ln == ".pdata" || ln == ".xdata" || ln == ".eh_fram" {
                 continue;
             }
-            let start = s.raw_offset as usize;
-            let end = ((s.raw_offset + s.raw_size) as usize).min(p.bytes.len());
+            let start = (s.raw_offset as u64).min(p.bytes.len() as u64) as usize;
+            let end = (s.raw_offset as u64 + s.raw_size as u64).min(p.bytes.len() as u64) as usize;
             if start >= end {
                 continue;
             }
