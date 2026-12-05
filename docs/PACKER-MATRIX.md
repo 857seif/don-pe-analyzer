@@ -8,11 +8,13 @@ What Don does for every family it names, read from the code, with the function t
 |---|---|---|
 | UPX, including a scrambled PackHeader | NRV2B/2D/2E and LZMA, calltrick unfilter, section rebuild | `gpl::upx::unpack_pe`, `src/gpl/upx.rs:451`; external `upx -d` fallback at `src/unpack.rs:2905` |
 | ASPack 2.1, 2.12, OTHER, 2.42 | legacy literal and back-reference block tables, decoded in place | `packrec::recover` → `recover_aspack_blocks`, `src/packrec.rs:334` and `:384`; codec `packrec::legacy_lz`, `src/packrec.rs:268` |
-| MPRESS, known stub versions | LZMAT/LZMA, E8/E9 fixup, import hints rebuilt into an IAT, OEP, relocations. **Never demonstrated on a real MPRESS file** - see the note below | `mpress::unpack_pe`, `src/mpress.rs:397` |
+| MPRESS 2.12-2.19, LZMAT stub | LZMAT decode, E8/E9 fixup, import hints rebuilt into an IAT, OEP, relocations. Proven on a real file; the LZMA stub variants and 1.01-1.05 are unproven | `mpress::unpack_pe`, `src/mpress.rs:397` |
 | VMProtect, compression mode | PACKER_INFO table, LZMA blocks written into a SizeOfImage-sized image | `vmp_static::unpack` → `unpack_at`, `src/vmp_static.rs` |
 | VMProtect, sections from streams | sections only: no OEP, no import table, partial by construction | `vmprotect::recover`, `src/vmprotect.rs:120` |
 
-MPRESS does not decode a real MPRESS file, and neither does PECompact. The MPRESS row is in the decode table because the decoder exists and its tests pass, but those tests only ever run a synthetic fixture built from the reference encoder. On the only real MPRESS sample in the corpus the static path exits 1 - it stops at the import-hints stage and then finds no original entry point - and what recovers the payload is the emulator path, not `mpress::unpack_pe`. Until that is fixed, read the MPRESS row as "a decoder that has not been shown to work on a packed file", which is a weaker claim than the row's position implies.
+MPRESS decodes a real MPRESS file. On `mpress-real.exe` (2.12-2.19, LZMAT stub) the static path restores the original entry point, rebuilds 92 imports in 2 modules and writes an image that re-parses, with real KERNEL32 console APIs in the import directory. The defect that hid this was two lines of arithmetic: the import-hints and OEP deltas in the fix stub are signed 32-bit values added to a section-relative base, and the decoder widened them before adding, so a negative delta became a large positive one and every real file died with "import hints outside unpacked content". What is proven is one real file of one stub family. The LZMA stub variants (0xB57, 0xB5A) and the 1.01-1.05 entries have no real sample and remain unproven, and the tests before this only ever ran a synthetic fixture built from the reference encoder.
+
+PECompact does not decode at all.
 
 Anyone reading this list should assume the reverse of what the two names suggest only if they check, because MPRESS and PECompact sit next to each other in most packer lists and their capability here is not the same.
 
@@ -45,7 +47,7 @@ The output, when it succeeds, says so in those words: entry point and import tab
 
 ## The shape of the problem
 
-Detection covers 25 section-name signatures, 17 body markers and 3 entry-point stubs, about 32 distinct families. Four of them have a decoder, one of those four (VMProtect) decodes only in compression mode, and one of them (MPRESS) has not been shown to decode a real file at all. Seven are routed to entry-point-and-imports recovery, which succeeds only on a file whose header entry point is real and whose stub ends in one of two known transfer shapes - a route, not a result. Everything else is a name and a verdict.
+Detection covers 25 section-name signatures, 17 body markers and 3 entry-point stubs, about 32 distinct families. Four of them have a decoder, one of those four (VMProtect) decodes only in compression mode, and MPRESS decodes one real stub family out of several it claims. Seven are routed to entry-point-and-imports recovery, which succeeds only on a file whose header entry point is real and whose stub ends in one of two known transfer shapes - a route, not a result. Everything else is a name and a verdict.
 
 ## Two gaps
 
