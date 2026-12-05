@@ -24,6 +24,21 @@ use std::collections::{HashMap, HashSet};
 
 const PAGE: u64 = 0x1000;
 
+/// EncodePointer's fake. Windows promises only that EncodePointer and
+/// DecodePointer are inverses: the encoded value is opaque and nothing may be
+/// assumed about it, but decode(encode(p)) must be p for every p.
+fn encode_pointer(p: u64) -> u64 {
+    p.rotate_left(13) ^ 0x5A5A_0000_0000
+}
+
+/// DecodePointer's fake, and it must invert encode_pointer exactly: undo the
+/// XOR first, then undo the rotation. A pair that shares one transform is not a
+/// pair - it encodes twice, hands the program a fabricated pointer, and the
+/// program then trusts it (t64.exe used it as a buffer end and faulted).
+fn decode_pointer(e: u64) -> u64 {
+    (e ^ 0x5A5A_0000_0000).rotate_right(13)
+}
+
 /// Per-page access flags. A page with no entry is read/write, which is what a
 /// mapping nobody described gets.
 pub const P_READ: u8 = 1;
@@ -4133,7 +4148,8 @@ impl Emu {
                     self.ret(1);
                 }
             }
-            (_, "EncodePointer") | (_, "DecodePointer") => { let p = self.arg(0); self.ret(p.rotate_left(13) ^ 0x5A5A_0000_0000); }
+            (_, "EncodePointer") => { let p = self.arg(0); self.ret(encode_pointer(p)); }
+            (_, "DecodePointer") => { let p = self.arg(0); self.ret(decode_pointer(p)); }
             (_, "InitializeCriticalSection") | (_, "InitializeCriticalSectionAndSpinCount") | (_, "InitializeCriticalSectionEx")
             | (_, "DeleteCriticalSection") | (_, "SetEvent") | (_, "ResetEvent") | (_, "CreateEventA") | (_, "CreateEventW") => {
                 if n.starts_with("CreateEvent") { let h = self.handle(); self.ret(h); } else { self.ret(1); }
@@ -5257,6 +5273,31 @@ mod tests {
         let e = run32(&code, 3);
         assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0x1234_569C, "lodsb must replace al and keep the upper bytes of eax");
         assert_eq!(e.cpu.regs[RSI] & 0xFFFF_FFFF, 0x0040_1031, "lodsb must advance esi by one");
+    }
+
+    #[test]
+    fn encode_and_decode_pointer_are_inverses_for_any_pointer() {
+        // Arbitrary pointers, plus the two values t64.exe produced: the encoded
+        // pointer it stored, and the garbage the shared transform returned.
+        let vals = [0u64, 1, u64::MAX, 0x1400_102e8, 0x500_0000, 0x5afa_1668_0000, 0x0b5f_1897_0000_0000, 0x7fff_ffff_ffff_ffff];
+        for p in vals {
+            assert_eq!(decode_pointer(encode_pointer(p)), p, "decode must undo encode for {p:#x}");
+            assert_eq!(encode_pointer(decode_pointer(p)), p, "encode must undo decode for {p:#x}");
+        }
+    }
+
+    #[test]
+    fn decoding_a_pointer_the_program_encoded_gives_back_a_real_address() {
+        // 0x5afa16680000 is what t64.exe had in memory at 0x1400170f0; the CRT
+        // encoded a real pointer, stored it, and decoded it later. Decoding must
+        // land back in the image or the fake heap, never in a fabricated range:
+        // the shared transform returned 0xb5f189700000000 here and the program
+        // used it as a buffer end.
+        let decoded = decode_pointer(0x5afa_1668_0000);
+        let in_image = (0x1400_0000..0x1400_20000).contains(&decoded);
+        let in_heap = (0x500_0000..0x600_0000).contains(&decoded);
+        assert!(in_image || in_heap, "decoded pointer {decoded:#x} is not an address the program could have encoded");
+        assert_ne!(decoded, encode_pointer(0x5afa_1668_0000), "decode must not be the encode transform again");
     }
 
     #[test]
