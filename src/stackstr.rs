@@ -120,10 +120,10 @@ fn trim_zeros(run: &[u8]) -> &[u8] {
     &run[..tlen]
 }
 
-pub fn scan(p: &Parsed) -> Vec<StackString> {
+fn scan_inner(p: &Parsed) -> (Vec<StackString>, usize) {
     let mut out: Vec<StackString> = Vec::new();
     if !p.headers.machine.starts_with("x86") {
-        return out;
+        return (out, 0);
     }
     let mut d = Disassembler::new(p);
     let funcs = d.discover(2000);
@@ -207,14 +207,23 @@ pub fn scan(p: &Parsed) -> Vec<StackString> {
                         note: format!("built by immediate-to-stack movs{enc} - may be ordinary code, not hidden data"),
                     });
                     if out.len() >= MAX_STRINGS {
-                        return out;
+                        return (out, funcs.len());
                     }
                 }
             }
             i += 1;
         }
     }
-    out
+    (out, funcs.len())
+}
+
+pub fn scan(p: &Parsed) -> Vec<StackString> {
+    scan_inner(p).0
+}
+
+/// The strings found, and how many functions the scan actually decoded and looked at.
+pub fn scan_counted(p: &Parsed) -> (Vec<StackString>, usize) {
+    scan_inner(p)
 }
 
 pub fn print_human(strs: &[StackString]) {
