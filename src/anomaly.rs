@@ -84,6 +84,26 @@ pub fn scan(p: &Parsed) -> Vec<Anomaly> {
         });
     }
 
+    // a section header whose raw extent does not fit in 32 bits: the range it
+    // describes cannot exist, so every scan clamps it instead of trusting it
+    let over: Vec<&str> = p
+        .sections
+        .iter()
+        .filter(|s| s.raw_offset.checked_add(s.raw_size).is_none())
+        .map(|s| s.name.as_str())
+        .collect();
+    if !over.is_empty() {
+        out.push(Anomaly {
+            severity: "alert",
+            title: "section raw extent overflows a 32-bit offset".into(),
+            detail: format!(
+                "{} section(s) ({}) give a raw offset plus a raw size that does not fit in 32 bits, so the range they describe cannot exist in this file; scans clamp them to the file length rather than trust the number",
+                over.len(),
+                over.join(", ")
+            ),
+        });
+    }
+
     // entry point placement
     match p.sections.iter().find(|s| {
         let start = s.virtual_address;

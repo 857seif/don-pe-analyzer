@@ -134,7 +134,7 @@ fn command_lines_and_exfil_endpoints_are_classified() {
 #[test]
 fn threat_object_keeps_its_wire_shape() {
     let j = serde_json::to_value(verdict::Threat::default()).unwrap();
-    for k in ["level", "score", "confidence", "reasons", "benign_signals", "caveats", "behaviours", "signals", "techniques"] {
+    for k in ["level", "score", "confidence", "reasons", "benign_signals", "caveats", "behaviours", "signals", "techniques", "band_reason"] {
         assert!(j.get(k).is_some(), "Threat lost the field {k}: {j}");
     }
     let s = verdict::signal_from_behavior(&b("process injection", "classic remote-thread injection", "high"), 26);
@@ -497,4 +497,158 @@ fn a_clean_fixture_reads_as_checked_clean() {
         assert!(!s.evidence.is_empty() && !s.why.is_empty(), "{}", s.name);
     }
     assert_eq!(t.confidence, "high", "ten passing checks is a confident benign call");
+}
+
+#[test]
+fn the_verdict_names_the_signals_that_moved_it() {
+    let p = fixture("t64.exe");
+    let found = strings::extract(&p.bytes, 5);
+    let t = verdict::assess(
+        &p,
+        &[b("credential access", "LSASS memory read", "high"), b("process injection", "classic remote-thread injection", "high")],
+        &found,
+        false,
+        0,
+    );
+    assert!(t.band_reason.len() >= 2, "{:?}", t.band_reason);
+    assert!(t.band_reason[0].starts_with("band "), "{:?}", t.band_reason);
+    assert!(t.band_reason[0].contains("malicious"), "{:?}", t.band_reason);
+    assert!(t.band_reason.iter().any(|l| l.contains("LSASS memory read")), "{:?}", t.band_reason);
+    assert!(
+        t.band_reason.iter().any(|l| l.starts_with("moved it +34")),
+        "the biggest mover is named first: {:?}",
+        t.band_reason
+    );
+    assert!(
+        t.band_reason.iter().any(|l| l.contains("T1003")),
+        "the band reasoning carries the technique: {:?}",
+        t.band_reason
+    );
+
+    let quiet = verdict::analyze(&p).threat;
+    assert!(quiet.band_reason[0].contains("benign-looking"), "{:?}", quiet.band_reason);
+    assert!(quiet.band_reason.len() >= 2, "{:?}", quiet.band_reason);
+}
+
+#[test]
+fn a_file_nothing_moved_names_what_was_checked_instead() {
+    let clean = vec![verdict::CleanCheck {
+        name: "no cross-process write, remote thread or APC call is imported",
+        evidence: "13 injection APIs searched, none among 86 imports".into(),
+        confidence: "high",
+        why: "running code inside another process needs these calls",
+    }];
+    let lines = verdict::band_reason_lines(&[], "benign-looking", 0, false, &clean);
+    assert!(lines[0].starts_with("band benign-looking"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("nothing moved it")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("checked clean")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("86 imports")), "the line says what was inspected: {lines:?}");
+}
+
+#[test]
+fn the_cached_rule_sets_still_match() {
+    let evil = b"powershell.exe -w hidden -ep bypass -nop -c whoami\0".to_vec();
+    let bundled = rules::match_bundled(&evil, None);
+    assert!(
+        bundled.iter().any(|m| m.rule == "hidden_powershell_bypass"),
+        "the parsed-once bundled set matched nothing: {bundled:?}"
+    );
+    let default = rules::match_default(&evil, None);
+    assert!(
+        default.iter().any(|m| m.rule == "hidden_powershell_bypass"),
+        "the parsed-once default set matched nothing: {default:?}"
+    );
+}
+
+#[test]
+fn a_section_table_larger_than_the_file_states_the_overflow() {
+    let mut b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64-signed-real.exe")).unwrap();
+    let pe = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+    b[pe + 6] = 200;
+    b[pe + 7] = 0;
+    let p = pe_info::parse(b).expect("a 200-section header still parses");
+    assert_eq!(p.headers.num_sections, 200);
+    let over: Vec<&str> = p
+        .sections
+        .iter()
+        .filter(|s| s.raw_offset.checked_add(s.raw_size).is_none())
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(!over.is_empty(), "the patched table should produce at least one section that cannot fit");
+    let a = don::anomaly::scan(&p);
+    assert!(
+        a.iter().any(|x| x.title.contains("overflows a 32-bit")),
+        "the overflow has to be stated, not wrapped: {:?}",
+        a.iter().map(|x| x.title.clone()).collect::<Vec<_>>()
+    );
+    for h in evasion::scan(&p) {
+        for e in &h.evidence {
+            assert!(!e.contains("18446744"), "a wrapped offset reached the evidence: {e}");
+        }
+    }
+    let t = verdict::analyze(&p);
+    assert!(!t.reasons.is_empty());
+}
+
+#[test]
+fn a_hand_made_section_header_is_stated_at_every_reader() {
+    let mut b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64-signed-real.exe")).unwrap();
+    let pe = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+    b[pe + 6] = 200;
+    b[pe + 7] = 0;
+    let p = pe_info::parse(b).expect("a 200-section header still parses");
+
+    let h = don::hashes::compute(&p.bytes, &p.imports, &p.sections);
+    assert!(
+        h.sections.iter().any(|s| s.note.as_deref().map(|n| n.contains("overflows 32 bits")).unwrap_or(false)),
+        "a section whose extent cannot exist must say so instead of hashing nothing quietly: {:?}",
+        h.sections.iter().map(|s| (&s.name, &s.note)).collect::<Vec<_>>()
+    );
+
+    for r in don::entropy::scan(&p) {
+        if let Some(n) = &r.section {
+            assert!(p.sections.iter().any(|s| &s.name == n), "entropy attributed a region to a section that is not in the table: {n}");
+        }
+    }
+
+    let prevs = don::deobf::preview(&p, &[]);
+    assert!(prevs.len() < 4096, "the decode preview pass ran away: {}", prevs.len());
+
+    let a = don::anomaly::scan(&p);
+    assert!(
+        a.iter().any(|x| x.title.contains("overflows a 32-bit")),
+        "the overflow is stated once, in the anomaly list: {:?}",
+        a.iter().map(|x| x.title.clone()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_user_supplied_ruleset_never_comes_out_of_the_cached_sets() {
+    let custom = "rule zz_user_only {\n  meta:\n    description = \"a rule that exists only in the caller's own ruleset\"\n    severity = \"high\"\n    weight = \"40\"\n  strings:\n    $a = \"ZZTOP_MARKER\"\n  condition:\n    $a\n}\n";
+    let sample = b"nothing to see here ZZTOP_MARKER and then nothing\n";
+
+    let before = rules::match_bundled(sample, None);
+    assert!(
+        before.iter().all(|m| m.rule != "zz_user_only"),
+        "the bundled set must not know a rule nobody gave it: {before:?}"
+    );
+
+    let user = rules::match_rules(sample, custom, None).expect("a caller's ruleset parses");
+    assert!(
+        user.iter().any(|m| m.rule == "zz_user_only"),
+        "the caller's own ruleset must match its own rule: {user:?}"
+    );
+
+    let after = rules::match_bundled(sample, None);
+    assert!(
+        after.iter().all(|m| m.rule != "zz_user_only"),
+        "the caller's rule leaked into the parsed-once bundled set: {after:?}"
+    );
+    assert_eq!(before.len(), after.len(), "the cached bundled set changed after a caller's ruleset was matched");
+
+    let dflt = rules::match_default(sample, None);
+    assert!(
+        dflt.iter().all(|m| m.rule != "zz_user_only"),
+        "the caller's rule leaked into the parsed-once default set: {dflt:?}"
+    );
 }

@@ -17,6 +17,8 @@ pub struct SectionHash {
     pub raw_size: u32,
     pub md5: Option<String>,   // None when the section has no raw bytes (e.g. UPX0)
     pub sha256: Option<String>,
+    /// set when the header's raw extent cannot exist in the file
+    pub note: Option<String>,
 }
 
 pub fn compute(bytes: &[u8], imports: &[Import], sections: &[Section]) -> Hashes {
@@ -25,14 +27,20 @@ pub fn compute(bytes: &[u8], imports: &[Import], sections: &[Section]) -> Hashes
         sha256: hex(&sha256(bytes)),
         imphash: imphash(imports).map(|s| hex(&md5(s.as_bytes()))),
         sections: sections.iter().map(|s| {
-            let start = s.raw_offset as usize;
-            let end = ((s.raw_offset + s.raw_size) as usize).min(bytes.len());
+            // raw_offset + raw_size are u32 fields: a hand-made header can give a
+            // sum that does not fit, so the extent is computed in 64 bits and
+            // clamped to the file. The header is then said out loud instead of
+            // leaving an empty hash that looks like an empty section.
+            let over = s.raw_offset.checked_add(s.raw_size).is_none();
+            let start = (s.raw_offset as u64).min(bytes.len() as u64) as usize;
+            let end = (s.raw_offset as u64 + s.raw_size as u64).min(bytes.len() as u64) as usize;
             let raw = if start < end && s.raw_size > 0 { &bytes[start..end] } else { &[][..] };
             SectionHash {
                 name: s.name.clone(),
                 raw_size: s.raw_size,
                 md5: if raw.is_empty() { None } else { Some(hex(&md5(raw))) },
                 sha256: if raw.is_empty() { None } else { Some(hex(&sha256(raw))) },
+                note: if over { Some("raw offset + raw size overflows 32 bits: that extent cannot exist in this file, so the range was clamped and no hash was computed".to_string()) } else { None },
             }
         }).collect(),
     }
