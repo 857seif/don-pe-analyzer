@@ -284,6 +284,31 @@ fn probe_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(s)
 }
 
+pub fn vmp_static_report(st: &crate::vmp_static::StaticUnpack, out_path: &str) -> String {
+    let mut out = format!(
+        "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})",
+        st.image.len(),
+        st.blocks,
+        st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
+        st.dict_size
+    );
+    out.push_str("\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run");
+    out.push_str("\nsection headers in the new image point their raw data at the section's own virtual address, which is what a memory image looks like, not what a file on disk looks like");
+    if !st.clipped.is_empty() {
+        let list: Vec<String> = st
+            .clipped
+            .iter()
+            .map(|(rva, was, kept)| format!("{rva:#x} decoded {was} bytes, kept {kept}"))
+            .collect();
+        out.push_str(&format!(
+            "\n{} block(s) decoded longer than the space the destination section declares and were clipped: {}. Block lengths are rounded up to a page by the format, not by Don, and the section's virtual size is the true end: the bytes past it are not written into the image",
+            st.clipped.len(),
+            list.join("; ")
+        ));
+    }
+    out
+}
+
 pub fn families_line(path: &str) -> Option<String> {
     families_line_with(path, None)
 }
@@ -1223,17 +1248,7 @@ pub fn unpack_emu_facts(
                 facts.file = path.to_string();
                 facts.output_path = out_path.clone();
                 facts.output_bytes = st.image.len();
-                let mut out = String::new();
-                out.push_str(&format!(
-                    "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})",
-                    st.image.len(),
-                    st.blocks,
-                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
-                    st.dict_size
-                ));
-                out.push_str("\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run");
-                out.push_str("\nsection headers in the new image point their raw data at the section's own virtual address, which is what a memory image looks like, not what a file on disk looks like");
-                return Ok(out);
+                return Ok(vmp_static_report(&st, &out_path));
             }
             Err(e) => {
                 bail!("the static VMProtect path recognised this file's section layout but stopped: {e}. It did not produce an image, and it will not guess at one or hand the file to the emulator after a partial decode");
@@ -2768,13 +2783,7 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
         match crate::vmp_static::unpack(&p) {
             Ok(st) => {
                 std::fs::write(&out_path, &st.image)?;
-                return Ok(format!(
-                    "{out_path} ({} bytes, rebuilt by the static VMProtect unpacker: {} compressed block(s) decoded into the image, LZMA properties {:02x}{:02x}{:02x}{:02x}{:02x}, dictionary {:#x})\nthis image came from the static path, not the emulator: the PACKER_INFO table was found in the file and every block decoded straight into a SizeOfImage-sized image with the headers and section data copied in. The result is structurally valid and re-parsed, never run",
-                    st.image.len(),
-                    st.blocks,
-                    st.props[0], st.props[1], st.props[2], st.props[3], st.props[4],
-                    st.dict_size
-                ));
+                return Ok(vmp_static_report(&st, &out_path));
             }
             Err(e) => return Err(anyhow::anyhow!("the static VMProtect path recognised this file's section layout but stopped: {e}. It did not produce an image, and it will not guess at one")),
         }

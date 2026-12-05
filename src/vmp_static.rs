@@ -6,6 +6,7 @@ pub struct StaticUnpack {
     pub blocks: usize,
     pub props: [u8; 5],
     pub dict_size: u32,
+    pub clipped: Vec<(u32, usize, usize)>,
 }
 
 const UNINITIALIZED_DATA: u32 = 0x0000_0080;
@@ -109,6 +110,22 @@ fn rva_to_offset(p: &Parsed, rva: u32) -> Option<usize> {
         }
     }
     None
+}
+
+fn block_limit(p: &Parsed, target: usize, cap: usize) -> usize {
+    let mut limit = cap;
+    for s in &p.sections {
+        let va = s.virtual_address as usize;
+        if va > target {
+            let gap = va - target;
+            if gap < limit {
+                limit = gap;
+            }
+        } else if va == target && s.virtual_size > 0 && (s.virtual_size as usize) < limit {
+            limit = s.virtual_size as usize;
+        }
+    }
+    limit
 }
 
 fn lzma_raw(stream: &[u8], props: &[u8; PROPS_SIZE], cap: usize) -> Result<Vec<u8>, String> {
@@ -255,6 +272,7 @@ fn unpack_at(data: &[u8], p: &Parsed, want_len: usize, pos: usize) -> Result<Sta
     let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
 
     let mut blocks = 0usize;
+    let mut clipped: Vec<(u32, usize, usize)> = Vec::new();
     for (idx, (src_rva, dst_rva)) in entries.iter().enumerate().skip(1) {
         let target = *dst_rva as usize;
         if target >= l.size_of_image {
@@ -274,7 +292,7 @@ fn unpack_at(data: &[u8], p: &Parsed, want_len: usize, pos: usize) -> Result<Sta
             .and_then(|(next_src, _)| rva_to_offset(p, *next_src))
             .filter(|n| *n > off)
             .unwrap_or(data.len());
-        let out = lzma_raw(&data[off..bound], &props, cap)
+        let mut out = lzma_raw(&data[off..bound], &props, cap)
             .map_err(|e| format!("block {idx} at RVA {src_rva:#x}: {e}"))?;
         if out.is_empty() {
             return Err(format!("block {idx} at RVA {src_rva:#x} decoded to nothing"));
@@ -286,10 +304,20 @@ fn unpack_at(data: &[u8], p: &Parsed, want_len: usize, pos: usize) -> Result<Sta
                 l.size_of_image
             ));
         }
+        let limit = block_limit(p, target, cap);
+        if limit == 0 {
+            return Err(format!(
+                "block {idx} would decode to RVA {target:#x}, where the next section starts and the destination section declares no size"
+            ));
+        }
+        if out.len() > limit {
+            clipped.push((*dst_rva, out.len(), limit));
+            out.truncate(limit);
+        }
         image[target..target + out.len()].copy_from_slice(&out);
         blocks += 1;
     }
-    Ok(StaticUnpack { image, blocks, props, dict_size })
+    Ok(StaticUnpack { image, blocks, props, dict_size, clipped })
 }
 
 #[cfg(test)]
