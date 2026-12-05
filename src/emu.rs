@@ -751,7 +751,6 @@ pub struct Emu {
     files: HashMap<u64, (String, Vec<u8>, usize)>,
     steps: u64,
     max_steps: u64,
-    oep_cap_override: Option<u64>,
     oep_window: u64,
     last_heap_write: u64,
     step_ceiling: u64,
@@ -975,9 +974,6 @@ impl Emu {
             files: HashMap::new(),
             steps: 0,
             max_steps,
-            oep_cap_override: std::env::var("DON_EMU_OEP_CAP")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
             oep_window: 0,
             last_heap_write: 0,
             step_ceiling: max_steps.saturating_mul(5).min(100_000_000),
@@ -1781,7 +1777,7 @@ impl Emu {
             // write - with a hard ceiling so a write loop cannot run forever.
             if self.unpack_armed && self.oep_va.is_some() && self.steps >= os + 100_000 {
                 if self.oep_window == 0 {
-                    self.oep_window = self.oep_cap_override.unwrap_or_else(|| (self.max_steps / 10).max(2_000_000));
+                    self.oep_window = (self.max_steps / 10).max(2_000_000);
                 }
                 let still_writing = self.steps.saturating_sub(self.last_heap_write) < QUIET_STEPS;
                 if !still_writing {
@@ -4761,7 +4757,6 @@ mod tests {
             watch_log: Vec::new(),
             steps: 0,
             max_steps: 100_000,
-            oep_cap_override: None,
             oep_window: 0,
             last_heap_write: 0,
             step_ceiling: 500_000,
