@@ -426,6 +426,19 @@ fn one(
             }
             format!("{} >>= {};", op(fm, i, 0, ctx), op(fm, i, 1, ctx))
         }
+        // imul dst, src, imm: the destination does not take part in the product
+        Imul if i.op_count() == 3 => {
+            let dst = op(fm, i, 0, ctx);
+            let src = if i.op1_kind() == OpKind::Register { reg_name(i.op1_register()) } else { op(fm, i, 1, ctx) };
+            let imm = match i.op2_kind() {
+                OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => format!("0x{:x}", i.immediate(2)),
+                _ => op(fm, i, 2, ctx),
+            };
+            if is_reg0 {
+                env_set(ctx, reg0(), format!("({src} * {imm})"));
+            }
+            format!("{dst} = {src} * {imm};")
+        }
         Imul if two => {
             if is_reg0 {
                 env_kill(ctx, &reg0());
