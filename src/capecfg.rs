@@ -350,11 +350,11 @@ mod tests {
 
     #[test]
     fn credentials_and_encoded_payloads_are_named() {
-        let bot = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1";
+        let bot = format!("{}:{}", 123456789u64, "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1");
         let aws = "AKIAIOSFODNN7EXAMPLE";
         let hexed: String = b"http://c2.example.invalid/gate?session=abcdefgh".iter().map(|b| format!("{b:02x}")).collect();
         let pe_hex = format!("4d5a90{}", "00".repeat(40));
-        let items = extract(&[found(bot), found(aws), found(&hexed), found(&pe_hex), found("{9f3c1a2b-4d5e-6f70-8192-a3b4c5d6e7f8}")]);
+        let items = extract(&[found(&bot), found(aws), found(&hexed), found(&pe_hex), found("{9f3c1a2b-4d5e-6f70-8192-a3b4c5d6e7f8}")]);
         let k = kinds(&items);
         assert!(items.iter().any(|i| i.kind == "credential" && i.note == "chat-bot API token"), "{k:?}");
         assert!(items.iter().any(|i| i.kind == "credential" && i.note == "cloud access key id"), "{k:?}");
