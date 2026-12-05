@@ -1518,6 +1518,7 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     for name in &saved {
         out.push_str(&format!("    u64 {name};\n"));
     }
+    let mut slot_ty: Vec<(String, &'static str)> = Vec::new();
     for (name, size) in decls {
         if name.starts_with("var_") {
             let ty = match size {
@@ -1527,6 +1528,7 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
                 _ => "u32",
             };
             out.push_str(&format!("    {ty} {name};\n"));
+            slot_ty.push((name, ty));
         }
     }
     if !matches!(frame, Frame::None) {
@@ -1534,8 +1536,15 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     }
     render_region(&tree, 1, &labels, &present, &inline_skip, &mut out);
     out.push_str("}\n");
-    let tidy = tidy_gotos(&out);
-    tidy.lines().map(|l| name_globals(d, l.to_string())).collect::<Vec<_>>().join("\n") + "\n"
+    // a stack slot is declared with the width it is used at, so a cast that only
+    // repeats the declaration adds noise: `*(u32*)var_8` reads better as `var_8`.
+    // Uses at a different width keep their cast, and `&var_8` is untouched.
+    let mut text = tidy_gotos(&out);
+    for (name, ty) in &slot_ty {
+        text = text.replace(&format!("*({ty}*){name}"), name);
+        text = text.replace(&format!("*({ty}*)({name})"), name);
+    }
+    text.lines().map(|l| name_globals(d, l.to_string())).collect::<Vec<_>>().join("\n") + "\n"
 }
 
 fn mentions_ret(s: &str) -> bool {
