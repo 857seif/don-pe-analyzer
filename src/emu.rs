@@ -886,6 +886,10 @@ pub struct EmuReport {
     pub sec_exec: Vec<(String, u64, Option<u64>)>,
     /// distinct instruction addresses the run executed inside the image
     pub distinct_exec: usize,
+    /// the stack pointer range the run used, as (lowest, highest)
+    pub esp_range: Option<(u64, u64)>,
+    /// the first step at which the stack pointer left the thread stack, as (step, esp)
+    pub esp_off_stack: Option<(u64, u64)>,
     /// the last instructions before the stop: (rip, rax, rdx, r11)
     pub recent: Vec<(u64, u64, u64, u64)>,
     /// pages mapped after load, with the instruction that mapped them
@@ -997,6 +1001,9 @@ pub struct Emu {
     /// run that ends at the step budget can say whether it was still finding new
     /// code or going round a set it had already covered
     cov_samples: Vec<(u64, usize)>,
+    esp_lo: u64,
+    esp_hi: u64,
+    esp_out: Option<(u64, u64)>,
     /// steps between two coverage samples
     cov_every: u64,
     last_rip: u64,
@@ -1270,6 +1277,8 @@ impl Emu {
                 returned_after_oep: false,
                 sec_exec: Vec::new(),
                 distinct_exec: 0,
+                esp_range: None,
+                esp_off_stack: None,
                 recent: Vec::new(),
                 map_events: Vec::new(),
                 ea_log: Vec::new(),
@@ -1326,6 +1335,9 @@ impl Emu {
             exec_counts: HashMap::new(),
             cov_samples: Vec::new(),
             cov_every: COVERAGE_SAMPLE_STEPS,
+            esp_lo: u64::MAX,
+            esp_hi: 0,
+            esp_out: None,
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
@@ -1651,6 +1663,7 @@ impl Emu {
             }
             let watch = self.watch_reg.map(|i| (i, self.cpu.rip, self.cpu.regs[i]));
             self.step();
+            self.note_stack();
             if let Some((i, at, before)) = watch {
                 let after = self.cpu.regs[i];
                 if after != before {
@@ -1675,6 +1688,10 @@ impl Emu {
         r.img_trace = self.img_trace.clone();
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
+        if self.esp_lo != u64::MAX {
+            r.esp_range = Some((self.esp_lo, self.esp_hi));
+        }
+        r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
@@ -1822,6 +1839,19 @@ impl Emu {
         }
     }
 
+    fn note_stack(&mut self) {
+        let sp = self.cpu.regs[RSP];
+        if sp < self.esp_lo {
+            self.esp_lo = sp;
+        }
+        if sp > self.esp_hi {
+            self.esp_hi = sp;
+        }
+        if self.esp_out.is_none() && (sp < STACK_BASE || sp >= STACK_TOP) {
+            self.esp_out = Some((self.steps, sp));
+        }
+    }
+
     fn print_trace(&self) {
         if !self.trace || self.ring.is_empty() {
             return;
@@ -1866,6 +1896,7 @@ impl Emu {
             }
             let watch = self.watch_reg.map(|i| (i, self.cpu.rip, self.cpu.regs[i]));
             self.step();
+            self.note_stack();
             if let Some((i, at, before)) = watch {
                 let after = self.cpu.regs[i];
                 if after != before {
@@ -1893,6 +1924,10 @@ impl Emu {
         r.steps = self.steps;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.distinct_exec = self.exec_rips.len();
+        if self.esp_lo != u64::MAX {
+            r.esp_range = Some((self.esp_lo, self.esp_hi));
+        }
+        r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
@@ -3525,6 +3560,15 @@ fn fmt_insn(ins: &Instruction) -> String {
 fn summarize(r: &EmuReport) -> Vec<String> {
     let mut out = Vec::new();
     out.push(format!("{} instructions executed, {} API calls observed", r.steps, r.api_calls.len()));
+    if let Some((lo, hi)) = r.esp_range {
+        let line = match r.esp_off_stack {
+            Some((step, sp)) => format!(
+                "stack: esp stayed between {lo:#x} and {hi:#x} and left the thread stack at step {step} with esp={sp:#x} - the run switched to a stack of its own"
+            ),
+            None => format!("stack: esp stayed between {lo:#x} and {hi:#x}, always inside the thread stack {STACK_BASE:#x}..{STACK_TOP:#x}"),
+        };
+        out.push(line);
+    }
     if r.vector_skipped > 0 {
         out.push(format!("{} SSE/AVX instructions skipped (vector values not modeled - coverage limit)", r.vector_skipped));
     }
@@ -5542,6 +5586,9 @@ mod tests {
             exec_counts: HashMap::new(),
             cov_samples: Vec::new(),
             cov_every: COVERAGE_SAMPLE_STEPS,
+            esp_lo: u64::MAX,
+            esp_hi: 0,
+            esp_out: None,
             same_rip_max: 0,
             same_rip_run: 0,
             report: EmuReport {
@@ -5566,6 +5613,8 @@ mod tests {
                 returned_after_oep: false,
                 sec_exec: Vec::new(),
                 distinct_exec: 0,
+                esp_range: None,
+                esp_off_stack: None,
                 recent: Vec::new(),
                 map_events: Vec::new(),
                 ea_log: Vec::new(),
