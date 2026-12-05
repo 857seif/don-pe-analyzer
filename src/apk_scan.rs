@@ -256,10 +256,21 @@ pub fn scan(bytes: &[u8]) -> ScriptReport {
         }
     }
     for u in urls.iter().take(25) { push(&mut f, "warn", "url", u.clone(), "hard-coded URL in DEX strings".into()); }
+    let mut dex_strings: Vec<String> = vec![];
+    for d in &dexes { dex_strings.extend(d.strings.iter().cloned()); }
+    for (v, k) in dex_endpoints(&dex_strings) {
+        push(&mut f, if k == "telegram bot API" || k == "discord webhook" { "warn" } else { "info" }, k, v, "endpoint carried in DEX strings".into());
+    }
     if total_t >= 30 && short_t * 100 / total_t >= 50 { push(&mut f, "info", "name mangling", format!("{} of {} classes have 1-2 letter names", short_t, total_t), "ProGuard/R8-style renaming (common in normal apps too). ATT&CK Mobile T1406".into()); }
     for (label, kind, entry) in find_markers(&entry_names) {
         push(&mut f, if kind == "packer" { "warn" } else { "info" }, kind, label.to_string(),
             format!("marker entry [{entry}]{}", if kind == "packer" { ": code is wrapped - the real DEX is decrypted at runtime, so static DEX results cover the stub only" } else { "" }));
+    }
+    if bytes.starts_with(b"PK") {
+        let schemes = signing_schemes(bytes);
+        for sch in &schemes { push(&mut f, "info", "signature scheme", format!("APK signature scheme {sch}"), "modern signing block present".into()); }
+        if schemes.is_empty() && !cert_findings.is_empty() { push(&mut f, "info", "signature scheme", "v1 only (JAR signing)".into(), "no v2/v3 block: the older, weaker scheme is the only one".into()); }
+        if schemes.is_empty() && cert_findings.is_empty() { push(&mut f, "high", "unsigned APK", "no signing block and no v1 certificate".into(), "nothing ties this file to a publisher: typical of a repackaged build".into()); }
     }
     f.extend(cert_findings);
     for p in &payloads { push(&mut f, "warn", "embedded payload", p.clone(), "executable/archive hidden in assets: possible second stage. ATT&CK Mobile T1407".into()); }
@@ -278,6 +289,89 @@ pub fn manifest_notes(m: &Manifest) -> Vec<(&'static str, &'static str, String, 
         if t < 28 { out.push(("info", "old target SDK", format!("targetSdkVersion {t}"), "an app targeting API below 28 runs with weaker platform protections".into())); }
     }
     if m.exported > 0 { out.push(("info", "exported components", m.exported.to_string(), "components any other app on the device can reach".into())); }
+    out
+}
+
+/// Signature schemes the APK Signing Block declares: v2, v3, v3.1, source stamp.
+/// The block sits between the last local file entry and the central directory and
+/// ends with the magic "APK Sig Block 42".
+pub fn signing_schemes(b: &[u8]) -> Vec<&'static str> {
+    const MAGIC: &[u8] = b"APK Sig Block 42";
+    let mut out: Vec<&'static str> = vec![];
+    let Some(idx) = b.windows(MAGIC.len()).rposition(|w| w == MAGIC) else { return out };
+    if idx < 8 { return out; }
+    let total = u64::from_le_bytes(match b.get(idx - 8..idx).and_then(|x| x.try_into().ok()) { Some(v) => v, None => return out });
+    if total < 24 { return out; }
+    let Some(start) = (idx + 8).checked_sub(total as usize) else { return out };
+    if start > idx { return out; }
+    let mut p = start + 8;
+    let end = idx - 8;
+    while p + 12 <= end {
+        let len = u64::from_le_bytes(match b.get(p..p + 8).and_then(|x| x.try_into().ok()) { Some(v) => v, None => break });
+        if len < 4 || (len as usize) > end - p { break; }
+        let id = u32::from_le_bytes([b[p + 8], b[p + 9], b[p + 10], b[p + 11]]);
+        let name = match id {
+            0x7109_871a => Some("v2"),
+            0xf053_68c0 => Some("v3"),
+            0x1b93_ad61 => Some("v3.1"),
+            0x4272_6577 => Some("source stamp"),
+            _ => None,
+        };
+        if let Some(n) = name { if !out.contains(&n) { out.push(n); } }
+        p += 8 + len as usize;
+    }
+    out
+}
+
+/// Endpoints a DEX string pool reveals that the manifest cannot: hard-coded
+/// host:port pairs and messaging-bot APIs.
+pub fn dex_endpoints(strings: &[String]) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = vec![];
+    let mut push = |v: String, k: &'static str| {
+        if v.len() >= 8 && !out.iter().any(|x| x.0 == v) && out.len() < 40 { out.push((v, k)); }
+    };
+    for s in strings {
+        let low = s.to_ascii_lowercase();
+        if let Some(p) = low.find("api.telegram.org/bot") {
+            let v: String = s[p..].chars().take_while(|c| !c.is_whitespace() && !"\"'<>".contains(*c)).collect();
+            push(v, "telegram bot API");
+            continue;
+        }
+        if low.contains("discord.com/api/webhooks/") || low.contains("discordapp.com/api/webhooks/") {
+            let p = low.find("discord").unwrap_or(0);
+            let v: String = s[p..].chars().take_while(|c| !c.is_whitespace() && !"\"'<>".contains(*c)).collect();
+            push(v, "discord webhook");
+            continue;
+        }
+        if low.contains(".onion") {
+            let v: String = s.trim().to_string();
+            push(v, "tor hidden service");
+            continue;
+        }
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i + 7 < bytes.len() {
+            if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'.') {
+                let mut j = i;
+                let mut dots = 0;
+                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                    if bytes[j] == b'.' { dots += 1; }
+                    j += 1;
+                }
+                if dots == 3 && j + 1 < bytes.len() && bytes[j] == b':' {
+                    let mut k = j + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_digit() { k += 1; }
+                    if k > j + 1 && crate::strings::parse_ipv4(&s[i..j]).is_some() {
+                        let v = s[i..k].to_string();
+                        if !v.starts_with("0.") && !v.starts_with("127.") { push(v, "hard-coded host:port"); }
+                    }
+                }
+                i = j.max(i + 1);
+                continue;
+            }
+            i += 1;
+        }
+    }
     out
 }
 
