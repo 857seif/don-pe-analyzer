@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::Parsed;
+use crate::pe_info::{Parsed, ResourceFact};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -11,6 +11,26 @@ pub struct Guess {
     /// "high" | "medium" | "low" - confidence in the heuristic, not in maliciousness
     pub confidence: &'static str,
     pub evidence: Vec<String>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct CertFact {
+    pub subject: String,
+    pub issuer: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub ekus: Vec<String>,
+    pub self_signed: bool,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct SigningFacts {
+    pub signer_digest: String,
+    pub signing_time: Option<String>,
+    pub chain: Vec<String>,
+    pub chain_complete: bool,
+    pub root_trust: String,
+    pub certificates: Vec<CertFact>,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
@@ -24,6 +44,8 @@ pub struct Profile {
     pub persistence: Vec<String>,
     pub does: Vec<String>,
     pub structure: Vec<String>,
+    pub resources: Vec<ResourceFact>,
+    pub signing: Option<SigningFacts>,
 }
 
 /// Well-known family or tool markers. A marker string match is a lead (strings can be copied,
@@ -282,6 +304,42 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     if !p.certs.is_empty() {
         pr.structure.push(format!("{} embedded certificate(s)", p.certs.len()));
     }
+    pr.resources = p.resource_facts();
+    if let Some(c) = p.certs.iter().find(|c| c.cert_type.starts_with("PKCS#7")) {
+        let start = c.file_offset as usize + 8;
+        let end = (c.file_offset as usize + c.length as usize).min(p.bytes.len());
+        if let Some(blob) = p.bytes.get(start..end) {
+            let cr = crate::certparse::parse_pkcs7(blob);
+            if !cr.certs.is_empty() {
+                for line in &cr.chain {
+                    pr.structure.push(format!("certificate {line}"));
+                }
+                pr.structure.push(cr.root_trust.clone());
+                if let Some(t) = &cr.signing_time {
+                    pr.structure.push(format!("signature carries a signing time of {t}"));
+                }
+                pr.signing = Some(SigningFacts {
+                    signer_digest: cr.signer_digest.clone(),
+                    signing_time: cr.signing_time.clone(),
+                    chain: cr.chain,
+                    chain_complete: cr.chain_complete,
+                    root_trust: cr.root_trust,
+                    certificates: cr
+                        .certs
+                        .iter()
+                        .map(|c| CertFact {
+                            subject: c.subject.clone(),
+                            issuer: c.issuer.clone(),
+                            not_before: c.not_before.clone(),
+                            not_after: c.not_after.clone(),
+                            ekus: c.extended_key_usage.clone(),
+                            self_signed: c.self_signed,
+                        })
+                        .collect(),
+                });
+            }
+        }
+    }
     pr
 }
 
@@ -396,6 +454,55 @@ mod tests {
         assert!(md.contains("Structure and integrity"), "{md}");
         assert!(md.contains("entry point is 0"));
         assert!(md.contains("0x401000"));
+    }
+
+    #[test]
+    fn the_json_carries_resources_and_signing_as_fields() {
+        let pr = Profile {
+            resources: vec![ResourceFact {
+                kind: "MANIFEST".to_string(),
+                name: "1".to_string(),
+                language: "en-US".to_string(),
+                size: 2_097_152,
+                flags: vec!["far above the usual size for that resource type".to_string()],
+            }],
+            signing: Some(SigningFacts {
+                signer_digest: "SHA-256".to_string(),
+                signing_time: Some("2024-01-01 00:00:00 UTC".to_string()),
+                chain: vec!["0: CN=Leaf valid 2024-01-01 .. 2025-01-01 [EKU: codeSigning]".to_string()],
+                chain_complete: false,
+                root_trust: "the chain does not end at a self-signed certificate here".to_string(),
+                certificates: vec![CertFact {
+                    subject: "CN=Leaf".to_string(),
+                    issuer: "CN=Issuer".to_string(),
+                    not_before: "2024-01-01 00:00:00 UTC".to_string(),
+                    not_after: "2025-01-01 00:00:00 UTC".to_string(),
+                    ekus: vec!["codeSigning".to_string()],
+                    self_signed: false,
+                }],
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&pr).expect("json");
+        assert_eq!(v["resources"][0]["kind"], "MANIFEST");
+        assert_eq!(v["resources"][0]["language"], "en-US");
+        assert_eq!(v["resources"][0]["size"], 2_097_152);
+        assert_eq!(v["resources"][0]["flags"][0], "far above the usual size for that resource type");
+        assert_eq!(v["signing"]["root_trust"], "the chain does not end at a self-signed certificate here");
+        assert_eq!(v["signing"]["certificates"][0]["ekus"][0], "codeSigning");
+        assert_eq!(v["signing"]["signing_time"], "2024-01-01 00:00:00 UTC");
+        let md = to_markdown(&Profile {
+            structure: vec!["MANIFEST/1 is 2097152 bytes, far above the usual size for that resource type".to_string()],
+            ..Default::default()
+        });
+        assert!(md.contains("far above the usual size"));
+        let html = append_html(
+            "<html>",
+            &Profile { structure: vec!["certificate 0: CN=Leaf [EKU: codeSigning]".to_string()], ..Default::default() },
+            &crate::ransom::RansomReport { present: false, ..Default::default() },
+            None,
+        );
+        assert!(html.contains("codeSigning"), "{html}");
     }
 
     #[test]
