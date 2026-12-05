@@ -25,3 +25,19 @@ fn the_equation_object_is_called_out() {
     assert!(kinds.iter().any(|k| k.contains("Equation")), "{kinds:?}");
     assert!(!kinds.contains(&"no macros, no embedded objects"), "{kinds:?}");
 }
+
+#[test]
+fn an_encrypted_workbook_says_it_could_not_be_read() {
+    let mut b = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    b.extend(std::iter::repeat_n(0u8, 512));
+    for name in ["EncryptionInfo", "EncryptedPackage"] {
+        for c in name.encode_utf16() {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    b.extend(std::iter::repeat_n(0u8, 256));
+    let r = don::office_scan::scan(&b);
+    let kinds: Vec<&str> = r.findings.iter().map(|f| f.kind.as_str()).collect();
+    assert!(kinds.contains(&"encrypted document"), "{kinds:?}");
+    assert!(!kinds.contains(&"no macros, no embedded objects"), "an unreadable file must not be called quiet: {kinds:?}");
+}
