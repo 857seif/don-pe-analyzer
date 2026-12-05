@@ -607,8 +607,8 @@ pub struct EmuReport {
     pub seh: Vec<String>,
     /// the instruction the last emulated exception was raised at
     pub fault_rip: Option<u64>,
-    /// true when nothing had written to the faulting instruction before the fault
-    pub fault_unwritten: bool,
+    /// the eight bytes at the faulting instruction, as they stood at the fault
+    pub fault_bytes: Option<Vec<u8>>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -864,7 +864,7 @@ impl Emu {
                 synthetic: Vec::new(),
                 seh: Vec::new(),
                 fault_rip: None,
-                fault_unwritten: false,
+                fault_bytes: None,
                 oep_own_section: None,
                 handoff_return: None,
                 chains: Vec::new(),
@@ -2852,12 +2852,10 @@ impl Emu {
         self.seh_tried.push(handler);
         self.seh_context = context;
         self.seh_fault_rip = rip;
-        self.report.fault_rip = Some(rip);
-        self.report.fault_unwritten = !self
-            .report
-            .write_log
-            .iter()
-            .any(|(_, a, _, len)| *a <= rip && rip < a.saturating_add((*len).max(1)));
+        if self.report.fault_rip.is_none() {
+            self.report.fault_rip = Some(rip);
+            self.report.fault_bytes = self.mem.read(rip, 8).ok();
+        }
         self.report.seh.push(format!(
             "fault {fault:#x} at {rip:#x} (`{text}`) handed to the handler at {handler:#x} from frame {frame:#x} ({} frame(s) walked from fs:[0]); the 32-bit dispatch is emulated, not a real exception dispatcher",
             frames.len()
@@ -4150,7 +4148,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_unwritten: false,
+                fault_rip: None, fault_bytes: None,
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
