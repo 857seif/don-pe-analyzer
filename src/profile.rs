@@ -660,7 +660,7 @@ mod tests {
         let v = serde_json::to_value(&pr).expect("json");
         assert_eq!(v["rich"]["checksum_match"], true);
         assert_eq!(v["rich"]["entries"].as_array().map(|a| a.len()), Some(9));
-        assert_eq!(v["pdb"]["local_build"], true);
+        assert_eq!(v["pdb"]["path_names_a_local_folder"], true);
         assert_eq!(v["pdb"]["age"], 1);
     }
 

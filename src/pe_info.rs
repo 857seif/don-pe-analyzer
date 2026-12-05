@@ -355,7 +355,7 @@ pub struct PdbFact {
     pub guid: Option<String>,
     pub age: Option<u32>,
     pub debug_entries: usize,
-    pub local_build: bool,
+    pub path_names_a_local_folder: bool,
     pub local_build_signals: Vec<String>,
 }
 
@@ -1516,7 +1516,7 @@ impl Parsed {
         if low.len() >= 3 && low.as_bytes()[1] == b':' && (low.as_bytes()[2] == b'\\' || low.as_bytes()[2] == b'/') {
             sig.push("a drive-letter path".to_string());
         }
-        f.local_build = sig.iter().any(|s| {
+        f.path_names_a_local_folder = sig.iter().any(|s| {
             s == "a user profile folder" || s == "a project folder" || s == "a home folder"
         });
         f.local_build_signals = sig;
