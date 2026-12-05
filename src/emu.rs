@@ -915,6 +915,7 @@ pub struct EmuReport {
 // ---------------------------------------------------------------- emulator
 
 const QUIET_STEPS: u64 = 2_000_000;
+const COVERAGE_SAMPLE_STEPS: u64 = 1_000_000;
 
 pub struct Emu {
     pub mem: Memory,
@@ -988,6 +989,12 @@ pub struct Emu {
     /// cannot tell a stub walking its decrypt loop from one hopping between a
     /// few addresses. Capped like exec_rips so a long run cannot eat memory.
     exec_counts: HashMap<u64, u64>,
+    /// (steps, distinct addresses) every COVERAGE_SAMPLE_STEPS, newest last, so a
+    /// run that ends at the step budget can say whether it was still finding new
+    /// code or going round a set it had already covered
+    cov_samples: Vec<(u64, usize)>,
+    /// steps between two coverage samples
+    cov_every: u64,
     last_rip: u64,
     last_regs: [u64; 8],
     spin_streak: u64,
@@ -1306,6 +1313,8 @@ impl Emu {
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
             exec_counts: HashMap::new(),
+            cov_samples: Vec::new(),
+            cov_every: COVERAGE_SAMPLE_STEPS,
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
@@ -1789,7 +1798,42 @@ impl Emu {
             "; longest run of one address: {} step(s), {} of them with identical registers",
             self.same_rip_max, self.spin_max
         ));
+        if let Some(note) = self.coverage_note() {
+            s.push_str(&note);
+        }
         Some(s)
+    }
+
+    /// Whether the run was still reaching new code when the budget ran out, from
+    /// the (steps, distinct addresses) samples: a run that keeps finding new
+    /// addresses is unfinished, one whose count stopped moving is stuck on the
+    /// set it already covered. Both are step-limit stops; this is the difference
+    /// the plain stop line could not state.
+    fn coverage_note(&self) -> Option<String> {
+        let n = self.cov_samples.len();
+        if n < 2 {
+            return None;
+        }
+        let (last_step, last_count) = self.cov_samples[n - 1];
+        let (first_step, first_count) = self.cov_samples[0];
+        let span = last_step.saturating_sub(first_step);
+        if span == 0 {
+            return None;
+        }
+        let grew = last_count.saturating_sub(first_count);
+        if grew == 0 {
+            Some(format!(
+                "; coverage stopped growing {} steps before the budget: no new instruction address in that window, so the run was going round the {} it had already covered",
+                span, last_count
+            ))
+        } else {
+            Some(format!(
+                "; coverage was still growing when the budget ran out: {} new instruction addresses in the last {} steps, {:.0} per million",
+                grew,
+                span,
+                grew as f64 * 1_000_000.0 / span as f64
+            ))
+        }
     }
 
     pub fn run(mut self) -> EmuReport {
@@ -1816,6 +1860,12 @@ impl Emu {
                 }
             }
             self.steps += 1;
+            if self.steps % self.cov_every.max(1) == 0 {
+                self.cov_samples.push((self.steps, self.exec_counts.len()));
+                if self.cov_samples.len() > 16 {
+                    self.cov_samples.remove(0);
+                }
+            }
         }
         let budget_note = self.stop.as_deref().and_then(|s| self.step_budget_note(s));
         let ds = self.disasm_now();
@@ -5414,6 +5464,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_step_limit_stop_says_whether_coverage_was_still_growing() {
+        let mut e = blob_emu(&[0x90]);
+        let reason = "step limit reached (70000000 instructions) - possible loop or just incomplete coverage";
+        assert!(e.coverage_note().is_none(), "one sample cannot say anything");
+        e.cov_samples = vec![(10_000_000, 1_000), (20_000_000, 4_000), (30_000_000, 9_500)];
+        let grew = e.coverage_note().unwrap();
+        assert!(grew.contains("still growing"), "{grew}");
+        assert!(grew.contains("8500 new instruction addresses in the last 20000000 steps"), "{grew}");
+        let note = e.step_budget_note(reason).unwrap();
+        assert!(note.contains("still growing"), "the judgement reaches the stop line: {note}");
+        e.cov_samples = vec![(10_000_000, 9_500), (20_000_000, 9_500), (30_000_000, 9_500)];
+        let stuck = e.coverage_note().unwrap();
+        assert!(stuck.contains("stopped growing"), "{stuck}");
+        assert!(stuck.contains("going round the 9500"), "{stuck}");
+        assert!(e.step_budget_note("every handler in the chain was tried").is_none(), "only a step-limit stop carries the note");
+    }
+
+    #[test]
+    fn a_run_that_ends_at_the_budget_samples_its_coverage() {
+        let code = [0xFF, 0xC0, 0xEB, 0xFC];
+        let mut e = blob_emu(&code);
+        e.cov_every = 1_000;
+        e.max_steps = 2_500;
+        let r = e.run();
+        assert!(r.stop_reason.contains("step limit reached"), "{}", r.stop_reason);
+        assert!(r.stop_reason.contains("coverage stopped growing"), "a two-byte self-jump adds nothing: {}", r.stop_reason);
+    }
+
     fn blob_emu(code: &[u8]) -> Emu {
         let mut mem = Memory::default();
         mem.map(0x140000000, 0x10000);
@@ -5444,6 +5523,8 @@ mod tests {
             last_heap_write: 0,
             step_ceiling: 500_000,
             exec_counts: HashMap::new(),
+            cov_samples: Vec::new(),
+            cov_every: COVERAGE_SAMPLE_STEPS,
             same_rip_max: 0,
             same_rip_run: 0,
             report: EmuReport {
