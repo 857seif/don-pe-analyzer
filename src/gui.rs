@@ -1460,8 +1460,10 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(20.0);
                         if let Some(a) = &self.analysis {
-                            pill_outlined(ui, &verdict_badge(a), verdict_color(a.verdict.level));
-                            ui.add_space(10.0);
+                            if ui.available_width() >= 260.0 {
+                                pill_outlined(ui, &verdict_badge(a), verdict_color(a.verdict.level));
+                                ui.add_space(10.0);
+                            }
                         }
                         let open = egui::Button::new(RichText::new("Open File").color(ACCENT).strong())
                             .fill(Color32::TRANSPARENT)
