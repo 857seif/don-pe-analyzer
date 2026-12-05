@@ -1,6 +1,3 @@
-// Feeds the emulator's write log (first 200,000 stores only: the emulator caps it
-// and gives no step number) into the OEP tracker and prints the shape. No fetch
-// events exist yet, so no candidate can be produced from this data.
 use don::emu::Emu;
 use don::oeptrack::Tracker;
 fn main() {

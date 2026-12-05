@@ -1,5 +1,3 @@
-// Runs a sample in Don's own emulator and lists every write the program made into
-// one page, from the structured write log. Never runs anything on the host.
 use don::emu::Emu;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
