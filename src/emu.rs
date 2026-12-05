@@ -23,6 +23,25 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 const PAGE: u64 = 0x1000;
+
+/// Per-page access flags. A page with no entry is read/write, which is what a
+/// mapping nobody described gets.
+pub const P_READ: u8 = 1;
+pub const P_WRITE: u8 = 2;
+pub const P_EXEC: u8 = 4;
+
+/// Windows page protection constants, mapped onto the three flags above.
+pub fn prot_from_win(p: u64) -> u8 {
+    match p & 0xFF {
+        0x01 => 0,
+        0x02 => P_READ,
+        0x04 | 0x08 => P_READ | P_WRITE,
+        0x10 => P_EXEC,
+        0x20 => P_READ | P_EXEC,
+        0x40 | 0x80 => P_READ | P_WRITE | P_EXEC,
+        _ => P_READ | P_WRITE,
+    }
+}
 const STACK_BASE: u64 = 0x10_0000;
 const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
@@ -44,9 +63,17 @@ pub fn is_stack_region(va: u64) -> bool {
 
 // ---------------------------------------------------------------- memory
 
-#[derive(Default)]
 pub struct Memory {
     pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
+    /// access flags per page: read, write, execute
+    prot: HashMap<u64, u8>,
+    /// when true a write to a page without write access faults inside the
+    /// emulated program; when false the write is allowed and counted, which is
+    /// how a fixture is measured before enforcement is turned on for it
+    pub enforce: bool,
+    /// accesses that would have faulted under the flags, and the first sites
+    pub perm_hits: u64,
+    pub perm_sites: Vec<(u64, u64, String)>,
     /// pages written after load (for write-then-execute detection)
     dirty: HashSet<u64>,
     /// byte ranges the program wrote after load, merged; used to tell "this is
@@ -67,8 +94,29 @@ pub struct Memory {
     cur_step: u64,
 }
 
+impl Default for Memory {
+    /// A fresh memory enforces page protection: a write to a page without write
+    /// access is a fault in the emulated program, which is what a real loader
+    /// gives it. `soft()` gives the same memory with the check recorded only.
+    fn default() -> Self {
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0 }
+    }
+}
+
 impl Memory {
+    /// The same memory with protection recorded but not enforced, for measuring
+    /// what a fixture would do on a machine that does enforce it.
+    pub fn soft() -> Self {
+        Memory { enforce: false, ..Memory::default() }
+    }
     pub fn map(&mut self, va: u64, size: u64) {
+        self.map_with(va, size, P_READ | P_WRITE);
+    }
+
+    /// Map pages with an explicit protection. A page already mapped keeps its
+    /// protection: the loader maps the whole image first and then narrows each
+    /// section, and narrowing must not be undone by a later map of the same page.
+    pub fn map_with(&mut self, va: u64, size: u64, prot: u8) {
         let first = va / PAGE;
         let last = (va + size.saturating_sub(1)) / PAGE;
         for pg in first..=last {
@@ -76,8 +124,33 @@ impl Memory {
                 self.map_log.push((pg * PAGE, self.cur_rip));
             }
             self.pages.entry(pg).or_insert_with(|| Box::new([0; PAGE as usize]));
+            self.prot.entry(pg).or_insert(prot);
         }
     }
+
+    /// Change the protection of pages that are already mapped.
+    pub fn set_prot(&mut self, va: u64, size: u64, prot: u8) {
+        let first = va / PAGE;
+        let last = (va + size.saturating_sub(1)) / PAGE;
+        for pg in first..=last {
+            if self.pages.contains_key(&pg) {
+                self.prot.insert(pg, prot);
+            }
+        }
+    }
+
+    pub fn prot_of(&self, va: u64) -> u8 {
+        self.prot.get(&(va / PAGE)).copied().unwrap_or(P_READ | P_WRITE)
+    }
+
+    /// Record an access the flags forbid, without stopping the run.
+    fn note_perm(&mut self, addr: u64, what: &str) {
+        self.perm_hits += 1;
+        if self.perm_sites.len() < 64 && !self.perm_sites.iter().any(|(_, a, _)| *a == addr) {
+            self.perm_sites.push((self.cur_rip, addr, what.to_string()));
+        }
+    }
+
     pub fn is_mapped(&self, va: u64) -> bool {
         self.pages.contains_key(&(va / PAGE))
     }
@@ -106,11 +179,24 @@ impl Memory {
                 self.watch_hits.push((self.cur_step, self.cur_rip, va, v, data.len() as u64));
             }
         }
-        for (i, b) in data.iter().enumerate() {
+        let mut i = 0usize;
+        while i < data.len() {
             let a = va + i as u64;
-            let pg = self.page(a).ok_or_else(|| format!("write to unmapped {a:#x}"))?;
-            pg[(a % PAGE) as usize] = *b;
-            self.dirty.insert(a / PAGE);
+            let pgno = a / PAGE;
+            let off = (a % PAGE) as usize;
+            let take = (PAGE as usize - off).min(data.len() - i);
+            let prot = self.prot.get(&pgno).copied().unwrap_or(P_READ | P_WRITE);
+            if prot & P_WRITE == 0 {
+                if self.enforce {
+                    self.note_perm(a, "write to a read-only page (faulted)");
+                    return Err(format!("write to read-only 0x{a:x}"));
+                }
+                self.note_perm(a, "write to a read-only page (allowed: not enforced)");
+            }
+            let pg = self.pages.get_mut(&pgno).ok_or_else(|| format!("write to unmapped {a:#x}"))?;
+            pg[off..off + take].copy_from_slice(&data[i..i + take]);
+            self.dirty.insert(pgno);
+            i += take;
         }
         self.writes += 1;
         self.record_written(va, data.len() as u64);
@@ -188,7 +274,12 @@ impl Memory {
         let mut out = Vec::with_capacity(n);
         for i in 0..n as u64 {
             let a = va + i;
-            let pg = self.pages.get(&(a / PAGE)).ok_or_else(|| format!("read from unmapped {a:#x}"))?;
+            let pgno = a / PAGE;
+            let pg = self.pages.get(&pgno).ok_or_else(|| format!("read from unmapped {a:#x}"))?;
+            let prot = self.prot.get(&pgno).copied().unwrap_or(P_READ | P_WRITE);
+            if prot & P_READ == 0 {
+                return Err(format!("read from no-access 0x{a:x}"));
+            }
             out.push(pg[(a % PAGE) as usize]);
         }
         Ok(out)
@@ -713,6 +804,11 @@ pub struct EmuReport {
     pub step_states: Vec<crate::audit::Step>,
     /// every store the run attempted, including the ones the log dropped
     pub writes: u64,
+    /// accesses the page flags forbid: with enforcement on this is a fault the
+    /// program saw, with it off it is a write a real loader would have refused
+    pub perm_faults: u64,
+    /// the first sites that would fault: (rip, address, what)
+    pub perm_sites: Vec<(u64, u64, String)>,
     /// the last few instructions that changed each register: (index, rip, value)
     pub reg_last: Vec<(usize, u64, u64)>,
     /// live memory at the end of the run, when DON_EMU_DUMP asked for it
@@ -930,7 +1026,20 @@ impl Emu {
             if (src as usize) <= raw_end {
                 mem.write_at_load(dst, &p.bytes[src as usize..raw_end])?;
             }
+            // the section's own flags, the way the loader applies them: code is
+            // readable and executable, data is writable, resources are read-only
+            let mut prot = P_READ;
+            if s.writable {
+                prot |= P_WRITE;
+            }
+            if s.executable {
+                prot |= P_EXEC;
+            }
+            mem.set_prot(dst, size, prot);
         }
+        // the header pages are read-only once the loader has copied them
+        let first_sec = p.sections.iter().map(|s| s.virtual_address as u64).min().unwrap_or(PAGE).max(PAGE);
+        mem.set_prot(base, first_sec.min(p.headers.size_of_image as u64), P_READ);
         // stack + TEB/PEB
         mem.map(STACK_BASE, STACK_SIZE);
         mem.map(TEB_VA, PAGE * 4);
@@ -966,6 +1075,8 @@ impl Emu {
             max_steps,
             report: EmuReport {
                 writes: 0,
+                perm_faults: 0,
+                perm_sites: Vec::new(),
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
                 probe_hits: Vec::new(),
@@ -1512,6 +1623,8 @@ impl Emu {
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
+        r.perm_faults = self.mem.perm_hits;
+        r.perm_sites = self.mem.perm_sites.clone();
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         r.reg_last = self
             .reg_last
@@ -3179,8 +3292,14 @@ impl Emu {
 }
 
 fn fault_addr(err: &str) -> Option<u64> {
-    let rest = err.split("unmapped 0x").nth(1)?;
-    u64::from_str_radix(rest.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16).ok()
+    for pat in ["unmapped 0x", "read-only 0x", "no-access 0x"] {
+        if let Some(rest) = err.split(pat).nth(1) {
+            if let Ok(v) = u64::from_str_radix(rest.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 impl Emu {
@@ -3553,12 +3672,13 @@ impl Emu {
             (_, "VirtualAlloc") => {
                 let (addr, size, _typ, prot) = (self.arg(0), self.arg(1), self.arg(2), self.arg(3));
                 let a = if addr == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { addr };
-                self.mem.map(a, size.max(1));
+                self.mem.map_with(a, size.max(1), prot_from_win(prot));
                 self.report.mem_events.push(MemEvent { op: "VirtualAlloc".into(), addr: a, size, detail: format!("prot {prot:#x}") });
                 self.log_api(dll, n, format!("addr {addr:#x}, size {size:#x}, prot {prot:#x}"), format!("{a:#x}"));
                 self.ret(a);
             }
             (_, "VirtualProtect") => {
+                self.mem.set_prot(self.arg(0), self.arg(1), prot_from_win(self.arg(2)));
                 self.report.mem_events.push(MemEvent { op: "VirtualProtect".into(), addr: self.arg(0), size: self.arg(1), detail: format!("new prot {:#x} (often: make unpacked code executable)", self.arg(2)) });
                 self.log_api(dll, n, format!("addr {:#x}, size {:#x}, new-prot {:#x} (often: make unpacked code executable)", self.arg(0), self.arg(1), self.arg(2)), "1".into());
                 self.ret(1);
@@ -3576,7 +3696,7 @@ impl Emu {
                     return;
                 }
                 let a = if want == 0 { let h = self.heap_next; self.heap_next += (size + PAGE - 1) / PAGE * PAGE; h } else { first };
-                self.mem.map(a, size);
+                self.mem.map_with(a, size, prot_from_win(self.arg(5)));
                 let _ = self.mem.write_int(pbase, a, pw);
                 let _ = self.mem.write_int(psize, (size + PAGE - 1) / PAGE * PAGE, pw);
                 self.report.mem_events.push(MemEvent { op: n.to_string(), addr: a, size, detail: format!("prot {:#x}", self.arg(5)) });
@@ -3587,6 +3707,7 @@ impl Emu {
                 let pw = (self.bits / 8) as usize;
                 let addr = self.mem.read_int(self.arg(1), pw).unwrap_or(0);
                 let size = self.mem.read_int(self.arg(2), pw).unwrap_or(0);
+                self.mem.set_prot(addr, size, prot_from_win(self.arg(3)));
                 self.report.mem_events.push(MemEvent { op: n.to_string(), addr, size, detail: format!("new prot {:#x}", self.arg(3)) });
                 self.log_api(dll, n, format!("addr {addr:#x}, size {size:#x}, new-prot {:#x}", self.arg(3)), "0".into());
                 if self.arg(4) != 0 { let _ = self.mem.write_int(self.arg(4), 0x04, 4); }
@@ -4708,6 +4829,8 @@ mod tests {
             max_steps: 100_000,
             report: EmuReport {
                 writes: 0,
+                perm_faults: 0,
+                perm_sites: Vec::new(),
                 packer_shapes: Vec::new(),
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
@@ -5204,6 +5327,85 @@ mod tests {
         assert!(r.seh[0].contains("handed to the handler at 0x401100"), "{:?}", r.seh);
         assert!(r.seh[1].contains("CONTINUE_EXECUTION"), "{:?}", r.seh);
         assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_write_to_a_read_only_page_faults_into_the_handler_and_the_run_continues() {
+        let mut code: Vec<u8> = vec![
+            0x68, 0x00, 0x11, 0x40, 0x00, // push 0x401100
+            0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00, // push dword [fs:0]
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // mov [fs:0], esp
+            0xC7, 0x05, 0x00, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, // mov dword [0x402000], 1
+        ];
+        code.resize(0x100, 0x90);
+        code.extend_from_slice(&[
+            0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0xc] (context)
+            0xC7, 0x80, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x12, 0x40, 0x00, // mov dword [eax+0xb8], 0x401200
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // mov eax, -1 (CONTINUE_EXECUTION)
+            0xC3, // ret
+        ]);
+        code.resize(0x200, 0x90);
+        code.extend_from_slice(&[
+            0xC7, 0x05, 0x00, 0x30, 0x40, 0x00, 0x34, 0x12, 0x00, 0x00, // mov dword [0x403000], 0x1234
+            0x68, 0x00, 0x00, 0xAD, 0xDE, // push EXIT_SENTINEL
+            0xC3, // ret
+        ]);
+        let mut e = blob_emu32(&code);
+        e.mem.set_prot(0x0040_2000, PAGE, P_READ);
+        let r = e.run();
+        assert_eq!(r.perm_faults, 1, "one write the page flags forbid: {:?}", r.perm_sites);
+        assert_eq!(r.seh.len(), 2, "{:?}", r.seh);
+        assert!(r.seh[0].contains("handed to the handler at 0x401100"), "{:?}", r.seh);
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+        assert!(r.write_log.iter().any(|(rip, va, v, _)| *rip == 0x0040_1200 && *va == 0x0040_3000 && *v == 0x1234), "the handler's continuation must run: {:?}", r.write_log.iter().take(4).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_write_to_a_writable_page_does_not_fault() {
+        let code: &[u8] = &[
+            0xC7, 0x05, 0x00, 0x30, 0x40, 0x00, 0x34, 0x12, 0x00, 0x00,
+            0x68, 0x00, 0x00, 0xAD, 0xDE,
+            0xC3,
+        ];
+        let mut e = blob_emu32(code);
+        e.mem.set_prot(0x0040_3000, PAGE, P_READ | P_WRITE);
+        let r = e.run();
+        assert_eq!(r.perm_faults, 0, "{:?}", r.perm_sites);
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn soft_mode_counts_a_write_that_would_fault_and_keeps_going() {
+        let code: &[u8] = &[
+            0xC7, 0x05, 0x00, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x68, 0x00, 0x00, 0xAD, 0xDE,
+            0xC3,
+        ];
+        let mut e = blob_emu32(code);
+        e.mem.enforce = false;
+        e.mem.set_prot(0x0040_2000, PAGE, P_READ);
+        let r = e.run();
+        assert_eq!(r.perm_faults, 1, "the write is counted, not refused");
+        assert!(r.perm_sites[0].2.contains("read-only"), "{:?}", r.perm_sites);
+        assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn windows_protections_map_onto_the_three_flags() {
+        assert_eq!(prot_from_win(0x02), P_READ);
+        assert_eq!(prot_from_win(0x04), P_READ | P_WRITE);
+        assert_eq!(prot_from_win(0x20), P_READ | P_EXEC);
+        assert_eq!(prot_from_win(0x40), P_READ | P_WRITE | P_EXEC);
+        assert_eq!(prot_from_win(0x01), 0);
+        let mut m = Memory::default();
+        m.map_with(0x1000, 0x2000, P_READ);
+        assert_eq!(m.prot_of(0x1000), P_READ);
+        assert_eq!(m.prot_of(0x2fff), P_READ);
+        m.set_prot(0x2000, PAGE, P_READ | P_WRITE);
+        assert_eq!(m.prot_of(0x2000), P_READ | P_WRITE);
+        assert_eq!(m.prot_of(0x1000), P_READ);
+        assert!(m.write(0x1000, &[1]).is_err(), "a read-only page must refuse a write");
+        assert!(m.write(0x2000, &[1]).is_ok());
     }
 
     #[test]
