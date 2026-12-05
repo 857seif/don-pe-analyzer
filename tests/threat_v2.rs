@@ -134,7 +134,7 @@ fn command_lines_and_exfil_endpoints_are_classified() {
 #[test]
 fn threat_object_keeps_its_wire_shape() {
     let j = serde_json::to_value(verdict::Threat::default()).unwrap();
-    for k in ["level", "score", "confidence", "reasons", "benign_signals", "caveats", "behaviours", "signals", "techniques"] {
+    for k in ["level", "score", "confidence", "reasons", "benign_signals", "caveats", "behaviours", "signals", "techniques", "band_reason"] {
         assert!(j.get(k).is_some(), "Threat lost the field {k}: {j}");
     }
     let s = verdict::signal_from_behavior(&b("process injection", "classic remote-thread injection", "high"), 26);
@@ -497,4 +497,65 @@ fn a_clean_fixture_reads_as_checked_clean() {
         assert!(!s.evidence.is_empty() && !s.why.is_empty(), "{}", s.name);
     }
     assert_eq!(t.confidence, "high", "ten passing checks is a confident benign call");
+}
+
+#[test]
+fn the_verdict_names_the_signals_that_moved_it() {
+    let p = fixture("t64.exe");
+    let found = strings::extract(&p.bytes, 5);
+    let t = verdict::assess(
+        &p,
+        &[b("credential access", "LSASS memory read", "high"), b("process injection", "classic remote-thread injection", "high")],
+        &found,
+        false,
+        0,
+    );
+    assert!(t.band_reason.len() >= 2, "{:?}", t.band_reason);
+    assert!(t.band_reason[0].starts_with("band "), "{:?}", t.band_reason);
+    assert!(t.band_reason[0].contains("malicious"), "{:?}", t.band_reason);
+    assert!(t.band_reason.iter().any(|l| l.contains("LSASS memory read")), "{:?}", t.band_reason);
+    assert!(
+        t.band_reason.iter().any(|l| l.starts_with("moved it +34")),
+        "the biggest mover is named first: {:?}",
+        t.band_reason
+    );
+    assert!(
+        t.band_reason.iter().any(|l| l.contains("T1003")),
+        "the band reasoning carries the technique: {:?}",
+        t.band_reason
+    );
+
+    let quiet = verdict::analyze(&p).threat;
+    assert!(quiet.band_reason[0].contains("benign-looking"), "{:?}", quiet.band_reason);
+    assert!(quiet.band_reason.len() >= 2, "{:?}", quiet.band_reason);
+}
+
+#[test]
+fn a_file_nothing_moved_names_what_was_checked_instead() {
+    let clean = vec![verdict::CleanCheck {
+        name: "no cross-process write, remote thread or APC call is imported",
+        evidence: "13 injection APIs searched, none among 86 imports".into(),
+        confidence: "high",
+        why: "running code inside another process needs these calls",
+    }];
+    let lines = verdict::band_reason_lines(&[], "benign-looking", 0, false, &clean);
+    assert!(lines[0].starts_with("band benign-looking"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("nothing moved it")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("checked clean")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("86 imports")), "the line says what was inspected: {lines:?}");
+}
+
+#[test]
+fn the_cached_rule_sets_still_match() {
+    let evil = b"powershell.exe -w hidden -ep bypass -nop -c whoami\0".to_vec();
+    let bundled = rules::match_bundled(&evil, None);
+    assert!(
+        bundled.iter().any(|m| m.rule == "hidden_powershell_bypass"),
+        "the parsed-once bundled set matched nothing: {bundled:?}"
+    );
+    let default = rules::match_default(&evil, None);
+    assert!(
+        default.iter().any(|m| m.rule == "hidden_powershell_bypass"),
+        "the parsed-once default set matched nothing: {default:?}"
+    );
 }

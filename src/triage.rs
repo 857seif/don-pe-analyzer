@@ -213,7 +213,7 @@ fn triage_core(bytes: &[u8]) -> String {
     let pk = packers::detect(&p);
     let bs = behavior::scan_parsed(&p, &strs);
     let dets = compiler::detect(&p, &s);
-    let m = rules::match_rules(&p.bytes, &rules::default_ruleset(), Some(&p)).unwrap_or_default();
+    let m = rules::match_default(&p.bytes, Some(&p));
     let (w, label) = rules::verdict(&m);
     let kind = if p.clr.is_some() { ".NET assembly" } else { "Windows PE" };
     let mut o = header(&format!("{kind} ({})", p.headers.machine), bytes);
