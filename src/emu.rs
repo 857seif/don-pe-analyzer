@@ -236,6 +236,10 @@ pub fn reg_index(name: &str) -> Option<usize> {
     REG_NAMES.iter().position(|x| *x == n)
 }
 
+pub fn snapshot(r: &[u64; 16]) -> [u64; 16] {
+    *r
+}
+
 pub fn regs_line(r: &[u64; 16]) -> String {
     let mut s = String::new();
     for (i, name) in REG_NAMES.iter().enumerate() {
@@ -736,6 +740,7 @@ pub struct Emu {
     trace: bool,
     /// when set, capture starts at this address instead of keeping a trailing ring
     trace_from: Option<u64>,
+    trace_identity: Option<String>,
     trace_at: Option<u64>,
     trace_step: u64,
     trace_max: usize,
@@ -822,12 +827,22 @@ impl Emu {
     pub fn with_trace(mut self, trace: bool, trace_from: Option<u64>) -> Self {
         self.trace = trace;
         self.trace_from = trace_from;
+        if trace {
+            if let Some(id) = &self.trace_identity {
+                eprintln!("[emu trace] running binary {id}");
+            }
+        }
         self
     }
 
     /// record every execution of one address, keeping the most recent ones
     pub fn with_step_log(mut self, on: bool) -> Self {
         self.step_log = on;
+        self
+    }
+
+    pub fn with_trace_identity(mut self, id: String) -> Self {
+        self.trace_identity = Some(id);
         self
     }
 
@@ -966,6 +981,7 @@ impl Emu {
             // layer itself must never read the host environment
             trace: false,
             trace_from: None,
+            trace_identity: None,
             trace_at: None,
             trace_step: 0,
             trace_max: 256,
@@ -1501,10 +1517,7 @@ impl Emu {
                     | ((self.cpu.df as u8) << 5);
                 self.ring.push((
                     rip,
-                    [
-                        r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP], r[8], r[9], r[10], r[11], r[12],
-                        r[13], r[14], r[15],
-                    ],
+                    snapshot(r),
                     f,
                     self.insn_text(rip),
                 ));
@@ -4443,6 +4456,26 @@ mod tests {
 
     /// hand-built code blob runner: bytes at 0x140001000, one stub at STUB_BASE
 
+
+    #[test]
+    fn ring_snapshot_keeps_the_register_file_order() {
+        let mut r = [0u64; 16];
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = 0x100 + i as u64;
+        }
+        let s = snapshot(&r);
+        assert_eq!(s[RSI], r[RSI]);
+        assert_eq!(s[RSP], r[RSP]);
+        assert_eq!(s[RSP], 0x104);
+        assert_eq!(s[RSI], 0x106);
+        for i in 0..16 {
+            assert_eq!(s[i], r[i]);
+        }
+        let line = regs_line(&s);
+        assert!(line.contains("rsp=0x104"), "{line}");
+        assert!(line.contains("rsi=0x106"), "{line}");
+    }
+
     #[test]
     fn register_names_follow_the_register_file() {
         assert_eq!(reg_index("rax"), Some(RAX));
@@ -4525,6 +4558,7 @@ mod tests {
             oep_precise: false,
             trace: false,
             trace_from: None,
+            trace_identity: None,
             trace_at: None,
             trace_step: 0,
             trace_max: 256,
