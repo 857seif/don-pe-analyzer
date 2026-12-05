@@ -330,6 +330,8 @@ pub struct IconGroup {
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct SectionFact {
     pub name: String,
+    pub blank_name: bool,
+    pub no_bytes_on_disk: bool,
     pub raw_size: u32,
     pub virtual_size: u32,
     pub entropy: f64,
@@ -376,9 +378,10 @@ impl RichFacts {
             )],
             Presence::Present => {
                 let mut out = vec![format!(
-                    "Rich header: {} build tool entries at file offset 0x{:x}",
+                    "Rich header starts at file offset 0x{:x} and holds {} build tool entr{}",
+                    self.dans_offset,
                     self.entries.len(),
-                    self.dans_offset
+                    if self.entries.len() == 1 { "y" } else { "ies" }
                 )];
                 for e in &self.entries {
                     out.push(format!(
@@ -416,7 +419,11 @@ impl DebugFacts {
                 "the debug directory could not be read: {}",
                 self.reason.clone().unwrap_or_default()
             )],
-            Presence::Present => vec![format!("the debug directory has {} entries", self.entries)],
+            Presence::Present => vec![format!(
+                "the debug directory has {} entr{}",
+                self.entries,
+                if self.entries == 1 { "y" } else { "ies" }
+            )],
         }
     }
 }
@@ -2076,6 +2083,8 @@ impl Parsed {
                 }
                 SectionFact {
                     name: s.name.clone(),
+                    blank_name: s.name.trim().is_empty(),
+                    no_bytes_on_disk: s.raw_size == 0,
                     raw_size: s.raw_size,
                     virtual_size: s.virtual_size,
                     entropy: s.entropy,
@@ -2540,7 +2549,14 @@ impl Parsed {
         }
         out.insert(
             0,
-            format!("{} resource entries in {} language(s): {}", facts.len(), langs.len(), langs.join(", ")),
+            format!(
+                "{} resource entr{} in {} language{}: {}",
+                facts.len(),
+                if facts.len() == 1 { "y" } else { "ies" },
+                langs.len(),
+                if langs.len() == 1 { "" } else { "s" },
+                langs.join(", ")
+            ),
         );
         for (ty, (count, max)) in &types {
             out.push(format!("{ty}: {count} entr{}, largest {max} bytes", if *count == 1 { "y" } else { "ies" }));
@@ -3850,7 +3866,7 @@ mod image_tests {
 mod depth_tests {
     use super::image_tests::{put16, put32, sample, OH};
     use super::parse;
-    use super::Presence;
+    use super::{DebugFacts, Presence, RichEntry, RichFacts};
 
     #[test]
     fn the_tls_directory_yields_its_index_and_callback_targets() {
@@ -4419,6 +4435,49 @@ mod depth_tests {
         for (i, e) in entries.iter().enumerate() {
             put16(b, off + 8 + i * 2, *e);
         }
+    }
+
+    #[test]
+    fn a_real_section_with_a_blank_name_and_no_bytes_on_disk_says_both() {
+        let src = fixture("t64-signed-real.exe");
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let sh = opt + u16::from_le_bytes([src[pe + 20], src[pe + 21]]) as usize;
+        let mut b = src.clone();
+        b[sh + 40..sh + 48].copy_from_slice(b"        ");
+        put32(&mut b, sh + 40 + 16, 0);
+        let p = parse(b).expect("parse");
+        let pr = crate::profile::build(&p, &[], None);
+        let wanted = "section with a blank name: no bytes on disk to measure (virtual size 14404)";
+        assert!(pr.structure.iter().any(|l| l == wanted), "{:?}", pr.structure);
+        assert!(
+            pr.structure
+                .iter()
+                .any(|l| l == "section with a blank name: 14404 bytes of virtual space with nothing on disk"),
+            "{:?}",
+            pr.structure
+        );
+        assert!(!pr.structure.iter().any(|l| l.contains("bits/byte over 0 bytes")), "{:?}", pr.structure);
+        let sec = pr.sections.iter().find(|s| s.blank_name).expect("blank-named section");
+        assert!(sec.no_bytes_on_disk);
+        assert_eq!(sec.name, "        ");
+    }
+
+    #[test]
+    fn one_of_something_reads_as_one() {
+        let d = DebugFacts { state: Presence::Present, reason: None, entries: 1 };
+        assert_eq!(d.lines(), vec!["the debug directory has 1 entry".to_string()]);
+        let r = RichFacts {
+            state: Presence::Present,
+            reason: None,
+            dans_offset: 0x80,
+            entries: vec![RichEntry { product_id: 0x5d, build: 2179, count: 3, tool: "linker".to_string() }],
+            ..Default::default()
+        };
+        assert_eq!(
+            r.lines()[0],
+            "Rich header starts at file offset 0x80 and holds 1 build tool entry"
+        );
     }
 
     #[test]
