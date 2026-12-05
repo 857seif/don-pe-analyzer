@@ -83,10 +83,38 @@ fn mingw_needs_two_clues_and_says_unknown_when_nothing_matches() {
     assert!(u.contains("unknown"), "{u}");
 }
 
+/// The fixture files git tracks, so artifacts a previous run left behind cannot
+/// change what this test reads. Falls back to a filtered directory scan when the
+/// repository metadata is not there (a packaged copy of the tree).
+fn tracked_fixtures() -> Vec<std::path::PathBuf> {
+    if let Ok(o) = Command::new("git").args(["ls-files", "tests/fixtures"]).output() {
+        if o.status.success() {
+            let list: Vec<std::path::PathBuf> = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    let mut list: Vec<std::path::PathBuf> = std::fs::read_dir("tests/fixtures")
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            !name.contains(".rebuilt.") && !name.contains(".recovered") && !name.contains(".unpacked")
+        })
+        .collect();
+    list.sort();
+    list
+}
+
 #[test]
 fn every_fixture_gets_a_verdict_and_msvc_fixtures_stay_msvc() {
-    for e in std::fs::read_dir("tests/fixtures").unwrap().flatten() {
-        let p = e.path();
+    for p in tracked_fixtures() {
         if p.extension().map(|x| x == "exe").unwrap_or(false) {
             let o = Command::new(env!("CARGO_BIN_EXE_don")).arg(&p).arg("compiler").output().unwrap();
             let t = String::from_utf8_lossy(&o.stdout).into_owned();
