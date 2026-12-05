@@ -52,6 +52,7 @@ pub mod mitre;
 pub mod netscan;
 pub mod ordname;
 pub mod ordinals;
+pub mod exportcat;
 pub mod packers;
 pub mod ai;
 pub mod keyfile;
