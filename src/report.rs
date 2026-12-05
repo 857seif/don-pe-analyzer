@@ -10,6 +10,89 @@ use crate::stackstr::StackString;
 use crate::strings::Iocs;
 use crate::verdict::Verdict;
 
+
+/// ATT&CK technique for one behaviour category: the id and name the report
+/// prints next to the behaviour that produced it.
+pub fn technique_for(cat: &str) -> Option<(&'static str, &'static str)> {
+    Some(match cat {
+        "credential access" => ("T1555", "Credentials from Password Stores"),
+        "impact" => ("T1486", "Data Encrypted for Impact"),
+        "exfiltration" => ("T1041", "Exfiltration Over C2 Channel"),
+        "process injection" => ("T1055", "Process Injection"),
+        "keylogging" => ("T1056.001", "Keylogging"),
+        "privilege escalation" => ("T1068", "Exploitation for Privilege Escalation"),
+        "lateral movement" => ("T1021", "Remote Services"),
+        "syscall evasion" => ("T1106", "Native API"),
+        "defense evasion" => ("T1562", "Impair Defenses"),
+        "persistence" => ("T1547", "Boot or Logon Autostart Execution"),
+        "collection" => ("T1005", "Data from Local System"),
+        "api hashing" => ("T1027", "Obfuscated Files or Information"),
+        "execution" => ("T1106", "Native API"),
+        "network" => ("T1071", "Application Layer Protocol"),
+        "shellcode shape" => ("T1027.009", "Embedded Payloads"),
+        "obfuscation" | "encoding" => ("T1027", "Obfuscated Files or Information"),
+        "anti-vm / anti-sandbox" | "anti-vm" | "anti-sandbox" | "anti-analysis" => ("T1497", "Virtualization/Sandbox Evasion"),
+        "anti-debug" => ("T1622", "Debugger Evasion"),
+        "discovery" => ("T1082", "System Information Discovery"),
+        "crypto" => ("T1573", "Encrypted Channel"),
+        "screen capture" | "surveillance" => ("T1113", "Screen Capture"),
+        _ => return None,
+    })
+}
+
+/// One line per behaviour category in the threat assessment, with its technique.
+/// The reasons carry the category as their prefix, so the report reads the same
+/// evidence the score was built from instead of scoring the file twice.
+pub fn threat_techniques(t: &crate::verdict::Threat) -> Vec<(&'static str, &'static str, String)> {
+    let mut out: Vec<(&'static str, &'static str, String)> = Vec::new();
+    for r in &t.reasons {
+        let body = r.trim_start_matches('+');
+        let Some((_pts, rest)) = body.split_once("  ") else { continue };
+        let Some((cat, detail)) = rest.split_once(": ") else { continue };
+        let cat = cat.trim();
+        if let Some((id, name)) = technique_for(cat) {
+            if !out.iter().any(|(i, _, _)| *i == id) {
+                out.push((id, name, format!("{cat}: {}", detail.trim())));
+            }
+        }
+    }
+    out
+}
+
+/// HTML block that carries behaviour-derived techniques next to the import ones
+fn behaviour_html(t: &crate::verdict::Threat) -> String {
+    let techs = threat_techniques(t);
+    if techs.is_empty() && t.reasons.is_empty() {
+        return String::new();
+    }
+    let mut body = String::new();
+    if !techs.is_empty() {
+        body.push_str("<p class=dim>derived from the behaviours the static scan found, not from imports</p><ul>");
+        for (id, name, detail) in &techs {
+            body.push_str(&format!("<li><b>{}</b> {} - {}</li>", esc(id), esc(name), esc(detail)));
+        }
+        body.push_str("</ul>");
+    }
+    if !t.benign_signals.is_empty() {
+        body.push_str("<p class=dim>benign offsets</p><ul>");
+        for b in &t.benign_signals {
+            body.push_str(&format!("<li>{}</li>", esc(b)));
+        }
+        body.push_str("</ul>");
+    }
+    if !t.caveats.is_empty() {
+        body.push_str("<p class=dim>caveats</p><ul>");
+        for c in &t.caveats {
+            body.push_str(&format!("<li>{}</li>", esc(c)));
+        }
+        body.push_str("</ul>");
+    }
+    format!(
+        "<div class=card><h2 style=margin-top:0>ATT&amp;CK from behaviour - threat {} {}/100 ({} confidence, {} behaviour(s))</h2>{}</div>",
+        esc(t.level), t.score, esc(t.confidence), t.behaviours, body
+    )
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -106,7 +189,7 @@ pub fn html(d: &ReportData) -> String {
             format!("<p class=dim>a large high-entropy region holds the real code, not the stub; <code>don FILE unpack --emu</code> follows the stub in the interpreter and tries to pull it out</p><ul>{items}</ul>")
         }
     };
-    let mitre_html: String = d
+    let mut mitre_html: String = d
         .mitre
         .iter()
         .map(|m| {
@@ -118,6 +201,7 @@ pub fn html(d: &ReportData) -> String {
             )
         })
         .collect();
+    mitre_html.push_str(&behaviour_html(&d.verdict.threat));
     let ioc_html = format!(
         "<h3>URLs ({})</h3>{}<h3>IPv4 ({})</h3>{}<h3>domains ({})</h3>{}<h3>emails ({})</h3>{}",
         d.iocs.urls.len(),
@@ -207,7 +291,11 @@ td.k{{color:#6a7788}}ul{{margin:4px 0}}li{{margin:1px 0}}
         md5 = row("MD5", &d.hashes.md5),
         sha = row("SHA-256", &d.hashes.sha256),
         imphash = row("imphash", &d.hashes.imphash.clone().unwrap_or_else(|| "n/a".into())),
-        verdict = row("verdict", &format!("{} (score {})", d.verdict.level, d.verdict.score)),
+        verdict = format!(
+            "{}{}",
+            row("verdict", &format!("{} (score {})", d.verdict.level, d.verdict.score)),
+            row("threat", &format!("{} {}/100, {} confidence, {} behaviour(s)", d.verdict.threat.level, d.verdict.threat.score, d.verdict.threat.confidence, d.verdict.threat.behaviours))
+        ),
         score = row("capability score", &format!("{}/100 ({})", d.score.score, d.score.level)),
         toolchain = row("toolchain", &d.compiler.first().map(|c| c.toolchain.clone()).unwrap_or_else(|| "unknown".into())),
         machine = row("machine", &h.machine),
@@ -239,6 +327,16 @@ pub fn markdown(d: &ReportData) -> String {
     s.push_str(&format!("# don report — {}\n\n", d.path));
     s.push_str(&format!("- MD5: `{}`\n- SHA-256: `{}`\n- imphash: `{}`\n", d.hashes.md5, d.hashes.sha256, d.hashes.imphash.clone().unwrap_or_else(|| "n/a".into())));
     s.push_str(&format!("- verdict: **{}** (score {})\n", d.verdict.level, d.verdict.score));
+    {
+        let t = &d.verdict.threat;
+        s.push_str(&format!("- threat: **{}** {}/100, {} confidence, {} behaviour(s)\n", t.level, t.score, t.confidence, t.behaviours));
+        for b in &t.benign_signals {
+            s.push_str(&format!("  - benign offset: {b}\n"));
+        }
+        for c in &t.caveats {
+            s.push_str(&format!("  - caveat: {c}\n"));
+        }
+    }
     s.push_str(&format!("- capability score: **{}/100 ({})**\n", d.score.score, d.score.level));
     s.push_str(&format!("- machine: {} ({}-bit)\n- timestamp: {} (forgeable)\n\n", h.machine, h.bits, h.timestamp_utc));
     s.push_str("## verdict signals\n\n");
@@ -319,6 +417,14 @@ pub fn markdown(d: &ReportData) -> String {
         }
         s.push('\n');
     }
+    let techs = threat_techniques(&d.verdict.threat);
+    if !techs.is_empty() {
+        s.push_str("### ATT&CK from behaviour\n\n");
+        for (id, name, detail) in techs {
+            s.push_str(&format!("- **{id}** {name} - {detail}\n"));
+        }
+        s.push('\n');
+    }
     s.push_str("## network indicators\n\n");
     for (name, v) in [("URLs", &d.iocs.urls), ("IPv4", &d.iocs.ips), ("domains", &d.iocs.domains), ("emails", &d.iocs.emails)] {
         s.push_str(&format!("### {name} ({})\n\n", v.len()));
@@ -343,6 +449,16 @@ pub fn json(d: &ReportData) -> String {
         "machine": p.headers.machine.to_string(),
         "bits": p.headers.bits,
         "verdict": { "level": d.verdict.level.to_string(), "score": d.verdict.score, "reasons": d.verdict.reasons },
+        "threat": {
+            "level": d.verdict.threat.level,
+            "score": d.verdict.threat.score,
+            "confidence": d.verdict.threat.confidence,
+            "behaviours": d.verdict.threat.behaviours,
+            "reasons": d.verdict.threat.reasons,
+            "benign_offsets": d.verdict.threat.benign_signals,
+            "caveats": d.verdict.threat.caveats,
+            "techniques": threat_techniques(&d.verdict.threat).iter().map(|(id, name, detail)| serde_json::json!({"id": id, "name": name, "evidence": detail})).collect::<Vec<_>>()
+        },
         "capability": { "score": d.score.score, "level": d.score.level.to_string() },
         "sections": p.sections.iter().map(|s| serde_json::json!({
             "name": s.name, "va": s.virtual_address, "raw_size": s.raw_size,
