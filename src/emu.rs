@@ -4758,6 +4758,8 @@ mod tests {
         mem.map(STACK_BASE, STACK_SIZE);
         mem.map(EXIT_SENTINEL, PAGE);
         let mut e = Emu {
+            img_trace: Vec::new(),
+            img_pages: Default::default(),
             mem,
             cpu: Cpu { rip: 0x140001000, fs_base: TEB_VA, ..Default::default() },
             img_base: 0x140000000,
@@ -4778,6 +4780,7 @@ mod tests {
             last_heap_write: 0,
             step_ceiling: 500_000,
             report: EmuReport {
+                img_trace: Vec::new(),
                 writes: 0,
                 packer_shapes: Vec::new(),
                 watch_hits: Vec::new(),
