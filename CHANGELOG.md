@@ -2,6 +2,7 @@
 
 ## 2026-12-05
 
+- Unpacking: a rebuilt image now says how much of its import table the run actually resolved - how many IAT slots point at a stub the interpreter resolved and across how many modules - and every slot that sits inside the stub range but matches no resolved import is listed by address and RVA as unattributed rather than given a guessed name.
 - Compare page: every axis the comparison covers is now on the page as one readable line each (resources, TLS, PDB, certificates, rich header, section detail, then the summary sentences last), instead of only the verdict line, the section table and five lists.
 - Reports: the two-file comparison travels with the export - a "## Two-file comparison" section in Markdown, a "Two-file comparison" card in HTML, a `comparison` object in JSON, and `comparison.md` in the case folder - so a comparison is never left behind in the window.
 - Report: the verdict row carries the threat band as a second row (level, score out of 100, confidence, behaviour count), the JSON export gains a `threat` object with the reasons, benign offsets, caveats and the technique list, and the ATT&CK section gains a behaviour-derived block next to the import-derived one.
