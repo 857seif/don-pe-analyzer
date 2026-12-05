@@ -1779,12 +1779,29 @@ fn main() -> Result<()> {
                             println!("unpacked -> {text}");
                         }
                     }
-                    Err(e) => { eprintln!("unpack: {e}"); std::process::exit(1); }
+                    Err(e) => {
+                        if let Some(line) = unpack::families_line(&cli.file) {
+                            println!("{line}");
+                        }
+                        eprintln!("unpack: {e}");
+                        std::process::exit(1);
+                    }
                 }
             } else {
                 match unpack::unpack(&cli.file, output.as_deref()) {
-                    Ok(p) => println!("{p}"),
-                    Err(e) => { eprintln!("unpack: {e}"); std::process::exit(1); }
+                    Ok(p) => {
+                        println!("{p}");
+                        if let Some(line) = unpack::families_line(&cli.file) {
+                            println!("{line}");
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(line) = unpack::families_line(&cli.file) {
+                            println!("{line}");
+                        }
+                        eprintln!("unpack: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
         }
