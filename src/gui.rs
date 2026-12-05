@@ -71,15 +71,15 @@ fn card_styled(ui: &mut egui::Ui, border: Color32, add: impl FnOnce(&mut egui::U
     egui::Frame::default()
         .fill(card_bg())
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(10u8)
-        .inner_margin(egui::Margin::same(12))
+        .corner_radius(12u8)
+        .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
-            let iw = (w - 28.0).max(100.0);
+            let iw = (w - 36.0).max(100.0);
             ui.set_min_width(iw);
             ui.set_max_width(iw);
             // remember the real content width: a label's own available width can
             // be wider than the card, which let long hex lines run past the border
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("don_card_w"), (iw - 26.0).max(60.0)));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("don_card_w"), (iw - 12.0).max(60.0)));
             // headings render as plain card titles inside a card and keep the
             // accent bar outside one, so every card header looks the same
             let prev: bool = ui.data(|d| d.get_temp(egui::Id::new("don_in_card")).unwrap_or(false));
@@ -92,16 +92,23 @@ fn card_styled(ui: &mut egui::Ui, border: Color32, add: impl FnOnce(&mut egui::U
 /// card title row: cyan icon + white bold text + optional right-aligned count
 fn card_title(ui: &mut egui::Ui, icon: &str, text: &str, count: Option<usize>) {
     ui.horizontal(|ui| {
-        nav_icon(ui, icon, ACCENT);
+        let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::hover());
+        ui.painter().rect_filled(r, 6.0, ACCENT.gamma_multiply(0.12));
+        let inner = r.shrink(4.0);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+        nav_icon(&mut child, icon, ACCENT);
+        ui.add_space(2.0);
         ui.label(RichText::new(text).size(13.5).color(fg()).strong());
         if let Some(n) = count {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(20.0);
-                wrap_mono(ui, &format!("{n}"), 12.0, muted());
-            });
+            ui.add_space(6.0);
+            chip(ui, &format!("{n}"), muted());
         }
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    let w = card_width(ui);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, border().gamma_multiply(0.7));
+    ui.add_space(9.0);
 }
 
 /// outlined pill (top bar risk pill style)
@@ -628,6 +635,44 @@ impl Tab {
             Tab::Search => "Search all",
             Tab::Cli => "CLI commands",
             Tab::Views => "Views",
+        }
+    }
+
+    /// one line under the page name in the rail: what the page is for
+    fn purpose(self) -> &'static str {
+        match self {
+            Tab::Overview => "what this file is, and why Don says so",
+            Tab::Sections => "sections, sizes, entropy and flags",
+            Tab::Imports => "imported functions grouped by DLL",
+            Tab::Resources => "resource tree, version info, manifest",
+            Tab::Compiler => "compiler, toolset and .NET IL",
+            Tab::Packers => "packer signatures, entry point, unpack",
+            Tab::Network => "URLs, hosts, IPs and e-mail found in the file",
+            Tab::Apis => "capability APIs with their call sites",
+            Tab::Mitre => "ATT&CK techniques the file can perform",
+            Tab::Strings => "every string, with the encoding it used",
+            Tab::Functions => "functions found by recursive descent",
+            Tab::Pseudo => "pseudo-C for one function at a time",
+            Tab::Crypto => "cipher constants, keys and encoding",
+            Tab::Behavior => "what the code asks the system for",
+            Tab::Anomalies => "structural oddities and their evidence",
+            Tab::Hex => "the raw bytes, page by page",
+            Tab::Advanced => "directories, tables and payloads",
+            Tab::Live => "processes and modules on this machine",
+            Tab::Memory => "memory regions of a running process",
+            Tab::Rules => "bundled and YARA rules against this file",
+            Tab::Capa => "capa rules against this file",
+            Tab::Decode => "layers, decoders and their output",
+            Tab::Sandbox => "the interpreter, step by step, nothing run",
+            Tab::Diff => "two files side by side",
+            Tab::Settings => "AI summary, keys and appearance",
+            Tab::Dynamic => "CAPE server on your own machine",
+            Tab::Vmhandoff => "a package and checklist for your VM",
+            Tab::Vt => "hash lookup on VirusTotal",
+            Tab::Reverse => "the built-in decompiler and RetDec",
+            Tab::Search => "search every page at once",
+            Tab::Cli => "every command, ready to copy",
+            Tab::Views => "focused text reports",
         }
     }
 }
@@ -1583,42 +1628,60 @@ impl eframe::App for App {
         if k_prev { goto = Some(order[(cur_i + order.len() - 1) % order.len()]); }
         if k_next { goto = Some(order[(cur_i + 1) % order.len()]); }
 
-        egui::TopBottomPanel::top("navbar")
-            .frame(egui::Frame::default().fill(panel()).inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 6 }))
+        // left rail: one column, every section carries its name, the open one is
+        // filled with the accent so there is no doubt which section is showing
+        let gsel = group_of(self.tab);
+        egui::SidePanel::left("rail")
+            .exact_width(206.0)
+            .resizable(false)
+            .frame(egui::Frame::default().fill(pick((0x08, 0x0d, 0x14), (0xec, 0xf0, 0xf5))).inner_margin(egui::Margin { left: 10, right: 10, top: 12, bottom: 12 }))
             .show(ctx, |ui| {
-                let g = group_of(self.tab);
-                let narrow_nav = ui.available_width() < 1100.0;
                 ui.horizontal(|ui| {
-                    for (gi, (name, ts)) in GROUPS.iter().enumerate() {
-                        let sel = gi == g;
-                        let txt = if sel { RichText::new(*name).color(bg()).strong().size(13.0) } else { RichText::new(*name).color(fg()).size(13.0) };
-                        let btn = egui::Button::new(txt)
-                            .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::new(1.0_f32, if sel { ACCENT } else { border() }))
-                            .corner_radius(14u8)
-                            .min_size(egui::vec2(72.0, 24.0));
-                        if ui.add(btn).clicked() && !sel { goto = Some(ts[0]); }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !narrow_nav {
-                        if ui.add(egui::Button::new(RichText::new("Ctrl+K  jump to\u{2026}").size(11.5).color(muted())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, border()))).clicked() {
-                            self.palette_open = true; self.palette_q.clear();
-                        }
-                        if ui.add(egui::Button::new(RichText::new("Ctrl+O  open file").size(11.5).color(muted())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, border()))).clicked() {
-                            if let Some(p) = rfd::FileDialog::new().set_title("open a file").pick_file() {
-                                self.start_analysis(p);
-                            }
-                        }
-                        }
-                    });
+                    ui.add(egui::Image::new(&self.icon).fit_to_exact_size(egui::vec2(24.0, 24.0)));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Don").size(16.0).color(fg()).strong());
+                    ui.add_space(2.0);
+                    chip(ui, "v1", muted());
                 });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for t in GROUPS[g].1 {
+                ui.add_space(14.0);
+                for (gi, (name, ts)) in GROUPS.iter().enumerate() {
+                    let sel = gi == gsel;
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+                    if sel {
+                        ui.painter().rect_filled(r, 8.0, ACCENT.gamma_multiply(0.14));
+                        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(r.left(), r.top() + 6.0), egui::vec2(2.0, 22.0)), 1.0, ACCENT);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, 8.0, border().gamma_multiply(0.35));
+                    }
+                    let tile = egui::Rect::from_min_size(egui::pos2(r.left() + 10.0, r.center().y - 9.0), egui::vec2(18.0, 18.0));
+                    ui.painter().rect_filled(tile, 5.0, if sel { ACCENT } else { border() });
+                    let initial = name.chars().next().unwrap_or('?').to_string();
+                    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(10.5), if sel { bg() } else { fg() });
+                    ui.painter().text(egui::pos2(tile.right() + 9.0, r.center().y), egui::Align2::LEFT_CENTER, *name, egui::FontId::proportional(13.5), if sel { ACCENT } else { fg() });
+                    if resp.on_hover_text(ts[0].purpose()).clicked() && !sel { goto = Some(ts[0]); }
+                    ui.add_space(2.0);
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(2.0);
+                    if ui.add(egui::Button::new(RichText::new("Ctrl+K  jump to anything").size(10.5).color(muted())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, border()))).clicked() {
+                        self.palette_open = true; self.palette_q.clear();
+                    }
+                });
+            });
+        // the pages of the open section: one row, never wrapped, under the top bar
+        egui::TopBottomPanel::top("pagebar")
+            .frame(egui::Frame::default().fill(bg()).inner_margin(egui::Margin { left: 14, right: 14, top: 2, bottom: 6 }))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for t in GROUPS[gsel].1 {
                         let sel = self.tab == *t;
-                        let txt = if sel { RichText::new(t.label()).color(ACCENT).strong() } else { RichText::new(t.label()).color(muted()) };
-                        let r = ui.add(egui::Button::new(txt).fill(if sel { ACCENT.gamma_multiply(0.12) } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0_f32, if sel { ACCENT } else { Color32::TRANSPARENT })));
-                        if r.clicked() { goto = Some(*t); }
+                        let txt = if sel { RichText::new(t.label()).color(ACCENT).strong().size(12.5) } else { RichText::new(t.label()).color(muted()).size(12.5) };
+                        let b = egui::Button::new(txt)
+                            .fill(if sel { ACCENT.gamma_multiply(0.12) } else { Color32::TRANSPARENT })
+                            .stroke(if sel { Stroke::new(1.0_f32, ACCENT) } else { Stroke::NONE })
+                            .corner_radius(13u8)
+                            .min_size(egui::vec2(0.0, 24.0));
+                        if ui.add(b).on_hover_text(t.purpose()).clicked() && !sel { goto = Some(*t); }
                     }
                 });
             });
@@ -1874,7 +1937,7 @@ impl eframe::App for App {
             egui::Window::new("jump to")
                 .title_bar(false)
                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0))
-                .fixed_size(egui::vec2(380.0, 320.0))
+                .fixed_size(egui::vec2(430.0, 390.0))
                 .frame(egui::Frame::default().fill(card_bg()).stroke(Stroke::new(1.5_f32, ACCENT)).corner_radius(10u8).inner_margin(egui::Margin::same(10)))
                 .show(ctx, |ui| {
                     let r = ui.add(egui::TextEdit::singleline(&mut self.palette_q).hint_text("type a tab name, Enter to go").desired_width(f32::INFINITY));
@@ -1883,12 +1946,42 @@ impl eframe::App for App {
                     let hits: Vec<Tab> = all_tabs().into_iter().filter(|t| q.is_empty() || t.label().to_lowercase().contains(&q)).collect();
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let mut pick: Option<Tab> = if enter { hits.first().copied() } else { None };
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
                         for t in &hits {
                             let txt = format!("{}  ({})", t.label(), GROUPS[group_of(*t)].0);
-                            if ui.selectable_label(false, txt).clicked() { pick = Some(*t); }
+                            if ui.selectable_label(false, txt).on_hover_text(t.purpose()).clicked() { pick = Some(*t); }
                         }
                     });
+                    let mut act: Option<u8> = None;
+                    let shown: Vec<(&str, u8)> = [("open a file", 0u8), ("triage the loaded file", 1), ("settings", 2)]
+                        .into_iter()
+                        .filter(|(l, _)| q.is_empty() || l.to_lowercase().contains(&q))
+                        .collect();
+                    if !shown.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("ACTIONS").size(10.0).color(muted()).strong());
+                        for (l, k) in shown {
+                            if ui.selectable_label(false, l).clicked() { act = Some(k); }
+                        }
+                    }
+                    if let Some(k) = act {
+                        self.palette_open = false;
+                        match k {
+                            0 => {
+                                if let Some(p) = rfd::FileDialog::new().set_title("open a file").pick_file() { self.start_analysis(p); }
+                            }
+                            1 => {
+                                let src = std::path::PathBuf::from(&self.path_input);
+                                let name = src.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                                self.triage_title = "Triage".into();
+                                self.triage_text = Some(match std::fs::read(&src) {
+                                    Ok(b) => crate::triage::triage_named(&b, &name).replace("don FILE", &format!("don {name}")),
+                                    Err(e) => format!("cannot read {}: {e}", src.display()),
+                                });
+                            }
+                            _ => { self.tab = Tab::Settings; }
+                        }
+                    }
                     if let Some(t) = pick {
                         self.tab = t;
                         self.palette_open = false;
@@ -1932,52 +2025,67 @@ impl eframe::App for App {
                 Tab::Hex => self.tab_hex(ui),
                 _ => {
                     let Some(a) = &self.analysis else {
-                        // Empty state: say what to do, offer the action, and show the
-                        // files that were opened before, so the window is never a blank
-                        // screen with one line of small text in the middle.
+                        // Home: what to do next, the files opened before, and the
+                        // keys that reach everything, so the window is never blank.
                         let mut open: Option<String> = None;
-                        let pad = (ui.available_height() * 0.18).max(24.0);
-                        ui.add_space(pad);
-                        ui.vertical_centered(|ui| {
-                          egui::Frame::default()
-                            .fill(card_bg())
-                            .stroke(Stroke::new(1.0_f32, border()))
-                            .corner_radius(12u8)
-                            .inner_margin(egui::Margin::symmetric(34, 26))
-                            .show(ui, |ui| {
-                            ui.set_min_width(430.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("Nothing loaded yet").size(20.0).color(fg()).strong());
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Open a Windows program (.exe, .dll, .sys), an archive, or a script (.hta, .vbs, .js, .ps1, .bat).").size(13.0).color(muted()));
-                            ui.label(RichText::new("You can also drag a file onto this window, or press Ctrl+O.").size(13.0).color(muted()));
-                            ui.add_space(14.0);
-                            if ui.add(egui::Button::new(RichText::new("Open a file...").size(15.0).color(Color32::BLACK)).fill(ACCENT)).clicked() {
-                                if let Some(p) = rfd::FileDialog::new().set_title("open a file").pick_file() {
-                                    open = Some(p.to_string_lossy().to_string());
-                                }
-                            }
-                        });
-                        if !self.recent.is_empty() {
-                            ui.add_space(18.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("Recent").size(13.0).color(muted()).strong());
-                                ui.add_space(6.0);
-                                for r in self.recent.iter().take(8) {
-                                    let name = std::path::Path::new(r).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.clone());
-                                    if ui.add(egui::Button::new(RichText::new(format!("  {name}  ")).size(13.0)).frame(false)).on_hover_text(r).clicked() {
-                                        open = Some(r.clone());
+                        let mut batch = false;
+                        ui.add_space(16.0);
+                        let w = ui.available_width().min(780.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                            egui::Frame::default()
+                                .fill(card_bg())
+                                .stroke(Stroke::new(1.0_f32, border()))
+                                .corner_radius(14u8)
+                                .inner_margin(egui::Margin::symmetric(26, 22))
+                                .show(ui, |ui| {
+                                    ui.set_min_width((w - 56.0).max(320.0));
+                                    ui.set_max_width((w - 56.0).max(320.0));
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(RichText::new("Drop a file here").size(21.0).color(fg()).strong());
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new("Windows program, archive, script, APK, Office document, ELF. Nothing is ever run.").size(12.5).color(muted()));
+                                        ui.add_space(14.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(((ui.available_width() - 364.0) / 2.0).max(0.0));
+                                            if ui.add(egui::Button::new(RichText::new("Open a file\u{2026}").size(13.0).color(Color32::BLACK)).fill(ACCENT).min_size(egui::vec2(180.0, 30.0))).clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().set_title("open a file").pick_file() { open = Some(p.to_string_lossy().to_string()); }
+                                            }
+                                            if ui.add(egui::Button::new(RichText::new("Triage a folder").size(13.0)).stroke(Stroke::new(1.0_f32, border())).min_size(egui::vec2(168.0, 30.0))).clicked() { batch = true; }
+                                        });
+                                    });
+                                    ui.add_space(16.0);
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+                                    ui.painter().rect_filled(r, 0.0, border().gamma_multiply(0.7));
+                                    ui.add_space(12.0);
+                                    ui.label(RichText::new("RECENT").size(10.0).color(muted()).strong());
+                                    ui.add_space(6.0);
+                                    if self.recent.is_empty() {
+                                        ui.label(RichText::new("no files opened yet").size(12.0).color(muted()));
                                     }
-                                }
-                            });
-                        }
+                                    for r in self.recent.iter().take(6) {
+                                        let name = std::path::Path::new(r).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.clone());
+                                        if ui.add(egui::Button::new(RichText::new(name).size(12.5)).frame(false)).on_hover_text(r).clicked() { open = Some(r.clone()); }
+                                    }
+                                    ui.add_space(14.0);
+                                    ui.horizontal(|ui| {
+                                        for (k, v) in [("Ctrl+K", "jump to anything"), ("Ctrl+O", "open"), ("Ctrl+Left/Right", "pages"), ("Esc", "close a dialog")] {
+                                            chip(ui, k, muted());
+                                            ui.label(RichText::new(v).size(11.0).color(muted()));
+                                            ui.add_space(12.0);
+                                        }
+                                    });
+                                });
                         });
-                        });
-                        if let Some(p) = open {
-                            self.start_analysis(std::path::PathBuf::from(p));
+                        if batch {
+                            if let Some(dir) = rfd::FileDialog::new().set_title("choose a folder to triage").pick_folder() {
+                                self.triage_title = "Batch triage".into();
+                                crate::triage::RECURSIVE.store(self.batch_rec, std::sync::atomic::Ordering::Relaxed);
+                                self.triage_text = Some(crate::triage::batch_min(&dir, self.batch_min));
+                                self.batch_dir = Some(dir.clone());
+                            }
                         }
+                        if let Some(p) = open { self.start_analysis(std::path::PathBuf::from(p)); }
                         return;
                     };
                     match self.tab {
