@@ -1121,6 +1121,14 @@ pub fn unpack_emu_facts(
         let entry = oep
             .filter(|va| *va >= base && *va < img_end)
             .or_else(|| report.handoff_return.filter(|va| *va >= base && *va < img_end));
+        if from_handoff {
+            if let Some(v) = entry {
+                out.push_str(&format!(
+                    "\nthe stub had already handed over before the stop above: control came back into the image at {v:#x} (RVA {:#x}), so a fault there is the payload's own startup running into a bad address, not the unpack failing",
+                    v - base
+                ));
+            }
+        }
         if let Some(va) = entry {
             let img_hi = base
                 + p.sections
