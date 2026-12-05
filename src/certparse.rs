@@ -40,6 +40,7 @@ pub struct CertReport {
     pub signing_time_ts: i64,
     pub chain: Vec<String>,
     pub chain_complete: bool,
+    pub root_trust: String,
 }
 
 #[derive(Clone, Copy)]
@@ -338,7 +339,7 @@ fn parse_cert(b: &[u8], off: usize) -> Option<(CertDetail, usize)> {
 
 /// Walk PKCS#7 SignedData and pull out the embedded certificates + timestamp presence.
 pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
-    let mut r = CertReport::default();
+    let mut r = CertReport { root_trust: "no certificate in the blob".to_string(), ..Default::default() };
     // timestamp OIDs as raw DER bytes
     const OID_COUNTERSIG: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x06]; // 1.2.840.113549.1.9.6
     const OID_RFC3161: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x0e]; // 1.2.840.113549.1.9.16.2.14
@@ -391,12 +392,28 @@ pub fn parse_pkcs7(blob: &[u8]) -> CertReport {
             }
             None => " -> last certificate in the blob",
         };
-        r.chain.push(format!("{i}: {} valid {} .. {}{}{}", c.subject, c.not_before, c.not_after, coverage, link));
+        let eku = if c.extended_key_usage.is_empty() {
+            String::new()
+        } else {
+            format!(" [EKU: {}]", c.extended_key_usage.join(", "))
+        };
+        r.chain.push(format!("{i}: {} valid {} .. {}{}{}{}", c.subject, c.not_before, c.not_after, eku, coverage, link));
     }
     let linked_pairs = (0..r.certs.len().saturating_sub(1))
         .all(|i| !r.certs[i].issuer.is_empty() && r.certs[i].issuer == r.certs[i + 1].subject);
     let root_closes = r.certs.last().map(|c| c.self_signed).unwrap_or(false);
     r.chain_complete = r.certs.len() > 1 && linked_pairs && root_closes;
+    r.root_trust = match r.certs.last() {
+        None => "no certificate in the blob".to_string(),
+        Some(c) if c.self_signed => format!(
+            "the chain ends at a self-signed certificate ({}); whether this machine trusts it is not checked offline",
+            c.subject
+        ),
+        Some(c) => format!(
+            "the chain does not end at a self-signed certificate here: the issuer of \"{}\" is outside the blob",
+            c.subject
+        ),
+    };
     let kids = children(blob, sd.start, sd.end);
     if let Some(si_set) = kids.iter().rev().find(|t| t.tag == 0x31) {
         let signers = children(blob, si_set.start, si_set.end);
@@ -470,6 +487,7 @@ mod tests {
         ] {
             let r = parse_pkcs7(&blob);
             assert!(r.certs.is_empty());
+            assert_eq!(r.root_trust, "no certificate in the blob");
         }
     }
 }
