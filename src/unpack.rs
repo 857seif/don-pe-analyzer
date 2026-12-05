@@ -1444,6 +1444,25 @@ pub fn unpack_emu_facts(
                         )),
                         Err(e) => out.push_str(&format!("\nrebuilt image could not be written: {e}")),
                     }
+                    let entry_evidence = entry_section
+                        .map(|s| {
+                            let lo = s.virtual_address as usize;
+                            let vs = s.virtual_size as usize;
+                            let start = (s.raw_size as usize).min(vs);
+                            let written = if vs > start && lo + vs <= dump.len() {
+                                dump[lo + start..lo + vs].iter().filter(|&&b| b != 0).count()
+                            } else {
+                                0
+                            };
+                            let steps = report
+                                .sec_exec
+                                .iter()
+                                .find(|(n, _, _)| *n == s.name)
+                                .map(|(_, st, _)| *st)
+                                .unwrap_or(0);
+                            (steps, written)
+                        })
+                        .unwrap_or((0, 0));
                     let entry_bytes = match entry_section {
                         None => "missing",
                         Some(s) if s.raw_size == 0 => "nofile",
@@ -1459,9 +1478,13 @@ pub fn unpack_emu_facts(
                         entry_bytes,
                         entry_section.is_some_and(|s| {
                             let lo = s.virtual_address;
-                            let hi = lo + s.virtual_size.max(s.raw_size);
-                            p.resources.iter().any(|r| r.rva >= lo && r.rva < hi)
+                            let hi = lo + s.raw_size;
+                            s.raw_size > 0
+                                && (va - base) >= lo as u64
+                                && (va - base) < hi as u64
+                                && p.resources.iter().any(|r| r.rva >= lo && r.rva < hi)
                         }),
+                        entry_evidence,
                     ));
                     match iat {
                         IatOutcome::Built(dlls, funcs) => {
@@ -2015,6 +2038,7 @@ fn gates_block(
     machine: &str,
     entry_bytes: &str,
     entry_holds_resources: bool,
+    entry_evidence: (u64, usize),
 ) -> String {
     let mut rows: Vec<String> = Vec::new();
     let mut push = |ok: bool, name: &str, detail: String| {
@@ -2054,7 +2078,7 @@ fn gates_block(
             false,
             "entry mapping",
             format!(
-                "entry sits in {}, the section that carries the packed file's resource data - control reached it, but that is the stub's own decompressed data, not the payload's first instruction, so the entry is wrong",
+                "entry sits in {}, inside the bytes the packed file already used for resource data - control reached it, but that is the stub's own decompressed data, not the payload's first instruction, so the entry is wrong",
                 sec.name
             ),
         ),
@@ -2070,8 +2094,8 @@ fn gates_block(
             false,
             "entry mapping",
             format!(
-                "entry sits in {}, which has no file data, so the report cannot tell recovered code from stub code - the entry is unproven",
-                sec.name
+                "entry sits in {}, which has no file data to compare against; the run wrote {} byte(s) into it and executed {} step(s) there, which supports the entry but cannot certify it - the entry is unproven by the gates alone",
+                sec.name, entry_evidence.1, entry_evidence.0
             ),
         ),
         Some(sec) => push(true, "entry mapping", format!("entry sits in {}, whose bytes differ from the packed file, so the run wrote over it", sec.name)),
