@@ -7,7 +7,6 @@ What Don does for every family it names, read from the code, with the function t
 | family | what is decoded | function |
 |---|---|---|
 | UPX, including a scrambled PackHeader | NRV2B/2D/2E and LZMA, calltrick unfilter, section rebuild | `gpl::upx::unpack_pe`, `src/gpl/upx.rs:451`; external `upx -d` fallback at `src/unpack.rs:2905` |
-| ASPack 2.1, 2.12, OTHER, 2.42 | legacy literal and back-reference block tables, decoded in place | `packrec::recover` → `recover_aspack_blocks`, `src/packrec.rs:334` and `:384`; codec `packrec::legacy_lz`, `src/packrec.rs:268` |
 | MPRESS 2.12-2.19, LZMAT stub | LZMAT decode, E8/E9 fixup, import hints rebuilt into an IAT, OEP, relocations. Proven on a real file; the LZMA stub variants and 1.01-1.05 are unproven | `mpress::unpack_pe`, `src/mpress.rs:397` |
 | VMProtect, compression mode | PACKER_INFO table, LZMA blocks written into a SizeOfImage-sized image | `vmp_static::unpack` → `unpack_at`, `src/vmp_static.rs` |
 | VMProtect, sections from streams | sections only: no OEP, no import table, partial by construction | `vmprotect::recover`, `src/vmprotect.rs:120` |
@@ -18,6 +17,24 @@ PECompact does not decode at all.
 
 Anyone reading this list should assume the reverse of what the two names suggest only if they check, because MPRESS and PECompact sit next to each other in most packer lists and their capability here is not the same.
 
+## ASPack: the codec decodes real objects, and no path walks them
+
+ASPack is not in the table above because it does not decode. It is also not a name and a verdict, because every input the port needs has now been measured on three real ASPack 2.12 files (`aspack_cmd.exe`, `aspack_du.exe`, `aspack_calc.exe`, hashes recorded beside the samples).
+
+What the stub actually carries is a 12-byte `(va, size, flags)` record table at section offset 0x5d8, ending at a zero va, with 4, 5 and 4 objects in the three files - not a fixed four, and not the `count` followed by 16-byte entries that `recover_aspack_blocks` reads. The dword at 0x5d4 is zero and terminates whatever precedes the table, which is why a read there produces a nonsense size. The sizes in the table are the unpacked sizes and are smaller than the section `VirtualSize`, which is why every decode attempt sized from the header failed with "phrase overruns output".
+
+`aspack_lzx` decodes those ranges correctly. On `aspack_du.exe` object 0 the output begins `B9 C4 55 42 00 E8 09 3B 24 00`, real x86, and the decode is accepted only at the table's size. Resources are not compressed at all: that object's packed range is a valid `IMAGE_RESOURCE_DIRECTORY` in place, so the unpacker must copy it verbatim, and the codec's "huffman table is not a full set" error on it was the correct answer to a question that should not have been asked.
+
+The original entry point is recoverable on all three files, by two independent routes that agree: the `mov eax,imm32; push eax; add eax,[ebp+..]` pattern at `.aspack+0x400`, and the transfer-shape search. The three values are 0x68c9, 0x829a and 0x12d6c, each inside `.text`.
+
+What is missing is the E8/E9 fixup applied to the decoded first object, which needs the stub's mode, cmp and flag bytes. A decoder that skips it produces an image that parses, has a correct entry point and has wrong relative call targets, and no structural check can see the difference - so the fixup goes in with the decode, alongside a target-containment check: after the fixup, count `E8`/`E9` `rel32` targets that land inside an executable section, which collapses when the fixup is missing.
+
+The four legacy layouts in `ASPACK_LAYOUTS` are not a description of these files. Their signature test identifies the stub on all three, but of the four rows only `0x41f` matches, and its OEP slot at stub+0x7a4 holds executable bytes while its blocks slot at stub+0x5d8 holds the object table. Reading the table at one fixed alignment was also wrong by a byte, because these layouts mix two origins: the signature offset is measured from the stub entry point, which sits one byte into the section, while the blocks offset is measured from the section start.
+
+## PECompact: one real marker, one that is not there
+
+The `PECompact2` loader signature is present in all four real PECompact files at file offset 0x218, which is the entry point plus 0x18, preceded by `33 c0 89 08`. The `2CEP` marker at the first section header plus 16 is present in none of them; that field holds `PointerToRelocations` (0x0001b200, 0x00036c00, 0x00037c00, 0x00025200). Detection should rest on the loader signature.
+
 ## Entry point and imports only: structural repair, code sections still packed
 
 | family | what is done | function |
@@ -26,7 +43,7 @@ Anyone reading this list should assume the reverse of what the two names suggest
 
 That row is a route, not a result, and the difference matters. Every one of those families enters the same function, which starts by reading the code at the header's `AddressOfEntryPoint`. If that address does not land inside a section, the read fails before anything looks at a stub and the recovery errors out. On the four real ASPack and PECompact files we have, it does land inside one - 0x4c001, 0x2b001, 0xc0001 and 0x829a - so the stub is read and the recovery gets as far as the transfer shape below.
 
-`find_oep` then looks for exactly two shapes in the stub: `push imm32; ret`, or a relative `jmp` whose target lands in a section that is executable, is not a known packed-storage section, and is not the stub's own section. A stub that transfers control any other way cannot be recovered by this layer at all.
+`find_oep` then looks for three shapes in the stub: `push imm32; ret`; a relative `jmp` whose target lands in a section that is executable, is not a known packed-storage section, and is not the stub's own section; and `mov eax,imm32; push eax; add eax,[ebp+..]`, the ASPack transfer shape. A stub that transfers control any other way cannot be recovered by this layer. The scan runs over the stub section's own file extent, capped at 64 KiB - the earlier fixed 8192-byte window ended before the last 0x400 to 0xc00 bytes of every ASPack stub we hold.
 
 Measured on the Petite sample in hand: its entry point 0x1810b is inside `.petite`, so the stub is read; the stub holds 39 relative jumps and none of them lands anywhere `valid_oep` accepts, and there is no `push imm32; ret` in the file whose target is inside a section. Petite therefore fails for a reason that relocating the stub cannot fix.
 
@@ -47,10 +64,10 @@ The output, when it succeeds, says so in those words: entry point and import tab
 
 ## The shape of the problem
 
-Detection covers 25 section-name signatures, 17 body markers and 3 entry-point stubs, about 32 distinct families. Four of them have a decoder, one of those four (VMProtect) decodes only in compression mode, and MPRESS decodes one real stub family out of several it claims. Seven are routed to entry-point-and-imports recovery, which succeeds only on a file whose stub ends in one of two known transfer shapes - a route, not a result. Everything else is a name and a verdict.
+Detection covers 25 section-name signatures, 17 body markers and 3 entry-point stubs, about 32 distinct families. Three of them have a decoder that has been proven on a real file, one of those three (VMProtect) decodes only in compression mode, and MPRESS decodes one real stub family out of several it claims. Seven are routed to entry-point-and-imports recovery, which succeeds only on a file whose stub ends in one of three known transfer shapes - a route, not a result. ASPack has a working codec and no port. Everything else is a name and a verdict.
 
 ## Two gaps
 
-1. `src/aspack_lzx.rs` is an ASPack LZX decoder with two tests, and nothing calls it. `aspack_lzx_decompress` appears only in `tests/aspack_lzx.rs`; `src/lib.rs` declares the module and no other file references it. `aspack_identify` (`src/packrec.rs:321`) matches only the four legacy layouts, so a newer ASPack, the LZX generation, reports "no known recovery layout" while a decoder for its stream already sits in the tree. The codec is written and the wiring is missing, which makes it the cheapest real unpacker available.
+1. ASPack decodes nothing on a real file, and the codec is no longer the reason. `src/aspack_lzx.rs` decodes real ASPack 2.12 objects - `tests/aspack_lzx_real.rs` decodes object 0 of `aspack_du.exe` to real x86 at the table's own size - but no path walks the object table, applies the E8/E9 fixup and writes an image. See the ASPack section above for exactly what is measured and what is still missing.
 
 2. The seven structural-only families are seven codecs nobody has ported, and they are not equal in difficulty: FSG and Petite are small LZ-style codecs, PECompact and NsPack are larger, kkrunchy is a byte-oriented context mixer with no published format description.
