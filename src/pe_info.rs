@@ -293,6 +293,25 @@ pub struct DebugEntry {
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct IconEntry {
+    pub width: u8,
+    pub height: u8,
+    pub colors: u8,
+    pub planes: u16,
+    pub bit_count: u16,
+    pub bytes: u32,
+    pub id: u16,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct IconGroup {
+    pub name: String,
+    pub kind: String,
+    pub count: u16,
+    pub icons: Vec<IconEntry>,
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct DataDir {
     pub name: String,
     pub rva: u32,
@@ -348,6 +367,9 @@ pub struct Parsed {
     pub delay_dlls: Vec<DelayDll>,
     pub directories: Vec<DataDir>,
     pub bound_imports: Vec<BoundImport>,
+    pub string_tables: Vec<String>,
+    pub icon_groups: Vec<IconGroup>,
+    pub version_infos: Vec<(String, VersionInfo)>,
     pub checksum_computed: Option<u32>,
     pub entry_section: Option<String>,
     pub rich_marker: bool,
@@ -855,6 +877,9 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         delay_dlls: Vec::new(),
         directories: Vec::new(),
         bound_imports: Vec::new(),
+        string_tables: Vec::new(),
+        icon_groups: Vec::new(),
+        version_infos: Vec::new(),
         checksum_computed: None,
         entry_section: None,
         rich_marker: false,
@@ -991,6 +1016,91 @@ fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_si
 }
 
 impl Parsed {
+    fn collect_version_infos(&self) -> Vec<(String, VersionInfo)> {
+        let mut out = Vec::new();
+        for r in self.resources.iter().filter(|r| r.type_id == 16).take(8) {
+            if let Some(data) = self.bytes_at_rva(r.rva).map(|b| &b[..(r.size as usize).min(b.len())]) {
+                if let Some(vi) = parse_version_info(data) {
+                    out.push((r.lang_name.clone(), vi));
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_string_tables(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in self.resources.iter().filter(|r| r.type_id == 6) {
+            let Some(off) = self.rva_to_offset(r.rva) else { continue };
+            let end = (off + r.size as usize).min(self.bytes.len());
+            let d = &self.bytes[off..end];
+            let mut p = 0usize;
+            for _ in 0..16 {
+                if p + 2 > d.len() {
+                    break;
+                }
+                let n = u16::from_le_bytes([d[p], d[p + 1]]) as usize;
+                p += 2;
+                if n > 0 {
+                    let take = n.min(d.len().saturating_sub(p) / 2).min(128);
+                    let mut text = String::new();
+                    for i in 0..take {
+                        let c = u16::from_le_bytes([d[p + i * 2], d[p + i * 2 + 1]]);
+                        if c == 0 {
+                            break;
+                        }
+                        text.push(char::from_u32(c as u32).unwrap_or('?'));
+                    }
+                    p = p.saturating_add(n * 2);
+                    if !text.trim().is_empty() && out.len() < 512 {
+                        out.push(text);
+                    }
+                }
+                if p >= d.len() {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_icon_groups(&self) -> Vec<IconGroup> {
+        let mut out = Vec::new();
+        for r in self.resources.iter().filter(|r| r.type_id == 14) {
+            let Some(off) = self.rva_to_offset(r.rva) else { continue };
+            let end = (off + r.size as usize).min(self.bytes.len());
+            let d = &self.bytes[off..end];
+            if d.len() < 6 {
+                continue;
+            }
+            let ty = u16::from_le_bytes([d[2], d[3]]);
+            let count = u16::from_le_bytes([d[4], d[5]]);
+            let mut icons = Vec::new();
+            for i in 0..(count as usize).min(64) {
+                let e = 6 + i * 14;
+                if e + 14 > d.len() {
+                    break;
+                }
+                icons.push(IconEntry {
+                    width: d[e],
+                    height: d[e + 1],
+                    colors: d[e + 2],
+                    planes: u16::from_le_bytes([d[e + 4], d[e + 5]]),
+                    bit_count: u16::from_le_bytes([d[e + 6], d[e + 7]]),
+                    bytes: u32::from_le_bytes([d[e + 8], d[e + 9], d[e + 10], d[e + 11]]),
+                    id: u16::from_le_bytes([d[e + 12], d[e + 13]]),
+                });
+            }
+            out.push(IconGroup {
+                name: r.name_label.clone().unwrap_or_else(|| format!("#{}", r.id)),
+                kind: if ty == 2 { "cursor".to_string() } else { "icon".to_string() },
+                count,
+                icons,
+            });
+        }
+        out
+    }
+
     fn parse_bound_imports(&self, dir: u32) -> Vec<BoundImport> {
         let mut out = Vec::new();
         let Some(base) = self.rva_to_offset(dir) else { return out };
@@ -1140,6 +1250,31 @@ impl Parsed {
         }
         if !self.rich.is_empty() && !self.rich_marker {
             w.push("Rich entries decoded without a Rich marker".to_string());
+        }
+        for d in &self.delay_dlls {
+            if d.iat_rva != 0 && !rva_maps(&self.sections, self.bytes.len(), d.iat_rva) {
+                w.push(format!("delay-load IAT for {} (rva 0x{:x}) does not map to file bytes", d.dll, d.iat_rva));
+            }
+            if d.int_rva != 0 && !rva_maps(&self.sections, self.bytes.len(), d.int_rva) {
+                w.push(format!("delay-load INT for {} (rva 0x{:x}) does not map to file bytes", d.dll, d.int_rva));
+            }
+        }
+        if !self.bound_imports.is_empty() {
+            let imported: Vec<String> = self.imports.iter().map(|i| i.dll.to_ascii_lowercase()).collect();
+            for b in &self.bound_imports {
+                let name = b.dll.to_ascii_lowercase();
+                if !name.is_empty() && !imported.contains(&name) {
+                    w.push(format!("bound import entry {} has no matching import descriptor", b.dll));
+                }
+            }
+        }
+        for b in &self.import_bindings {
+            if b.differing > 0 && b.time_date_stamp == 0 {
+                w.push(format!(
+                    "{} IAT differs from its lookup table in {} entries with no bound-import timestamp",
+                    b.dll, b.differing
+                ));
+            }
         }
         if let (Some(o), Some(c)) = (&self.overlay, self.certs.first()) {
             if (c.file_offset as usize) < o.offset + o.size && (c.file_offset as usize) >= o.offset {
@@ -1327,6 +1462,9 @@ impl Parsed {
                 self.version_info = parse_version_info(data);
             }
         }
+        self.version_infos = self.collect_version_infos();
+        self.string_tables = self.parse_string_tables();
+        self.icon_groups = self.parse_icon_groups();
         let man = self.resources.iter().find(|r| r.type_id == 24).cloned();
         if let Some(m) = man {
             if let Some(off) = self.rva_to_offset(m.rva) {
@@ -2479,6 +2617,102 @@ mod depth_tests {
         assert_eq!(r.id, 7);
         assert_eq!(r.size, 0x40);
         assert_eq!(r.lang_name, "neutral");
+    }
+
+    #[test]
+    fn a_string_table_block_yields_its_strings() {
+        let mut b = sample();
+        let dir = OH + 96 + 2 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x100);
+        let base = 0x300usize;
+        put16(&mut b, base + 12, 0);
+        put16(&mut b, base + 14, 1);
+        put32(&mut b, base + 16, 6);
+        put32(&mut b, base + 20, 0x8000_0080);
+        let sub = base + 0x80;
+        put16(&mut b, sub + 12, 0);
+        put16(&mut b, sub + 14, 1);
+        put32(&mut b, sub + 16, 1);
+        put32(&mut b, sub + 20, 0xc0);
+        let leaf = base + 0xc0;
+        put32(&mut b, leaf, 0x1140);
+        put32(&mut b, leaf + 4, 0x40);
+        let data = base + 0x40;
+        put16(&mut b, data, 5);
+        for (i, c) in "Hello".encode_utf16().enumerate() {
+            put16(&mut b, data + 2 + i * 2, c);
+        }
+        let p = parse(b).expect("parse");
+        assert_eq!(p.string_tables, vec!["Hello".to_string()], "{:?}", p.string_tables);
+    }
+
+    #[test]
+    fn an_icon_group_lists_its_images() {
+        let mut b = sample();
+        let dir = OH + 96 + 2 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x100);
+        let base = 0x300usize;
+        put16(&mut b, base + 12, 0);
+        put16(&mut b, base + 14, 1);
+        put32(&mut b, base + 16, 14);
+        put32(&mut b, base + 20, 0x8000_0080);
+        let sub = base + 0x80;
+        put16(&mut b, sub + 12, 0);
+        put16(&mut b, sub + 14, 1);
+        put32(&mut b, sub + 16, 1);
+        put32(&mut b, sub + 20, 0xc0);
+        let leaf = base + 0xc0;
+        put32(&mut b, leaf, 0x1140);
+        put32(&mut b, leaf + 4, 0x40);
+        let data = base + 0x40;
+        put16(&mut b, data, 0);
+        put16(&mut b, data + 2, 1);
+        put16(&mut b, data + 4, 2);
+        let e = data + 6;
+        b[e] = 16;
+        b[e + 1] = 16;
+        b[e + 2] = 0;
+        put16(&mut b, e + 4, 1);
+        put16(&mut b, e + 6, 32);
+        put32(&mut b, e + 8, 0x2e8);
+        put16(&mut b, e + 12, 1);
+        let e2 = e + 14;
+        b[e2] = 32;
+        b[e2 + 1] = 32;
+        put16(&mut b, e2 + 6, 32);
+        put16(&mut b, e2 + 12, 2);
+        let p = parse(b).expect("parse");
+        assert_eq!(p.icon_groups.len(), 1, "{:?}", p.icon_groups.len());
+        let g = &p.icon_groups[0];
+        assert_eq!(g.kind, "icon");
+        assert_eq!(g.count, 2);
+        assert_eq!(g.icons.len(), 2);
+        assert_eq!(g.icons[0].width, 16);
+        assert_eq!(g.icons[0].bit_count, 32);
+        assert_eq!(g.icons[0].bytes, 0x2e8);
+        assert_eq!(g.icons[0].id, 1);
+        assert_eq!(g.icons[1].width, 32);
+    }
+
+    #[test]
+    fn a_bound_import_without_an_import_descriptor_is_reported() {
+        let mut b = sample();
+        let dir = OH + 96 + 11 * 8;
+        put32(&mut b, dir, 0x1100);
+        put32(&mut b, dir + 4, 0x40);
+        let t = 0x300usize;
+        put32(&mut b, t, 1_600_000_000);
+        put16(&mut b, t + 4, 0x20);
+        put16(&mut b, t + 6, 0);
+        b[t + 0x20..t + 0x20 + 13].copy_from_slice(b"KERNEL32.dll\0");
+        let p = parse(b).expect("parse");
+        assert!(
+            p.warnings.iter().any(|w| w.contains("no matching import descriptor")),
+            "{:?}",
+            p.warnings
+        );
     }
 
     #[test]
