@@ -93,6 +93,70 @@ fn behaviour_html(t: &crate::verdict::Threat) -> String {
     )
 }
 
+
+/// Append the two-file comparison to a Markdown report.
+pub fn append_comparison_md(body: &str, cmp: &crate::diff::Diff) -> String {
+    format!("{}\n\n{}", body, crate::diff::to_markdown(cmp))
+}
+
+/// Append the same comparison to an HTML report, keeping its headings and list.
+pub fn append_comparison_html(body: &str, cmp: &crate::diff::Diff) -> String {
+    let md = crate::diff::to_markdown(cmp);
+    let mut s = String::from("<div class=card><h2 style=margin-top:0>Two-file comparison</h2>");
+    let mut in_list = false;
+    for line in md.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == "## Two-file comparison" {
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("### ") {
+            if in_list { s.push_str("</ul>"); in_list = false; }
+            s.push_str(&format!("<h3>{}</h3>", esc(h)));
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("## ") {
+            if in_list { s.push_str("</ul>"); in_list = false; }
+            s.push_str(&format!("<h3>{}</h3>", esc(h)));
+            continue;
+        }
+        if let Some(i) = t.strip_prefix("- ") {
+            if !in_list { s.push_str("<ul>"); in_list = true; }
+            s.push_str(&format!("<li>{}</li>", esc(i)));
+            continue;
+        }
+        if in_list { s.push_str("</ul>"); in_list = false; }
+        s.push_str(&format!("<p>{}</p>", esc(t.trim_matches('*').trim_end_matches(':'))));
+    }
+    if in_list { s.push_str("</ul>"); }
+    s.push_str("</div>");
+    format!("{body}\n{s}")
+}
+
+/// The comparison as one object, for the JSON export.
+pub fn comparison_json(cmp: &crate::diff::Diff) -> serde_json::Value {
+    serde_json::json!({
+        "a": cmp.file_a,
+        "b": cmp.file_b,
+        "identical": cmp.same_file,
+        "shared_blocks_pct": cmp.shared_blocks_pct,
+        "lines": crate::diff::human_lines(cmp),
+        "markdown": crate::diff::to_markdown(cmp),
+    })
+}
+
+/// Put the comparison into a JSON report body that is already a JSON object.
+pub fn merge_comparison_json(body: &str, cmp: &crate::diff::Diff) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(mut v) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("comparison".to_string(), comparison_json(cmp));
+            }
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| body.to_string())
+        }
+        Err(_) => body.to_string(),
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
