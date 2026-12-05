@@ -174,6 +174,10 @@ pub struct ReportData<'a> {
     pub mitre: &'a [MitreHit],
     pub score: &'a CapabilityScore,
     pub stack_strings: &'a [StackString],
+    /// How much each empty result was based on: what was examined, in units
+    pub stack_functions: usize,
+    pub api_hits_checked: usize,
+    pub strings_examined: usize,
     pub api_sites: &'a [(String, Vec<u64>)],
     pub previews: &'a [DecodePreview],
 }
@@ -239,7 +243,7 @@ pub fn html(d: &ReportData) -> String {
     let hot_html: String = {
         let hot = crate::entropy::hot_regions(p);
         if hot.is_empty() {
-            "<span class=dim>none: no section is both large and high-entropy</span>".into()
+            format!("<span class=dim>none - {} section(s) checked for at least 4096 bytes on disk at or above 7.2 bits/byte, debug sections excluded</span>", p.sections.len())
         } else {
             let items: String = hot
                 .iter()
@@ -268,7 +272,7 @@ pub fn html(d: &ReportData) -> String {
         .collect();
     mitre_html.push_str(&behaviour_html(&d.verdict.threat));
     let ioc_html = format!(
-        "<h3>URLs ({})</h3>{}<h3>IPv4 ({})</h3>{}<h3>domains ({})</h3>{}<h3>emails ({})</h3>{}",
+        "<h3>URLs ({})</h3>{}<h3>IPv4 ({})</h3>{}<h3>domains ({})</h3>{}<h3>emails ({})</h3>{}<p class=dim>searched {} extracted string(s); no other source feeds these lists</p>",
         d.iocs.urls.len(),
         list(&d.iocs.urls),
         d.iocs.ips.len(),
@@ -277,6 +281,7 @@ pub fn html(d: &ReportData) -> String {
         list(&d.iocs.domains),
         d.iocs.emails.len(),
         list(&d.iocs.emails),
+        d.strings_examined,
     );
     let ep_html: String = {
         let mut t = String::new();
@@ -306,7 +311,7 @@ pub fn html(d: &ReportData) -> String {
         .map(|s| format!("<li>{}</li>", esc(s)))
         .collect();
     let sites_html: String = if d.api_sites.is_empty() {
-        "<span class=dim>none resolved</span>".into()
+        format!("<span class=dim>none resolved - looked for code references to {} interesting API(s) in the disassembly; direct calls + IAT loads only</span>", d.api_hits_checked)
     } else {
         let items: String = d.api_sites.iter()
             .map(|(api, sites)| {
@@ -317,7 +322,11 @@ pub fn html(d: &ReportData) -> String {
         format!("<p class=dim>code references from disassembly; direct calls + IAT loads only</p><ul>{items}</ul>")
     };
     let stack_html: String = if d.stack_strings.is_empty() {
-        "<span class=dim>none found</span>".into()
+        if d.stack_functions == 0 {
+            "<span class=dim>none found - not examined: stack-string scanning needs x86/x64 disassembly</span>".into()
+        } else {
+            format!("<span class=dim>none found - scanned {} function(s) for strings assembled on the stack</span>", d.stack_functions)
+        }
     } else {
         let items: String = d.stack_strings.iter().take(100)
             .map(|s| format!("<li><code>{}</code> {}</li>", esc(&s.va), esc(&s.text)))
@@ -383,7 +392,7 @@ td.k{{color:#6a7788}}ul{{margin:4px 0}}li{{margin:1px 0}}
         machine = row("machine", &h.machine),
         bits = row("bits", &h.bits.to_string()),
         stamp = row("timestamp", &format!("{} (forgeable)", h.timestamp_utc)),
-        signals = if signals.is_empty() { "<li class=dim>none</li>".into() } else { signals },
+        signals = if signals.is_empty() { "<li class=dim>none - no rule in the verdict set fired; we did not count how many rules were evaluated</li>".into() } else { signals },
         nsec = p.sections.len(),
         sections = sections,
         compiler = compiler_html,
@@ -395,7 +404,7 @@ td.k{{color:#6a7788}}ul{{margin:4px 0}}li{{margin:1px 0}}
         mitre = mitre_html,
         score2 = d.score.score,
         level = esc(&d.score.level),
-        netimp = if netimp.is_empty() { "<li class=dim>none</li>".into() } else { netimp },
+        netimp = if netimp.is_empty() { format!("<li class=dim>none - 0 of {} import(s) fall in a network category</li>", p.imports.len() + p.delay_imports.len()) } else { netimp },
         endpoints = ep_html,
         iocs = ioc_html,
         nimp = p.imports.len() + p.delay_imports.len(),
@@ -453,7 +462,7 @@ pub fn markdown(d: &ReportData) -> String {
     {
         let hot = crate::entropy::hot_regions(p);
         if hot.is_empty() {
-            s.push_str("none: no section is both large and high-entropy\n\n");
+            s.push_str(&format!("none - {} section(s) checked for at least 4096 bytes on disk at or above 7.2 bits/byte, debug sections excluded\n\n", p.sections.len()));
         }
         for (n, sz, e, sh) in hot.iter().take(4) {
             s.push_str(&format!("- `{}` - {} bytes, entropy {:.2}, {:.0}% of the file: compressed or encrypted payload, not recovered by the static report\n", n, sz, e, sh));
@@ -477,7 +486,11 @@ pub fn markdown(d: &ReportData) -> String {
     s.push_str("heuristic keys applied statically - no execution, keys unverified, output may be garbage\n\n");
     s.push_str("## stack strings (heuristic)\n\n");
     if d.stack_strings.is_empty() {
-        s.push_str("none found\n\n");
+        if d.stack_functions == 0 {
+            s.push_str("none found - not examined: stack-string scanning needs x86/x64 disassembly\n\n");
+        } else {
+            s.push_str(&format!("none found - scanned {} function(s) for strings assembled on the stack\n\n", d.stack_functions));
+        }
     }
     for ss in d.stack_strings.iter().take(100) {
         s.push_str(&format!("- `{}` {}\n", ss.va, ss.text));
@@ -485,7 +498,7 @@ pub fn markdown(d: &ReportData) -> String {
     s.push_str("\nassembled by immediate-to-stack movs - static only, nothing executed\n\n");
     s.push_str("## interesting-API call sites\n\n");
     if d.api_sites.is_empty() {
-        s.push_str("none resolved\n\n");
+        s.push_str(&format!("none resolved - looked for code references to {} interesting API(s) in the disassembly; direct calls + IAT loads only\n\n", d.api_hits_checked));
     }
     for (api, sites) in d.api_sites {
         let list: Vec<String> = sites.iter().take(8).map(|x| format!("{x:#x}")).collect();
@@ -516,6 +529,7 @@ pub fn markdown(d: &ReportData) -> String {
         }
         s.push('\n');
     }
+    s.push_str(&format!("searched {} extracted string(s) for these four kinds; no other source feeds these lists\n\n", d.strings_examined));
     s.push_str("### endpoints by region\n\n");
     if d.endpoints.endpoints.is_empty() {
         s.push_str("- none found in the bytes that were read\n");

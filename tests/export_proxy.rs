@@ -40,9 +40,9 @@ fn report_data<'a>(
     path: &'a str, p: &'a pe_info::Parsed, h: &'a hashes::Hashes, v: &'a verdict::Verdict,
     dets: &'a [compiler::Detection], pk: &'a [packers::PackerHit], ni: &'a [netscan::NetImport],
     io: &'a strings::Iocs, m: &'a [mitre::MitreHit], sc: &'a mitre::CapabilityScore,
-    ss: &'a [stackstr::StackString], pv: &'a [deobf::DecodePreview], ep: &'a netscan::EndpointScan,
+    ss: &'a [stackstr::StackString], pv: &'a [deobf::DecodePreview], ep: &'a netscan::EndpointScan, sf: usize, ah: usize, se: usize,
 ) -> report::ReportData<'a> {
-    report::ReportData { path, p, hashes: h, verdict: v, compiler: dets, packers: pk, net_imports: ni, iocs: io, endpoints: ep, mitre: m, score: sc, stack_strings: ss, previews: pv, api_sites: &[] }
+    report::ReportData { path, p, hashes: h, verdict: v, compiler: dets, packers: pk, net_imports: ni, iocs: io, endpoints: ep, mitre: m, score: sc, stack_strings: ss, stack_functions: sf, api_hits_checked: ah, strings_examined: se, previews: pv, api_sites: &[] }
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn report_includes_stack_strings_and_previews() {
     let ss = stackstr::scan(&p);
     let pv = deobf::preview(&p, &keyscan::scan(&p));
     let ep = netscan::endpoints_from_file(&p, &io);
-    let d = report_data(path, &p, &h, &v, &dets, &pk, &ni, &io, &m, &sc, &ss, &pv, &ep);
+    let d = report_data(path, &p, &h, &v, &dets, &pk, &ni, &io, &m, &sc, &ss, &pv, &ep, ss.len(), hits.len(), s.len());
     let html = report::html(&d);
     let md = report::markdown(&d);
     assert!(html.contains("Decode preview"), "html missing decode preview card");
@@ -75,4 +75,32 @@ fn report_includes_stack_strings_and_previews() {
         assert!(html.contains(&first.strings[0].text), "html missing preview string {}", first.strings[0].text);
         assert!(md.contains(&first.strings[0].text), "md missing preview string");
     }
+}
+
+#[test]
+fn an_empty_result_carries_its_denominator_and_its_method() {
+    let p = load("t64-crypto.exe");
+    let path = "tests/fixtures/t64-crypto.exe";
+    let s = strings::extract(&p.bytes, 5);
+    let io = strings::find_iocs(&s);
+    let ni = netscan::net_imports(&p.imports.iter().chain(p.delay_imports.iter()).cloned().collect::<Vec<_>>());
+    let v = verdict::analyze(&p);
+    let h = hashes::compute(&p.bytes, &p.imports, &p.sections);
+    let dets = compiler::detect(&p, &s);
+    let hits = apis::scan(&p.imports, &p.delay_imports);
+    let pk = packers::detect(&p);
+    let m = mitre::map(&hits);
+    let sc = mitre::score(&hits);
+    let (ss, funcs) = stackstr::scan_counted(&p);
+    let pv = deobf::preview(&p, &keyscan::scan(&p));
+    let ep = netscan::endpoints_from_file(&p, &io);
+    let d = report_data(path, &p, &h, &v, &dets, &pk, &ni, &io, &m, &sc, &ss, &pv, &ep, funcs, hits.len(), s.len());
+    let md = report::markdown(&d);
+    assert!(md.contains("interesting API(s) in the disassembly"), "{md}");
+    assert!(md.contains("scanned ") || md.contains("not examined"), "{md}");
+    assert!(md.contains("section(s) checked for at least 4096 bytes"), "{md}");
+    assert!(md.contains("extracted string(s)"), "{md}");
+    let html = report::html(&d);
+    assert!(html.contains("interesting API(s) in the disassembly"), "html lost the method line");
+    assert!(html.contains("section(s) checked for at least 4096 bytes"), "html lost the threshold line");
 }

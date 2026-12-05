@@ -1992,10 +1992,12 @@ fn main() -> Result<()> {
                 Some(don::vt::lookup(&key, &h.sha256, false).map_err(|e| anyhow::anyhow!(e))?)
             } else { None };
             let ep = netscan::endpoints(&p, &s);
+            let (stack, stack_functions) = stackstr::scan_counted(&p);
             let d = report::ReportData {
                 path: &cli.file, p: &p, hashes: &h, verdict: &v, compiler: &dets,
                 packers: &pk, net_imports: &ni, iocs: &io, endpoints: &ep, mitre: &m, score: &sc,
-                stack_strings: &stackstr::scan(&p), previews: &deobf::preview(&p, &keyscan::scan(&p)),
+                stack_strings: &stack, stack_functions, previews: &deobf::preview(&p, &keyscan::scan(&p)),
+                api_hits_checked: hits.len(), strings_examined: s.len(),
                 api_sites: &api_sites,
             };
             let mut wrote = false;
