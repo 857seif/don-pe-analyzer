@@ -3101,7 +3101,14 @@ impl Emu {
                 self.log_api(dll, n, format!("buf {buf:#x}"), format!("\"{path}\""));
             }
             (_, "GetProcAddress") => {
-                let fname = self.arg_str(1, false);
+                let name_va = self.arg(1);
+                let raw = if name_va == 0 { String::new() } else { self.mem.read_cstr(name_va, false, 260) };
+                if raw.is_empty() && name_va > 0x10000 {
+                    self.log_api(dll, n, format!("module {:#x}, no name at {name_va:#x}", self.arg(0)), "0 (the pointer holds no name)".into());
+                    self.ret(0);
+                    return;
+                }
+                let fname = if raw.is_empty() { format!("{name_va:#x}") } else { raw };
                 let lib = self
                     .handles
                     .get(&self.arg(0))
