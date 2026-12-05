@@ -1444,14 +1444,19 @@ pub fn unpack_emu_facts(
                         )),
                         Err(e) => out.push_str(&format!("\nrebuilt image could not be written: {e}")),
                     }
-                    let entry_is_packer_section = entry_sec_packed;
+                    let entry_bytes = match entry_section {
+                        None => "missing",
+                        Some(s) if s.raw_size == 0 => "nofile",
+                        Some(_) if entry_sec_packed => "unchanged",
+                        Some(_) => "changed",
+                    };
                     out.push_str(&gates_block(
                         &rebuilt,
                         rebuilt_parsed.as_ref(),
                         &iat,
                         va - base,
                         &p.headers.machine,
-                        entry_is_packer_section,
+                        entry_bytes,
                     ));
                     match iat {
                         IatOutcome::Built(dlls, funcs) => {
@@ -2003,7 +2008,7 @@ fn gates_block(
     iat: &IatOutcome,
     entry_rva: u64,
     machine: &str,
-    entry_is_packer_section: bool,
+    entry_bytes: &str,
 ) -> String {
     let mut rows: Vec<String> = Vec::new();
     let mut push = |ok: bool, name: &str, detail: String| {
@@ -2038,16 +2043,24 @@ fn gates_block(
         })
     });
     match entry_sec {
-        Some(sec) if sec.executable && entry_is_packer_section => push(
+        Some(sec) if !sec.executable => push(false, "entry mapping", format!("entry sits in {} which is not executable - the loader refuses the image and the rebuilt file will not load", sec.name)),
+        Some(sec) if entry_bytes == "unchanged" => push(
             false,
             "entry mapping",
             format!(
-                "entry sits in {}, whose bytes are unchanged from the packed file - the rebuilt file would run the stub again rather than the payload, so no payload entry was recovered",
+                "entry sits in {}, whose bytes are unchanged from the packed file - that is the stub's own code, not recovered payload, so no payload entry was recovered",
                 sec.name
             ),
         ),
-        Some(sec) if sec.executable => push(true, "entry mapping", format!("entry sits in {} which is mapped executable", sec.name)),
-        Some(sec) => push(false, "entry mapping", format!("entry sits in {} which is not executable - the loader refuses the image and the rebuilt file will not load", sec.name)),
+        Some(sec) if entry_bytes == "nofile" => push(
+            false,
+            "entry mapping",
+            format!(
+                "entry sits in {}, which has no file data, so the report cannot tell recovered code from stub code - the entry is unproven",
+                sec.name
+            ),
+        ),
+        Some(sec) => push(true, "entry mapping", format!("entry sits in {}, whose bytes differ from the packed file, so the run wrote over it", sec.name)),
         None => push(false, "entry mapping", "no section maps the entry RVA - the loader refuses the image and the rebuilt file will not load".into()),
     }
     let modules: Vec<String> = parsed
