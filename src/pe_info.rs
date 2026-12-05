@@ -582,6 +582,7 @@ pub struct ExceptionFacts {
     pub unfinished: bool,
     pub stopped_at: Option<u32>,
     pub capped: bool,
+    pub unwind_unmapped: usize,
 }
 
 impl ExceptionFacts {
@@ -620,6 +621,112 @@ impl ExceptionFacts {
                         "the exception table was read to the 4096-entry cap without reaching its end, so there may be more than {} entries",
                         self.entries
                     ));
+                }
+                if self.entries > 0 && self.unwind_unreadable == self.entries {
+                    if self.unwind_unmapped == self.entries {
+                        out.push(
+                            "none of them resolves: every unwind rva is outside the file's sections, so the table is stale and names unwind records this file does not hold"
+                                .to_string(),
+                        );
+                    } else {
+                        out.push(
+                            "none of them resolves: the entries are in the file, but no unwind record in them decodes"
+                                .to_string(),
+                        );
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// A pointer a load configuration declares: the security cookie, or the safe
+/// exception handler table.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct LoadConfigPointer {
+    pub va: u64,
+    pub rva: Option<u32>,
+    pub section: Option<String>,
+    pub maps_to_file_bytes: bool,
+    pub writable: bool,
+}
+
+impl LoadConfigPointer {
+    fn where_it_lives(&self) -> String {
+        let Some(rva) = self.rva else {
+            return format!("va 0x{:x}, below the image base", self.va);
+        };
+        let mut s = format!("at rva 0x{rva:x}");
+        match &self.section {
+            Some(n) => s.push_str(&format!(" in section {n}")),
+            None => s.push_str(" outside every section"),
+        }
+        s.push_str(if self.maps_to_file_bytes { ", bytes on disk" } else { ", no bytes on disk" });
+        if self.writable {
+            s.push_str(", in a writable section");
+        }
+        s
+    }
+}
+
+/// The load configuration directory: absent, unreadable, or present with the
+/// two fields that decide whether a handler can run.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct LoadConfigFacts {
+    pub state: Presence,
+    pub reason: Option<String>,
+    pub declared_size: u32,
+    pub cookie: Option<LoadConfigPointer>,
+    pub cookie_beyond_size: bool,
+    pub seh_table: Option<LoadConfigPointer>,
+    pub seh_count: u64,
+    pub seh_beyond_size: bool,
+    pub seh_entries_readable: usize,
+}
+
+impl LoadConfigFacts {
+    pub fn lines(&self) -> Vec<String> {
+        match self.state {
+            Presence::Absent => vec![format!(
+                "no load configuration: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Unreadable => vec![format!(
+                "the load configuration could not be read: {}",
+                self.reason.clone().unwrap_or_default()
+            )],
+            Presence::Present => {
+                let mut out = vec![format!("load configuration: {} bytes declared", self.declared_size)];
+                match &self.cookie {
+                    Some(c) => out.push(format!("security cookie {}", c.where_it_lives())),
+                    None if self.cookie_beyond_size => out.push(format!(
+                        "the declared {} bytes end before the security cookie field, so a cookie there is not part of this structure",
+                        self.declared_size
+                    )),
+                    None => out.push("no security cookie is declared".to_string()),
+                }
+                if self.seh_beyond_size {
+                    out.push(format!(
+                        "the declared {} bytes end before the safe exception handler table fields, so a table there is not part of this structure",
+                        self.declared_size
+                    ));
+                } else {
+                    match (&self.seh_table, self.seh_count) {
+                        (Some(t), n) if n > 0 => out.push(format!(
+                            "safe exception handler table: {n} entries, {} of them map to file bytes; the table is {}",
+                            self.seh_entries_readable,
+                            t.where_it_lives()
+                        )),
+                        (Some(t), _) => out.push(format!(
+                            "a safe exception handler table pointer is declared with a count of 0, so it registers no handler; it is {}",
+                            t.where_it_lives()
+                        )),
+                        (None, n) if n > 0 => out.push(format!(
+                            "a safe exception handler table count of {n} is declared with no table pointer"
+                        )),
+                        (None, _) => out.push("no safe exception handler table is declared".to_string()),
+                    }
                 }
                 out
             }
@@ -2049,6 +2156,72 @@ impl Parsed {
         }
     }
 
+    pub fn load_config_facts(&self) -> LoadConfigFacts {
+        let (rva, size) = self.dir(10);
+        if rva == 0 {
+            return LoadConfigFacts {
+                state: Presence::Absent,
+                reason: Some("the load config data directory entry is zero".to_string()),
+                ..Default::default()
+            };
+        }
+        let Some(lc) = &self.load_config else {
+            let reason = if self.rva_to_offset(rva).is_none() {
+                format!("the load configuration at rva 0x{rva:x} does not map to file bytes")
+            } else if size < 4 {
+                format!("the load configuration entry at rva 0x{rva:x} is {size} bytes, too short for its own size field")
+            } else {
+                format!("no load configuration could be read at rva 0x{rva:x}")
+            };
+            return LoadConfigFacts { state: Presence::Unreadable, reason: Some(reason), ..Default::default() };
+        };
+        let is64 = self.headers.bits == 64;
+        let (cookie_off, seh_off, cnt_off) = if is64 { (88u32, 96u32, 104u32) } else { (60u32, 64u32, 68u32) };
+        let ptr = if is64 { 8u32 } else { 4 };
+        let declared = lc.size;
+        let cookie_beyond_size = declared < cookie_off + ptr;
+        let seh_beyond_size = declared < cnt_off + ptr;
+        let pointer = |va: u64| -> LoadConfigPointer {
+            let rva = if va >= self.headers.image_base { Some((va - self.headers.image_base) as u32) } else { None };
+            let sec = rva.and_then(|r| self.section_of_rva(r));
+            LoadConfigPointer {
+                va,
+                rva,
+                section: sec.map(|s| s.name.clone()),
+                maps_to_file_bytes: rva.map(|r| self.rva_to_offset(r).is_some()).unwrap_or(false),
+                writable: sec.map(|s| s.writable).unwrap_or(false),
+            }
+        };
+        let cookie = if cookie_beyond_size { None } else { lc.security_cookie.map(pointer) };
+        let (seh_table, seh_count) = if seh_beyond_size {
+            (None, 0)
+        } else {
+            (lc.se_handler_table.map(pointer), lc.se_handler_count)
+        };
+        let mut seh_entries_readable = 0usize;
+        if let (Some(t), true) = (&seh_table, seh_count > 0) {
+            if let Some(base_rva) = t.rva {
+                let n = (seh_count as usize).min(4096);
+                for i in 0..n {
+                    if self.u32_at(base_rva.saturating_add((i as u32).saturating_mul(4))).is_some() {
+                        seh_entries_readable += 1;
+                    }
+                }
+            }
+        }
+        LoadConfigFacts {
+            state: Presence::Present,
+            reason: None,
+            declared_size: declared,
+            cookie,
+            cookie_beyond_size,
+            seh_table,
+            seh_count,
+            seh_beyond_size,
+            seh_entries_readable,
+        }
+    }
+
     pub fn exception_facts(&self) -> ExceptionFacts {
         let (rva, size) = self.dir(3);
         if rva == 0 {
@@ -2078,6 +2251,11 @@ impl Parsed {
             0
         };
         let entries = self.exceptions.len();
+        let unwind_unmapped = self
+            .exceptions
+            .iter()
+            .filter(|e| e.unwind.is_none() && self.rva_to_offset(e.unwind_rva).is_none())
+            .count();
         let unfinished = entries < wanted;
         ExceptionFacts {
             state: Presence::Present,
@@ -2087,6 +2265,7 @@ impl Parsed {
             unfinished,
             stopped_at: if unfinished { Some(rva.saturating_add((entries as u32).saturating_mul(12))) } else { None },
             capped: claimed > 4096 && entries == 4096,
+            unwind_unmapped,
         }
     }
 
@@ -4052,6 +4231,141 @@ mod depth_tests {
     }
 
     #[test]
+    fn a_real_fixture_with_a_load_config_reports_cookie_and_handler_table() {
+        let src = fixture("t64-signed-real.exe");
+        let clean = parse(src.clone()).expect("parse");
+        let base = clean.headers.image_base;
+        let pe = rd32(&src, 0x3c) as usize;
+        let opt = pe + 24;
+        let dd = opt + if u16::from_le_bytes([src[opt], src[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let rva = room_in_rdata(&src, 0x80);
+        let off = clean.rva_to_offset(rva).expect("mapped") as usize;
+        let mut b = src.clone();
+        put32(&mut b, dd + 8 * 10, rva);
+        put32(&mut b, dd + 8 * 10 + 4, 0x78);
+        put32(&mut b, off, 0x78);
+        put64(&mut b, off + 88, base + 0x14010);
+        put64(&mut b, off + 96, base + rva as u64 + 0x78);
+        put64(&mut b, off + 104, 2);
+        put32(&mut b, off + 0x78, 0x1000);
+        put32(&mut b, off + 0x7c, 0x1074);
+        let p = parse(b.clone()).expect("a real file with a load config must parse");
+        let f = p.load_config_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.declared_size, 0x78);
+        let c = f.cookie.as_ref().expect("cookie");
+        assert_eq!(c.rva, Some(0x14010));
+        assert_eq!(c.section.as_deref(), Some(".data"));
+        assert!(c.writable);
+        assert!(c.maps_to_file_bytes);
+        assert_eq!(f.seh_count, 2);
+        assert_eq!(f.seh_entries_readable, 2);
+        assert_eq!(
+            f.lines()[1],
+            "security cookie at rva 0x14010 in section .data, bytes on disk, in a writable section"
+        );
+        assert_eq!(
+            f.lines()[2],
+            format!(
+                "safe exception handler table: 2 entries, 2 of them map to file bytes; the table is at rva 0x{:x} in section .rdata, bytes on disk",
+                rva + 0x78
+            )
+        );
+        assert_eq!(p.sections.len(), clean.sections.len());
+        assert!(p.bytes == b, "the kept bytes are the file as it is");
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.starts_with("load configuration: 120 bytes declared")), "{:?}", pr.structure);
+    }
+
+    #[test]
+    fn load_config_absent_says_the_directory_entry_is_zero() {
+        let f = parse(sample()).expect("parse").load_config_facts();
+        assert_eq!(f.state, Presence::Absent);
+        assert_eq!(f.lines(), vec!["no load configuration: the load config data directory entry is zero".to_string()]);
+    }
+
+    #[test]
+    fn load_config_unreadable_says_why() {
+        let mut b = sample();
+        with_dir(&mut b, 10, 0x5000, 0x40);
+        let f = parse(b).expect("parse").load_config_facts();
+        assert_eq!(f.state, Presence::Unreadable);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "the load configuration could not be read: the load configuration at rva 0x5000 does not map to file bytes"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn load_config_with_nothing_declared_says_so() {
+        let mut b = sample();
+        with_dir(&mut b, 10, 0x1100, 0x48);
+        put32(&mut b, 0x300, 0x48);
+        let f = parse(b).expect("parse").load_config_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "load configuration: 72 bytes declared".to_string(),
+                "no security cookie is declared".to_string(),
+                "no safe exception handler table is declared".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn load_config_says_where_the_cookie_and_the_handler_table_live() {
+        let mut b = sample();
+        with_dir(&mut b, 10, 0x1100, 0x48);
+        put32(&mut b, 0x300, 0x48);
+        put32(&mut b, 0x300 + 60, 0x40_1000);
+        put32(&mut b, 0x300 + 64, 0x40_11f8);
+        put32(&mut b, 0x300 + 68, 4);
+        put32(&mut b, 0x19c, 0xe000_0020);
+        put32(&mut b, 0x3f8, 0x1000);
+        put32(&mut b, 0x3fc, 0x1010);
+        let f = parse(b).expect("parse").load_config_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert_eq!(f.seh_count, 4);
+        assert_eq!(f.seh_entries_readable, 2);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "load configuration: 72 bytes declared".to_string(),
+                "security cookie at rva 0x1000 in section .text, bytes on disk, in a writable section".to_string(),
+                "safe exception handler table: 4 entries, 2 of them map to file bytes; the table is at rva 0x11f8 in section .text, bytes on disk, in a writable section".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn load_config_fields_beyond_its_declared_size_are_not_part_of_it() {
+        let mut b = sample();
+        with_dir(&mut b, 10, 0x1100, 0x48);
+        put32(&mut b, 0x300, 16);
+        put32(&mut b, 0x300 + 60, 0x40_1000);
+        put32(&mut b, 0x300 + 64, 0x40_11f8);
+        put32(&mut b, 0x300 + 68, 4);
+        let f = parse(b).expect("parse").load_config_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert!(f.cookie.is_none());
+        assert!(f.cookie_beyond_size);
+        assert!(f.seh_table.is_none());
+        assert!(f.seh_beyond_size);
+        assert_eq!(
+            f.lines(),
+            vec![
+                "load configuration: 16 bytes declared".to_string(),
+                "the declared 16 bytes end before the security cookie field, so a cookie there is not part of this structure".to_string(),
+                "the declared 16 bytes end before the safe exception handler table fields, so a table there is not part of this structure".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn exceptions_absent_says_the_directory_entry_is_zero() {
         let f = parse(sample()).expect("parse").exception_facts();
         assert_eq!(f.state, Presence::Absent);
@@ -4111,6 +4425,25 @@ mod depth_tests {
                 "the exception table stops after 1 entry at rva 0x11fc because the bytes ran out mid-entry".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn a_stale_exception_table_says_the_table_survived_and_nothing_resolves() {
+        let src = fixture("t64-upx.exe");
+        let p = parse(src).expect("parse");
+        let f = p.exception_facts();
+        assert_eq!(f.state, Presence::Present);
+        assert!(f.entries > 0);
+        assert_eq!(f.unwind_unreadable, f.entries);
+        assert_eq!(f.unwind_unmapped, f.entries);
+        let lines = f.lines();
+        assert!(
+            lines.iter().any(|l| l
+                == "none of them resolves: every unwind rva is outside the file's sections, so the table is stale and names unwind records this file does not hold"),
+            "{lines:?}"
+        );
+        let pr = crate::profile::build(&p, &[], None);
+        assert!(pr.structure.iter().any(|l| l.contains("the table is stale")), "{:?}", pr.structure);
     }
 
     #[test]

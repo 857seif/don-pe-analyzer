@@ -2,7 +2,7 @@
 //! optionally, the fake-environment emulator trace into a plain-language answer to
 //! "what does this file do, how does it encrypt, where does it write, what might it be".
 //! Static evidence only: a guess is a lead for the analyst, never a verdict.
-use crate::pe_info::{DebugFacts, DelayImportFacts, DllImportStats, ExceptionFacts, Parsed, PdbFact, ResourceFact, RichFacts, SectionFact, TlsFacts};
+use crate::pe_info::{DebugFacts, DelayImportFacts, DllImportStats, ExceptionFacts, LoadConfigFacts, Parsed, PdbFact, ResourceFact, RichFacts, SectionFact, TlsFacts};
 use serde::Serialize;
 
 #[derive(Serialize, Debug, Clone)]
@@ -64,6 +64,7 @@ pub struct Profile {
     pub debug: DebugFacts,
     pub tls: TlsFacts,
     pub exceptions: ExceptionFacts,
+    pub load_config: LoadConfigFacts,
     pub sections: Vec<SectionFact>,
     pub overlay: Option<OverlayFact>,
     pub signing: Option<SigningFacts>,
@@ -315,6 +316,8 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     pr.structure.extend(pr.tls.lines());
     pr.exceptions = p.exception_facts();
     pr.structure.extend(pr.exceptions.lines());
+    pr.load_config = p.load_config_facts();
+    pr.structure.extend(pr.load_config.lines());
     if let Some(o) = &p.overlay {
         pr.structure.push(format!("{} bytes of overlay after the last section (entropy {:.2})", o.size, o.entropy));
     }
