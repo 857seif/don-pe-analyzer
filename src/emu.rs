@@ -1535,6 +1535,14 @@ impl Emu {
         }
         if !self.mem.is_mapped(rip) {
             let from = self.recent.iter().rev().nth(1).map(|r| r.0).unwrap_or(0);
+            let text = format!("execution at unmapped {rip:#x}");
+            if self.bits == 32 {
+                if self.dispatch_seh(rip, rip, &text) {
+                    return;
+                }
+            } else if self.dispatch_veh(rip, rip, &text) {
+                return;
+            }
             self.report.stop_slot = Some((from, self.ea_log.borrow().back().map(|(_, ea)| *ea).unwrap_or(0)));
             self.stop = Some(format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)"));
             return;
@@ -4543,6 +4551,30 @@ mod tests {
     #[test]
     fn a_vectored_handler_can_resume_after_an_unmapped_write() {
         let mut e = blob_emu(&[0x48, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x30, 0xC3]);
+        e.mem.map(VEH_RETURN, PAGE);
+        e.cpu.regs[RSP] = STACK_TOP - 0x100;
+        e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
+        e.veh_handlers.push(0x140002000);
+        let handler: &[u8] = &[
+            0x48, 0x8B, 0x49, 0x08, 0x48, 0xB8, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0x81,
+            0xF8, 0x00, 0x00, 0x00, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3,
+        ];
+        e.mem.map(0x140002000, PAGE);
+        e.mem.write_at_load(0x140002000, handler).unwrap();
+        e.mem.map(0x140003000, PAGE);
+        e.mem.write_at_load(0x140003000, &[0xC3]).unwrap();
+        let r = e.run();
+        assert!(
+            r.seh.iter().any(|s| s.contains("vectored exception handler")),
+            "{:?}",
+            r.seh
+        );
+        assert_eq!(r.stop_reason, "returned from entry point (clean exit)", "{:?}", r.seh);
+    }
+
+    #[test]
+    fn a_vectored_handler_can_resume_after_execution_reaches_unmapped_memory() {
+        let mut e = blob_emu(&[0x31, 0xC0, 0xFF, 0xE0]);
         e.mem.map(VEH_RETURN, PAGE);
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
