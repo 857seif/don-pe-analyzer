@@ -653,6 +653,38 @@ fn stub_input_line(base: u64, report: &crate::emu::EmuReport) -> Option<String> 
 /// point; when the first candidate sits in bytes the packed file already had,
 /// the first address the run executed past those bytes is the better answer,
 /// and the reason travels with the value.
+fn handover_line(p: &crate::pe_info::Parsed, bytes: &[u8]) -> Option<String> {
+    let entry_off = p.rva_to_offset(p.headers.entry_rva)?;
+    let (target, after) = pop_handover(bytes, entry_off)?;
+    let to_rva = |off: usize| -> Option<u32> {
+        p.sections.iter().find_map(|s| {
+            let lo = s.raw_offset as usize;
+            let hi = lo + s.raw_size as usize;
+            if off >= lo && off < hi {
+                Some(s.virtual_address + (off - lo) as u32)
+            } else {
+                None
+            }
+        })
+    };
+    let entry_rva = to_rva(after)?;
+    if entry_rva >= p.headers.size_of_image {
+        return None;
+    }
+    Some(format!(
+        "the entry calls its own routine at RVA {:#x} (first instruction a POP, so it learns its own address) and that routine's final jump lands on RVA {entry_rva:#x}: the stub hands the original code its entry by returning into it",
+        to_rva(target).unwrap_or(0)
+    ))
+}
+
+fn run_is_unfinished(stop: &str) -> bool {
+    stop.contains("coverage limit")
+        || stop.contains("step limit")
+        || stop.contains("step budget")
+        || stop.contains("unsupported")
+        || stop.contains("direct syscall")
+}
+
 fn pick_entry(
     oep: Option<u64>,
     handoff: Option<u64>,
@@ -1140,6 +1172,9 @@ pub fn unpack_emu_facts(
     facts: &mut UnpackFacts,
 ) -> Result<String> {
     let bytes = std::fs::read(path)?;
+    let handover = crate::pe_info::parse(bytes.clone())
+        .ok()
+        .and_then(|parsed| handover_line(&parsed, &bytes));
     let p = crate::pe_info::parse(bytes)?;
     if p.headers.bits != 64 && p.headers.bits != 32 {
         let found = crate::carve::carve(&p.bytes);
@@ -1251,13 +1286,10 @@ pub fn unpack_emu_facts(
             live.len()
         ));
     }
-    let partial = report.stop_reason.contains("coverage limit")
-        || report.stop_reason.contains("step limit")
-        || report.stop_reason.contains("unsupported")
-        || report.stop_reason.contains("direct syscall");
+    let partial = run_is_unfinished(&report.stop_reason);
     if partial {
         out.push_str(&format!(
-            "\nthe run stopped before the stub finished unpacking ({}), so what is written below is partial: it is what the stub had produced up to that point, not a complete image",
+            "\nthe run is unfinished, not a completed unpack: it stopped before the stub finished ({}). What is written below is what the stub had produced up to that point, not a complete image, and the entry point and imports are not claimed",
             report.stop_reason
         ));
         if let Some(line) = recent_line(&report) {
@@ -1355,6 +1387,9 @@ pub fn unpack_emu_facts(
             ));
         }
         out.push_str(&format!("\n  write-then-execute events: {}", report.unpack_events.len()));
+        if let Some(line) = &handover {
+            out.push_str(&format!("\n{line}"));
+        }
         if let Some(line) = sec_exec_line(&report) {
             out.push_str(&line);
         }
@@ -1599,6 +1634,9 @@ pub fn unpack_emu_facts(
                                 "\nimports could not be rebuilt: the header block has no room for one more section header, so the rebuilt file still parses but its IAT slots still hold the interpreter's fake addresses",
                             );
                         }
+                    }
+                    if let Some(line) = attribution_line(&rebuilt, base, &report.api_stubs) {
+                        out.push_str(&format!("\n{line}"));
                     }
                     if parsed_ok {
                         rebuilt_ok = true;
@@ -2346,6 +2384,89 @@ fn rebuild_from_dump(
 /// repointed at its new thunk.
 ///
 /// Returns (modules, functions) when something was rebuilt.
+fn attribution_line(out: &[u8], base: u64, stubs: &[(u64, String, String)]) -> Option<String> {
+    if stubs.is_empty() {
+        return None;
+    }
+    let mut known: std::collections::HashMap<u64, (&str, &str)> = std::collections::HashMap::new();
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    for (va, dll, name) in stubs {
+        lo = lo.min(*va);
+        hi = hi.max(*va);
+        if name.starts_with("0x") || dll.eq_ignore_ascii_case("dynamic") {
+            continue;
+        }
+        known.insert(*va, (dll.as_str(), name.as_str()));
+    }
+    let e_lfanew = u32::from_le_bytes(out.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let opt = e_lfanew + 24;
+    let magic = u16::from_le_bytes([*out.get(opt)?, *out.get(opt + 1)?]);
+    let w: usize = if magic == 0x20b { 8 } else { 4 };
+    let sect_count = u16::from_le_bytes(out.get(e_lfanew + 6..e_lfanew + 8)?.try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(out.get(e_lfanew + 20..e_lfanew + 22)?.try_into().ok()?) as usize;
+    let sect_tab = e_lfanew + 24 + opt_size;
+    let rd32 = |o: usize| -> Option<u32> { out.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])) };
+    let mut attributed = 0usize;
+    let mut unattributed: Vec<(u64, u64)> = Vec::new();
+    let mut modules: Vec<&str> = Vec::new();
+    for i in 0..sect_count {
+        let e = sect_tab + i * 40;
+        let (vsize, rsize, rptr) = match (rd32(e + 8), rd32(e + 16), rd32(e + 20)) {
+            (Some(a), Some(b), Some(c)) => (a as usize, b as usize, c as usize),
+            _ => return None,
+        };
+        let len = vsize.min(rsize);
+        if rptr + len > out.len() {
+            continue;
+        }
+        let mut off = rptr;
+        while off + w <= rptr + len {
+            let mut q = [0u8; 8];
+            q[..w].copy_from_slice(&out[off..off + w]);
+            let v = u64::from_le_bytes(q);
+            if let Some((dll, _)) = known.get(&v) {
+                attributed += 1;
+                if !modules.contains(dll) {
+                    modules.push(dll);
+                }
+                off += w;
+                continue;
+            }
+            if v >= lo && v <= hi && !known.is_empty() {
+                let rva = base.wrapping_neg().wrapping_add(v);
+                unattributed.push((v, rva));
+                off += w;
+                continue;
+            }
+            off += 1;
+        }
+    }
+    let total = attributed + unattributed.len();
+    if total == 0 {
+        return None;
+    }
+    let mut line = format!(
+        "import attribution: {attributed} of {total} slots point at a stub the interpreter resolved ({} module(s))",
+        modules.len()
+    );
+    if unattributed.is_empty() {
+        line.push_str("; every slot that points into the stub range is accounted for");
+    } else {
+        let sample: Vec<String> = unattributed
+            .iter()
+            .take(4)
+            .map(|(v, rva)| format!("{v:#x} at RVA {rva:#x}"))
+            .collect();
+        line.push_str(&format!(
+            "; {} slot(s) point inside the stub range but match no import the interpreter resolved, so they are reported unattributed rather than guessed: {}",
+            unattributed.len(),
+            sample.join(", ")
+        ));
+    }
+    Some(line)
+}
+
 fn rebuild_iat(
     out: &mut Vec<u8>,
     e_lfanew: usize,
@@ -3222,6 +3343,97 @@ mod tests {
         assert!(header_stream_reads(&log[3..], &writes, 0x400000).is_empty(), "a read outside the header area is not a header stream");
     }
 
+    fn sec(va: u32, vs: u32, raw: u32) -> crate::pe_info::Section {
+        crate::pe_info::Section {
+            name: ".text".to_string(),
+            virtual_address: va,
+            virtual_size: vs,
+            raw_offset: 0x400,
+            raw_size: raw,
+            characteristics: 0,
+            flags: String::new(),
+            entropy: 0.0,
+            readable: true,
+            writable: false,
+            executable: true,
+        }
+    }
+
+    #[test]
+    fn entry_keeps_a_candidate_that_sits_past_the_file_bytes() {
+        let sections = vec![sec(0x1000, 0x3000, 0x1000)];
+        let (e, why) = pick_entry(Some(0x402500), None, &[0x402500], &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x402500));
+        assert!(why.is_empty(), "a candidate past the packed bytes needs no explanation");
+    }
+
+    #[test]
+    fn entry_moves_past_the_file_bytes_when_the_candidate_sits_in_them() {
+        let sections = vec![sec(0x1000, 0x3000, 0x1000)];
+        let trace = [0x401500u64, 0x401800, 0x402800, 0x402900];
+        let (e, why) = pick_entry(Some(0x401500), None, &trace, &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x402800), "the first address run past the packed bytes wins, not a later one");
+        assert!(why.contains("0x401500"), "the reason names the candidate it replaced: {why}");
+    }
+
+    #[test]
+    fn entry_stays_put_when_the_run_never_leaves_the_packed_bytes() {
+        let sections = vec![sec(0x1000, 0x3000, 0x1000)];
+        let (e, why) = pick_entry(Some(0x401500), None, &[0x401500, 0x401600], &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x401500), "no better address is offered rather than a guess inside packed bytes");
+        assert!(why.is_empty());
+    }
+
+    #[test]
+    fn entry_falls_back_to_the_handoff_only_inside_the_image() {
+        let sections = vec![sec(0x1000, 0x2000, 0x2000)];
+        let (e, _) = pick_entry(Some(0x900000), Some(0x401200), &[], &sections, 0x400000, 0x500000);
+        assert_eq!(e, Some(0x401200), "an oep outside the image falls back to the handoff");
+        let (none, _) = pick_entry(Some(0x900000), Some(0x910000), &[], &sections, 0x400000, 0x500000);
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn a_call_to_a_pop_first_jmp_last_routine_hands_over_the_entry() {
+        let mut b = vec![0u8; 0x40];
+        b[0x10] = 0xE8;
+        let rel = (0x30i32 - (0x10 + 5)).to_le_bytes();
+        b[0x11..0x15].copy_from_slice(&rel);
+        b[0x30] = 0x58;
+        b[0x31] = 0x5B;
+        b[0x32] = 0xEB;
+        b[0x33] = 0x00;
+        let (target, after) = pop_handover(&b, 0x10).expect("the handover is recognised");
+        assert_eq!(target, 0x30);
+        assert_eq!(after, 0x34, "the address after the final jump is the entry");
+    }
+
+    #[test]
+    fn a_routine_that_does_not_start_with_a_pop_is_not_a_handover() {
+        let mut b = vec![0u8; 0x40];
+        b[0x10] = 0xE8;
+        let rel = (0x30i32 - (0x10 + 5)).to_le_bytes();
+        b[0x11..0x15].copy_from_slice(&rel);
+        b[0x30] = 0x31;
+        b[0x31] = 0xC0;
+        assert!(pop_handover(&b, 0x10).is_none());
+    }
+
+    #[test]
+    fn an_entry_that_is_not_a_call_is_not_a_handover() {
+        let b = vec![0u8; 0x40];
+        assert!(pop_handover(&b, 0x10).is_none());
+    }
+
+    #[test]
+    fn a_run_that_hit_its_step_cap_is_unfinished() {
+        assert!(run_is_unfinished("step limit reached (2000000 instructions)"));
+        assert!(run_is_unfinished("step budget raised from 100 to 200"));
+        assert!(run_is_unfinished("coverage limit reached at 0x401000"));
+        assert!(!run_is_unfinished("clean exit via the sentinel return address"));
+        assert!(!run_is_unfinished(""));
+    }
+
     #[test]
     fn watch_hits_narrows_by_address_range_and_value_floor() {
         let log = vec![
@@ -3433,4 +3645,42 @@ mod emu32_tests {
         assert!(out.contains("re-parses as a PE: true"), "{out}");
         assert!(facts.recovered.iter().any(|(p, _, _)| p.ends_with(".recovered1.exe")), "{:?}", facts.recovered);
     }
+}
+
+fn pop_handover(bytes: &[u8], entry_off: usize) -> Option<(usize, usize)> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    if bytes.get(entry_off) != Some(&0xE8) {
+        return None;
+    }
+    let rel = bytes.get(entry_off + 1..entry_off + 5)?;
+    let rel = i32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]) as i64;
+    let target = (entry_off as i64 + 5 + rel) as usize;
+    if target >= bytes.len() {
+        return None;
+    }
+    let tail = bytes.get(target..)?;
+    let mut dec = Decoder::with_ip(32, tail, target as u64, DecoderOptions::NONE);
+    let first = dec.decode();
+    if first.is_invalid() || first.mnemonic() != Mnemonic::Pop {
+        return None;
+    }
+    let mut at = target + first.len();
+    for _ in 0..64 {
+        let ins = dec.decode();
+        if ins.is_invalid() {
+            return None;
+        }
+        at += ins.len();
+        match ins.mnemonic() {
+            Mnemonic::Jmp => {
+                if at <= bytes.len() {
+                    return Some((target, at));
+                }
+                return None;
+            }
+            Mnemonic::Ret | Mnemonic::Call | Mnemonic::Int3 | Mnemonic::Nop => return None,
+            _ => {}
+        }
+    }
+    None
 }
