@@ -1,4 +1,22 @@
-# CLI -> GUI parity matrix (build 111 audit, 2026-12-01)
+# CLI -> GUI parity matrix
+
+## Rail and pages (window, 2026-12-05)
+
+The window has one left rail in two columns: the section by name, and every page of that section. Nine sections:
+
+| Section | Pages |
+|---|---|
+| Summary | Overview, Anomalies, Behavior, MITRE ATT&CK |
+| Structure | Sections, Imports, Resources, Compiler, Packers, Decode, Advanced |
+| Code | Functions, Pseudo-C, Interesting APIs, Crypto, Hex, Reverse engineering it |
+| Data | Search all, Strings, Network IOCs, Rules, Capa, Diff |
+| Runtime | Sandbox, Dynamic, VM hand-off, Live, Memory |
+| Settings | Settings |
+| CLI | CLI commands |
+| Views | Views |
+| VirusTotal | VirusTotal |
+
+The matrix below is the CLI-to-GUI audit; it is older than the rail above and is kept because it names the surface that answers each command.
 
 Method: every command in src/cli_ref.rs (65, the CLI catalog shown on the "CLI commands" tab) plus `ai-summary` (main.rs). Statuses from source inspection of src/gui.rs imports/handlers; a "Covered" entry names the GUI surface. Entries marked (partial) have a real gap listed at the bottom.
 
