@@ -1536,7 +1536,8 @@ impl Emu {
             // write - with a hard ceiling so a write loop cannot run forever.
             if self.unpack_armed && self.oep_va.is_some() && self.steps >= os + 100_000 {
                 let still_writing = self.steps.saturating_sub(self.last_write_step) < QUIET_STEPS;
-                if !still_writing || self.steps >= os + 2_000_000 {
+                let cap = (self.max_steps / 10).max(2_000_000);
+                if !still_writing || self.steps >= os + cap {
                     self.stop = Some(format!(
                         "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
                         self.oep_label(),
