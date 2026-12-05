@@ -121,6 +121,8 @@ pub struct Endpoint {
     /// every place the value was found, with the kind of bytes it sat in
     pub regions: String,
     pub note: String,
+    /// "ascii", "utf16le" or "ascii+utf16le" from the string pass
+    pub encoding: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -163,17 +165,11 @@ pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize,
     for v in io.urls.iter().chain(io.ips.iter()).chain(io.domains.iter()).chain(io.emails.iter()) {
         values.push(v.clone());
     }
-    let bare = |v: &str| -> String {
-        for suffix in [" (ascii, utf16le)", " (utf16le)"] {
-            if let Some(b) = v.strip_suffix(suffix) { return b.to_string(); }
-        }
-        v.to_string()
-    };
     let mut out: Vec<Endpoint> = vec![];
     let mut families: Vec<String> = vec![];
-    let url_values: Vec<String> = values.iter().map(|v| bare(v)).filter(|v| v.starts_with("http")).collect();
+    let url_values: Vec<String> = values.iter().filter(|v| v.starts_with("http")).cloned().collect();
     for raw in &values {
-        let value = bare(raw);
+        let value = raw.clone();
         if !value.starts_with("http") && url_values.iter().any(|u| u.contains(&value)) { continue; }
         let needle = value.to_ascii_lowercase();
         let mut where_: Vec<String> = vec![];
@@ -204,7 +200,8 @@ pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize,
             where_.join(", "),
             if in_code { "at least one of those regions is executable" } else { "none of those regions is executable" }
         );
-        out.push(Endpoint { value: value.clone(), family, regions: where_.join(", "), note });
+        let encoding = io.encodings.iter().find(|(v, _)| v == &value).map(|(_, l)| l.clone()).unwrap_or_else(|| "ascii".into());
+        out.push(Endpoint { value: value.clone(), family, regions: where_.join(", "), note, encoding });
         if out.len() >= 120 { break; }
     }
     let mut regions: Vec<(String, usize, bool)> = sections.iter().filter(|s| s.2 > 0).map(|s| (s.0.clone(), s.2, s.3)).collect();
@@ -232,10 +229,7 @@ pub fn endpoints_from_file(p: &Parsed, io: &crate::strings::Iocs) -> EndpointSca
     let mut found: Vec<Found> = vec![];
     let all: Vec<&String> = io.urls.iter().chain(io.ips.iter()).chain(io.domains.iter()).chain(io.emails.iter()).take(200).collect();
     for raw in all {
-        let mut value = raw.as_str();
-        for suffix in [" (ascii, utf16le)", " (utf16le)"] {
-            if let Some(b) = value.strip_suffix(suffix) { value = b; }
-        }
+        let value = raw.as_str();
         if let Some(off) = find_sub(&p.bytes, value.as_bytes()) {
             found.push(Found { offset: off, encoding: "ascii", text: value.to_string() });
         }
@@ -256,7 +250,12 @@ pub fn report_text(s: &EndpointScan, max: usize) -> String {
     } else {
         o.push_str(&format!("Endpoints ({} of {} families):\n", s.endpoints.len(), s.families.len()));
         for e in s.endpoints.iter().take(max) {
-            o.push_str(&format!("  {:<20} {:<48} [{}]\n", e.family, e.value.chars().take(48).collect::<String>(), e.regions));
+            let enc = match e.encoding.as_str() {
+                "utf16le" => " (utf16le)",
+                "ascii+utf16le" => " (ascii+utf16le)",
+                _ => "",
+            };
+            o.push_str(&format!("  {:<20} {:<48} [{}]{}\n", e.family, e.value.chars().take(48).collect::<String>(), e.regions, enc));
         }
         if s.endpoints.len() > max { o.push_str(&format!("  ... {} more\n", s.endpoints.len() - max)); }
     }

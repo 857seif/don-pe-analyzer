@@ -160,6 +160,10 @@ pub struct Iocs {
     pub ips: Vec<String>,
     pub domains: Vec<String>,
     pub emails: Vec<String>,
+    /// which encodings each value was found in: "ascii", "utf16le" or
+    /// "ascii+utf16le". The values above stay clean so a consumer can use them
+    /// as a URL, a comparison key or a click target; the label is for display.
+    pub encodings: Vec<(String, String)>,
 }
 
 const TLDS: &[&str] = &[
@@ -398,16 +402,19 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
             }
         }
     }
-    let tag = |v: &str| -> String {
-        let (a, u) = encodings_of(strings, v);
-        match (a, u) {
-            (false, true) => format!("{v} (utf16le)"),
-            (true, true) => format!("{v} (ascii, utf16le)"),
-            _ => v.to_string(),
+    let label = |v: &str| -> String {
+        match encodings_of(strings, v) {
+            (true, true) => "ascii+utf16le".to_string(),
+            (false, true) => "utf16le".to_string(),
+            _ => "ascii".to_string(),
         }
     };
+    let mut encodings: Vec<(String, String)> = Vec::new();
+    for v in urls.iter().chain(ips.iter()).chain(doms.iter()).chain(mails.iter()) {
+        encodings.push((v.clone(), label(v)));
+    }
     Iocs {
-        urls: urls.into_iter().map(|v| tag(&v)).collect(),
+        urls: urls.into_iter().collect(),
         ips: {
             // many version-shaped addresses at once (lookup tables, Go/ICU data) are noise: keep 3 and summarize
             let all: Vec<String> = ips.into_iter().collect();
@@ -419,8 +426,20 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
             } else { out.extend(ver); }
             out
         },
-        domains: doms.into_iter().map(|v| tag(&v)).collect(),
-        emails: mails.into_iter().map(|v| tag(&v)).collect(),
+        domains: doms.into_iter().collect(),
+        emails: mails.into_iter().collect(),
+        encodings,
+    }
+}
+
+/// How a value should be shown: plain for ASCII, labelled when the bytes were
+/// UTF-16LE or when the same value exists in both encodings. Presentation only:
+/// the value itself is never decorated.
+pub fn encoding_label(io: &Iocs, value: &str) -> String {
+    match io.encodings.iter().find(|(v, _)| v == value).map(|(_, l)| l.as_str()) {
+        Some("utf16le") => " (utf16le)".to_string(),
+        Some("ascii+utf16le") => " (ascii+utf16le)".to_string(),
+        _ => String::new(),
     }
 }
 
@@ -557,8 +576,10 @@ mod tests {
         assert!(s.iter().any(|f| f.encoding == "ascii" && f.text == "hello world"));
         assert!(s.iter().any(|f| f.encoding == "utf16le"));
         let i = find_iocs(&s);
-        assert_eq!(i.urls, vec!["http://evil.example.com/a.php"]);
+        assert_eq!(i.urls, vec!["http://evil.example.com/a.php"], "the value itself stays clean");
         assert!(i.domains.contains(&"evil.example.com".to_string()));
+        assert_eq!(encoding_label(&i, "http://evil.example.com/a.php"), " (utf16le)");
+        assert_eq!(encoding_label(&i, "evil.example.com"), " (utf16le)");
     }
     #[test]
     fn short_junk_is_not_a_domain() {
