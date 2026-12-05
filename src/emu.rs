@@ -60,6 +60,9 @@ pub struct Memory {
     map_log: Vec<(u64, u64)>,
     /// writes after load: (rip, address, first eight bytes as a value)
     write_log: Vec<(u64, u64, u64, u64)>,
+    watch: Option<u64>,
+    watch_hits: Vec<(u64, u64, u64, u64)>,
+    watch_count: u64,
 }
 
 impl Memory {
@@ -86,6 +89,20 @@ impl Memory {
                 v |= (*b as u64) << (8 * i);
             }
             self.write_log.push((self.cur_rip, va, v, data.len() as u64));
+        }
+        if let Some(w) = self.watch {
+            let end = va + data.len() as u64;
+            if va <= w && w < end {
+                self.watch_count += 1;
+                let mut v = 0u64;
+                for (i, b) in data.iter().take(8).enumerate() {
+                    v |= (*b as u64) << (8 * i);
+                }
+                if self.watch_hits.len() >= 32 {
+                    self.watch_hits.remove(0);
+                }
+                self.watch_hits.push((self.cur_rip, va, v, data.len() as u64));
+            }
         }
         for (i, b) in data.iter().enumerate() {
             let a = va + i as u64;
@@ -635,6 +652,8 @@ pub struct FakeNetEvent {
 #[derive(Serialize, Debug, Default)]
 pub struct EmuReport {
     pub packer_shapes: Vec<String>,
+    pub watch_hits: Vec<(u64, u64, u64, u64)>,
+    pub watch_count: u64,
     pub stop_reason: String,
     pub steps: u64,
     pub api_calls: Vec<ApiCall>,
@@ -853,6 +872,11 @@ impl Emu {
         self
     }
 
+    pub fn with_watch_addr(mut self, addr: Option<u64>) -> Self {
+        self.mem.watch = addr;
+        self
+    }
+
     pub fn with_watch_reg(mut self, reg: Option<usize>) -> Self {
         self.watch_reg = reg;
         self
@@ -930,6 +954,8 @@ impl Emu {
             max_steps,
             report: EmuReport {
                 writes: 0,
+                watch_hits: Vec::new(),
+                watch_count: 0,
                 stop_reason: String::new(),
                 steps: 0,
                 step_states: Vec::new(),
@@ -1373,6 +1399,8 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.watch_hits = self.mem.watch_hits.clone();
+        r.watch_count = self.mem.watch_count;
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
@@ -1459,6 +1487,8 @@ impl Emu {
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.clone();
+        r.watch_hits = self.mem.watch_hits.clone();
+        r.watch_count = self.mem.watch_count;
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
@@ -4561,6 +4591,8 @@ mod tests {
             report: EmuReport {
                 writes: 0,
                 packer_shapes: Vec::new(),
+                watch_hits: Vec::new(),
+                watch_count: 0,
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
