@@ -47,6 +47,12 @@ fn entry_rva_matches_the_shared_original_across_families() {
         ]);
         let got = claimed_entry(&out);
         eprintln!("{family}: claimed {:?} expected {:?}", got.map(|v| format!("{v:#x}")), expected.map(|v| format!("{v:#x}")));
+        if family == "PECompact" {
+            assert!(
+                out.contains("fail entry mapping"),
+                "the entry-mapping gate must fail on a claimed entry that sits in the resource section: {out}"
+            );
+        }
         if let (Some(g), Some(e)) = (got, expected) {
             if g != e {
                 wrong.push(format!("{family} claimed {g:#x}, expected {e:#x}"));

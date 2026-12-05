@@ -1457,6 +1457,11 @@ pub fn unpack_emu_facts(
                         va - base,
                         &p.headers.machine,
                         entry_bytes,
+                        entry_section.is_some_and(|s| {
+                            let lo = s.virtual_address;
+                            let hi = lo + s.virtual_size.max(s.raw_size);
+                            p.resources.iter().any(|r| r.rva >= lo && r.rva < hi)
+                        }),
                     ));
                     match iat {
                         IatOutcome::Built(dlls, funcs) => {
@@ -2009,6 +2014,7 @@ fn gates_block(
     entry_rva: u64,
     machine: &str,
     entry_bytes: &str,
+    entry_holds_resources: bool,
 ) -> String {
     let mut rows: Vec<String> = Vec::new();
     let mut push = |ok: bool, name: &str, detail: String| {
@@ -2044,6 +2050,14 @@ fn gates_block(
     });
     match entry_sec {
         Some(sec) if !sec.executable => push(false, "entry mapping", format!("entry sits in {} which is not executable - the loader refuses the image and the rebuilt file will not load", sec.name)),
+        Some(sec) if entry_holds_resources => push(
+            false,
+            "entry mapping",
+            format!(
+                "entry sits in {}, the section that carries the packed file's resource data - control reached it, but that is the stub's own decompressed data, not the payload's first instruction, so the entry is wrong",
+                sec.name
+            ),
+        ),
         Some(sec) if entry_bytes == "unchanged" => push(
             false,
             "entry mapping",
