@@ -70,6 +70,13 @@ const EXIT_SENTINEL: u64 = 0xDEAD_0000;
 const SEH_RETURN: u64 = 0xDEAD_1000;
 const INITTERM_RETURN: u64 = 0xDEAD_2000;
 const VEH_RETURN: u64 = 0xDEAD_3000;
+/// The exception frame a real thread already has installed when it starts: the
+/// one the loader puts there to end the thread. It belongs to the emulator, not
+/// to the program. Programs walk the chain from fs:[0] to find their caller's
+/// frame - packer stubs do it constantly - and a zero there is the one value
+/// that cannot be right, because it makes the walk land on null.
+const SEH_BASE_FRAME: u64 = 0x7F00_4000;
+const SEH_BASE_HANDLER: u64 = 0x7F00_5000;
 const VEH_SCRATCH: u64 = 0xDEAD_4000;
 
 pub fn is_stack_region(va: u64) -> bool {
@@ -1065,6 +1072,20 @@ impl Emu {
         mem.write_at_load(TEB_VA + 0x08, &(STACK_TOP - 0x1000).to_le_bytes())?; // stack base
         mem.write_at_load(TEB_VA + 0x10, &STACK_BASE.to_le_bytes())?; // stack limit
         mem.write_at_load(TEB_VA + 0x30, &PEB_VA.to_le_bytes())?; // PEB*
+        // the thread's own top-level exception frame, the one a real loader
+        // installs before the program runs: next = end of chain, handler = ours.
+        // fs:[0] points at it, so a program that walks the chain finds a frame
+        // instead of a null.
+        mem.map(SEH_BASE_FRAME, PAGE);
+        mem.write_at_load(SEH_BASE_FRAME, &[0xFF, 0xFF, 0xFF, 0xFF])?;
+        mem.write_at_load(SEH_BASE_FRAME + 4, &(SEH_BASE_HANDLER as u32).to_le_bytes())?;
+        mem.map(SEH_BASE_HANDLER, PAGE);
+        mem.write_at_load(SEH_BASE_HANDLER, &[0xC3])?;
+        if p.headers.bits == 32 {
+            mem.write_at_load(TEB_VA, &(SEH_BASE_FRAME as u32).to_le_bytes())?;
+        } else {
+            mem.write_at_load(TEB_VA, &SEH_BASE_FRAME.to_le_bytes())?;
+        }
         mem.map(EXIT_SENTINEL, PAGE * 4);
         build_peb_ldr(&mut mem, p.headers.bits as u8, base, p.headers.size_of_image as u64)?;
 
@@ -3372,6 +3393,19 @@ impl Emu {
             return false;
         }
         let walked = frames.len();
+        // The emulator's own top-level frame is the end of the chain: when the
+        // walk reaches it, the program has no handler left. Continuing past an
+        // unhandled exception would be inventing execution, so the run stops
+        // and says which frame ended it.
+        if frames.iter().any(|(_, h)| *h == SEH_BASE_HANDLER) {
+            frames.retain(|(_, h)| *h != SEH_BASE_HANDLER);
+            if frames.is_empty() {
+                self.stop = Some(format!(
+                    "the program's own exception chain is exhausted: the fault at {fault:#x} reached the thread's top-level frame, which ends the thread - the run stops here"
+                ));
+                return true;
+            }
+        }
         frames.retain(|(_, h)| !self.seh_tried.contains(h));
         if frames.is_empty() {
             self.stop = Some(format!(
