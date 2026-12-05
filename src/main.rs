@@ -1780,12 +1780,17 @@ fn main() -> Result<()> {
                         }
                     }
                     Err(e) => {
+                        let refused = unpack::is_refusal(&e.to_string());
                         let why = format!("not extracted: {e}");
                         if let Some(line) = unpack::families_line_with(&cli.file, Some(&why)) {
                             println!("{line}");
                         }
-                        eprintln!("unpack: {e}");
-                        std::process::exit(1);
+                        if refused {
+                            println!("unpack: {e}");
+                        } else {
+                            eprintln!("unpack: {e}");
+                            std::process::exit(1);
+                        }
                     }
                 }
             } else {
@@ -1804,12 +1809,17 @@ fn main() -> Result<()> {
                         }
                     }
                     Err(e) => {
+                        let refused = unpack::is_refusal(&e.to_string());
                         let why = format!("not extracted: {e}");
                         if let Some(line) = unpack::families_line_with(&cli.file, Some(&why)) {
                             println!("{line}");
                         }
-                        eprintln!("unpack: {e}");
-                        std::process::exit(1);
+                        if refused {
+                            println!("unpack: {e}");
+                        } else {
+                            eprintln!("unpack: {e}");
+                            std::process::exit(1);
+                        }
                     }
                 }
             }
