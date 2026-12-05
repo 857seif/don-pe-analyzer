@@ -817,6 +817,67 @@ pub fn summarize(rep: &Value, task_id: Option<u64>) -> DynamicSummary {
     d
 }
 
+/// One screen for the dynamic result: the band, the strongest signatures, the
+/// config the server extracted and where the process tree starts. This is what
+/// he reads first, so it is capped: five signatures, six config values, one tree
+/// root, one network line. Every line says where the evidence came from, and the
+/// first line says the sample ran in the server's guest VM, never in Don.
+pub fn one_screen(d: &DynamicSummary) -> String {
+    let (band, why) = verdict_hint(d);
+    let band = match band {
+        VerdictHint::Malicious => "MALICIOUS",
+        VerdictHint::Suspicious => "SUSPICIOUS",
+        VerdictHint::Clean => "CLEAN-LOOKING",
+        VerdictHint::Unknown => "UNKNOWN",
+    };
+    let mut o = String::from("DYNAMIC - CAPE server, guest VM\n");
+    o.push_str("the sample ran inside the guest VM of your CAPE server; Don only read the report back\n");
+    o.push_str(&format!("task      : {}\n", d.task_id.map(|t| t.to_string()).unwrap_or_else(|| "unknown".into())));
+    if !d.task_meta.is_empty() {
+        o.push_str(&format!("ran as    : {}\n", d.task_meta.join(", ")));
+    }
+    o.push_str(&format!("verdict   : {band} - {why}\n"));
+    if d.signatures.is_empty() {
+        o.push_str("signatures: none fired\n");
+    } else {
+        o.push_str(&format!("signatures: {} fired, the {} strongest:\n", d.signatures.len(), d.signatures.len().min(5)));
+        for s in d.signatures.iter().take(5) {
+            let text = if s.description.is_empty() { String::new() } else { format!(" - {}", s.description.chars().take(70).collect::<String>()) };
+            o.push_str(&format!("  [severity {}] {}{text}\n", s.severity, s.name));
+        }
+    }
+    if d.config_families.is_empty() {
+        o.push_str("config    : the server did not pull a config out of this sample\n");
+    } else {
+        o.push_str(&format!("config    : {} ({})\n", d.config_families.join(", "), d.config_details.len()));
+        for c in d.config_details.iter().take(6) {
+            o.push_str(&format!("  {c}\n"));
+        }
+        if d.config_details.len() > 6 {
+            o.push_str(&format!("  ... and {} more value(s)\n", d.config_details.len() - 6));
+        }
+    }
+    match d.process_tree.first() {
+        Some(root) => o.push_str(&format!("process   : started as {}\n", root.trim())),
+        None => o.push_str("process   : the report lists no process tree\n"),
+    }
+    let mut net: Vec<String> = Vec::new();
+    if !d.hosts.is_empty() {
+        net.push(format!("{} host(s)", d.hosts.len()));
+    }
+    if !d.http_requests.is_empty() {
+        net.push(format!("{} HTTP request(s)", d.http_requests.len()));
+    }
+    if !d.dropped.is_empty() {
+        net.push(format!("{} dropped file(s)", d.dropped.len()));
+    }
+    if !d.anomalies.is_empty() {
+        net.push(format!("{} anomaly line(s)", d.anomalies.len()));
+    }
+    o.push_str(&format!("activity  : {}\n", if net.is_empty() { "nothing recorded".to_string() } else { net.join(", ") }));
+    o
+}
+
 pub fn append_html(html: &str, d: &DynamicSummary) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let mut h = String::from("<h2>Dynamic analysis (from the user's CAPE server)</h2><p><em>The sample was run by the CAPE server inside its guest VM, never by Don.</em></p>");
@@ -882,6 +943,9 @@ pub fn append_markdown(md: &str, d: &DynamicSummary) -> String {
         ("Anomalies", &d.anomalies),
         ("Configuration pulled out by the server", &d.config_details),
         ("ATT&CK techniques", &d.ttps),
+        ("Registry keys written", &d.reg_write),
+        ("Registry keys read", &d.reg_read),
+        ("Registry keys deleted", &d.reg_delete),
         ("Files written", &d.files_write),
         ("Files read", &d.files_read),
         ("Files deleted", &d.files_delete),
@@ -1017,5 +1081,36 @@ mod summarize_tests {
         assert!(text.contains("name=\"timeout\"") && text.contains("120"));
         assert!(text.contains("filename=\"a.exe\""), "{text}");
         assert!(digits_only("120") && !digits_only("12a") && !digits_only(""));
+    }
+
+    #[test]
+    fn one_screen_is_short_and_says_where_it_came_from() {
+        let rep = json!({
+            "malscore": 8.2,
+            "signatures": [
+                {"name": "a", "description": "drops a loader", "severity": 5},
+                {"name": "b", "description": "", "severity": 4},
+                {"name": "c", "description": "", "severity": 3},
+                {"name": "d", "description": "", "severity": 3},
+                {"name": "e", "description": "", "severity": 2},
+                {"name": "f", "description": "", "severity": 2},
+                {"name": "g", "description": "", "severity": 1}
+            ],
+            "behavior": {"processes": [
+                {"process_name": "sample.exe", "process_id": 100, "parent_id": 1, "command_line": "sample.exe"},
+                {"process_name": "cmd.exe", "process_id": 200, "parent_id": 100, "command_line": "cmd /c whoami"}
+            ]}
+        });
+        let mut d = summarize(&rep, Some(11));
+        d.config_families = vec!["fam".into()];
+        d.config_details = (0..9).map(|i| format!("fam.k{i} = v")).collect();
+        let t = one_screen(&d);
+        assert!(t.contains("MALICIOUS"), "{t}");
+        assert!(t.contains("the sample ran inside the guest VM"), "provenance line: {t}");
+        assert!(t.contains("task      : 11"), "{t}");
+        assert_eq!(t.lines().filter(|l| l.trim_start().starts_with("[severity")).count(), 5, "{t}");
+        assert!(t.contains("... and 3 more value(s)"), "{t}");
+        assert!(t.contains("started as sample.exe (pid 100)"), "{t}");
+        assert!(t.lines().count() <= 26, "one screen, got {} lines: {t}", t.lines().count());
     }
 }
