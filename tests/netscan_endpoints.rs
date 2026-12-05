@@ -68,3 +68,21 @@ fn families_are_named_from_the_value() {
     assert_eq!(family_of("https://c2.example.net/gate.php"), "URL");
     assert_eq!(family_of("beacon.example.com"), "domain");
 }
+
+#[test]
+fn a_real_pe_reports_the_regions_it_read() {
+    let b = std::fs::read("tests/fixtures/t64.exe").unwrap();
+    let p = don::pe_info::parse(b).unwrap();
+    let found = don::strings::extract(&p.bytes, 4);
+    let io = don::strings::find_iocs(&found);
+    let s = don::netscan::endpoints_from_file(&p, &io);
+    assert!(!s.regions.is_empty(), "the section table was not read");
+    assert!(s.regions.iter().any(|r| r.1 > 0), "{:?}", s.regions);
+    for e in &s.endpoints {
+        assert!(!e.regions.is_empty(), "{e:?}");
+        assert!(e.regions.contains('(') || e.regions.contains("outside"), "{}", e.regions);
+    }
+    let t = don::netscan::report_text(&s, 40);
+    assert!(t.contains("regions read:"), "{t}");
+    assert!(t.contains("static only"), "{t}");
+}
