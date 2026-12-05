@@ -6,3 +6,5 @@ target/
 *.rebuilt.exe
 *.recovered*.exe
 *.unpacked/*
+__pycache__/
+*.pyc
