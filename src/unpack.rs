@@ -16,6 +16,26 @@ use anyhow::{bail, Result};
 
 /// DON_EMU_TRACE=1 turns the step trace on, DON_EMU_TRACE_FROM=0xADDR starts it
 /// at that address. Read here, not in the emulator: emu.rs must stay host-free.
+fn binary_identity() -> String {
+    let path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return "unknown".to_string(),
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => return format!("{} (unreadable)", path.display()),
+    };
+    let h = crate::hashes::sha256(&bytes);
+    let hex: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{} sha256[:8]={hex} size={} mtime={mtime}", path.display(), bytes.len())
+}
+
 fn watch_reg_index() -> Option<usize> {
     let v = std::env::var("DON_EMU_WATCH_REG").ok()?;
     crate::emu::reg_index(&v)
@@ -1015,7 +1035,7 @@ pub fn unpack_emu_facts(
         .collect();
     let e = crate::emu::Emu::load(&p, max_steps)
         .map_err(|e| anyhow::anyhow!(e))?
-        .with_trace(emu_trace_on(), emu_trace_from()).with_trace_max(emu_trace_max()).with_step_log(emu_audit_on())
+        .with_trace(emu_trace_on(), emu_trace_from()).with_trace_identity(binary_identity()).with_trace_max(emu_trace_max()).with_step_log(emu_audit_on())
         .with_trace_at(emu_trace_at())
         .with_watch_reg(watch_reg_index())
         .with_asm(emu_asm_spec())
