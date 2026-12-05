@@ -250,23 +250,11 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
         push_unique(&mut pr.structure, w.clone());
     }
     if !p.resources.is_empty() {
-        let mut langs: Vec<String> = Vec::new();
-        for r in &p.resources {
-            if !langs.contains(&r.lang_name) {
-                langs.push(r.lang_name.clone());
-            }
+        for line in p.resource_summary() {
+            pr.structure.push(line);
         }
-        pr.structure.push(format!(
-            "{} resource entries in {} language(s): {}",
-            p.resources.len(),
-            langs.len(),
-            langs.join(", ")
-        ));
         if !p.string_tables.is_empty() {
             pr.structure.push(format!("{} string-table strings decoded", p.string_tables.len()));
-        }
-        for g in &p.icon_groups {
-            pr.structure.push(format!("{} group {} lists {} image(s)", g.kind, g.name, g.count));
         }
         if !p.version_infos.is_empty() {
             let langs: Vec<String> = p.version_infos.iter().map(|(l, _)| l.clone()).collect();
