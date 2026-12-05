@@ -123,7 +123,9 @@ pub struct CheckInputs<'a> {
     pub behaviors: &'a [crate::behavior::Behavior],
     pub import_names: &'a [String],
     pub strings: &'a [crate::strings::Found],
+    pub sections: usize,
     pub rule_points: u32,
+    pub rules_ran: bool,
     pub structure_alerts: usize,
     pub writable_executable_section: bool,
     pub entry_in_code: bool,
@@ -174,6 +176,12 @@ fn none_imported(imports: &[String], apis: &[&str]) -> bool {
 pub fn clean_evidence(c: &CheckInputs) -> Vec<CleanCheck> {
     let mut out: Vec<CleanCheck> = Vec::new();
     let n = c.import_names.len();
+    // A check that passes because the parser handed over nothing is not a clean
+    // result, so every check below states what it inspected and stays silent
+    // when that was empty or too small to mean anything.
+    let imports_seen = n > 0;
+    let strings_seen = c.strings.len() >= 20;
+    let sections_seen = c.sections > 0;
     let heavy = [
         "credential access",
         "process injection",
@@ -185,107 +193,111 @@ pub fn clean_evidence(c: &CheckInputs) -> Vec<CleanCheck> {
         "exfiltration",
     ];
     let fired: Vec<&str> = heavy.iter().copied().filter(|cat| c.behaviors.iter().any(|b| b.category == *cat)).collect();
-    if fired.is_empty() {
+    if (imports_seen || strings_seen) && fired.is_empty() {
         out.push(CleanCheck {
             name: "no behaviour detector fired for credential access, injection, persistence, evasion or impact",
-            evidence: format!("{} behaviour detector(s) fired, none of them in those categories", c.behaviors.len()),
+            evidence: format!(
+                "{} behaviour detector(s) fired over {n} imports and {} strings, none in those categories",
+                c.behaviors.len(),
+                c.strings.len()
+            ),
             confidence: "high",
             why: "those are the categories that separate a tool from something that steals, hides or destroys",
         });
     }
-    if none_imported(c.import_names, INJECTION_APIS) {
+    if imports_seen && none_imported(c.import_names, INJECTION_APIS) {
         out.push(CleanCheck {
             name: "no cross-process write, remote thread or APC call is imported",
-            evidence: format!("0 of {} injection APIs across {n} imports", INJECTION_APIS.len()),
+            evidence: format!("{} injection APIs searched, none among {n} imports", INJECTION_APIS.len()),
             confidence: "high",
             why: "running code inside another process needs these calls, and the import table has none of them",
         });
     }
-    if none_imported(c.import_names, CREDENTIAL_APIS) {
+    if imports_seen && none_imported(c.import_names, CREDENTIAL_APIS) {
         out.push(CleanCheck {
             name: "nothing imports a credential read or a process-memory dump",
-            evidence: format!("0 of {} credential APIs across {n} imports", CREDENTIAL_APIS.len()),
+            evidence: format!("{} credential APIs searched, none among {n} imports", CREDENTIAL_APIS.len()),
             confidence: "high",
             why: "stealing logins or browser secrets needs one of these, and none is imported",
         });
     }
-    if none_imported(c.import_names, AUTOSTART_APIS) {
+    if imports_seen && none_imported(c.import_names, AUTOSTART_APIS) {
         out.push(CleanCheck {
             name: "no autostart, service-install or registry-write call is imported",
-            evidence: format!("0 of {} autostart APIs across {n} imports", AUTOSTART_APIS.len()),
+            evidence: format!("{} autostart APIs searched, none among {n} imports", AUTOSTART_APIS.len()),
             confidence: "medium",
             why: "surviving a reboot normally means writing one of those keys or installing a service",
         });
     }
-    if none_imported(c.import_names, DOWNLOAD_APIS) {
+    if imports_seen && none_imported(c.import_names, DOWNLOAD_APIS) {
         out.push(CleanCheck {
             name: "nothing in the import table downloads or launches a second program",
-            evidence: format!("0 of {} download and shell APIs across {n} imports", DOWNLOAD_APIS.len()),
+            evidence: format!("{} download and shell APIs searched, none among {n} imports", DOWNLOAD_APIS.len()),
             confidence: "high",
             why: "a dropper or a loader needs a download call or a way to start another image",
         });
     }
-    if none_imported(c.import_names, ENCRYPT_APIS) {
+    if imports_seen && none_imported(c.import_names, ENCRYPT_APIS) {
         out.push(CleanCheck {
             name: "no file-encryption call is imported",
-            evidence: format!("0 of {} encryption APIs across {n} imports", ENCRYPT_APIS.len()),
+            evidence: format!("{} encryption APIs searched, none among {n} imports", ENCRYPT_APIS.len()),
             confidence: "high",
             why: "ransomware has to encrypt something, and the crypto calls it uses are absent",
         });
     }
     let class = crate::classify::classify(c.strings);
-    if class.commands.is_empty() {
+    if strings_seen && class.commands.is_empty() {
         out.push(CleanCheck {
             name: "no command line, script host or shell one-liner in the strings",
-            evidence: format!("{} string(s) read", c.strings.len()),
+            evidence: format!("{} strings read, none of them a command line", c.strings.len()),
             confidence: "high",
             why: "most loaders hand their work to cmd, powershell, mshta or a similar host by name",
         });
     }
-    if class.exfil_endpoints.is_empty() && class.crypto_addresses.is_empty() {
+    if strings_seen && class.exfil_endpoints.is_empty() && class.crypto_addresses.is_empty() {
         out.push(CleanCheck {
             name: "no upload endpoint, webhook or wallet address in the strings",
-            evidence: "0 exfiltration endpoints, 0 crypto addresses".to_string(),
+            evidence: format!("{} strings read, 0 exfiltration endpoints, 0 crypto addresses", c.strings.len()),
             confidence: "medium",
             why: "stolen data and ransom payments need somewhere to go, and nothing here names a destination",
         });
     }
-    if c.max_section_entropy < 7.2 {
+    if sections_seen && c.max_section_entropy < 7.2 {
         out.push(CleanCheck {
             name: "no section is compressed or encrypted",
-            evidence: format!("highest section entropy {:.2}, below the 7.2 packed range", c.max_section_entropy),
+            evidence: format!("{} sections measured, highest entropy {:.2}, below the 7.2 packed range", c.sections, c.max_section_entropy),
             confidence: "high",
             why: "packed and encrypted payloads sit above 7.2, so the code here is readable as code",
         });
     }
-    if c.rule_points == 0 {
+    if c.rules_ran && c.rule_points == 0 {
         out.push(CleanCheck {
             name: "the bundled signature rules matched nothing at warn or high severity",
-            evidence: "0 weighted rule points".to_string(),
+            evidence: "the bundled rule set ran over the whole file and returned no warn or high match".to_string(),
             confidence: "medium",
             why: "the rule set covers the shapes seen in the wild, and this file matches none of the loud ones",
         });
     }
-    if c.structure_alerts == 0 {
+    if sections_seen && c.structure_alerts == 0 {
         out.push(CleanCheck {
             name: "the section layout raised no structural anomaly",
-            evidence: "0 structural alerts (entropy, section flags, entry point, overlay)".to_string(),
+            evidence: format!("{} sections checked for entropy, flags, entry point and overlay, 0 alerts", c.sections),
             confidence: "medium",
             why: "packers and crypters usually leave a layout the anomaly pass notices",
         });
     }
-    if !c.writable_executable_section {
+    if sections_seen && !c.writable_executable_section {
         out.push(CleanCheck {
             name: "no section is both writable and executable",
-            evidence: "no W+X section".to_string(),
+            evidence: format!("{} sections checked, none writable and executable at once", c.sections),
             confidence: "medium",
             why: "self-modifying or unpacking code needs a section it can write to and run from",
         });
     }
-    if c.entry_in_code {
+    if sections_seen && c.entry_in_code {
         out.push(CleanCheck {
             name: "the entry point sits in an executable section",
-            evidence: "entry RVA resolves into a section flagged executable".to_string(),
+            evidence: format!("entry RVA resolved into one of the {} sections, flagged executable", c.sections),
             confidence: "medium",
             why: "an entry point in data or outside every section is how a stub starts instead of the real code",
         });
@@ -378,7 +390,9 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
         }
     }
     let mut rule_points = 0u32;
+    let mut rules_ran = false;
     if let Ok(matches) = crate::rules::match_rules(&p.bytes, crate::rules::BUNDLED, Some(p)) {
+        rules_ran = true;
         let mut ranked: Vec<&crate::rules::RuleMatch> = matches.iter().collect();
         ranked.sort_by(|a, b| b.severity_rank().cmp(&a.severity_rank()).then(b.weight.cmp(&a.weight)));
         for m in ranked {
@@ -523,7 +537,9 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
             behaviors,
             import_names: &import_names,
             strings,
+            sections: p.sections.len(),
             rule_points,
+            rules_ran,
             structure_alerts,
             writable_executable_section: p.sections.iter().any(|s| s.writable && s.executable),
             entry_in_code: p.section_of_rva(p.headers.entry_rva).map(|s| s.executable).unwrap_or(false),
