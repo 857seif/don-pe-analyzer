@@ -219,9 +219,36 @@ const RSP: usize = 4;
 const RBP: usize = 5;
 const RSI: usize = 6;
 const RDI: usize = 7;
+
+pub fn reg_index(name: &str) -> Option<usize> {
+    let n = name.trim().to_ascii_lowercase();
+    let n = match n.as_str() {
+        "eax" | "ax" => "rax",
+        "ecx" | "cx" => "rcx",
+        "edx" | "dx" => "rdx",
+        "ebx" | "bx" => "rbx",
+        "esp" | "sp" => "rsp",
+        "ebp" | "bp" => "rbp",
+        "esi" | "si" => "rsi",
+        "edi" | "di" => "rdi",
+        other => other,
+    };
+    REG_NAMES.iter().position(|x| *x == n)
+}
+
+pub fn regs_line(r: &[u64; 16]) -> String {
+    let mut s = String::new();
+    for (i, name) in REG_NAMES.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("{name}={:#x}", r[i]));
+    }
+    s
+}
 const R8: usize = 8;
 
-const REG_NAMES: [&str; 16] = [
+pub const REG_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
 ];
 
@@ -1290,8 +1317,8 @@ impl Emu {
             for (a, r, f, t) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
                 eprintln!("  {a:#x}  {t}");
                 eprintln!(
-                    "  {a:#x}  rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x} rsp={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} cf={} zf={} sf={} of={} pf={} df={}",
-                    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15],
+                    "  {a:#x}  {} cf={} zf={} sf={} of={} pf={} df={}",
+                    regs_line(r),
                     f & 1, (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 4) & 1, (f >> 5) & 1
                 );
             }
@@ -4415,6 +4442,30 @@ mod tests {
     }
 
     /// hand-built code blob runner: bytes at 0x140001000, one stub at STUB_BASE
+
+    #[test]
+    fn register_names_follow_the_register_file() {
+        assert_eq!(reg_index("rax"), Some(RAX));
+        assert_eq!(reg_index("rcx"), Some(RCX));
+        assert_eq!(reg_index("rdx"), Some(RDX));
+        assert_eq!(reg_index("rbx"), Some(RBX));
+        assert_eq!(reg_index("rsp"), Some(RSP));
+        assert_eq!(reg_index("rbp"), Some(RBP));
+        assert_eq!(reg_index("rsi"), Some(RSI));
+        assert_eq!(reg_index("rdi"), Some(RDI));
+        assert_eq!(reg_index("esi"), Some(RSI));
+        assert_eq!(reg_index("esp"), Some(RSP));
+        assert_eq!(reg_index(" R15 "), Some(15));
+        assert_eq!(reg_index("nope"), None);
+        let mut r = [0u64; 16];
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = i as u64 + 1;
+        }
+        let line = regs_line(&r);
+        assert!(line.starts_with("rax=0x1 rcx=0x2 rdx=0x3 rbx=0x4 rsp=0x5 rbp=0x6 rsi=0x7 rdi=0x8 "), "{line}");
+        assert!(line.ends_with("r15=0x10"), "{line}");
+    }
+
     fn blob_emu(code: &[u8]) -> Emu {
         let mut mem = Memory::default();
         mem.map(0x140000000, 0x10000);
