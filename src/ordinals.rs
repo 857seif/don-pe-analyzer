@@ -97,12 +97,24 @@ pub fn resolve(dll: &str, ordinal: u16) -> Option<&'static str> {
     }
 }
 
+/// Whether a stable ordinal table exists for this DLL at all. Lets the report
+/// say "no table for this DLL" instead of implying the ordinal is unknown.
+pub fn has_table(dll: &str) -> bool {
+    dll.eq_ignore_ascii_case("ws2_32.dll")
+        || dll.eq_ignore_ascii_case("wsock32.dll")
+        || dll.eq_ignore_ascii_case("oleaut32.dll")
+}
+
 /// Human display for an import: resolve ordinal#N names via the table.
-/// Returns e.g. "ordinal#23 (socket, ws2_32 ordinal table)".
+/// Returns e.g. "ordinal#23 (socket, ws2_32 ordinal table)", and says so
+/// plainly when no table covers the DLL rather than guessing.
 pub fn display_name(dll: &str, name: &str, ordinal: u16) -> String {
     if name.starts_with("ordinal#") {
         if let Some(f) = resolve(dll, ordinal) {
             return format!("{name} ({f}, ordinal table)");
+        }
+        if !has_table(dll) {
+            return format!("{name} (no stable ordinal table for this DLL)");
         }
     }
     name.to_string()
