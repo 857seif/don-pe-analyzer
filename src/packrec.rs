@@ -578,12 +578,28 @@ fn recover_aspack_blocks(
         .find(|s| s.name == ".aspack")
         .ok_or("missing ASPack section")?;
     let compressed = bytes(data, section.offset as usize, section.size as usize)?;
+    // The layout offsets were measured from the stub entry point, and `code`
+    // starts there, which is one byte into the section on real files (entry
+    // 0x4c001 in a section at 0x4c000). The table therefore sits `delta` bytes
+    // earlier in `code` than in the section.
+    // The layout's offsets are not all measured from the same origin on real
+    // files: its signature offset matches from the stub entry point, while its
+    // blocks offset matches from the section start, one byte earlier here. Try
+    // both alignments and keep whichever reads as a record table.
+    let mut found = None;
+    for d in 0..=2usize {
+        let at = table.saturating_sub(d);
+        if let Some(objects) = aspack_object_table(code, at)? {
+            found = Some((at, objects));
+            break;
+        }
+    }
     // The record table comes first: reading its first va as a block count is
     // what broke this path on real files. The LZX codec is the one that
     // applies to those, and it is not this function.
-    if let Some(objects) = aspack_object_table(code, table)? {
+    if let Some((at, objects)) = found {
         return Err(format!(
-            "ASPack {}: the stub carries the LZX object table ({} objects at stub+{table:#x}), not the legacy block table this decoder reads",
+            "ASPack {}: the stub carries the LZX object table ({} objects at stub+{at:#x}), not the legacy block table this decoder reads",
             layout.name,
             objects.len()
         ));
