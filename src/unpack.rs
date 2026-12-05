@@ -374,6 +374,17 @@ fn api_tail_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(format!("the last API calls before the stop, newest first: {}", tail.join("; ")))
 }
 
+fn api_all_line(report: &crate::emu::EmuReport) -> Option<String> {
+    if std::env::var_os("DON_EMU_API").is_none() || report.api_calls.is_empty() {
+        return None;
+    }
+    let mut s = format!("every API call in order ({}):", report.api_calls.len());
+    for c in &report.api_calls {
+        s.push_str(&format!("\n  [{}] {}!{}({}) -> {}", c.step, c.dll, c.name, c.args, c.ret));
+    }
+    Some(s)
+}
+
 fn sec_of(p: &crate::pe_info::Parsed, va: u64) -> Option<String> {
     let rva = va.checked_sub(p.headers.image_base as u64)?;
     p.sections
@@ -1069,6 +1080,9 @@ pub fn unpack_emu_facts(
         }
     }
     if let Some(line) = api_tail_line(&report) {
+        out.push_str(&format!("\n{line}"));
+    }
+    if let Some(line) = api_all_line(&report) {
         out.push_str(&format!("\n{line}"));
     }
     if oep.is_none() {
