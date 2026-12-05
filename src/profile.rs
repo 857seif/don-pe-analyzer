@@ -376,6 +376,7 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     if let Some(line) = p.checksum_line() {
         pr.structure.push(line);
     }
+    pr.structure.extend(p.header_facts());
     for w in &p.warnings {
         push_unique(&mut pr.structure, w.clone());
     }
@@ -447,6 +448,9 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
             pr.structure.push(format!("section {label} is {u}"));
         }
     }
+    // 7.0 bits/byte is the profile's question: is this section hot enough that its own
+    // code is probably not readable here. The report asks a different question at 7.2,
+    // so the two thresholds are meant to differ (see src/report.rs).
     if pr.sections.is_empty() {
         pr.structure.push("sections: none were read, so nothing about them was measured - a count of zero here would be a claim about a table we never had".to_string());
     } else {

@@ -241,6 +241,9 @@ pub fn html(d: &ReportData) -> String {
             .collect()
     };
     let hot_html: String = {
+        // 7.2 bits/byte over at least 4096 bytes on disk is the report's question: is
+        // this region worth extracting. The profile asks a different question at 7.0
+        // (is this section hot), so the two thresholds are meant to differ.
         let hot = crate::entropy::hot_regions(p);
         if hot.is_empty() {
             format!("<span class=dim>none - {} section(s) checked for at least 4096 bytes on disk at or above 7.2 bits/byte, debug sections excluded</span>", p.sections.len())
