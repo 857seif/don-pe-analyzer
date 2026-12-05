@@ -161,7 +161,7 @@ pub fn scan(p: &Parsed) -> Vec<Anomaly> {
             out.push(Anomaly {
                 severity: "warn",
                 title: format!("section {} has no file content", s.name),
-                detail: format!("raw size 0 but virtual size {:#x} - reserved space a packer fills at load time (UPX does this)", s.virtual_size),
+                detail: format!("raw size 0 but virtual size {:#x} - space a packer reserves and fills at load time", s.virtual_size),
             });
         }
     }
