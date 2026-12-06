@@ -1,0 +1,41 @@
+use std::collections::BTreeMap;
+
+fn hand_counts(name: &str) -> BTreeMap<String, usize> {
+    let t = std::fs::read_to_string(format!("tests/fixtures/{name}.count")).expect("hand count file");
+    t.lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .map(|l| {
+            let (k, v) = l.split_once('=').expect("key=value line");
+            (k.trim().to_string(), v.trim().parse().expect("a number"))
+        })
+        .collect()
+}
+
+#[test]
+fn the_archive_report_prints_the_hand_counted_population() {
+    let c = hand_counts("archive-labelled");
+    let b = std::fs::read("tests/fixtures/archive-labelled.zip").expect("fixture");
+    let r = don::archive::scan_archive(&b, "archive-labelled.zip").expect("opens as an archive");
+    assert_eq!(r.entries_total, c["entries_total"], "{}", don::archive::read_line(&r, b.len()));
+    assert_eq!(r.entries_scanned, c["entries_scanned"], "{}", don::archive::read_line(&r, b.len()));
+    assert_eq!(r.entries_triaged, c["entries_triaged"], "{}", don::archive::triaged_line(&r));
+}
+
+#[test]
+fn the_java_report_prints_the_hand_counted_population() {
+    let c = hand_counts("java-labelled");
+    let b = std::fs::read("tests/fixtures/java-benign.jar").expect("fixture");
+    let r = don::java_scan::scan(&b);
+    assert_eq!(r.entries, c["entries"], "{}", don::java_scan::quiet_line(&r));
+    assert_eq!(r.classes, c["classes"], "{}", don::java_scan::quiet_line(&r));
+}
+
+#[test]
+fn the_carve_report_prints_the_hand_counted_population() {
+    let c = hand_counts("carve-labelled");
+    let b = std::fs::read("tests/fixtures/carve-labelled.bin").expect("fixture");
+    let list = don::carve::carve(&b);
+    assert_eq!(list.len(), c["payloads"], "{}", don::carve::report_text(&b, &list));
+    let single = std::fs::read("tests/fixtures/t64.exe").expect("fixture");
+    assert!(don::carve::carve(&single).is_empty(), "one copy must yield nothing, or the hand count is wrong");
+}

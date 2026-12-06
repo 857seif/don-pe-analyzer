@@ -1,0 +1,16 @@
+Scanners with a printed count and no hand-counted fixture, and why.
+
+apk
+  The printed counts are the sizes of three rule tables, not a population read out of the
+  file. The population a reader would want, the permissions and components declared by the
+  app, sits in AndroidManifest.xml as binary XML, so a hand count means decoding the
+  resource chunk table by hand. That is a second parser, not a hand count.
+
+elf
+  The printed counts are sections and dynamic symbols, which only exist inside the section
+  header table and the dynamic symbol table. Counting them by hand means walking those
+  tables with the same offsets the scanner uses, so the count would be the scanner's own
+  arithmetic rather than an independent one.
+
+Both scanners are covered by tests that pin the printed line to the scanner's own table
+length or parsed field. What they lack is an independent hand count of the population.

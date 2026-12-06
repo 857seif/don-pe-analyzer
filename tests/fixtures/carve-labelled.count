@@ -1,0 +1,4 @@
+# Hand count for carve-labelled.bin: three copies of t64.exe, and the scan never counts the
+# header at offset 0, so the payload population is three minus one. A single copy of the same
+# file yields none, which is what makes the subtraction checkable by hand.
+payloads=2
