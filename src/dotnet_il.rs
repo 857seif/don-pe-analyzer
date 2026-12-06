@@ -178,21 +178,29 @@ pub fn disasm_body(m: &Meta, code: &[u8], raw: bool) -> Vec<String> {
     out
 }
 
+fn empty_bodies_line(rows: usize, no_rva: usize, unmapped: usize) -> String {
+    format!("no method bodies found: {rows} method row(s) in the MethodDef table, {no_rva} with no RVA (abstract, extern or runtime-provided), {unmapped} whose RVA maps into no section")
+}
+
 pub fn render(p: &Parsed, raw: bool) -> String {
-    let Some(clr) = p.clr.as_ref() else { return "not a .NET file (no CLR header)\n".into() };
-    let Some(off) = p.rva_to_offset(clr.metadata_rva) else { return "bad metadata RVA\n".into() };
-    let Some(md) = p.bytes.get(off..off.saturating_add(clr.metadata_size as usize).min(p.bytes.len())) else { return "bad metadata\n".into() };
-    let Some(m) = Meta::parse(md) else { return "could not parse .NET metadata tables\n".into() };
+    let Some(clr) = p.clr.as_ref() else { return format!("{}\n", crate::dotnet::miss_text(p)) };
+    let Some(off) = p.rva_to_offset(clr.metadata_rva) else { return format!("bad metadata RVA {:#x}: it maps into no section of {} section(s), {} byte(s) read\n", clr.metadata_rva, p.sections.len(), p.bytes.len()) };
+    let end = off.saturating_add(clr.metadata_size as usize).min(p.bytes.len());
+    let Some(md) = p.bytes.get(off..end) else { return format!("bad metadata: RVA {:#x} at file offset {off:#x} with {} byte(s) declared runs past the end of a {} byte(s) file\n", clr.metadata_rva, clr.metadata_size, p.bytes.len()) };
+    let Some(m) = Meta::parse(md) else { return format!("could not parse .NET metadata tables: {} byte(s) at file offset {off:#x}\n", end.saturating_sub(off)) };
     let mut s = String::new(); let mut n = 0;
-    for r in 1..=m.rows[6] {
-        let rva = m.col(6, r - 1, 0); if rva == 0 { continue; }
-        let Some((co, cl)) = code_of(p, rva) else { continue };
-        let Some(code) = p.bytes.get(co..co + cl) else { continue };
+    let rows = m.rows[6];
+    let mut no_rva = 0usize; let mut unmapped = 0usize;
+    for r in 1..=rows {
+        let rva = m.col(6, r - 1, 0); if rva == 0 { no_rva += 1; continue; }
+        let Some((co, cl)) = code_of(p, rva) else { unmapped += 1; continue };
+        let Some(code) = p.bytes.get(co..co + cl) else { unmapped += 1; continue };
         s.push_str(&format!("\n{} {{  // RVA 0x{:x}, {} bytes IL\n", m.resolve(0x06000000 | r as u32).0, rva, cl));
         for l in disasm_body(&m, code, raw) { s.push_str(&l); s.push('\n'); }
         s.push_str("}\n"); n += 1; if n > 3000 { s.push_str("... output limit reached\n"); break; }
     }
-    if s.is_empty() { s.push_str("no method bodies found\n"); }
+    if s.is_empty() { s.push_str(&empty_bodies_line(rows, no_rva, unmapped)); s.push('\n'); }
+    else { s.push_str(&format!("\nread: {n} method body(ies) of {rows} method row(s) ({no_rva} with no RVA, {unmapped} unmapped)\n")); }
     s
 }
 
@@ -211,5 +219,16 @@ mod tests {
         assert!(Meta::parse(b"nope").is_none());
         let mut v = b"BSJB\x01\x00\x01\x00\x00\x00\x00\x00\x04\x00\x00\x00v4.0\x00\x00\x00\x00\x00".to_vec(); v.extend_from_slice(&[0u8; 8]);
         assert!(Meta::parse(&v).is_none());
+    }
+}
+
+#[cfg(test)]
+mod empty_bodies_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_il_render_names_the_rows_and_why_each_was_skipped() {
+        let l = empty_bodies_line(12, 9, 3);
+        assert_eq!(l, "no method bodies found: 12 method row(s) in the MethodDef table, 9 with no RVA (abstract, extern or runtime-provided), 3 whose RVA maps into no section");
     }
 }
