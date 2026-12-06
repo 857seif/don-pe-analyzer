@@ -1003,9 +1003,20 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
         return (lines, false, None, false);
     };
     let rva0 = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
+    // the count says which list this is: the transfers that landed in written bytes,
+    // out of every transfer the run recorded, so a reader holding the run's own numbers
+    // can tie the two together
+    let recorded = run.transfers.len();
+    let excluded = recorded.saturating_sub(all.len());
     lines.push(format!(
-        "{} recorded transfer(s) went into bytes the run wrote; each is listed with its check results (n/m is not measured){}",
-        all.len(),
+        "{}{} recorded transfer(s) landed in bytes the run wrote; each is listed with its check results (n/m is not measured){}{}",
+        if excluded > 0 { format!("{} of the ", all.len()) } else { String::new() },
+        recorded,
+        if excluded > 0 {
+            format!("; the other {excluded} did not land in bytes the run wrote, so this list does not judge them")
+        } else {
+            String::new()
+        },
         if run.transfers_dropped > 0 { format!(", and the transfer log dropped {} entries", run.transfers_dropped) } else { String::new() }
     ));
     let show: Vec<usize> = if all.len() <= 40 {
@@ -2032,7 +2043,7 @@ mod tests {
         assert!(!all[0].certified);
         assert!(all[1].certified, "{:?}", all[1]);
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
-        assert!(text.contains("3 recorded transfer(s) went into bytes the run wrote"), "{text}");
+        assert!(text.contains("3 recorded transfer(s) landed in bytes the run wrote"), "{text}");
         assert!(text.contains("transfer 1 of 3: step 100"), "{text}");
         assert!(text.contains("transfer 3 of 3: step 6000"), "{text}");
         assert!(text.contains("the first one that passed every deciding check"), "{text}");
@@ -2124,6 +2135,28 @@ mod tests {
     }
 
     const VM_ENTRY: [u8; 12] = [0x9c, 0x48, 0xb8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+
+    #[test]
+    fn the_header_says_which_list_it_is_out_of_the_runs_own_count() {
+        // the run recorded 3 transfers and 2 landed in written bytes: a reader holding
+        // the run's own numbers has to be able to tie the two together
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![
+                tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES),
+                tr(200, 0x1_4058_2200, 0x1_400A_2000, true, &FN_BYTES),
+                tr(300, 0x1_4058_2300, 0x1_400A_3000, false, &[]),
+            ],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            watched: Some(vec![(0x1_400A_1000, 1, Some(100), Some(100))]),
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("2 of the 3 recorded transfer(s) landed in bytes the run wrote"), "{text}");
+        assert!(text.contains("the other 1 did not land in bytes the run wrote, so this list does not judge them"), "{text}");
+    }
 
     #[test]
     fn the_f_summary_counts_what_the_list_shows() {
