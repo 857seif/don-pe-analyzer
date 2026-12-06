@@ -119,6 +119,7 @@ const EXIT_SENTINEL: u64 = 0xDEAD_0000;
 const SEH_RETURN: u64 = 0xDEAD_1000;
 const INITTERM_RETURN: u64 = 0xDEAD_2000;
 const VEH_RETURN: u64 = 0xDEAD_3000;
+const CALL_GUEST_RETURN: u64 = 0xDEAD_6000;
 /// The exception frame a real thread already has installed when it starts: the
 /// one the loader puts there to end the thread. It belongs to the emulator, not
 /// to the program. Programs walk the chain from fs:[0] to find their caller's
@@ -1034,6 +1035,22 @@ pub struct EmuReport {
 const QUIET_STEPS: u64 = 2_000_000;
 const COVERAGE_SAMPLE_STEPS: u64 = 1_000_000;
 
+#[derive(Clone, Copy)]
+struct GuestCall {
+    saved_ebp: u64,
+    frame_ebp: u64,
+    ret_addr: u64,
+    ret_rsp: u64,
+    expect_rsp: u64,
+    phase: u8,
+    table: u64,
+    idx: i32,
+    level: i32,
+    record: u64,
+    context: u64,
+    dispatcher: u64,
+}
+
 pub struct Emu {
     pub mem: Memory,
     pub cpu: Cpu,
@@ -1140,6 +1157,10 @@ pub struct Emu {
     veh_handlers: Vec<u64>,
     veh_used: usize,
     veh_pending: bool,
+    defer_return: bool,
+    in_api: bool,
+    call_guest_depth: u8,
+    guest_calls: Vec<GuestCall>,
     seh_last: Option<(u64, u64)>,
     seh_context: u64,
     /// the frame the last fault was dispatched from, so a handler that declines
@@ -1339,6 +1360,7 @@ impl Emu {
             mem.write_at_load(TEB_VA, &SEH_BASE_FRAME.to_le_bytes())?;
         }
         mem.map(EXIT_SENTINEL, PAGE * 4);
+        mem.map(CALL_GUEST_RETURN, PAGE);
         build_peb_ldr(&mut mem, p.headers.bits as u8, base, p.headers.size_of_image as u64)?;
 
         // the entry point's own section, used to tell "called and returned" from
@@ -1494,6 +1516,10 @@ impl Emu {
             veh_handlers: Vec::new(),
             veh_used: 0,
             veh_pending: false,
+            defer_return: false,
+            in_api: false,
+            call_guest_depth: 0,
+            guest_calls: Vec::new(),
             seh_last: None,
             seh_context: 0,
             seh_frame: 0,
@@ -2313,6 +2339,10 @@ impl Emu {
             self.finish_veh();
             return;
         }
+        if rip == CALL_GUEST_RETURN {
+            self.finish_guest_call();
+            return;
+        }
         if rip == EXIT_SENTINEL || rip == entry_return(self.bits != 32) {
             self.stop = Some("returned from entry point (clean exit)".into());
             return;
@@ -2338,9 +2368,11 @@ impl Emu {
         // API stub?
         if let Some((dll, name)) = self.apis.get(&rip).cloned() {
             self.arg_seen.set(0);
+            self.in_api = true;
             let logged = self.report.api_calls.len();
             let wd_logged = self.watchdog.len();
             self.dispatch_api(&dll, &name);
+            self.in_api = false;
             if self.cpu.regs[RAX] == 0 && POINTER_APIS.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
                 self.zero_api = Some((self.steps, format!("{dll}!{name}")));
             }
@@ -2351,6 +2383,10 @@ impl Emu {
             if self.report.api_calls.len() == logged && !self.report.trace_capped && self.report.api_calls.len() < 5000 {
                 let ret = format!("{:#x}", self.cpu.regs[RAX]);
                 self.report.api_calls.push(ApiCall { step: self.steps, dll: dll.clone(), name: name.clone(), args: String::new(), ret });
+            }
+            if self.defer_return {
+                self.defer_return = false;
+                return;
             }
             // emulate `ret`: pop return address
             let width = self.word();
@@ -4361,6 +4397,141 @@ impl Emu {
         }
     }
 
+    fn call_guest(&mut self, target: u64, args: &[u64], call: GuestCall) {
+        let w = self.word() as u64;
+        if self.call_guest_depth >= 8 {
+            self.stop = Some(format!(
+                "the emulator was asked to run guest code at {target:#x} while {} call(s) it started were still running - it stops here instead of recursing further",
+                self.call_guest_depth
+            ));
+            return;
+        }
+        let mut sp = call.ret_rsp;
+        for a in args.iter().rev() {
+            sp -= w;
+            if self.mem.write_int(sp, *a, w as usize).is_err() {
+                self.stop = Some(format!("stack error setting up a call to {target:#x}"));
+                return;
+            }
+        }
+        let expect_rsp = sp;
+        sp -= w;
+        if self.mem.write_int(sp, CALL_GUEST_RETURN, w as usize).is_err() {
+            self.stop = Some(format!("stack error setting up a call to {target:#x}"));
+            return;
+        }
+        self.cpu.regs[RSP] = sp;
+        self.cpu.regs[RBP] = call.frame_ebp;
+        self.cpu.rip = target;
+        if self.in_api {
+            self.defer_return = true;
+        }
+        self.guest_calls.push(GuestCall { expect_rsp, ..call });
+        self.call_guest_depth += 1;
+    }
+
+    fn finish_guest_call(&mut self) {
+        let Some(call) = self.guest_calls.pop() else {
+            return;
+        };
+        self.call_guest_depth = self.call_guest_depth.saturating_sub(1);
+        if self.cpu.regs[RSP] != call.expect_rsp {
+            self.stop = Some(format!(
+                "the sentinel at {CALL_GUEST_RETURN:#x} was reached with esp {:#x}, not the {:#x} the call left behind, so this is not that call returning - the emulator stops rather than guess",
+                self.cpu.regs[RSP], call.expect_rsp
+            ));
+            return;
+        }
+        let answer = self.cpu.regs[RAX] as u32 as i32;
+        self.cpu.regs[RSP] = call.ret_rsp;
+        self.seh4_continue(call, answer);
+    }
+
+    fn guest_call_return(&mut self, call: GuestCall, value: i32) {
+        self.cpu.regs[RAX] = if self.bits == 32 { value as u32 as u64 } else { value as i64 as u64 };
+        self.cpu.regs[RSP] = call.ret_rsp;
+        self.cpu.regs[RBP] = call.saved_ebp;
+        self.cpu.rip = call.ret_addr;
+    }
+
+    fn seh4_start(&mut self, table: u64, record: u64, context: u64, dispatcher: u64, reg: u64) {
+        let w = self.word() as u64;
+        let rsp = self.cpu.regs[RSP];
+        let ret_addr = match self.mem.read_int(rsp, w as usize) {
+            Ok(v) => v,
+            Err(e) => {
+                self.stop = Some(format!("stack error reading the return address for the SEH4 helper: {e}"));
+                return;
+            }
+        };
+        let call = GuestCall {
+            saved_ebp: self.cpu.regs[RBP],
+            frame_ebp: reg + w * 4,
+            ret_addr,
+            ret_rsp: rsp + w,
+            expect_rsp: 0,
+            phase: 0,
+            table,
+            idx: 0,
+            level: -1,
+            record,
+            context,
+            dispatcher,
+        };
+        self.seh4_enter(table, 0, call);
+    }
+
+    fn seh4_enter(&mut self, table: u64, idx: i32, call: GuestCall) {
+        let base = table + 16 + idx as u64 * 12;
+        let level = self.mem.read_int(base, 4).unwrap_or(0xFFFF_FFFF) as u32 as i32;
+        let filter = self.mem.read_int(base + 4, 4).unwrap_or(0);
+        let handler = self.mem.read_int(base + 8, 4).unwrap_or(0);
+        let mut c = call;
+        c.idx = idx;
+        c.level = level;
+        if filter != 0 {
+            c.phase = 1;
+            self.call_guest(filter, &[c.record, base], c);
+        } else if handler != 0 {
+            c.phase = 2;
+            self.call_guest(handler, &[c.record, base, c.context, c.dispatcher], c);
+        } else {
+            self.seh4_next_level(c);
+        }
+    }
+
+    fn seh4_next_level(&mut self, call: GuestCall) {
+        if call.level < 0 {
+            self.guest_call_return(call, 1);
+            return;
+        }
+        self.seh4_enter(call.table, call.level, call);
+    }
+
+    fn seh4_continue(&mut self, call: GuestCall, answer: i32) {
+        match call.phase {
+            1 => {
+                if answer == -1 {
+                    self.guest_call_return(call, -1);
+                } else if answer == 1 {
+                    let base = call.table + 16 + call.idx as u64 * 12;
+                    let handler = self.mem.read_int(base + 8, 4).unwrap_or(0);
+                    if handler == 0 {
+                        self.guest_call_return(call, 1);
+                    } else {
+                        let mut c = call;
+                        c.phase = 2;
+                        self.call_guest(handler, &[call.record, base, call.context, call.dispatcher], c);
+                    }
+                } else {
+                    self.seh4_next_level(call);
+                }
+            }
+            2 => self.guest_call_return(call, answer),
+            _ => self.guest_call_return(call, 1),
+        }
+    }
+
     fn finish_seh(&mut self) {
         self.in_handler = false;
         let ctx = self.seh_context;
@@ -5509,6 +5680,7 @@ impl Emu {
                     }
                 }
                 let cookie = if cookie_ptr == 0 { 0 } else { self.mem.read_int(cookie_ptr, 4).unwrap_or(0) };
+                let table = if reg != 0 { self.mem.read_int(reg + 8, 4).unwrap_or(0) ^ cookie } else { 0 };
                 if reg != 0 {
                     let stored = self.mem.read_int(reg + 8, 4).unwrap_or(0);
                     let table = stored ^ cookie;
@@ -5557,9 +5729,20 @@ impl Emu {
                     dll,
                     n,
                     format!("cookie@{cookie_ptr:#x} filter={filter:#x} record={rec:#x} registration={reg:#x} scope={scope:#x}"),
-                    "1 (continue search; scope table dumped)".into(),
+                    "walking the scope table".into(),
                 );
-                self.ret(1);
+                if self.call_guest_depth > 0 {
+                    self.report.chains.push(format!(
+                        "SEH4: the helper was entered again while guest code the emulator started was still running (a fault inside the filter or the handler); it declines instead of starting a second walk"
+                    ));
+                    self.ret(1);
+                } else if table != 0 && rec != 0 && reg != 0 {
+                    self.report.chains.push(format!("SEH4: walking the scope table at {table:#x} from record 0"));
+                    self.seh4_start(table, rec, scope, self.arg(5), reg);
+                    self.defer_return = true;
+                } else {
+                    self.ret(1);
+                }
             }
             _ => {
                 self.cpu.last_error = 127; // PROC_NOT_FOUND
@@ -6209,6 +6392,10 @@ mod tests {
             veh_handlers: Vec::new(),
             veh_used: 0,
             veh_pending: false,
+            defer_return: false,
+            in_api: false,
+            call_guest_depth: 0,
+            guest_calls: Vec::new(),
             seh_last: None,
             seh_context: 0,
             seh_frame: 0,
