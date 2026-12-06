@@ -334,17 +334,27 @@ pub fn passes_for(len: usize) -> String {
     }
 }
 
-pub fn report_text(data: &[u8], list: &[Payload]) -> String {
+/// The one line that says what the carve run covered, for the branch it is in: what
+/// was searched and found nothing, or how many payloads came out of how many bytes.
+pub fn coverage(data: &[u8], list: &[Payload]) -> String {
     if list.is_empty() {
-        return format!(
+        format!(
             "no embedded payloads found: {} byte(s) read, every offset after 0 tried against {} signature(s) ({}), plus {}. The file itself is not counted as its own payload, and nothing was executed.",
             data.len(),
             SIGNATURES.len(),
             SIGNATURES.join(", "),
             passes_for(data.len())
-        );
+        )
+    } else {
+        format!("{} embedded payload(s) found in {} byte(s) read, nothing was executed", list.len(), data.len())
     }
-    let mut o = format!("{} embedded payload(s):\n", list.len());
+}
+
+pub fn report_text(data: &[u8], list: &[Payload]) -> String {
+    if list.is_empty() {
+        return format!("{}\n", coverage(data, list));
+    }
+    let mut o = format!("{}\n", coverage(data, list));
     for x in list {
         o.push_str(&format!(
             "  {:#010x} {:>9} bytes  {:<26} {:<10} md5 {}{}\n",
@@ -357,7 +367,7 @@ pub fn report_text(data: &[u8], list: &[Payload]) -> String {
         ));
     }
     o.push_str(&format!(
-        "read from {} byte(s); {} signature(s) tried at every offset after 0, plus {}. Nothing was executed.\n",
+        "read from {} byte(s); {} signature(s) tried at every offset after 0, plus {}.\n",
         data.len(),
         SIGNATURES.len(),
         passes_for(data.len())

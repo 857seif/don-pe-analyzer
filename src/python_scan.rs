@@ -231,6 +231,16 @@ impl Pyi {
 pub fn kind_name(k: char) -> &'static str { match k { 'b' => "binary", 'm' | 'M' => "module (pyc)", 's' => "entry script", 'z' | 'Z' => "PYZ archive", 'd' => "dependency", 'x' => "data", 'o' => "runtime option", 'l' => "zip lib", _ => "other" } }
 
 /// Full text report for a Python-related file.
+pub fn coverage(b: &[u8], read: usize, candidates: usize) -> String {
+    if let Some((v, _)) = parse_pyc(b) {
+        format!("Python {v} bytecode file: {} byte(s) read", b.len())
+    } else if parse_pyi(b).is_some() {
+        format!("read: {read} code unit(s) parsed of {candidates} candidate(s), {} byte(s) of the archive", b.len())
+    } else {
+        format!("not a PyInstaller archive or .pyc file: {} byte(s) read, no PyInstaller cookie and no .pyc magic found", b.len())
+    }
+}
+
 pub fn report(b: &[u8], raw: bool) -> String {
     let mut s = String::new();
     if let Some(p) = parse_pyi(b) {
@@ -249,15 +259,15 @@ pub fn report(b: &[u8], raw: bool) -> String {
                 }
             }
         }
-        s.push_str(&format!("read: {read} code unit(s) parsed of {candidates} candidate(s), {} byte(s) of the archive\n", b.len()));
+        s.push_str(&format!("{}\n", coverage(b, read, candidates)));
         return s;
     }
-    if let Some((v, c)) = parse_pyc(b) {
-        s.push_str(&format!("Python {v} bytecode file: {} byte(s) read\n\n", b.len()));
+    if let Some((_, c)) = parse_pyc(b) {
+        s.push_str(&format!("{}\n\n", coverage(b, 0, 0)));
         s.push_str(&code_text("pyc", &c, raw));
         return s;
     }
-    format!("not a PyInstaller archive or .pyc file: {} byte(s) read, no PyInstaller cookie and no .pyc magic found\n", b.len())
+    format!("{}\n", coverage(b, 0, 0))
 }
 
 pub fn code_text(unit: &str, c: &Code, raw: bool) -> String {

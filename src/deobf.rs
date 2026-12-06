@@ -303,8 +303,12 @@ pub fn preview(p: &Parsed, cands: &[KeyCandidate]) -> Vec<DecodePreview> {
     out
 }
 
+pub fn coverage(keys: usize, sections: usize) -> String {
+    format!("{keys} key candidate(s) tried against {sections} section(s)")
+}
+
 pub fn empty_line(keys: usize, sections: usize) -> String {
-    format!("no decode preview: {} key candidate(s) tried against {} section(s), no combination yielded plausible strings", keys, sections)
+    format!("no decode preview: {}, no combination yielded plausible strings", coverage(keys, sections))
 }
 
 pub fn print_human(prevs: &[DecodePreview], keys: usize, sections: usize) {

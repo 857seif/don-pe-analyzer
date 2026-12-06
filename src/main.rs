@@ -1519,7 +1519,7 @@ fn main() -> Result<()> {
                 } else {
                     println!(".NET metadata, runtime {}. Static listing only: IL bodies are not decompiled.", d.runtime_version);
                     if let Some(a) = &d.assembly { println!("assembly  : {a}"); }
-                    println!("types     : {} ({} methods)", d.types_total, d.methods_total);
+                    println!("{}", don::dotnet::coverage(&d));
                     let counts: Vec<String> = d.tables.iter().filter(|(n, c)| *c > 0 && n != "Reserved").map(|(n, c)| format!("{n} {c}")).collect();
                     if !counts.is_empty() { println!("tables    : {}", counts.join(", ")); }
                     if !d.resources.is_empty() { println!("resources : {}", d.resources.join(", ")); }

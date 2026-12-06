@@ -178,7 +178,11 @@ pub fn disasm_body(m: &Meta, code: &[u8], raw: bool) -> Vec<String> {
     out
 }
 
-fn empty_bodies_line(rows: usize, no_rva: usize, unmapped: usize) -> String {
+pub fn coverage(n: usize, rows: usize, no_rva: usize, unmapped: usize) -> String {
+    format!("read: {n} method body(ies) of {rows} method row(s) ({no_rva} with no RVA, {unmapped} unmapped)")
+}
+
+pub fn empty_bodies_line(rows: usize, no_rva: usize, unmapped: usize) -> String {
     format!("no method bodies found: {rows} method row(s) in the MethodDef table, {no_rva} with no RVA (abstract, extern or runtime-provided), {unmapped} whose RVA maps into no section")
 }
 
@@ -200,7 +204,7 @@ pub fn render(p: &Parsed, raw: bool) -> String {
         s.push_str("}\n"); n += 1; if n > 3000 { s.push_str("... output limit reached\n"); break; }
     }
     if s.is_empty() { s.push_str(&empty_bodies_line(rows, no_rva, unmapped)); s.push('\n'); }
-    else { s.push_str(&format!("\nread: {n} method body(ies) of {rows} method row(s) ({no_rva} with no RVA, {unmapped} unmapped)\n")); }
+    else { s.push_str(&format!("\n{}\n", coverage(n, rows, no_rva, unmapped))); }
     s
 }
 

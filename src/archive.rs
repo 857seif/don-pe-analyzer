@@ -271,8 +271,12 @@ fn print_entries(entries: &[ArchiveEntry], indent: usize, out: &mut String) {
     }
 }
 
+pub fn coverage(r: &ArchiveReport, bytes: usize) -> String {
+    format!("{} byte(s) of the file, {} item(s) listed by the container, {} scanned", bytes, r.entries_total, r.entries_scanned)
+}
+
 pub fn read_line(r: &ArchiveReport, bytes: usize) -> String {
-    format!("read      : {} byte(s) of the file, {} item(s) listed by the container, {} scanned", bytes, r.entries_total, r.entries_scanned)
+    format!("read      : {}", coverage(r, bytes))
 }
 
 pub fn triaged_line(r: &ArchiveReport) -> String {
