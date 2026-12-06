@@ -282,10 +282,17 @@ pub fn scan(b: &[u8]) -> Result<ElfReport, String> {
 fn yn(v: bool) -> &'static str { if v { "yes" } else { "no" } }
 
 pub fn coverage(r: &ElfReport) -> String {
-    format!(
-        "findings : none across {} section(s), {} imported and {} exported symbol(s) read; the hardening flags above are the whole of what was judged",
-        r.sections.len(), r.imported.len(), r.exported.len()
-    )
+    if r.findings.is_empty() {
+        format!(
+            "findings : none across {} section(s), {} imported and {} exported symbol(s) read; the hardening flags above are the whole of what was judged",
+            r.sections.len(), r.imported.len(), r.exported.len()
+        )
+    } else {
+        format!(
+            "findings : {} across {} section(s), {} imported and {} exported symbol(s) read",
+            r.findings.len(), r.sections.len(), r.imported.len(), r.exported.len()
+        )
+    }
 }
 
 pub fn findings_line(r: &ElfReport) -> String { coverage(r) }
@@ -323,7 +330,8 @@ pub fn report(b: &[u8]) -> String {
             }
             o.push_str(&format!("imported symbols ({}): {}\n", r.imported.len(), r.imported.iter().take(30).cloned().collect::<Vec<_>>().join(", ")));
             o.push_str(&format!("exported symbols ({}): {}\n", r.exported.len(), r.exported.iter().take(30).cloned().collect::<Vec<_>>().join(", ")));
-            if r.findings.is_empty() { o.push_str(&findings_line(&r)); o.push('\n'); }
+            o.push_str(&coverage(&r));
+            o.push('\n');
             for (sev, f) in &r.findings { o.push_str(&format!("[{sev}] {f}\n")); }
             o
         }
@@ -346,6 +354,16 @@ mod findings_line_tests {
             findings: vec![], pie: true, nx: Some(true), relro: true, bind_now: true, canary: true, fortified: 0,
             rwx_segments: 0, wxe_sections: vec![], has_sections: true, overlay: 0, build_id: None, runtime: None, libc: None, risky_imports: vec![],
         }
+    }
+
+    #[test]
+    fn an_elf_with_findings_counts_them_instead_of_saying_none() {
+        let mut r = report_with(4, 7, 2);
+        r.findings.push(("medium".into(), "stack is executable".into()));
+        r.findings.push(("medium".into(), "no section headers".into()));
+        let l = coverage(&r);
+        assert_eq!(l, "findings : 2 across 4 section(s), 7 imported and 2 exported symbol(s) read");
+        assert!(!l.contains("none"), "{l}");
     }
 
     #[test]
