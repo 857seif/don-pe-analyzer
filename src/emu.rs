@@ -883,6 +883,8 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("VirtualQuery", 3),
     ("GetConsoleOutputCP", 0),
     ("SetConsoleCtrlHandler", 2),
+    ("GetConsoleScreenBufferInfo", 2),
+    ("BrandingFormatString", 1),
 ];
 
 fn stdcall_table(name: &str) -> usize {
@@ -2475,7 +2477,7 @@ impl Emu {
                     Some(n) => n,
                     None => {
                         self.report.unsupported.push(format!(
-                            "{dll}!{name} has no declared prototype, so the stub cannot know how many argument words the callee removes (the handler read {} of them)",
+                            "{dll}!{name} has no declared prototype, so the call removes none of its arguments: every word the caller pushed is still on the stack when the stub returns, and the caller's epilogue will pop one of them as if it were a saved register - a leak of one word per argument, which puts the frame after this call that many words out of line (the handler read {} of them)",
                             self.arg_seen.get()
                         ));
                         0
@@ -8015,5 +8017,11 @@ mod declared_arity_tests {
         ] {
             assert_eq!(declared_args(dll, name), Some(args), "{name}");
         }
+    }
+
+    #[test]
+    fn the_two_names_that_arrived_with_no_declaration_now_remove_their_arguments() {
+        assert_eq!(declared_args("kernel32.dll", "GetConsoleScreenBufferInfo"), Some(2));
+        assert_eq!(declared_args("winbrand.dll", "BrandingFormatString"), Some(1));
     }
 }
