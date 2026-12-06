@@ -3729,10 +3729,16 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                     ui.add(egui::TextEdit::singleline(filter).desired_width(220.0).hint_text("type to search"));
                     if !filter.is_empty() && ui.small_button("clear").clicked() { filter.clear(); }
                 });
+                let all_id = egui::Id::new("str_show_all");
+                let mut show_all: bool = ui.data(|d| d.get_temp(all_id)).unwrap_or(false);
+                ui.checkbox(&mut show_all, "show all (including runs that do not read as words)");
+                ui.data_mut(|d| d.insert_temp(all_id, show_all));
                 let f = filter.to_lowercase();
-                let rows: Vec<&strings::Found> = a.strings.iter().filter(|s| f.is_empty() || s.text.to_lowercase().contains(&f)).collect();
-                ui.label(RichText::new(format!("{} of {} strings", rows.len(), a.strings.len())).size(11.0).color(muted()));
-                wrap_mono(ui, &strings_coverage_line(a.strings.len(), a.parsed.bytes.len()), 11.0, muted());
+                let found: Vec<&strings::Found> = a.strings.iter().filter(|s| s.text.chars().count() >= STRINGS_MIN).collect();
+                let hidden = if show_all { 0 } else { found.iter().filter(|s| !wordlike(&s.text)).count() };
+                let rows: Vec<&strings::Found> = found.iter().copied().filter(|s| (show_all || wordlike(&s.text)) && (f.is_empty() || s.text.to_lowercase().contains(&f))).collect();
+                ui.label(RichText::new(strings_count_line(rows.len(), found.len(), hidden)).size(11.0).color(muted()));
+                wrap_mono(ui, &strings_coverage_line(found.len(), a.parsed.bytes.len()), 11.0, muted());
                 table_header(ui, &["offset     section   enc    string"]);
                 let rh = 16.0;
                 let h = (ui.available_height() - 24.0).max(120.0);
@@ -6635,8 +6641,34 @@ fn archive_coverage_lines(r: &crate::archive::ArchiveReport, bytes: usize) -> (S
     (crate::archive::read_line(r, bytes), crate::archive::triaged_line(r))
 }
 
+const STRINGS_MIN: usize = 6;
+
 fn strings_coverage_line(found: usize, bytes: usize) -> String {
-    crate::strings::summary_line(found, 6, bytes)
+    crate::strings::summary_line(found, STRINGS_MIN, bytes)
+}
+
+fn strings_count_line(shown: usize, found: usize, hidden: usize) -> String {
+    if hidden == 0 { format!("{shown} of {found} found") } else { format!("{shown} of {found} found, {hidden} hidden because they do not read as words (tick show all to see them)") }
+}
+
+fn wordlike(t: &str) -> bool {
+    let chars: Vec<char> = t.chars().collect();
+    if chars.is_empty() { return false; }
+    let plain = chars.iter().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '/' | '\\' | ':' | '@' | '%' | '(' | ')' | '\'' | '"' | ',')).count();
+    if plain * 10 < chars.len() * 8 { return false; }
+    let mut run: Vec<char> = Vec::new();
+    let mut ok = false;
+    for c in chars.iter().chain(std::iter::once(&' ')) {
+        if c.is_alphabetic() { run.push(*c); continue; }
+        if run.len() >= 4 {
+            let vowels = run.iter().filter(|c| "aeiouAEIOU".contains(**c)).count();
+            let flips = run.windows(2).filter(|w| w[0].is_lowercase() && w[1].is_uppercase()).count();
+            let all_upper = run.iter().all(|c| c.is_uppercase());
+            if vowels * 100 >= run.len() * 20 && vowels * 100 <= run.len() * 70 && (flips * 3 <= run.len() || all_upper) { ok = true; }
+        }
+        run.clear();
+    }
+    ok
 }
 
 fn il_coverage_line(rendered: &str) -> String {
@@ -6669,6 +6701,28 @@ mod panel_coverage_tests {
         assert_eq!(strings_coverage_line(0, 64), crate::strings::summary_line(0, 6, 64));
         assert_eq!(strings_coverage_line(9, 64), crate::strings::summary_line(9, 6, 64));
         assert_ne!(strings_coverage_line(0, 64), strings_coverage_line(9, 64));
+    }
+
+    #[test]
+    fn the_strings_panel_uses_the_cli_default_minimum() {
+        assert_eq!(STRINGS_MIN, 6);
+    }
+
+    #[test]
+    fn instruction_bytes_read_as_noise_and_real_strings_do_not() {
+        for n in ["H/Sd)d", ")D+Nv", "xg!Da", "CP&5a/", "SgF#4", "w&\\af", "Zvy/u"] {
+            assert!(!wordlike(n), "{n}");
+        }
+        for w in ["!This program cannot be run in DOS mode.", ".text", ".rdata", "www.sysinternals.com", "VarFileInfo", "Translation", "kernel32.dll", "C:\\Windows\\System32"] {
+            assert!(wordlike(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn the_count_line_always_states_the_true_total() {
+        assert_eq!(strings_count_line(390, 390, 0), "390 of 390 found");
+        let l = strings_count_line(120, 390, 270);
+        assert!(l.starts_with("120 of 390 found, 270 hidden"), "{l}");
     }
 
     #[test]
