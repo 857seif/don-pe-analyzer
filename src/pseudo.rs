@@ -1723,9 +1723,13 @@ fn rewrite_saved(pblocks: &mut HashMap<u64, PBlock>, entry: u64, frame: &Frame) 
 
 const ELIDED_ARG: &str = "argument setup folded into the call that uses it";
 const ELIDED_NONE: &str = "formats to no statement";
+/// The call stays and only its assignment goes: the register is written again before
+/// anything reads it, so the value could not have been used.
+const RET_DROPPED: &str = "call return values dropped (the register is written again before it is read)";
 
 thread_local! {
     static EMITTED: std::cell::RefCell<Option<BTreeSet<u64>>> = const { std::cell::RefCell::new(None) };
+    static REWRITES: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     static INSN: std::cell::RefCell<Vec<(u64, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1909,6 +1913,15 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         let parts: Vec<String> = elided.iter().map(|(w, c)| format!("{c} {w}")).collect();
         out.push_str(&format!("    // elided: {}\n", parts.join(", ")));
     }
+    let rewritten = REWRITES.with(|r| {
+        let mut b = r.borrow_mut();
+        let n = b.len();
+        b.clear();
+        n
+    });
+    if rewritten > 0 {
+        out.push_str(&format!("    // rewritten: {rewritten} {RET_DROPPED}\n"));
+    }
     out.push_str("}\n");
     // a stack slot is declared with the width it is used at, so a cast that only
     // repeats the declaration adds noise: `*(u32*)var_8` reads better as `var_8`.
@@ -1959,6 +1972,7 @@ fn prune_dead_ret(mut stmts: Vec<String>, ret: &str) -> Vec<String> {
             }
         }
         if dead {
+            REWRITES.with(|r| r.borrow_mut().push(RET_DROPPED));
             stmts[i] = rest.to_string();
         }
     }
@@ -2478,6 +2492,29 @@ mod arg_setup_tests {
         assert_eq!(kept.len(), 2);
         assert!(kept[0].contains("arg setup kept: the call does not show this value"), "{}", kept[0]);
         assert_eq!(kept[1], "sub_1(edx);");
+    }
+
+    #[test]
+    fn a_return_value_written_again_before_it_is_read_is_dropped_and_counted() {
+        let out = prune_dead_ret(
+            vec!["rax = sub_1();".to_string(), "rax = 0x10;".to_string()],
+            "rax",
+        );
+        assert_eq!(out, vec!["sub_1();".to_string(), "rax = 0x10;".to_string()]);
+        let n = REWRITES.with(|r| r.borrow_mut().len());
+        assert_eq!(n, 1, "the rewrite has to be counted so the view can state it");
+        REWRITES.with(|r| r.borrow_mut().clear());
+    }
+
+    #[test]
+    fn a_return_value_that_is_read_before_the_next_write_is_kept() {
+        let out = prune_dead_ret(
+            vec!["rax = sub_1();".to_string(), "var_8 = rax;".to_string()],
+            "rax",
+        );
+        assert_eq!(out, vec!["rax = sub_1();".to_string(), "var_8 = rax;".to_string()]);
+        let n = REWRITES.with(|r| r.borrow_mut().len());
+        assert_eq!(n, 0);
     }
 
     #[test]
