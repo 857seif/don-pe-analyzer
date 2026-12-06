@@ -5526,7 +5526,33 @@ impl Emu {
                 let _ = self.mem.write_int(self.arg(3), s.len() as u64, 4);
                 self.ret(1);
             }
-            (_, "GetConsoleMode") | (_, "SetConsoleMode") => { self.ret(0); }
+            (_, "GetConsoleMode") => {
+                let h = self.arg(0) as u32;
+                let console = matches!(h, 0x7 | 0xB | 0xF);
+                if console {
+                    let mode: u64 = if h == 0x7 { 0x7 } else { 0x3 };
+                    let _ = self.mem.write_int(self.arg(1), mode, 4);
+                }
+                self.log_api(dll, n, format!("h {h:#x}"), if console { "1 (console mode written)".into() } else { "0 (not a console handle)".to_string() });
+                self.ret(if console { 1 } else { 0 });
+            }
+            (_, "SetConsoleMode") => {
+                let h = self.arg(0) as u32;
+                let console = matches!(h, 0x7 | 0xB | 0xF);
+                self.log_api(dll, n, format!("h {h:#x}, mode {:#x}", self.arg(1)), if console { "1".into() } else { "0".to_string() });
+                self.ret(if console { 1 } else { 0 });
+            }
+            (_, "_get_osfhandle") => {
+                let fd = self.arg(0) as u32;
+                let h: u64 = match fd {
+                    0 => 0x7,
+                    1 => 0xB,
+                    2 => 0xF,
+                    _ => u32::MAX as u64,
+                };
+                self.log_api(dll, n, format!("fd {fd}"), format!("{h:#x}"));
+                self.ret(h);
+            }
             (_, "GetCommandLineA") | (_, "GetCommandLineW") => {
                 let cmd = if wide { "sample.exe\u{0}".to_string(); 0 } else { 0 };
                 let _ = cmd;
@@ -5542,7 +5568,19 @@ impl Emu {
             }
             (_, "GetACP") | (_, "GetOEMCP") | (_, "GetConsoleCP") => { self.ret(1252); }
             // -------- CRT startup / locale helpers (beta 72) --------
-            (_, "GetFileType") => { self.log_api(dll, n, format!("h {:#x}", self.arg(0)), "2 (char device)".into()); self.ret(2); }
+            (_, "GetFileType") => {
+                let h = self.arg(0) as u32;
+                let kind: u64 = match h {
+                    0x7 | 0xB | 0xF => 2,
+                    0 | 0xFFFF_FFFF => {
+                        self.cpu.last_error = 6;
+                        0
+                    }
+                    _ => 1,
+                };
+                self.log_api(dll, n, format!("h {h:#x}"), format!("{kind}"));
+                self.ret(kind);
+            }
             (_, "SetHandleCount") => { let c = self.arg(0); self.ret(c); }
             (_, "IsValidCodePage") | (_, "IsValidLocale") => { self.ret(1); }
             (_, "CorExitProcess") => {
@@ -7804,6 +7842,46 @@ mod tests {
             prev = name;
         }
         assert!(hit);
+    }
+
+    #[test]
+    fn a_console_handle_reports_a_mode_and_a_non_console_handle_does_not() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.map(0x1000, PAGE);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 0xB, 4).unwrap();
+        e.mem.write_int(sp + 8, 0x1000, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "GetConsoleMode");
+        assert_eq!(e.cpu.regs[RAX], 1);
+        assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 3);
+        e.mem.write_int(sp + 4, 0x1234, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "GetConsoleMode");
+        assert_eq!(e.cpu.regs[RAX], 0);
+    }
+
+    #[test]
+    fn an_fd_maps_to_the_standard_handle_and_a_bad_one_to_invalid_handle_value() {
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        for (fd, want) in [(0u64, 0x7u64), (1, 0xB), (2, 0xF), (9, 0xFFFF_FFFF)] {
+            e.mem.write_int(sp + 4, fd, 4).unwrap();
+            e.dispatch_api("msvcrt.dll", "_get_osfhandle");
+            assert_eq!(e.cpu.regs[RAX], want, "fd {fd}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_handle_is_file_type_unknown_and_a_console_handle_is_char() {
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        for (h, want) in [(0xB as u64, 2u64), (0x7u64, 2), (0xFu64, 2), (0u64, 0), (0xFFFF_FFFFu64, 0), (0x40u64, 1)] {
+            e.mem.write_int(sp + 4, h, 4).unwrap();
+            e.dispatch_api("kernel32.dll", "GetFileType");
+            assert_eq!(e.cpu.regs[RAX], want, "handle {h:#x}");
+        }
+        e.mem.write_int(sp + 4, 0, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "GetFileType");
+        assert_eq!(e.cpu.last_error, 6);
     }
 
     #[test]
