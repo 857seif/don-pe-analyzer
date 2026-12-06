@@ -566,6 +566,38 @@ fn chain_lines(img: &Image, run: &RunFacts, start_va: u64, hops: usize) -> Vec<S
     lines
 }
 
+/// The shape a VM entry has: pushfq first, or a pushfq with a movabs key inside the
+/// first 16 bytes. A function prologue has neither, which is what separates a
+/// virtualized entry from a native one.
+fn is_vm_entry_bytes(b: &[u8]) -> bool {
+    if b.is_empty() {
+        return false;
+    }
+    if b[0] == 0x9c {
+        return true;
+    }
+    let head = &b[..b.len().min(16)];
+    let pushfq = head.iter().any(|x| *x == 0x9c);
+    let movabs = head.windows(2).any(|w| w[0] == 0x48 && (0xb8..=0xbf).contains(&w[1]));
+    pushfq && movabs
+}
+
+/// Where a VM entry appears on the way out of a handover target, as the hop number
+/// (0 for the target itself) and the bytes there. None when no hop shows that shape,
+/// including when the run kept no bytes to read.
+fn vm_entry_at(run: &RunFacts, t: &Transfer) -> Option<(usize, Vec<u8>)> {
+    let own = if t.to_bytes.is_empty() {
+        bytes_at(run, t.to).map(|b| b.to_vec()).unwrap_or_default()
+    } else {
+        t.to_bytes.clone()
+    };
+    if is_vm_entry_bytes(&own) {
+        return Some((0, own));
+    }
+    let chain = follow_chain(run, t.to, 13);
+    chain.iter().position(|h| is_vm_entry_bytes(&h.bytes)).map(|i| (i + 1, chain[i].bytes.clone()))
+}
+
 /// How many import slots were bound when the run stopped. Printed beside the
 /// handover and never folded into a verdict: a call through an unbound slot cannot
 /// reach the program's API, so a run that stops with slots unbound has no import
@@ -936,15 +968,15 @@ fn static_cross_check(img: &Image, run: &RunFacts, certified: Option<u64>) -> Op
     })
 }
 
-fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>) {
-    let (mut lines, certified, entry) = handover_lines_inner(img, run, stop);
+fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>, bool) {
+    let (mut lines, certified, entry, virtualized) = handover_lines_inner(img, run, stop);
     if let Some(l) = static_cross_check(img, run, entry) {
         lines.push(l);
     }
-    (lines, certified, entry)
+    (lines, certified, entry, virtualized)
 }
 
-fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>) {
+fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>, bool) {
     let mut lines = Vec::new();
     let all = handovers(img, run);
     let Some(h) = handover(img, run) else {
@@ -961,7 +993,7 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
         lines.push(wx_second_source(img, run, None));
         lines.push(import_state_line(run));
         lines.push("entry: none, no transfer into bytes the run wrote was recorded. That is what this run showed, not a missing result".to_string());
-        return (lines, false, None);
+        return (lines, false, None, false);
     };
     let rva0 = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
     lines.push(format!(
@@ -1035,7 +1067,22 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
                 passed_names.join(", ")
             ));
         }
-    } else if !failed.is_empty() {
+    } else if let Some((hop, vbytes)) = vm_entry_at(run, t) {
+        // A VM entry with no rip-relative data reference anywhere in the executed code is
+        // the protector running its own interpreter: the original program's native code is
+        // not in the image, so there is no native entry to certify or to refuse.
+        let no_data_ref = run.data_refs.as_ref().map(|v| v.is_empty());
+        if no_data_ref == Some(true) {
+            lines.push(format!(
+                "entry: none to name, and none is missing. The protector virtualizes the entry: {} shows a VM entry, {}, a pushfq entry rather than a prologue, and the executed code made no rip-relative data reference at all. The original program's native code is not present in the image to name as an entry, so this run has no native entry to certify and none was refused",
+                if hop == 0 { format!("the handover target {}", rva0(t.to)) } else { format!("hop {hop} out of the handover target, at {}", rva0(t.to)) },
+                hex_head(&vbytes)
+            ));
+            lines.push("note: the native-entry checks above are printed for completeness. g fails on a virtualized entry by construction, because the interpreter reads no image data of its own and calls no import of its own".to_string());
+            return (lines, false, None, true);
+        }
+    }
+    if !failed.is_empty() {
         lines.push(format!(
             "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry. That is what this run showed, not a missing result",
             rva0(t.to),
@@ -1048,7 +1095,7 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
             if missing.is_empty() { "no counts kept".to_string() } else { format!("{} not measured", missing.join(", ")) }
         ));
     }
-    (lines, h.certified, if h.certified { entry } else { None })
+    (lines, h.certified, if h.certified { entry } else { None }, false)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1059,10 +1106,16 @@ pub struct Journal {
     pub candidate: Option<Candidate>,
     /// the entry the handover certified, as an RVA; None unless every deciding check passed
     pub entry_rva: Option<u64>,
+    /// the protector virtualizes the entry, so the image holds no native original code
+    /// to name. A separate outcome from a refused entry: nothing failed here.
+    pub virtualized: bool,
 }
 
 impl Journal {
     pub fn verdict(&self) -> &'static str {
+        if self.virtualized {
+            return "detected, not unpacked: the protector virtualizes the entry, so the image holds no native original code to name as an entry; imports and a rebuilt image still have to pass their gates";
+        }
         if self.entry_rva.is_some() {
             return "detected, not unpacked: a handover passed its behaviour checks and its target is named on the entry line; imports and a rebuilt image still have to pass their gates";
         }
@@ -1141,7 +1194,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
     } else if stop != Some(StopClass::CleanExit) && protector_fill >= FILL_THRESHOLD {
         "the run stopped before finishing after writing into a protector-named section"
     } else {
-        return Journal { applicable: false, evidence: String::new(), lines: Vec::new(), candidate: None, entry_rva: None };
+        return Journal { applicable: false, evidence: String::new(), lines: Vec::new(), candidate: None, entry_rva: None, virtualized: false };
     };
     let mut lines = Vec::new();
     if let Some((i, s)) = entry_sec {
@@ -1311,9 +1364,9 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
             None => lines.push("heuristic candidate: none - no section outside the stub's own was entered by this run".to_string()),
         }
     }
-    let (hlines, _certified, entry_rva) = handover_lines(img, run, stop);
+    let (hlines, _certified, entry_rva, virtualized) = handover_lines(img, run, stop);
     lines.extend(hlines);
-    Journal { applicable: true, evidence: evidence.to_string(), lines, candidate, entry_rva }
+    Journal { applicable: true, evidence: evidence.to_string(), lines, candidate, entry_rva, virtualized }
 }
 
 #[cfg(test)]
@@ -2054,6 +2107,64 @@ mod tests {
         let f = all[0].checks.iter().find(|c| c.name.starts_with("f,")).expect("f");
         assert_eq!(f.pass, Some(false), "the log shows a transfer back into .boot: {f:?}");
         assert!(f.detail.contains("1 transfer(s) after it went back into .boot"), "{:?}", f.detail);
+    }
+
+    const VM_ENTRY: [u8; 12] = [0x9c, 0x48, 0xb8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+
+    #[test]
+    fn a_virtualized_entry_is_its_own_outcome_not_a_refusal() {
+        // pushfq and a movabs key with no rip-relative data reference anywhere: the
+        // protector is running its interpreter, and there is no native entry to name
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &VM_ENTRY)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![]),
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert!(j.virtualized, "this is the third outcome");
+        assert_eq!(j.entry_rva, None, "nothing is certified on this path");
+        let text = j.text();
+        assert!(text.contains("entry: none to name, and none is missing. The protector virtualizes the entry"), "{text}");
+        assert!(text.contains("no rip-relative data reference at all"), "{text}");
+        assert!(text.contains("has no native entry to certify and none was refused"), "{text}");
+        assert!(!text.contains("none certified"), "{text}");
+        assert!(j.verdict().contains("the protector virtualizes the entry"), "{}", j.verdict());
+    }
+
+    #[test]
+    fn virtualization_needs_the_data_reference_measured() {
+        // without the log, the absence of a data reference was not measured, so this stays
+        // a refusal rather than becoming a claim about the protector
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &VM_ENTRY)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert!(!j.virtualized);
+        let text = j.text();
+        assert!(!text.contains("The protector virtualizes the entry"), "{text}");
+        assert!(text.contains("was not measured"), "{text}");
+    }
+
+    #[test]
+    fn a_data_reference_rules_out_virtualization() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &VM_ENTRY)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![(400, 0x1_400A_4000, b"license".to_vec())]),
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert!(!j.virtualized, "the code read image data, so it is not an interpreter that never does");
+        assert!(!j.text().contains("The protector virtualizes the entry"));
     }
 
     #[test]
