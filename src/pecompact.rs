@@ -69,6 +69,8 @@ pub struct Stage1 {
     /// RVA of the payload's import descriptor table (+0x34); see
     /// `table_in_file`. This is an import table, not a decode table.
     pub table_rva: u32,
+    /// RVA of the stub's own aPLib depacker, the header's +0x14 field.
+    pub depacker_rva: u32,
     /// Whether that RVA falls inside a section's raw data. False on both real
     /// samples, and that is the whole reason the import table cannot be read
     /// here: it is built at run time by generated code.
@@ -198,6 +200,7 @@ pub fn analyse(data: &[u8]) -> Result<Stage1, String> {
     Ok(Stage1 {
         stage1_len: blob.len(),
         stage2_entry: entry_off,
+        depacker_rva: decoder_rva,
         header_len: header_len as usize,
         image_base,
         import_records,

@@ -1281,6 +1281,31 @@ pub fn unpack_emu(path: &str, output: Option<&str>, max_steps: u64) -> Result<St
 }
 
 /// Emulator-assisted unpack, and the facts behind the text.
+/// The stub's own depacker is code the emulator will execute before the payload
+/// runs, and it lives outside the section that holds the entry point. Handing
+/// its section to the emulator keeps the entry-point boundary rule from taking a
+/// call into the stub's decompressor as the payload's entry. The section comes
+/// from the header's decoder RVA, so no length is measured on a sample.
+fn pecompact_stub_range(bytes: &[u8], base: u64, sections: &[crate::pe_info::Section]) -> Vec<(u64, u64)> {
+    let Ok(s) = crate::pecompact::analyse(bytes) else { return Vec::new() };
+    let rva = s.depacker_rva as u64;
+    match sections.iter().find(|sec| rva >= sec.virtual_address as u64 && rva < sec.virtual_address as u64 + sec.virtual_size.max(sec.raw_size) as u64) {
+        Some(sec) => {
+            let lo = base + sec.virtual_address as u64;
+            vec![(lo, lo + sec.virtual_size.max(sec.raw_size) as u64)]
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Whether the gates have an entry they are entitled to judge. A confirmed OEP
+/// counts, and so does a handoff the stub completed back into the image. A
+/// fallback address picked out of the execution trace does not: the gates would
+/// then pass on an address the run never established as the entry.
+fn entry_is_judgeable(oep: Option<u64>, from_handoff: bool) -> bool {
+    oep.is_some() || from_handoff
+}
+
 pub fn unpack_emu_facts(
     path: &str,
     output: Option<&str>,
@@ -1352,7 +1377,8 @@ pub fn unpack_emu_facts(
         .with_trace_at(emu_trace_at())
         .with_watch_reg(watch_reg_index())
         .with_asm(emu_asm_spec())
-        .with_debug(emu_trace_step(), emu_dump_spec());
+        .with_debug(emu_trace_step(), emu_dump_spec())
+        .with_no_entry_ranges(pecompact_stub_range(&p.bytes, base, &p.sections));
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
     let Some(dump) = dump else {
         if extra.is_empty() {
@@ -1627,7 +1653,11 @@ pub fn unpack_emu_facts(
                 ));
             }
         }
-        if let Some(va) = entry {
+        let judged = entry_is_judgeable(oep, from_handoff);
+        if !judged {
+            out.push_str("\nacceptance gates: not run - the run found no entry to judge, so there is nothing for them to pass or fail");
+        }
+        if let Some(va) = entry.filter(|_| judged) {
             let img_hi = base
                 + p.sections
                     .iter()
@@ -1707,7 +1737,14 @@ pub fn unpack_emu_facts(
                         &rebuilt,
                         rebuilt_parsed.as_ref(),
                         &iat,
-                        va - base,
+                        if p.sections.iter().any(|sec| {
+                            let lo = base + sec.virtual_address as u64;
+                            va >= lo && va < lo + sec.virtual_size.max(sec.raw_size) as u64
+                        }) {
+                            va - base
+                        } else {
+                            0
+                        },
                         &p.headers.machine,
                         entry_bytes,
                         entry_section.is_some_and(|s| {
@@ -3900,6 +3937,13 @@ mod facts_tests {
 
 #[cfg(test)]
 mod emu32_tests {
+    #[test]
+    fn the_gates_do_not_judge_an_entry_the_run_never_found() {
+        assert!(!entry_is_judgeable(None, false));
+        assert!(entry_is_judgeable(Some(0x40_1234), false));
+        assert!(entry_is_judgeable(None, true));
+    }
+
     use super::*;
 
     #[test]
