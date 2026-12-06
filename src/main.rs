@@ -1485,7 +1485,12 @@ fn main() -> Result<()> {
         Cmd::Exports => {
             if cli.json { println!("{}", serde_json::to_string_pretty(&p.exports)?) } else {
                 for e in &p.exports {
-                    println!("{:#010x}  {}{}", e.rva, e.name.clone().unwrap_or("<ordinal only>".into()), e.forwarded_to.as_ref().map(|f| format!("  -> {f}")).unwrap_or_default());
+                    let label = match (&e.name, e.ordinal) {
+                        (Some(n), _) => n.clone(),
+                        (None, Some(o)) => format!("<ordinal {o}>"),
+                        (None, None) => "<ordinal only>".to_string(),
+                    };
+                    println!("{:#010x}  {label}{}", e.rva, e.forwarded_to.as_ref().map(|f| format!("  -> {f}")).unwrap_or_default());
                 }
                 println!("({} exports)", p.exports.len());
                 if p.exports.is_empty() && p.export_dir != 0 {
