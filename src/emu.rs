@@ -247,6 +247,9 @@ pub struct Memory {
     pub perm_sites: Vec<(u64, u64, String)>,
     /// pages written after load (for write-then-execute detection)
     dirty: HashSet<u64>,
+    /// one bit per byte of every page the run has written, so "was this
+    /// address written" is exact rather than page-granular
+    written_bits: HashMap<u64, Box<[u64; 64]>>,
     /// byte ranges the program wrote after load, merged; used to tell "this is
     /// code the program produced" from "this is a page that happens to be dirty"
     written: Vec<(u64, u64)>,
@@ -293,7 +296,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
     }
 }
 
@@ -402,6 +405,27 @@ impl Memory {
     fn page(&mut self, va: u64) -> Option<&mut Box<[u8; PAGE as usize]>> {
         self.pages.get_mut(&(va / PAGE))
     }
+    /// Mark one byte as written, allocating the page's bitmap on first use.
+    fn mark_written(&mut self, va: u64) {
+        let page = va / PAGE;
+        let off = (va % PAGE) as usize;
+        let bits = self
+            .written_bits
+            .entry(page)
+            .or_insert_with(|| Box::new([0u64; 64]));
+        bits[off / 64] |= 1u64 << (off % 64);
+    }
+
+    /// Whether the run has written this exact byte.
+    pub fn was_written(&self, va: u64) -> bool {
+        let page = va / PAGE;
+        let off = (va % PAGE) as usize;
+        self.written_bits
+            .get(&page)
+            .map(|bits| bits[off / 64] & (1u64 << (off % 64)) != 0)
+            .unwrap_or(false)
+    }
+
     pub fn write(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
         if !data.is_empty() && is_stack_region(va) {
             let top = va + data.len() as u64 - 1;
@@ -413,6 +437,9 @@ impl Memory {
             } else {
                 self.stack_writes_capped = true;
             }
+        }
+        for i in 0..data.len() as u64 {
+            self.mark_written(va + i);
         }
         if self.cur_rip != 0 && self.write_log.len() < 200_000 {
             let mut v = 0u64;
@@ -501,11 +528,6 @@ impl Memory {
         if self.written.len() < 256 {
             self.written.push((lo, hi));
         }
-    }
-
-    /// Did the program write the byte at `va` itself?
-    pub fn was_written(&self, va: u64) -> bool {
-        self.written.iter().any(|(a, b)| va >= *a && va < *b)
     }
 
     pub fn write_at_load(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
@@ -8853,6 +8875,18 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn a_written_byte_is_known_byte_by_byte_not_by_page() {
+        let mut mem = Memory::default();
+        mem.map(0x1000, PAGE);
+        mem.write(0x1010, &[1, 2, 3]).unwrap();
+        assert!(mem.was_written(0x1010));
+        assert!(mem.was_written(0x1012));
+        assert!(!mem.was_written(0x1013), "the byte after the write is untouched");
+        assert!(!mem.was_written(0x1000), "the same page does not make every byte written");
+        assert!(!mem.was_written(0x9000), "an untouched page has nothing written");
     }
 
     #[test]
