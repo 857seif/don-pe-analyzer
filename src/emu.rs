@@ -48,6 +48,25 @@ fn install_thread_frame(mem: &mut Memory, bits: u8) -> Result<u64, String> {
     Ok(sp)
 }
 
+/// A readable heap header at a heap handle we own.
+///
+/// A real process heap is a committed region whose handle is its own address,
+/// so `*(handle - 0x10)` is the _HEAP_ENTRY of the segment block and the flags
+/// inside the heap sit at fixed offsets. What a caller checks is only that the
+/// header reads and that the flags say "not being debugged", so the values here
+/// are the ones a non-debugged process shows: the segment block's size in
+/// 16-byte units, no unused bytes, Flags 2 and ForceFlags 0.
+fn build_fake_heap(mem: &mut Memory) -> Result<(), String> {
+    if !mem.is_mapped(HEAP_VA) {
+        mem.map(HEAP_VA - PAGE, PAGE * 2);
+    }
+    mem.write_at_load(HEAP_VA - 0x10, &0x100u64.to_le_bytes())?;
+    mem.write_at_load(HEAP_VA - 0x08, &0u64.to_le_bytes())?;
+    mem.write_at_load(HEAP_VA + 0x0C, &2u32.to_le_bytes())?;
+    mem.write_at_load(HEAP_VA + 0x10, &0u32.to_le_bytes())?;
+    Ok(())
+}
+
 fn build_teb(mem: &mut Memory, bits: u8) -> Result<(), String> {
     let wide = bits != 32;
     let (base_at, limit_at, peb_at) = if wide { (0x08, 0x10, 0x60) } else { (0x04, 0x08, 0x30) };
@@ -147,6 +166,11 @@ const STUB_BASE: u64 = 0x7FF0_0000_0000;
 const STUB_BASE_32: u64 = 0x7FF0_0000;
 const HEAP_BASE: u64 = 0x500_0000;
 const TEB_VA: u64 = 0x7F00_0000;
+/// The process heap handle. It is a mapped page we own, because a caller that
+/// gets a handle from GetProcessHeap reads the heap header at handle-0x10 and
+/// the heap flags inside it: an unmapped handle turns that read into a fault
+/// the program never hits on a real machine.
+const HEAP_VA: u64 = 0x5_0000;
 const PEB_VA: u64 = 0x7F01_0000;
 const EXIT_SENTINEL: u64 = 0xDEAD_0000;
 
@@ -5428,7 +5452,11 @@ impl Emu {
                 self.ret(0);
             }
             (_, "VirtualFree") => { self.ret(1); }
-            (_, "GetProcessHeap") => { self.ret(0x50000); }
+            (_, "GetProcessHeap") => {
+                let _ = build_fake_heap(&mut self.mem);
+                self.log_api(dll, n, "".into(), format!("{HEAP_VA:#x} (fake heap)"));
+                self.ret(HEAP_VA);
+            }
             (_, "HeapCreate") => { let h = self.handle(); self.log_api(dll, n, "".into(), format!("{h:#x} (fake heap)")); self.ret(h); }
             (_, "__p__fmode") | (_, "__p__commode") | (_, "_errno") | (_, "__doserrno")
             | (_, "_acmdln") | (_, "__p__acmdln") | (_, "_pgmptr") | (_, "__p__pgmptr")
@@ -8727,6 +8755,18 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn the_process_heap_is_a_readable_header_not_a_bare_number() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.dispatch_api("kernel32.dll", "GetProcessHeap");
+        let h = e.cpu.regs[RAX];
+        assert_eq!(h, HEAP_VA);
+        assert!(e.mem.is_mapped(h));
+        assert_eq!(e.mem.read_int(h - 0x10, 8).unwrap(), 0x100);
+        assert_eq!(e.mem.read_int(h + 0x0C, 4).unwrap(), 2);
+        assert_eq!(e.mem.read_int(h + 0x10, 4).unwrap(), 0);
     }
 
     #[test]
