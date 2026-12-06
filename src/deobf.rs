@@ -303,9 +303,13 @@ pub fn preview(p: &Parsed, cands: &[KeyCandidate]) -> Vec<DecodePreview> {
     out
 }
 
-pub fn print_human(prevs: &[DecodePreview]) {
+pub fn empty_line(keys: usize, sections: usize) -> String {
+    format!("no decode preview: {} key candidate(s) tried against {} section(s), no combination yielded plausible strings", keys, sections)
+}
+
+pub fn print_human(prevs: &[DecodePreview], keys: usize, sections: usize) {
     if prevs.is_empty() {
-        println!("no decode preview (no usable key/region combination found)");
+        println!("{}", empty_line(keys, sections));
         return;
     }
     println!("(STATIC preview of heuristic keys - no code executed, keys unverified, output may be garbage)");
@@ -319,5 +323,17 @@ pub fn print_human(prevs: &[DecodePreview]) {
         if pv.new_count > pv.strings.len() {
             println!("    ... and {} more", pv.new_count - pv.strings.len());
         }
+    }
+    println!("tried: {} key candidate(s) against {} section(s)", keys, sections);
+}
+
+#[cfg(test)]
+mod empty_line_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_preview_names_the_keys_and_sections_it_tried() {
+        let l = empty_line(3, 5);
+        assert_eq!(l, "no decode preview: 3 key candidate(s) tried against 5 section(s), no combination yielded plausible strings");
     }
 }

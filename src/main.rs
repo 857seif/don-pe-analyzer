@@ -1838,7 +1838,7 @@ fn main() -> Result<()> {
                 keyscan::print_human(&keys);
                 println!();
                 println!("decode preview:");
-                deobf::print_human(&previews);
+                deobf::print_human(&previews, keys.len(), p.sections.len());
                 print_die(&die_hits);
             }
         }
