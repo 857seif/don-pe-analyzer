@@ -736,6 +736,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("NtProtectVirtualMemory", 5),
     ("NtClose", 1),
     ("NtQueryInformationToken", 5),
+    ("NtOpenThreadToken", 4),
     ("RtlInitUnicodeString", 2),
     ("RtlAddFunctionTable", 3),
     ("LdrLoadDll", 4),
@@ -907,6 +908,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("BrandingFormatString", 1),
     ("FormatMessageW", 7),
     ("GetVersion", 0),
+    ("ReadConsoleW", 5),
 ];
 
 fn stdcall_table(name: &str) -> usize {
@@ -8079,13 +8081,14 @@ mod declared_arity_tests {
     }
 
     #[test]
-    fn the_names_the_second_run_reached_carry_their_documented_counts() {
-        for (dll, name, args) in [
+    fn the_names_the_second_run_reached_carry_their_documented_counts() {        for (dll, name, args) in [
             ("kernel32.dll", "FormatMessageW", 7),
             ("kernel32.dll", "GetVersion", 0),
             ("ntdll.dll", "NtClose", 1),
             ("ntdll.dll", "NtQueryInformationToken", 5),
             ("advapi32.dll", "RegCreateKeyExW", 9),
+            ("kernel32.dll", "ReadConsoleW", 5),
+            ("ntdll.dll", "NtOpenThreadToken", 4),
         ] {
             assert_eq!(declared_args(dll, name), Some(args), "{name}");
         }
