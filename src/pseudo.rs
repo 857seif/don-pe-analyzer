@@ -1898,7 +1898,7 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         }
     }
     if !matches!(frame, Frame::None) {
-        out.push_str("    // stack variables named from the frame layout; args are incoming stack args\n");
+        out.push_str("    // stack slots are named by frame offset, and the type is the width of the access\n");
     }
     render_region(&tree, 1, &labels, &present, &inline_skip, &BTreeSet::new(), &mut out);
     let mut elided: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1943,7 +1943,52 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         text = text.replace(&format!("*({ty}*){name}"), name);
         text = text.replace(&format!("*({ty}*)({name})"), name);
     }
-    text.lines().map(|l| name_globals(d, l.to_string())).collect::<Vec<_>>().join("\n") + "\n"
+    let mut text = text.lines().map(|l| name_globals(d, l.to_string())).collect::<Vec<_>>().join("\n") + "\n";
+    if !slot_ty.is_empty() {
+        // What each slot is used for is the only evidence that it is anything at all: the name
+        // is an offset and the type is a width, so the accesses are counted from the text the
+        // reader is about to see rather than assumed from the layout.
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        let mut read: BTreeSet<String> = BTreeSet::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            let (lhs, rhs) = t.split_once(" = ").unwrap_or(("", t));
+            if lhs.starts_with("var_") {
+                written.insert(lhs.to_string());
+            }
+            for w in words(rhs) {
+                if w.starts_with("var_") {
+                    read.insert(w.to_string());
+                }
+            }
+        }
+        let (mut both, mut only_read, mut only_written, mut untouched) = (0usize, 0usize, 0usize, 0usize);
+        for (name, _) in &slot_ty {
+            match (written.contains(name), read.contains(name)) {
+                (true, true) => both += 1,
+                (false, true) => only_read += 1,
+                (true, false) => only_written += 1,
+                (false, false) => untouched += 1,
+            }
+        }
+        let mut parts = vec![format!("{both} written and read here")];
+        if only_read > 0 {
+            parts.push(format!("{only_read} read but never written (incoming stack arguments)"));
+        }
+        if only_written > 0 {
+            parts.push(format!("{only_written} written but never read"));
+        }
+        if untouched > 0 {
+            parts.push(format!("{untouched} declared and never touched"));
+        }
+        if let Some(at) = text.rfind("}\n") {
+            text.insert_str(at, &format!("    // slots: {}\n", parts.join(", ")));
+        }
+    }
+    text
 }
 
 fn mentions_ret(s: &str) -> bool {
