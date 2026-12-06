@@ -1359,6 +1359,7 @@ fn main() -> Result<()> {
                 let s = strings::extract(&bytes, min_len);
                 if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"strings": s}))?) } else {
                     for f in &s { println!("{:#08x} {:<7} {}", f.offset, f.encoding, f.text); }
+                    println!("{}", strings::summary_line(s.len(), min_len, bytes.len()));
                 }
                 return Ok(());
             }
