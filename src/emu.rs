@@ -1089,6 +1089,11 @@ pub struct Emu {
     next_stub: u64,
     heap_next: u64,
     next_handle: u64,
+    tls_slots: HashMap<u32, u64>,
+    fls_slots: HashMap<u32, u64>,
+    next_tls_index: u32,
+    next_fls_index: u32,
+    crit_counts: HashMap<u64, u32>,
     /// handle -> fake file (path, content, cursor)
     files: HashMap<u64, (String, Vec<u8>, usize)>,
     steps: u64,
@@ -1407,6 +1412,11 @@ impl Emu {
             next_stub: if p.headers.bits == 32 { STUB_BASE_32 } else { STUB_BASE },
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
+            tls_slots: HashMap::new(),
+            fls_slots: HashMap::new(),
+            next_tls_index: 0,
+            next_fls_index: 0,
+            crit_counts: HashMap::new(),
             files: HashMap::new(),
             watchdog: crate::watchdog::Watchdog::new(),
             steps: 0,
@@ -5297,11 +5307,49 @@ impl Emu {
             | (_, "DeleteCriticalSection") | (_, "SetEvent") | (_, "ResetEvent") | (_, "CreateEventA") | (_, "CreateEventW") => {
                 if n.starts_with("CreateEvent") { let h = self.handle(); self.ret(h); } else { self.ret(1); }
             }
-            (_, "EnterCriticalSection") | (_, "LeaveCriticalSection") | (_, "TryEnterCriticalSection") => { self.ret(1); }
-            (_, "TlsAlloc") | (_, "FlsAlloc") => { self.ret(0); }
-            (_, "TlsSetValue") | (_, "FlsSetValue") => { self.ret(1); }
-            (_, "TlsGetValue") | (_, "FlsGetValue") => { self.ret(0); }
-            (_, "TlsFree") | (_, "FlsFree") => { self.ret(1); }
+            (_, "EnterCriticalSection") | (_, "TryEnterCriticalSection") => {
+                let cs = self.arg(0);
+                let c = self.crit_counts.entry(cs).or_insert(0);
+                *c += 1;
+                let depth = *c;
+                self.log_api(dll, n, format!("{cs:#x}"), format!("1 (depth {depth})"));
+                self.ret(1);
+            }
+            (_, "LeaveCriticalSection") => {
+                let cs = self.arg(0);
+                if let Some(c) = self.crit_counts.get_mut(&cs) { *c = c.saturating_sub(1); }
+                self.ret(0);
+            }
+            (_, "TlsAlloc") => {
+                let i = self.next_tls_index;
+                self.next_tls_index += 1;
+                self.log_api(dll, n, "".into(), format!("{i}"));
+                self.ret(i as u64);
+            }
+            (_, "FlsAlloc") => {
+                let i = self.next_fls_index;
+                self.next_fls_index += 1;
+                self.log_api(dll, n, "".into(), format!("{i}"));
+                self.ret(i as u64);
+            }
+            (_, "TlsSetValue") | (_, "FlsSetValue") => {
+                let idx = self.arg(0) as u32;
+                let val = self.arg(1);
+                if n == "FlsSetValue" { self.fls_slots.insert(idx, val); } else { self.tls_slots.insert(idx, val); }
+                self.log_api(dll, n, format!("slot {idx}, value {val:#x}"), "1".into());
+                self.ret(1);
+            }
+            (_, "TlsGetValue") | (_, "FlsGetValue") => {
+                let idx = self.arg(0) as u32;
+                let v = if n == "FlsGetValue" { self.fls_slots.get(&idx).copied() } else { self.tls_slots.get(&idx).copied() };
+                self.log_api(dll, n, format!("slot {idx}"), format!("{:#x}", v.unwrap_or(0)));
+                self.ret(v.unwrap_or(0));
+            }
+            (_, "TlsFree") | (_, "FlsFree") => {
+                let idx = self.arg(0) as u32;
+                if n == "FlsFree" { self.fls_slots.remove(&idx); } else { self.tls_slots.remove(&idx); }
+                self.ret(1);
+            }
             (_, "GetStartupInfoA") | (_, "GetStartupInfoW") => {
                 let size: usize = if self.bits == 32 { 68 } else { 104 };
                 let base = self.arg(0);
@@ -6419,6 +6467,11 @@ mod tests {
             next_stub: STUB_BASE,
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
+            tls_slots: HashMap::new(),
+            fls_slots: HashMap::new(),
+            next_tls_index: 0,
+            next_fls_index: 0,
+            crit_counts: HashMap::new(),
             files: HashMap::new(),
             watchdog: crate::watchdog::Watchdog::new(),
             shape: Default::default(),
