@@ -1411,6 +1411,14 @@ pub struct Emu {
     report: EmuReport,
     watchdog: crate::watchdog::Watchdog,
     executed_dirty: HashSet<u64>,
+    /// pages whose first entry after being written has already been recorded
+    written_pages_seen: HashSet<u64>,
+    /// the first 256 recorded transfers, kept in step order
+    transfers_head: Vec<Transfer>,
+    /// the last 256 recorded transfers
+    transfers_tail: std::collections::VecDeque<Transfer>,
+    /// how many recorded transfers the cap dropped from the middle
+    transfers_dropped: u64,
     fake_fs: Vec<(String, Vec<u8>)>,
     fake_env: Vec<(String, String)>,
     stop: Option<String>,
@@ -1826,6 +1834,10 @@ impl Emu {
                 disasm: Vec::new(),
             },
             executed_dirty: HashSet::new(),
+            written_pages_seen: HashSet::new(),
+            transfers_head: Vec::new(),
+            transfers_tail: std::collections::VecDeque::new(),
+            transfers_dropped: 0,
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -2285,6 +2297,8 @@ impl Emu {
         r.handoff_return = self.handoff_return;
         r.img_trace = self.img_trace.clone();
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
+        r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
+        r.transfers_dropped = self.transfers_dropped;
         r.distinct_exec = self.exec_rips.len();
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
@@ -2584,6 +2598,8 @@ impl Emu {
         r.disasm = ds;
         r.steps = self.steps;
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
+        r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
+        r.transfers_dropped = self.transfers_dropped;
         r.distinct_exec = self.exec_rips.len();
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
@@ -2646,6 +2662,65 @@ impl Emu {
         detect_chains(&mut r);
         r.summary = summarize(&r);
         r
+    }
+
+    /// How the instruction reached its target, as the operand class.
+    fn via_of(&self, ins: &iced_x86::Instruction) -> &'static str {
+        for i in 0..ins.op_count() {
+            match ins.op_kind(i) {
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                | OpKind::FarBranch16 | OpKind::FarBranch32 => return "rel32",
+                OpKind::Register => return "reg",
+                OpKind::Memory => return "mem",
+                OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate64
+                | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+                | OpKind::Immediate32to64 => return "imm",
+                _ => {}
+            }
+        }
+        "unknown"
+    }
+
+    /// Index of the section holding `va`, in the same order as sec_exec.
+    fn sec_of(&self, va: u64) -> Option<usize> {
+        self.sec_ranges.iter().position(|(_, lo, hi)| va >= *lo && va < *hi)
+    }
+
+    /// Record a control transfer a reader needs: one that crosses a section
+    /// boundary, leaves the image, or enters a page of written memory for the
+    /// first time.
+    fn note_transfer(&mut self, from: u64, to: u64, kind: &'static str, via: &'static str) {
+        let from_sec = self.sec_of(from);
+        let to_sec = self.sec_of(to);
+        let crosses = from_sec != to_sec;
+        let page = to / PAGE;
+        let first_written = !self.written_pages_seen.contains(&page) && self.mem.was_written(to);
+        if !crosses && !first_written {
+            return;
+        }
+        if first_written {
+            self.written_pages_seen.insert(page);
+        }
+        let rec = Transfer {
+            step: self.steps,
+            from,
+            to,
+            kind,
+            via,
+            to_written: self.mem.was_written(to),
+            from_sec,
+            to_sec,
+            to_bytes: self.mem.read(to, 16).unwrap_or_default(),
+        };
+        if self.transfers_head.len() < 256 {
+            self.transfers_head.push(rec);
+        } else if self.transfers_tail.len() < 256 {
+            self.transfers_tail.push_back(rec);
+        } else {
+            self.transfers_tail.pop_front();
+            self.transfers_tail.push_back(rec);
+            self.transfers_dropped += 1;
+        }
     }
 
     fn step(&mut self) {
@@ -3693,11 +3768,19 @@ impl Emu {
                 }
             }
             Mnemonic::Jmp => {
-                self.cpu.rip = self.target(ins)?;
+                let from = ins.ip();
+                let to = self.target(ins)?;
+                let via = self.via_of(ins);
+                self.note_transfer(from, to, "jmp", via);
+                self.cpu.rip = to;
                 return Ok(());
             }
             Mnemonic::Call => {
                 let t = self.target(ins)?;
+                {
+                    let via = self.via_of(ins);
+                    self.note_transfer(ins.ip(), t, "call", via);
+                }
                 let w = self.word();
                 if !self.apis.contains_key(&t) && self.call_stack.len() < 512 {
                     let entry = (self.cpu.regs[RSP] - w as u64) & 0xFFFF_FFFF;
@@ -3742,6 +3825,7 @@ impl Emu {
                 if ins.op_count() > 0 {
                     self.cpu.regs[RSP] += self.op_value(ins, 0)?;
                 }
+                self.note_transfer(ins.ip(), v, "ret", "mem");
                 self.cpu.rip = v;
                 return Ok(());
             }
@@ -7617,6 +7701,10 @@ mod tests {
                 disasm: Vec::new(),
             },
             executed_dirty: HashSet::new(),
+            written_pages_seen: HashSet::new(),
+            transfers_head: Vec::new(),
+            transfers_tail: std::collections::VecDeque::new(),
+            transfers_dropped: 0,
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -8875,6 +8963,30 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn a_jump_that_crosses_a_section_is_recorded_with_its_operand_class() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.sec_ranges = vec![
+            (".text".to_string(), 0x0040_0000, 0x0040_1000),
+            (".data".to_string(), 0x0050_0000, 0x0050_1000),
+        ];
+        e.sec_steps = vec![0; 2];
+        e.sec_first = vec![None; 2];
+        e.mem.map(0x0050_0000, PAGE);
+        // jmp 0x500000 from 0x400f00
+        e.mem.write_at_load(0x0040_0F00, &[0xE9, 0xFB, 0xF0, 0x0F, 0x00]).unwrap();
+        e.cpu.rip = 0x0040_0F00;
+        e.step();
+        assert_eq!(e.cpu.rip, 0x0050_0000);
+        assert_eq!(e.transfers_head.len(), 1, "a section crossing is recorded");
+        let t = &e.transfers_head[0];
+        assert_eq!((t.from, t.to), (0x0040_0F00, 0x0050_0000));
+        assert_eq!(t.kind, "jmp");
+        assert_eq!(t.via, "rel32");
+        assert_eq!((t.from_sec, t.to_sec), (Some(0), Some(1)));
+        assert!(!t.to_written, "nothing has written the target page");
     }
 
     #[test]
