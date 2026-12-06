@@ -130,7 +130,11 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load() -> Config {
-    std::fs::read_to_string(config_path())
+    load_from(&config_path())
+}
+
+pub fn load_from(path: &Path) -> Config {
+    std::fs::read_to_string(path)
         .map(|t| Config::parse(&t))
         .unwrap_or_default()
 }
@@ -358,6 +362,19 @@ mod cape_cfg_tests {
         assert!(Config::default().validate().is_empty());
         assert_eq!(Config::default().describe(), "static analysis only");
         assert_eq!(Config { cape_mode: Some("both".into()), cape_url: Some("http://h:8000".into()), ..Default::default() }.describe(), "both mode, CAPE server http://h:8000");
+    }
+
+    #[test]
+    fn a_saved_theme_is_read_back_by_the_loader_the_gui_uses() {
+        let dir = std::env::temp_dir().join(format!("don_theme_{}", std::process::id()));
+        let path = dir.join("don.conf");
+        let cfg = Config { theme: Some("light".into()), ..Default::default() };
+        save_to(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("theme = \"light\""), "the file carries the choice: {text}");
+        assert_eq!(load_from(&path).theme.as_deref(), Some("light"), "and the loader reads it back");
+        assert_eq!(load_from(&dir.join("missing.conf")).theme, None, "a missing file is not an error");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
