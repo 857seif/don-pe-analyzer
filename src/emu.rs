@@ -1049,6 +1049,42 @@ pub struct FakeNetEvent {
     pub detail: String,
 }
 
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopClass {
+    CleanExit,
+    ReturnedToLoader,
+    StepLimit,
+    CoverageLimit,
+    UnsupportedInstruction,
+    HandlerChainExhausted,
+    StuckInstruction,
+    FastFail,
+    WaitingForInput,
+    StackError,
+    UserStop,
+    WatchStop,
+}
+
+impl StopClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            StopClass::CleanExit => "the run finished",
+            StopClass::ReturnedToLoader => "the entry point returned to the loader, so the run did not finish",
+            StopClass::StepLimit => "the step budget ran out",
+            StopClass::CoverageLimit => "the interpreter could not follow the code",
+            StopClass::UnsupportedInstruction => "the interpreter does not model an instruction the program used",
+            StopClass::HandlerChainExhausted => "the program's own exception chain was exhausted",
+            StopClass::StuckInstruction => "an instruction repeated with identical registers",
+            StopClass::FastFail => "the program took a fast fail",
+            StopClass::WaitingForInput => "the program is waiting for console input",
+            StopClass::StackError => "the stack did not hold what the code expected",
+            StopClass::UserStop => "an operator stopped the run",
+            StopClass::WatchStop => "a watched address was written",
+        }
+    }
+}
+
 #[derive(Serialize, Debug, Default)]
 pub struct EmuReport {
     pub packer_shapes: Vec<String>,
@@ -1113,6 +1149,9 @@ pub struct EmuReport {
     pub seh_dispatches: u64,
     /// the run returned to the loader's return address instead of exiting
     pub returned_to_loader: bool,
+    /// why the run stopped, as a class set where the stop is set, so nothing
+    /// has to infer it from the sentence
+    pub stop_class: Option<StopClass>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -1610,7 +1649,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false,
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None,
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2018,6 +2057,7 @@ impl Emu {
         while self.stop.is_none() {
             if let Some(c) = &self.cancel {
                 if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.report.stop_class = Some(StopClass::UserStop);
                     self.stop = Some(format!("stopped by user after {} instructions", self.steps));
                     break;
                 }
@@ -2033,6 +2073,7 @@ impl Emu {
                     ));
                     continue;
                 }
+                self.report.stop_class = Some(StopClass::StepLimit);
                 self.stop = Some(format!("step limit reached ({} instructions)", self.max_steps));
                 break;
             }
@@ -2061,6 +2102,8 @@ impl Emu {
             self.steps += 1;
             if let Some(n) = self.watch_stop {
                 if self.mem.watch_count >= n {
+                    self.report.stop_class = Some(StopClass::StepLimit);
+                    self.report.stop_class = Some(StopClass::WatchStop);
                     self.stop = Some(format!("stopped after {n} write(s) to the watched address"));
                 }
             }
@@ -2159,6 +2202,9 @@ impl Emu {
             .collect();
         r.steps = self.steps;
         r.stop_reason = self.stop.clone().unwrap_or_else(|| "finished".into());
+        if r.stop_class.is_none() && self.stop.is_none() {
+            r.stop_class = Some(StopClass::CleanExit);
+        }
         // A run that ends at the step budget says what it did with the steps.
         if let Some(note) = self.step_budget_note(&r.stop_reason) {
             r.stop_reason.push_str(&note);
@@ -2325,11 +2371,13 @@ impl Emu {
         while self.stop.is_none() {
             if let Some(c) = &self.cancel {
                 if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.report.stop_class = Some(StopClass::UserStop);
                     self.stop = Some(format!("stopped by user after {} instructions", self.steps));
                     break;
                 }
             }
             if self.steps >= self.max_steps {
+                self.report.stop_class = Some(StopClass::StepLimit);
                 self.stop = Some(format!("step limit reached ({} instructions) - possible loop or just incomplete coverage", self.max_steps));
                 break;
             }
@@ -2364,6 +2412,7 @@ impl Emu {
             }
             if let Some(n) = self.watch_stop {
                 if self.mem.watch_count >= n {
+                    self.report.stop_class = Some(StopClass::WatchStop);
                     self.stop = Some(format!("stopped after {n} write(s) to the watched address"));
                 }
             }
@@ -2542,6 +2591,7 @@ impl Emu {
                 self.spin_max = self.spin_streak;
             }
             if self.spin_streak >= 500 {
+                self.report.stop_class = Some(StopClass::StuckInstruction);
                 self.stop = Some(format!(
                     "the instruction at {rip:#x} repeated {} times with identical registers - a handler that does not advance the pointer, so the run stops here instead of burning the step budget",
                     self.spin_streak
@@ -2576,12 +2626,14 @@ impl Emu {
             self.report.seh.push(format!(
                 "the run reached the loader's return address {LOADER_RETURN:#x} from {from:#x}: the entry point returned to the loader instead of exiting, so the run did not finish"
             ));
+            self.report.stop_class = Some(StopClass::ReturnedToLoader);
             self.stop = Some(format!(
                 "returned to the loader from {from:#x}: the entry point returned instead of exiting, so the run did not reach a clean finish"
             ));
             return;
         }
         if rip == EXIT_SENTINEL || rip == entry_return(self.bits != 32) {
+            self.report.stop_class = Some(StopClass::CleanExit);
             self.stop = Some("returned from entry point (clean exit)".into());
             return;
         }
@@ -2671,7 +2723,10 @@ impl Emu {
                     self.cpu.regs[RSP] += width as u64 + cleanup;
                     self.cpu.rip = ret;
                 }
-                Err(e) => self.stop = Some(format!("stack error returning from {name}: {e}")),
+                Err(e) => {
+                    self.report.stop_class = Some(StopClass::StackError);
+                    self.stop = Some(format!("stack error returning from {name}: {e}"));
+                }
             }
             return;
         }
@@ -2709,6 +2764,7 @@ impl Emu {
             } else {
                 None
             };
+            self.report.stop_class = Some(if ret_target.is_some() { StopClass::StackError } else { StopClass::CoverageLimit });
             self.stop = Some(if let Some((at, value)) = ret_target {
                 format!("left the image on a return whose target came from the stack: the return address at {at:#x} was {value:#x}, so the run stopped at {rip:#x}")
             } else if held_zero {
@@ -2785,6 +2841,7 @@ impl Emu {
                 }
                 let still_writing = self.steps.saturating_sub(self.last_heap_write) < QUIET_STEPS;
                 if !still_writing {
+                    self.report.stop_class = Some(StopClass::CleanExit);
                     self.stop = Some(format!(
                         "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
                         self.oep_label(),
@@ -2801,6 +2858,7 @@ impl Emu {
                             self.oep_window, self.last_write_step
                         ));
                     } else {
+                        self.report.stop_class = Some(StopClass::CleanExit);
                         self.stop = Some(format!(
                             "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program, which was still writing memory when the window closed",
                             self.oep_label(),
@@ -2813,12 +2871,14 @@ impl Emu {
             if self.unpack_armed && self.steps >= os + QUIET_STEPS {
                 let quiet = self.steps.saturating_sub(self.last_heap_write.max(os));
                 if quiet >= QUIET_STEPS {
+                    self.report.stop_class = Some(StopClass::CleanExit);
                     self.stop = Some(format!(
                         "unpacking heuristic: stopped {QUIET_STEPS} steps after the last memory write (OEP candidate {}, {} steps total, last rip {:#x}, decryption window extended while writes continued)",
                         self.oep_label(), self.steps, self.cpu.rip));
                     return;
                 }
                 if self.steps >= self.step_ceiling {
+                    self.report.stop_class = Some(StopClass::StepLimit);
                     self.stop = Some(format!(
                         "unpacking heuristic: step ceiling ({}) reached while memory was still being written - decryption did not finish",
                         self.step_ceiling
@@ -2848,6 +2908,7 @@ impl Emu {
         let mut dec = Decoder::with_ip(self.bits as u32, &bytes, rip, DecoderOptions::NONE);
         let ins = dec.decode();
         if ins.is_invalid() {
+            self.report.stop_class = Some(StopClass::UnsupportedInstruction);
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
             return;
         }
@@ -2900,6 +2961,7 @@ impl Emu {
             if self.report.unsupported.len() < 32 {
                 self.report.unsupported.push(msg.clone());
             }
+            self.report.stop_class = Some(StopClass::UnsupportedInstruction);
             self.stop = Some(format!("unsupported instruction - coverage limit: {msg}"));
             exec_ok = false;
         }
@@ -3963,6 +4025,7 @@ impl Emu {
             Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 => {}
             Mnemonic::Int => {
                 let n = if ins.op_count() > 0 && ins.op_kind(0) == OpKind::Immediate8 { ins.immediate8() } else { 3 };
+                self.report.stop_class = Some(StopClass::FastFail);
                 self.stop = Some(match n {
                     0x29 => format!(
                         "the program reached the MSVC fast-fail instruction (int 29h) at {:#x} - Windows treats it as an immediate abort, so the run stops here; a CRT check or an argument was rejected earlier in this run",
@@ -3980,6 +4043,7 @@ impl Emu {
             Mnemonic::Syscall => {
                 let ssn = self.cpu.regs[RAX] & 0xFFFF;
                 self.report.syscalls.push(format!("{ssn:#06x} at {:#x}", self.cpu.rip));
+                self.report.stop_class = Some(StopClass::UnsupportedInstruction);
                 self.stop = Some(format!(
                     "direct syscall (SSN {ssn:#06x}) at {:#x}: the interpreter cannot follow kernel calls, so everything recovered up to here is all this run can give; going further needs kernel-level tracing",
                     self.cpu.rip
@@ -4654,6 +4718,7 @@ impl Emu {
                 for line in leaks.iter() {
                     self.report.seh.push(line.clone());
                 }
+                self.report.stop_class = Some(StopClass::HandlerChainExhausted);
                 self.stop = Some(format!(
                     "the program's own exception chain is exhausted: the fault at {fault:#x} reached the thread's top-level frame, which ends the thread - the run stops here"
                 ));
@@ -4662,6 +4727,7 @@ impl Emu {
         }
         frames.retain(|(_, h)| !self.seh_tried.contains(h));
         if frames.is_empty() {
+            self.report.stop_class = Some(StopClass::HandlerChainExhausted);
             self.stop = Some(format!(
                 "every handler in the chain ({walked} frame(s)) was tried for the fault at {fault:#x} and none of them continued execution - the emulated 32-bit dispatch stops here{}",
                 if self.in_handler || self.handler_faults > 0 {
@@ -4797,6 +4863,7 @@ impl Emu {
             self.report.seh.push(format!("the vectored handler asked to continue execution and resumed at {rip:#x}"));
         } else {
             let handler = self.veh_handlers.first().copied().unwrap_or(0);
+            self.report.stop_class = Some(StopClass::HandlerChainExhausted);
             self.stop = Some(format!(
                 "the vectored exception handler at {handler:#x} returned {action} instead of continuing execution, so the run stops here"
             ));
@@ -4877,6 +4944,7 @@ impl Emu {
     fn call_guest(&mut self, target: u64, args: &[u64], call: GuestCall) {
         let w = self.word() as u64;
         if self.call_guest_depth >= 8 {
+            self.report.stop_class = Some(StopClass::StackError);
             self.stop = Some(format!(
                 "the emulator was asked to run guest code at {target:#x} while {} call(s) it started were still running - it stops here instead of recursing further",
                 self.call_guest_depth
@@ -4887,6 +4955,7 @@ impl Emu {
         for a in args.iter().rev() {
             sp -= w;
             if self.mem.write_int(sp, *a, w as usize).is_err() {
+                self.report.stop_class = Some(StopClass::StackError);
                 self.stop = Some(format!("stack error setting up a call to {target:#x}"));
                 return;
             }
@@ -4894,6 +4963,7 @@ impl Emu {
         let expect_rsp = sp;
         sp -= w;
         if self.mem.write_int(sp, CALL_GUEST_RETURN, w as usize).is_err() {
+            self.report.stop_class = Some(StopClass::StackError);
             self.stop = Some(format!("stack error setting up a call to {target:#x}"));
             return;
         }
@@ -4913,6 +4983,7 @@ impl Emu {
         };
         self.call_guest_depth = self.call_guest_depth.saturating_sub(1);
         if self.cpu.regs[RSP] != call.expect_rsp {
+            self.report.stop_class = Some(StopClass::StackError);
             self.stop = Some(format!(
                 "the sentinel at {CALL_GUEST_RETURN:#x} was reached with esp {:#x}, not the {:#x} the call left behind, so this is not that call returning - the emulator stops rather than guess",
                 self.cpu.regs[RSP], call.expect_rsp
@@ -4937,6 +5008,7 @@ impl Emu {
         let ret_addr = match self.mem.read_int(rsp, w as usize) {
             Ok(v) => v,
             Err(e) => {
+                self.report.stop_class = Some(StopClass::StackError);
                 self.stop = Some(format!("stack error reading the return address for the SEH4 helper: {e}"));
                 return;
             }
@@ -5544,6 +5616,7 @@ impl Emu {
             }
             (_, "ExitProcess") | (_, "ExitThread") => {
                 self.log_api(dll, n, format!("code {}", self.arg(0)), "".into());
+                self.report.stop_class = Some(StopClass::CleanExit);
                 self.stop = Some(format!("sample called {n} (code {})", self.arg(0)));
             }
             (_, "TerminateProcess") => { self.log_api(dll, n, format!("h {:#x}, code {}", self.arg(0), self.arg(1)), "1".into()); self.ret(1); }
@@ -5821,6 +5894,7 @@ impl Emu {
                 let h = self.arg(0) as u32;
                 let from = self.mem.read_int(self.cpu.regs[RSP], 4).unwrap_or(0);
                 self.log_api(dll, n, format!("h {h:#x}"), "blocks: the run stops here".into());
+                self.report.stop_class = Some(StopClass::WaitingForInput);
                 self.stop = Some(format!(
                     "the program is waiting for console input: ReadConsoleW on handle {h:#x}, called from {from:#x}; no input is supplied, so the run stops instead of inventing any"
                 ));
@@ -5967,6 +6041,7 @@ impl Emu {
             (_, "IsValidCodePage") | (_, "IsValidLocale") => { self.ret(1); }
             (_, "CorExitProcess") => {
                 self.log_api(dll, n, format!("code {}", self.arg(0)), "".into());
+                self.report.stop_class = Some(StopClass::CleanExit);
                 self.stop = Some(format!("sample called {n} (code {})", self.arg(0)));
             }
             (_, "GetEnvironmentStringsA") | (_, "GetEnvironmentStringsW") => {
@@ -6141,7 +6216,7 @@ impl Emu {
                 let _ = self.mem.write(d, &vec![c; len]);
                 self.ret(d);
             }
-            (_, "_cexit") | (_, "exit") => { self.stop = Some("sample called exit()".into()); }
+            (_, "_cexit") | (_, "exit") => { self.report.stop_class = Some(StopClass::CleanExit); self.stop = Some("sample called exit()".into()); }
             // --- beta 63: deeper fake-API coverage (launch, download, services, recon, crypto) ---
             (_, "WinExec") => {
                 let cmd = self.arg_str(0, wide);
@@ -7247,7 +7322,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false,
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None,
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
