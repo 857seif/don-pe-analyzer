@@ -383,7 +383,6 @@ impl Journal {
 /// after writing into a protector-named section.
 pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
     let entry_sec = img.entry_section();
-    let entry_in_protector = entry_sec.map(|(_, s)| is_protector_name(&s.name)).unwrap_or(false);
     let reserved: Vec<String> = img
         .sections
         .iter()
