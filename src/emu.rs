@@ -2404,6 +2404,13 @@ impl Emu {
                 let ret = format!("{:#x}", self.cpu.regs[RAX]);
                 self.watchdog.observe_api(self.steps, &name, "", &ret);
             }
+            let aw = self.word() as u64;
+            let mut stack = Vec::new();
+            for i in 0..8 {
+                if let Ok(v) = self.mem.read_int(sp_entry + aw + i * aw, aw as usize) {
+                    stack.push(format!("{v:#x}"));
+                }
+            }
             let cleanup_words = if self.bits == 32 {
                 match declared_args(&dll, &name) {
                     Some(n) => n,
@@ -2427,6 +2434,15 @@ impl Emu {
                     "{dll}!{name} declares {cleanup_words} arguments but the handler read {} of them",
                     self.arg_seen.get()
                 ));
+            }
+            let note = format!("stack=[{}] read={} cleanup={} esp_entry={:#x}", stack.join(","), self.arg_seen.get(), cleanup_words, sp_entry);
+            if self.report.api_calls.len() > logged {
+                if let Some(c) = self.report.api_calls.last_mut() {
+                    c.args = format!("{} {note}", c.args);
+                }
+            } else if !self.report.trace_capped && self.report.api_calls.len() < 5000 {
+                let ret = format!("{:#x}", self.cpu.regs[RAX]);
+                self.report.api_calls.push(ApiCall { step: self.steps, dll: dll.clone(), name: name.clone(), args: note, ret });
             }
             if self.defer_return {
                 self.defer_return = false;
