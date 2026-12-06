@@ -1323,8 +1323,8 @@ fn main() -> Result<()> {
             Some(Cmd::Carve { ref out }) => {
                 let list = don::carve::carve(&bytes);
                 if let Some(dir) = out {
-                    let names = don::carve::extract(&bytes, &list, dir.as_path())?;
-                    eprintln!("wrote {} file(s) to {} (as .bin, never executed)", names.len(), dir.display());
+                    let o = don::carve::extract(&bytes, &list, dir.as_path())?;
+                    eprintln!("{}", don::carve::extract_text(list.len(), &dir.display().to_string(), &o));
                 }
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
@@ -1600,8 +1600,8 @@ fn main() -> Result<()> {
         Cmd::Carve { out } => {
             let list = don::carve::carve(&p.bytes);
             if let Some(dir) = out {
-                let names = don::carve::extract(&p.bytes, &list, dir.as_path())?;
-                eprintln!("wrote {} file(s) to {} (as .bin, never executed)", names.len(), dir.display());
+                let o = don::carve::extract(&p.bytes, &list, dir.as_path())?;
+                eprintln!("{}", don::carve::extract_text(list.len(), &dir.display().to_string(), &o));
             }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
