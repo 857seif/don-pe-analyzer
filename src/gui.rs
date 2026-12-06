@@ -756,7 +756,7 @@ struct App {
     decode_out: Option<Result<crate::autodecode::Report, String>>,
     decode_pending: Option<mpsc::Receiver<Result<crate::autodecode::Report, String>>>,
     decode_msg: Option<String>,
-    script: Option<(String, crate::script_scan::ScriptReport, Vec<rules::RuleMatch>, bool)>, // bool: report came from triage (non-PE container)
+    script: Option<(String, crate::script_scan::ScriptReport, Vec<rules::RuleMatch>, bool, String)>, // bool: report came from triage (non-PE container); String: the module's own coverage line
     diff_path: String,
     cmp_a: Option<String>,
     cmp_b: Option<String>,
@@ -1337,7 +1337,8 @@ impl eframe::App for App {
                             Ok(b) if crate::apk_scan::is_apk(&b) || crate::apk_scan::is_dex(&b) => {
                                 let rep = crate::apk_scan::scan(&b);
                                 let m = rules::match_rules(&crate::apk_scan::unpacked(&b), &rules::default_ruleset(), None).unwrap_or_default();
-                                self.script = Some((path, rep, m, false));
+                                let cov = coverage_line(&rep, &crate::apk_scan::coverage(&b));
+                                self.script = Some((path, rep, m, false, cov));
                                 self.analysis = None;
                                 self.rules_out = None;
                                 self.error = None;
@@ -1348,7 +1349,8 @@ impl eframe::App for App {
                                     rep.findings.push(crate::script_scan::Finding { kind: "MITRE ATT&CK".into(), severity: "info".into(), layer: 0, value: id, note: n });
                                 }
                                 let m = rules::match_rules(&crate::java_scan::unpacked(&b), &rules::default_ruleset(), None).unwrap_or_default();
-                                self.script = Some((path, rep, m, false));
+                                let cov = coverage_line(&rep, &crate::office_scan::coverage(&b, &rep));
+                                self.script = Some((path, rep, m, false, cov));
                                 self.analysis = None;
                                 self.rules_out = None;
                                 self.error = None;
@@ -1367,7 +1369,7 @@ impl eframe::App for App {
                                     layers: 0, score: j.score, findings,
                                 };
                                 let m = rules::match_rules(&crate::java_scan::unpacked(&b), &rules::default_ruleset(), None).unwrap_or_default();
-                                self.script = Some((path, rep, m, false));
+                                self.script = Some((path, rep, m, false, String::new()));
                                 self.analysis = None;
                                 self.rules_out = None;
                                 self.error = None;
@@ -1378,7 +1380,8 @@ impl eframe::App for App {
                                     rep.findings.push(crate::script_scan::Finding { kind: "MITRE ATT&CK".into(), severity: "info".into(), layer: 0, value: id, note: n });
                                 }
                                 let m = rules::match_rules(&b, &rules::default_ruleset(), None).unwrap_or_default();
-                                self.script = Some((path, rep, m, false));
+                                let cov = coverage_line(&rep, &crate::script_scan::coverage(b.len()));
+                                self.script = Some((path, rep, m, false, cov));
                                 self.analysis = None;
                                 self.rules_out = None;
                                 self.error = None;
@@ -1400,7 +1403,7 @@ impl eframe::App for App {
                                         let t = crate::triage::triage_named(&b, &std::path::Path::new(&path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
                                         let rep = crate::triage::to_report(&t);
                                         let m = rules::match_rules(&b, &rules::default_ruleset(), None).unwrap_or_default();
-                                        self.script = Some((path, rep, m, true));
+                                        self.script = Some((path, rep, m, true, String::new()));
                                         self.analysis = None;
                                         self.rules_out = None;
                                         self.error = None;
@@ -1743,7 +1746,7 @@ impl eframe::App for App {
             .frame(egui::Frame::default().fill(panel()).inner_margin(egui::Margin::symmetric(12, 3)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let st = match &self.analysis { Some(a) => format!("{}  |  {} bytes  |  {}", a.file, a.parsed.headers.file_size, a.parsed.headers.machine), None => match &self.script { Some((p, r, _, _)) => format!("{p}  |  {}", r.file_kind), None => "no file loaded".to_string() } };
+                    let st = match &self.analysis { Some(a) => format!("{}  |  {} bytes  |  {}", a.file, a.parsed.headers.file_size, a.parsed.headers.machine), None => match &self.script { Some((p, r, _, _, _)) => format!("{p}  |  {}", r.file_kind), None => "no file loaded".to_string() } };
                     ui.label(RichText::new(trunc(&st, 110)).size(10.5).color(muted()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new("static analysis only: the file is never executed").size(10.5).color(muted()));
@@ -2052,7 +2055,7 @@ impl eframe::App for App {
                 ui.label(RichText::new(format!("error: {e}")).color(BAD));
             }
             if self.analysis.is_none() && self.script.is_some() && !matches!(self.tab, Tab::Settings | Tab::Cli) {
-                if let Some((path, rep, m, tri)) = &self.script { tab_script(ui, path, rep, m, *tri); }
+                if let Some((path, rep, m, tri, cov)) = &self.script { tab_script(ui, path, rep, m, *tri, cov); }
                 return;
             }
             match self.tab {
@@ -4967,7 +4970,7 @@ impl App {
     fn tab_cli(&mut self, ui: &mut egui::Ui) {
         // Every CLI command with a one-click copy button, for learning and copy-paste
         let file = self.analysis.as_ref().map(|a| a.file.clone())
-            .or_else(|| self.script.as_ref().map(|(p, _, _, _)| p.clone()))
+            .or_else(|| self.script.as_ref().map(|(p, _, _, _, _)| p.clone()))
             .unwrap_or_else(|| "FILE".into());
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(RichText::new(format!("every don command. Click copy, then paste into a terminal. The open file is filled in as {file}")).size(12.0).color(muted()));
@@ -6262,7 +6265,7 @@ fn tab_search(ui: &mut egui::Ui, a: &Analysis, q: &mut String, cat: &mut usize, 
 
 
 /// view for script / text files: two separate verdicts (text scan and bundled rules) and every finding
-fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptReport, m: &[rules::RuleMatch], from_triage: bool) {
+fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptReport, m: &[rules::RuleMatch], from_triage: bool, cov: &str) {
     let col = |w: u32| if w >= 60 { BAD } else if w >= 30 { WARN } else { GOOD };
     let (rw, rl) = rules::verdict(m);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -6301,6 +6304,13 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
                 ui.label(RichText::new(format!("    {}", f.note)).size(11.5).color(muted()));
             }
         });
+        if !cov.is_empty() {
+            ui.add_space(6.0);
+            card(ui, |ui| {
+                card_title(ui, "file", "Coverage", None);
+                wrap_mono(ui, cov, 12.0, muted());
+            });
+        }
         let pl = path.to_lowercase();
         if !from_triage && (rep.file_kind.to_lowercase().contains("java") || pl.ends_with(".jar") || pl.ends_with(".class")) {
             ui.add_space(6.0);
@@ -6582,5 +6592,67 @@ mod clause_note_tests {
         let s = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
         let out = clause_note(s, 25);
         assert_eq!(out, "aaaaaaaaaa bbbbbbbbbb ...");
+    }
+}
+
+/// The coverage line the panel prints, taken from the module that produced the report
+/// so the GUI and the CLI cannot say different things about the same file.
+fn coverage_line(rep: &crate::script_scan::ScriptReport, cov: &str) -> String {
+    let text = crate::script_scan::report_text(rep, &crate::script_scan::mitre(rep), cov);
+    text.lines()
+        .find(|l| l.starts_with("covered: ") || l.starts_with("no script indicators found: "))
+        .unwrap_or("")
+        .trim_end()
+        .to_string()
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    fn line_for(bytes: &[u8]) -> (String, String, usize) {
+        let rep = crate::script_scan::scan(bytes);
+        let cov = crate::script_scan::coverage(bytes.len());
+        let line = coverage_line(&rep, &cov);
+        let text = crate::script_scan::report_text(&rep, &crate::script_scan::mitre(&rep), &cov);
+        (line, text, rep.findings.len())
+    }
+
+    // The panel prints the line the CLI prints for the same file, taken from the report
+    // text rather than formatted here.
+    #[test]
+    fn the_panel_line_is_the_line_the_cli_prints() {
+        for b in [
+            b"plain words, no pattern in here".as_slice(),
+            b"$c = New-Object Net.WebClient\n$c.DownloadString(\"http://example.test/a\")\n".as_slice(),
+        ] {
+            let (line, text, _) = line_for(b);
+            assert!(!line.is_empty(), "no coverage line found in the report");
+            assert!(text.contains(&line), "the CLI report does not carry the panel's line: {line}");
+        }
+    }
+
+    // Both cases have to say something, and they say different things.
+    #[test]
+    fn the_panel_line_speaks_in_both_cases() {
+        let (clean, _, n) = line_for(b"plain words, no pattern in here");
+        assert_eq!(n, 0, "the quiet sample was expected to match nothing: {clean}");
+        assert!(clean.starts_with("no script indicators found: "), "{clean}");
+        assert!(clean.ends_with("(a clean result does not prove the file is safe)"), "{clean}");
+
+        let hit_bytes = b"$c = New-Object Net.WebClient\n$c.DownloadString(\"http://example.test/a\")\n";
+        let (hit, _, n) = line_for(hit_bytes);
+        if n > 0 {
+            assert!(hit.starts_with("covered: "), "{hit}");
+        }
+    }
+
+    // The numbers in the panel are the module's, never a copy.
+    #[test]
+    fn the_panel_line_carries_the_module_numbers() {
+        let b = b"powershell -enc AAAA";
+        let (line, _, _) = line_for(b);
+        assert!(line.contains(&format!("{} byte(s) of text", b.len())), "{line}");
+        assert!(line.contains("43 pattern(s)"), "{line}");
     }
 }
