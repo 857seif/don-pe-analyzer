@@ -183,11 +183,33 @@ fn carve_xor(data: &[u8]) -> Vec<Payload> {
 }
 
 /// Write each payload's decoded bytes to dir (never runs them). Returns file names.
-pub fn extract(data: &[u8], list: &[Payload], dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+/// How many payloads extraction will write, and how many bytes in total. Both are stated
+/// limits: the report says which one stopped the writing, and every payload stays listed.
+pub const MAX_WRITTEN_PAYLOADS: usize = 64;
+pub const MAX_WRITTEN_BYTES: u64 = 128 << 20;
+
+pub struct ExtractOutcome {
+    pub written: Vec<String>,
+    pub bytes_written: u64,
+    pub skipped: usize,
+    /// which limit stopped the writing, if one did
+    pub stopped_by: Option<&'static str>,
+}
+
+fn room_for(written: usize, bytes_written: u64, size: usize) -> bool {
+    written < MAX_WRITTEN_PAYLOADS && bytes_written + size as u64 <= MAX_WRITTEN_BYTES
+}
+
+pub fn extract(data: &[u8], list: &[Payload], dir: &std::path::Path) -> std::io::Result<ExtractOutcome> {
     std::fs::create_dir_all(dir)?;
-    let mut names = Vec::new();
+    let mut out = ExtractOutcome { written: Vec::new(), bytes_written: 0, skipped: 0, stopped_by: None };
     for p in list {
         let end = (p.offset + p.size).min(data.len());
+        let size = end.saturating_sub(p.offset);
+        if !room_for(out.written.len(), out.bytes_written, size) {
+            out.stopped_by = Some(if out.written.len() >= MAX_WRITTEN_PAYLOADS { "payload count cap" } else { "byte cap" });
+            break;
+        }
         let mut bytes = data[p.offset..end].to_vec();
         if let Some(k) = p.encoding.strip_prefix("xor 0x") {
             let k = u8::from_str_radix(k, 16).unwrap_or(0);
@@ -196,9 +218,26 @@ pub fn extract(data: &[u8], list: &[Payload], dir: &std::path::Path) -> std::io:
         // .bin on purpose: never an executable extension
         let name = format!("payload_{:08x}.bin", p.offset);
         std::fs::write(dir.join(&name), bytes)?;
-        names.push(name);
+        out.bytes_written += size as u64;
+        out.written.push(name);
     }
-    Ok(names)
+    out.skipped = list.len().saturating_sub(out.written.len());
+    Ok(out)
+}
+
+/// What extraction did, said the same way whether or not a limit stopped it.
+pub fn extract_text(found: usize, dir: &str, o: &ExtractOutcome) -> String {
+    match o.stopped_by {
+        None => format!("wrote {} of {} payload(s) to {dir} as .bin, never executed", o.written.len(), found),
+        Some("payload count cap") => format!(
+            "wrote {} of {} payload(s) to {dir} as .bin; the {} not written are still listed in the report (limit: {MAX_WRITTEN_PAYLOADS} payloads)",
+            o.written.len(), found, o.skipped
+        ),
+        Some(_) => format!(
+            "stopped after {} byte(s) written to {dir}, {} payload(s) not written; they are still listed in the report (limit: {} MB)",
+            o.bytes_written, o.skipped, MAX_WRITTEN_BYTES >> 20
+        ),
+    }
 }
 
 fn b64_val(c: u8) -> Option<u8> {
@@ -358,6 +397,26 @@ mod tests {
 #[cfg(test)]
 mod passes_tests {
     use super::*;
+
+    #[test]
+    fn the_write_caps_stop_on_the_right_side_of_both_limits() {
+        assert!(room_for(MAX_WRITTEN_PAYLOADS - 1, 0, 1), "one below the payload cap still writes");
+        assert!(!room_for(MAX_WRITTEN_PAYLOADS, 0, 1), "at the payload cap nothing more is written");
+        let room = (MAX_WRITTEN_BYTES - 10) as usize;
+        assert!(room_for(0, (MAX_WRITTEN_BYTES - 10), 10), "exactly filling the byte budget still writes");
+        assert!(!room_for(0, MAX_WRITTEN_BYTES - 9, 10), "one byte over the budget stops");
+        let _ = room;
+    }
+
+    #[test]
+    fn the_write_line_says_which_limit_stopped_it() {
+        let complete = ExtractOutcome { written: vec!["a".into(), "b".into()], bytes_written: 20, skipped: 0, stopped_by: None };
+        assert_eq!(extract_text(2, "/tmp/x", &complete), "wrote 2 of 2 payload(s) to /tmp/x as .bin, never executed");
+        let by_count = ExtractOutcome { written: vec!["a".into()], bytes_written: 10, skipped: 9, stopped_by: Some("payload count cap") };
+        assert_eq!(extract_text(10, "/tmp/x", &by_count), format!("wrote 1 of 10 payload(s) to /tmp/x as .bin; the 9 not written are still listed in the report (limit: {MAX_WRITTEN_PAYLOADS} payloads)"));
+        let by_bytes = ExtractOutcome { written: vec!["a".into()], bytes_written: MAX_WRITTEN_BYTES, skipped: 4, stopped_by: Some("byte cap") };
+        assert_eq!(extract_text(5, "/tmp/x", &by_bytes), format!("stopped after {} byte(s) written to /tmp/x, 4 payload(s) not written; they are still listed in the report (limit: {} MB)", MAX_WRITTEN_BYTES, MAX_WRITTEN_BYTES >> 20));
+    }
 
     #[test]
     fn the_passes_line_says_when_the_cap_stopped_them() {
