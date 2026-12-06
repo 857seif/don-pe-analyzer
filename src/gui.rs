@@ -757,6 +757,8 @@ struct App {
     decode_out: Option<Result<crate::autodecode::Report, String>>,
     decode_pending: Option<mpsc::Receiver<Result<crate::autodecode::Report, String>>>,
     decode_msg: Option<String>,
+    elf: Option<(String, Option<String>, String)>, // (path, header line when the scan has no findings, the module's report text)
+    script_extra: Vec<(String, String)>, // cards the triage branch adds under the script panel: (title, text)
     script: Option<(String, crate::script_scan::ScriptReport, Vec<rules::RuleMatch>, bool, String)>, // bool: report came from triage (non-PE container); String: the module's own coverage line
     diff_path: String,
     cmp_a: Option<String>,
@@ -939,6 +941,8 @@ impl App {
             decode_out: None,
             decode_pending: None,
             decode_msg: None,
+            elf: None,
+            script_extra: Vec::new(),
             script: None,
             diff_path: String::new(),
             cmp_a: None,
@@ -1305,6 +1309,7 @@ impl eframe::App for App {
             if let Ok(res) = rx.try_recv() {
                 match res {
                     Ok(a) => {
+                        self.elf = None;
                         self.script = None;
                         self.archive = None;
                         self.archive_bytes = None;
@@ -1334,7 +1339,17 @@ impl eframe::App for App {
                     Err(e) => {
                         // not a PE: if it is a script / text file, show the static text scan instead of an error
                         let path = self.path_input.clone();
+                        self.script_extra = Vec::new();
+                        self.elf = None;
                         match std::fs::read(&path) {
+                            Ok(b) if crate::elf_scan::is_elf(&b) => {
+                                let view = elf_view(&b);
+                                self.elf = Some((path, view.0, view.1));
+                                self.script = None;
+                                self.analysis = None;
+                                self.rules_out = None;
+                                self.error = None;
+                            }
                             Ok(b) if crate::apk_scan::is_apk(&b) || crate::apk_scan::is_dex(&b) => {
                                 let rep = crate::apk_scan::scan(&b);
                                 let m = rules::match_rules(&crate::apk_scan::unpacked(&b), &rules::default_ruleset(), None).unwrap_or_default();
@@ -1404,6 +1419,7 @@ impl eframe::App for App {
                                         }
                                         let t = crate::triage::triage_named(&b, &std::path::Path::new(&path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
                                         let rep = crate::triage::to_report(&t);
+                                        self.script_extra = triage_extras(&t, &b);
                                         let m = rules::match_rules(&b, &rules::default_ruleset(), None).unwrap_or_default();
                                         self.script = Some((path, rep, m, true, String::new()));
                                         self.analysis = None;
@@ -1442,7 +1458,7 @@ impl eframe::App for App {
                     let avail = ui.available_width();
                     let pill_long = avail >= 1500.0;
                     let pill_w = if self.analysis.is_some() { if pill_long { 258.0 } else { 118.0 } } else { 0.0 };
-                    let right_w = if self.analysis.is_some() { 940.0 + pill_w } else if self.script.is_some() { 720.0 } else { 130.0 };
+                    let right_w = if self.analysis.is_some() { 940.0 + pill_w } else if self.script.is_some() || self.elf.is_some() { 720.0 } else { 130.0 };
                     let field_w = (avail - right_w - 20.0).max(120.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(field_w, ui.available_height()),
@@ -1516,7 +1532,7 @@ impl eframe::App for App {
                                 }
                             }
                         }
-                        if self.analysis.is_some() || self.script.is_some() {
+                        if self.analysis.is_some() || self.script.is_some() || self.elf.is_some() {
                             {
                                 let b = egui::Button::new(RichText::new("Triage").color(ACCENT)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, ACCENT));
                                 if ui.add(b).on_hover_text("one-screen summary: type, verdict, top reasons, next commands").clicked() {
@@ -1748,7 +1764,7 @@ impl eframe::App for App {
             .frame(egui::Frame::default().fill(panel()).inner_margin(egui::Margin::symmetric(12, 3)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let st = match &self.analysis { Some(a) => format!("{}  |  {} bytes  |  {}", a.file, a.parsed.headers.file_size, a.parsed.headers.machine), None => match &self.script { Some((p, r, _, _, _)) => format!("{p}  |  {}", r.file_kind), None => "no file loaded".to_string() } };
+                    let st = match &self.analysis { Some(a) => format!("{}  |  {} bytes  |  {}", a.file, a.parsed.headers.file_size, a.parsed.headers.machine), None => match &self.script { Some((p, r, _, _, _)) => format!("{p}  |  {}", r.file_kind), None => match &self.elf { Some((p, _, _)) => p.clone(), None => "no file loaded".to_string() } } };
                     ui.label(RichText::new(trunc(&st, 110)).size(10.5).color(muted()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new("static analysis only: the file is never executed").size(10.5).color(muted()));
@@ -2060,7 +2076,11 @@ impl eframe::App for App {
                 ui.label(RichText::new(format!("error: {e}")).color(BAD));
             }
             if self.analysis.is_none() && self.script.is_some() && !matches!(self.tab, Tab::Settings | Tab::Cli) {
-                if let Some((path, rep, m, tri, cov)) = &self.script { tab_script(ui, path, rep, m, *tri, cov); }
+                if let Some((path, rep, m, tri, cov)) = &self.script { tab_script(ui, path, rep, m, *tri, cov, &self.script_extra); }
+                return;
+            }
+            if self.analysis.is_none() && self.elf.is_some() && !matches!(self.tab, Tab::Settings | Tab::Cli) {
+                if let Some((_, head, text)) = &self.elf { tab_elf(ui, head.as_deref(), text); }
                 return;
             }
             match self.tab {
@@ -3731,7 +3751,7 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                 });
                 let all_id = egui::Id::new("str_show_all");
                 let mut show_all: bool = ui.data(|d| d.get_temp(all_id)).unwrap_or(false);
-                boxed_checkbox(ui, &mut show_all, "show all (including runs that do not read as words)");
+                boxed_checkbox(ui, &mut show_all, "show all (including byte runs that are not words)");
                 ui.data_mut(|d| d.insert_temp(all_id, show_all));
                 let f = filter.to_lowercase();
                 let found: Vec<&strings::Found> = a.strings.iter().filter(|s| s.text.chars().count() >= STRINGS_MIN).collect();
@@ -4986,6 +5006,7 @@ impl App {
         // Every CLI command with a one-click copy button, for learning and copy-paste
         let file = self.analysis.as_ref().map(|a| a.file.clone())
             .or_else(|| self.script.as_ref().map(|(p, _, _, _, _)| p.clone()))
+            .or_else(|| self.elf.as_ref().map(|(p, _, _)| p.clone()))
             .unwrap_or_else(|| "FILE".into());
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(RichText::new(format!("every don command. Click copy, then paste into a terminal. The open file is filled in as {file}")).size(12.0).color(muted()));
@@ -6292,7 +6313,40 @@ fn scan_note(from_triage: bool) -> &'static str {
     }
 }
 
-fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptReport, m: &[rules::RuleMatch], from_triage: bool, cov: &str) {
+/// The ELF view: the report text from the module and, when the scan found nothing, the
+/// module's own coverage sentence as the one header line, printed once. Built once per file.
+fn elf_view(b: &[u8]) -> (Option<String>, String) {
+    let head = match crate::elf_scan::scan(b) {
+        Ok(r) if r.findings.is_empty() => Some(crate::elf_scan::coverage(&r)),
+        _ => None,
+    };
+    let text = elf_text(head.as_deref(), crate::elf_scan::report(b).trim_end());
+    (head, text)
+}
+
+/// The report as the view shows it: when the header line already carries the module's
+/// closing sentence, that same sentence is not printed a second time under it.
+fn elf_text(head: Option<&str>, report: &str) -> String {
+    match (head, report.rsplit_once('\n')) {
+        (Some(h), Some((rest, last))) if last == h => rest.trim_end().to_string(),
+        _ => report.to_string(),
+    }
+}
+
+fn tab_elf(ui: &mut egui::Ui, head: Option<&str>, text: &str) {
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if let Some(h) = head {
+            wrap_mono(ui, h, 12.0, muted());
+            ui.add_space(6.0);
+        }
+        card(ui, |ui| {
+            card_title(ui, "file", "ELF", None);
+            wrap_mono(ui, text, 12.0, fg());
+        });
+    });
+}
+
+fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptReport, m: &[rules::RuleMatch], from_triage: bool, cov: &str, extras: &[(String, String)]) {
     let col = |w: u32| if w >= 60 { BAD } else if w >= 30 { WARN } else { GOOD };
     let (rw, rl) = rules::verdict(m);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -6336,6 +6390,13 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
             card(ui, |ui| {
                 card_title(ui, "file", "Coverage", None);
                 wrap_mono(ui, cov, 12.0, muted());
+            });
+        }
+        for (title, text) in extras {
+            ui.add_space(6.0);
+            card(ui, |ui| {
+                card_title(ui, "file", title, None);
+                wrap_mono(ui, text, 12.0, fg());
             });
         }
         let pl = path.to_lowercase();
@@ -6633,6 +6694,22 @@ fn coverage_line(rep: &crate::script_scan::ScriptReport, cov: &str) -> String {
         .to_string()
 }
 
+/// What the triage report says that the findings list drops: the layout and indicators
+/// lines and the next commands, plus, for an ELF file, the ELF module's own report so the
+/// hardening line and its findings (or its coverage line when it has none) are shown.
+fn triage_extras(t: &str, bytes: &[u8]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if crate::elf_scan::is_elf(bytes) {
+        out.push(("ELF".to_string(), crate::elf_scan::report(bytes).trim_end().to_string()));
+    }
+    let line_of = |prefix: &str| t.lines().find(|l| l.starts_with(prefix)).map(|l| l[prefix.len()..].trim().to_string());
+    if let Some(v) = line_of("layout    :") { out.push(("Layout".to_string(), v)); }
+    if let Some(v) = line_of("indicators:") { out.push(("Indicators".to_string(), v)); }
+    let steps: Vec<String> = t.lines().skip_while(|l| !l.starts_with("next steps")).skip(1).take_while(|l| l.starts_with(' ')).map(|l| l.trim().to_string()).collect();
+    if !steps.is_empty() { out.push(("Next steps".to_string(), steps.join("\n"))); }
+    out
+}
+
 fn java_coverage_line(j: &crate::java_scan::JavaReport) -> String {
     if j.findings.is_empty() { crate::java_scan::quiet_line(j) } else { crate::java_scan::coverage(j) }
 }
@@ -6662,7 +6739,7 @@ fn strings_coverage_line(found: usize, bytes: usize) -> String {
 }
 
 fn strings_count_line(shown: usize, found: usize, hidden: usize) -> String {
-    if hidden == 0 { format!("{shown} of {found} found") } else { format!("{shown} of {found} found, {hidden} hidden because they do not read as words (tick show all to see them)") }
+    if hidden == 0 { format!("{shown} of {found} found") } else { format!("{shown} of {found} found, {hidden} hidden as byte runs rather than words (tick show all to see them)") }
 }
 
 fn wordlike(t: &str) -> bool {
@@ -6724,6 +6801,71 @@ mod panel_coverage_tests {
         assert!(v.widgets.inactive.bg_stroke.width >= 1.0);
         assert_ne!(v.widgets.inactive.bg_fill, card_bg());
         assert_ne!(v.widgets.inactive.bg_stroke.color, card_bg());
+    }
+
+    const TRIAGE_SAMPLE: &str = "TRIAGE\nfile type : ELF executable (Linux)\nverdict   : CLEAN-LOOKING (heuristic score 0/100, capability not proof)\nlayout    : shared object / PIE, x86-64, 13 segment(s), 31 section(s)\nindicators: 4 URLs, 4 domains (see: ioc)\ntop reasons:\n  [info] stripped: no full symbol table\nnext steps:\n  don f elf\n  don f strings\nstatic analysis only: the file was never run.\n";
+
+    #[test]
+    fn the_triage_panel_carries_the_lines_the_findings_list_drops() {
+        let x = triage_extras(TRIAGE_SAMPLE, b"not an elf");
+        let find = |t: &str| x.iter().find(|(k, _)| k == t).map(|(_, v)| v.clone());
+        assert_eq!(find("Layout").as_deref(), Some("shared object / PIE, x86-64, 13 segment(s), 31 section(s)"));
+        assert_eq!(find("Indicators").as_deref(), Some("4 URLs, 4 domains (see: ioc)"));
+        assert_eq!(find("Next steps").as_deref(), Some("don f elf\ndon f strings"));
+        assert!(find("ELF").is_none(), "a file with no ELF signature gets no ELF card");
+    }
+
+    #[test]
+    fn an_elf_file_gets_the_elf_modules_own_report() {
+        let mut b = vec![0u8; 64];
+        b[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        b[4] = 2; b[5] = 1;
+        assert!(crate::elf_scan::is_elf(&b));
+        let x = triage_extras(TRIAGE_SAMPLE, &b);
+        let card = x.iter().find(|(k, _)| k == "ELF").expect("an ELF card");
+        assert_eq!(card.1, crate::elf_scan::report(&b).trim_end());
+    }
+
+    fn elf_header_bytes() -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        b[4] = 2; b[5] = 1;
+        b
+    }
+
+    #[test]
+    fn the_elf_view_is_the_modules_report_and_never_blank() {
+        let b = elf_header_bytes();
+        let (head, text) = elf_view(&b);
+        assert_eq!(text, crate::elf_scan::report(&b).trim_end());
+        assert!(!text.is_empty());
+        match crate::elf_scan::scan(&b) {
+            Ok(r) if r.findings.is_empty() => assert_eq!(head.as_deref(), Some(crate::elf_scan::coverage(&r).as_str())),
+            _ => assert!(head.is_none()),
+        }
+    }
+
+    #[test]
+    fn the_header_sentence_is_not_printed_twice_under_the_header() {
+        let sentence = "findings : none across 15 section(s), 0 imported and 0 exported symbol(s) read";
+        let report = format!("hardening : PIE yes, NX yes\nsections (2):\n  .text  0x1000 10 bytes\n{sentence}");
+        assert_eq!(elf_text(Some(sentence), &report), "hardening : PIE yes, NX yes\nsections (2):\n  .text  0x1000 10 bytes");
+        assert_eq!(elf_text(None, &report), report);
+        let other = format!("hardening : PIE yes\nfindings (1):\n[medium] stack is executable");
+        assert_eq!(elf_text(Some(sentence), &other), other);
+    }
+
+    #[test]
+    fn a_non_elf_file_gets_the_modules_one_line_and_no_header() {
+        let (head, text) = elf_view(b"MZ not an elf at all");
+        assert!(head.is_none());
+        assert_eq!(text, crate::elf_scan::report(b"MZ not an elf at all").trim_end());
+        assert!(!text.is_empty());
+    }
+
+    #[test]
+    fn a_triage_text_without_those_lines_adds_no_card() {
+        assert!(triage_extras("TRIAGE\nverdict   : CLEAN-LOOKING\n", b"plain").is_empty());
     }
 
     #[test]
