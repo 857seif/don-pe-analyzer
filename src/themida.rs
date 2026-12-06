@@ -32,10 +32,11 @@ pub fn is_protector_name(name: &str) -> bool {
     PROTECTOR_NAMES.iter().any(|p| *p == n)
 }
 
-pub fn section_label(name: &str, idx: usize) -> String {
-    let t = name.trim_matches(char::from(0)).trim();
+pub fn section_label(img: &Image, idx: usize) -> String {
+    let Some(s) = img.sections.get(idx) else { return format!("section #{idx} (outside the section table)") };
+    let t = s.name.trim_matches(char::from(0)).trim();
     if t.is_empty() {
-        format!("[blank #{idx}]")
+        format!("section #{idx} (no name in the file, RVA {:#x})", s.rva)
     } else {
         t.to_string()
     }
@@ -81,7 +82,7 @@ impl Image {
         self.sections.iter().enumerate().find(|(_, s)| s.holds_rva(rva))
     }
     pub fn label_of(&self, rva: u64) -> Option<String> {
-        self.section_of(rva).map(|(i, s)| section_label(&s.name, i))
+        self.section_of(rva).map(|(i, _)| section_label(self, i))
     }
     /// File offset of an RVA, only when that RVA is backed by bytes on disk.
     pub fn offset_of(&self, rva: u64) -> Option<usize> {
@@ -107,6 +108,10 @@ pub struct RunFacts {
     pub sec_exec: Vec<(String, u64, Option<u64>)>,
     pub perm_faults: u64,
     pub perm_sites: Vec<(u64, u64, String)>,
+    /// the emulator's entry candidate: the first executable code the run reached
+    /// in a section other than the entry point's. The unpack summary names this
+    /// same address, so the journal and the summary cannot name two of them.
+    pub oep_va: Option<u64>,
     /// the run's own write-then-execute candidate, when it sat in the stub's section
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -268,7 +273,7 @@ pub fn fills(img: &Image, run: &RunFacts) -> Vec<Fill> {
         .enumerate()
         .filter(|(i, s)| !seen[*i].is_empty() || s.executable)
         .map(|(i, s)| Fill {
-            section: section_label(&s.name, i),
+            section: section_label(img, i),
             distinct_bytes: seen[i].len() as u64,
             span: s.span(),
             log_dropped: run.log_dropped(),
@@ -303,6 +308,21 @@ pub fn boundary(img: &Image, run: &RunFacts) -> Option<Candidate> {
         let first = run.sec_exec.iter().find(|(n, _, _)| n == label).and_then(|(_, _, first)| *first);
         (written, first)
     };
+    if let Some(va) = run.oep_va {
+        let rva = va.checked_sub(img.base)?;
+        if let Some((_, sec)) = img.section_of(rva) {
+            let label = img.label_of(rva).unwrap_or_default();
+            let (section_fill, entered_at_step) = section_facts(&label);
+            return Some(Candidate {
+                rva,
+                section: label,
+                section_fill,
+                entered_at_step,
+                inside_protector_section: is_protector_name(&sec.name),
+                source: "the first executable code the run reached in a section other than the entry point's: the emulator's entry candidate, and the same address the unpack summary names",
+            });
+        }
+    }
     if let Some(va) = run.oep_own_section {
         let rva = va.checked_sub(img.base)?;
         let (_, sec) = img.section_of(rva)?;
@@ -339,7 +359,7 @@ pub fn boundary(img: &Image, run: &RunFacts) -> Option<Candidate> {
         if Some(i) == entry_section || !sec.executable {
             continue;
         }
-        let label = section_label(&sec.name, i);
+        let label = section_label(img, i);
         let Some((_, steps, first)) = run.sec_exec.iter().find(|(n, _, _)| *n == label) else { continue };
         if *steps == 0 {
             continue;
@@ -410,7 +430,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         .iter()
         .enumerate()
         .filter(|(_, s)| s.is_reserved())
-        .map(|(i, s)| section_label(&s.name, i))
+        .map(|(i, s)| section_label(img, i))
         .collect();
     let boot = boot_shape(bytes, img);
     let decompressor_entry = boot.map(|b| b.starts_with_pop()).unwrap_or(false);
@@ -438,7 +458,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         lines.push(format!(
             "entry RVA {:#x} is in {}, which has {} bytes on disk and {} bytes of address space",
             img.entry_rva,
-            section_label(&s.name, i),
+            section_label(img, i),
             s.raw_size,
             s.virtual_size
         ));
@@ -479,10 +499,11 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
     }
     if run.steps > 0 {
         let mut parts = Vec::new();
-        for (name, steps, first) in &run.sec_exec {
+        for (i, (name, steps, first)) in run.sec_exec.iter().enumerate() {
+            let label = if i < img.sections.len() { section_label(img, i) } else { name.clone() };
             parts.push(match first {
-                Some(s) => format!("{name} {steps} steps (first entered at step {s})"),
-                None => format!("{name} {steps} steps (never entered)"),
+                Some(s) => format!("{label} {steps} steps (first entered at step {s})"),
+                None => format!("{label} {steps} steps (never entered)"),
             });
         }
         if !parts.is_empty() {
@@ -654,11 +675,30 @@ mod tests {
     }
 
     #[test]
+    fn the_journal_names_the_entry_candidate_the_summary_names_not_the_stub_byte() {
+        let img = two_section_image();
+        let run = RunFacts {
+            steps: 900_000,
+            stop_reason: "jumped to unmapped memory 0x0".into(),
+            oep_va: Some(0x402001),
+            oep_own_section: Some(0x402002),
+            sec_exec: vec![(".boot".into(), 880_000, Some(0)), (section_label(&img, 1), 20_000, Some(900))],
+            ..Default::default()
+        };
+        let c = boundary(&img, &run).expect("candidate");
+        assert_eq!(c.rva, 0x2001, "the entry candidate is the candidate, not the byte one past it");
+    }
+
+    #[test]
     fn a_reserved_section_is_one_with_no_bytes_on_disk() {
         let img = two_section_image();
         assert!(img.sections[1].is_reserved());
         assert!(!img.sections[0].is_reserved());
-        assert_eq!(section_label(&img.sections[1].name, 1), "[blank #1]");
+        let label = section_label(&img, 1);
+        assert!(label.contains("section #1"), "{label}");
+        assert!(label.contains("no name in the file"), "{label}");
+        assert!(label.contains("RVA 0x2000"), "{label}");
+        assert_eq!(section_label(&img, 0), ".boot");
     }
 
     #[test]
@@ -676,7 +716,7 @@ mod tests {
             ..Default::default()
         };
         let f = fills(&img, &run);
-        let blank = f.iter().find(|f| f.section == "[blank #1]").expect("blank section");
+        let blank = f.iter().find(|f| f.section == section_label(&img, 1)).expect("blank section");
         assert_eq!(blank.distinct_bytes, 8, "six bytes of the two 4-byte stores at 0x402000 overlap");
         assert!(blank.log_dropped);
         let boot = f.iter().find(|f| f.section == ".boot").expect("boot section");
@@ -689,20 +729,21 @@ mod tests {
         let run = RunFacts {
             steps: 900_000,
             stop_reason: "step limit reached (900000 instructions)".into(),
-            sec_exec: vec![(".boot".into(), 880_000, Some(0)), ("[blank #1]".into(), 20_000, Some(900))],
+            sec_exec: vec![(".boot".into(), 880_000, Some(0)), (section_label(&img, 1), 20_000, Some(900))],
             write_log: vec![(0x401010, 0x402000, 0, 4)],
             writes: 1,
             ..Default::default()
         };
         let c = boundary(&img, &run).expect("candidate");
-        assert_eq!(c.section, "[blank #1]");
+        assert_eq!(c.section, section_label(&img, 1));
         assert_eq!(c.rva, 0x2000);
         assert_eq!(c.entered_at_step, Some(900));
         assert!(!c.inside_protector_section);
         let j = journal(&img, &vec![0u8; 0x400], &run);
         assert!(j.applicable);
         assert!(j.text().contains("detected, not unpacked"), "{}", j.text());
-        assert!(j.text().contains("candidate: RVA 0x2000 in [blank #1]"), "{}", j.text());
+        let want = format!("candidate: RVA 0x2000 in {}", section_label(&img, 1));
+        assert!(j.text().contains(&want), "{}", j.text());
     }
 
     #[test]

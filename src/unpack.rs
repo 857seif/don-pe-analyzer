@@ -717,13 +717,10 @@ fn stuck_loop_line(report: &crate::emu::EmuReport) -> Option<String> {
     Some(line)
 }
 
-fn sec_exec_line(report: &crate::emu::EmuReport) -> Option<String> {
+fn sec_exec_line(p: Option<&crate::pe_info::Parsed>, report: &crate::emu::EmuReport) -> Option<String> {
     let label = |i: usize, name: &str| -> String {
-        if name.trim().is_empty() {
-            format!("[blank #{i}]")
-        } else {
-            name.to_string()
-        }
+        let rva = p.and_then(|p| p.sections.get(i)).map(|s| s.virtual_address as u64);
+        sec_label(name, i, rva)
     };
     let mut rows: Vec<(String, u64, Option<u64>)> = report
         .sec_exec
@@ -799,13 +796,7 @@ fn sec_of(p: &crate::pe_info::Parsed, va: u64) -> Option<String> {
         .iter()
         .enumerate()
         .find(|(_, s)| rva >= s.virtual_address as u64 && rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
-        .map(|(i, s)| {
-            if s.name.trim().is_empty() {
-                format!("[blank #{i}]")
-            } else {
-                s.name.clone()
-            }
-        })
+        .map(|(i, s)| sec_label(&s.name, i, Some(s.virtual_address as u64)))
 }
 
 fn stub_failure_line(report: &crate::emu::EmuReport) -> Option<String> {
@@ -1089,6 +1080,17 @@ fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
         return None;
     }
     parts.sort_by_key(|(_, c, _)| std::cmp::Reverse(*c));
+    written_sections_line(&parts)
+}
+
+/// The section line counts the image against the packed file, which is not the
+/// number the run journal reports: the write log is capped, so its count is a
+/// floor, while this one is every byte that differs after the run. Both are
+/// printed, so the line says which measure it is and why they differ.
+fn written_sections_line(parts: &[(String, usize, usize)]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
     let total: usize = parts.iter().map(|(_, c, _)| *c).sum();
     let shown: Vec<String> = parts
         .iter()
@@ -1096,7 +1098,7 @@ fn rewritten_line(p: &crate::pe_info::Parsed, dump: &[u8]) -> Option<String> {
         .map(|(n, c, l)| format!("{n} {c} of {l} byte(s)"))
         .collect();
     Some(format!(
-        "sections the stub wrote into in the image ({} byte(s) in {} section(s)): {}",
+        "sections the stub wrote into in the image ({} byte(s) in {} section(s)): {} - counted from the image after the run against the packed file, not from the run's write log, so this is every byte that differs and not a floor: it is the larger of the two when the write log dropped entries, and the journal's per-section count is the floor",
         total,
         parts.len(),
         shown.join(", ")
@@ -1107,6 +1109,7 @@ fn recovered_without_oep(
     path: &str,
     output: Option<&str>,
     report: &crate::emu::EmuReport,
+    p: Option<&crate::pe_info::Parsed>,
     extra: &[(u64, Vec<u8>)],
     facts: &mut UnpackFacts,
 ) -> Result<String> {
@@ -1167,7 +1170,7 @@ fn recovered_without_oep(
     if let Some(line) = stuck_loop_line(report) {
         out.push_str(&line);
     }
-    if let Some(line) = sec_exec_line(report) {
+    if let Some(line) = sec_exec_line(p, report) {
         out.push_str(&line);
     }
     push_emulated(&mut out, report);
@@ -1468,13 +1471,14 @@ fn themida_image(p: &crate::pe_info::Parsed) -> crate::themida::Image {
     }
 }
 
-fn themida_run(report: &crate::emu::EmuReport) -> crate::themida::RunFacts {
+fn themida_run(report: &crate::emu::EmuReport, oep: Option<u64>) -> crate::themida::RunFacts {
     crate::themida::RunFacts {
         steps: report.steps,
         stop_reason: report.stop_reason.clone(),
         sec_exec: report.sec_exec.clone(),
         perm_faults: report.perm_faults,
         perm_sites: report.perm_sites.clone(),
+        oep_va: oep,
         oep_own_section: report.oep_own_section,
         handoff_return: report.handoff_return,
         fault_rip: report.fault_rip,
@@ -1488,12 +1492,12 @@ fn themida_run(report: &crate::emu::EmuReport) -> crate::themida::RunFacts {
 
 /// The Themida journal for a file that carries a protector-named section, from
 /// the file bytes and this run's own report. Empty for every other file.
-fn themida_journal(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> String {
+fn themida_journal(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport, oep: Option<u64>) -> String {
     let img = themida_image(p);
     if !img.has_protector_name() {
         return String::new();
     }
-    crate::themida::journal(&img, &p.bytes, &themida_run(report)).text()
+    crate::themida::journal(&img, &p.bytes, &themida_run(report, oep)).text()
 }
 
 pub fn unpack_emu_facts(
@@ -1571,14 +1575,14 @@ pub fn unpack_emu_facts(
         .with_no_entry_ranges(pecompact_stub_range(&p.bytes, base, &p.sections))
         .with_entry_in_image_only(crate::pecompact::analyse(&p.bytes).is_ok());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
-    let journal = themida_journal(&p, &report);
+    let journal = themida_journal(&p, &report, oep);
     let Some(dump) = dump else {
         if extra.is_empty() {
             let head = format!("{}no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}",
                 header_note.as_ref().map(|n| format!("note: {n}; {}\n", header_suffix(report.steps))).unwrap_or_default(), report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
             bail!("{head}{journal}");
         }
-        let mut early = recovered_without_oep(path, output, &report, &extra, facts)?;
+        let mut early = recovered_without_oep(path, output, &report, Some(&p), &extra, facts)?;
         early.push_str(&journal);
         return Ok(early);
     };
@@ -1660,13 +1664,7 @@ pub fn unpack_emu_facts(
                 .iter()
                 .enumerate()
                 .find(|(_, s)| rva >= s.virtual_address as u64 && rva < s.virtual_address as u64 + s.virtual_size.max(s.raw_size) as u64)
-                .map(|(i, s)| {
-                    if s.name.trim().is_empty() {
-                        format!("[blank #{i}]")
-                    } else {
-                        s.name.clone()
-                    }
-                })
+                .map(|(i, s)| sec_label(&s.name, i, Some(s.virtual_address as u64)))
         };
         let alloc_hit = extra.iter().find(|(va0, b)| va >= *va0 && va < *va0 + b.len() as u64);
         let heuristic = if let Some((va0, b)) = alloc_hit {
@@ -1717,7 +1715,7 @@ pub fn unpack_emu_facts(
         if let Some(line) = &handover {
             out.push_str(&format!("\n{line}"));
         }
-        if let Some(line) = sec_exec_line(&report) {
+        if let Some(line) = sec_exec_line(Some(&p), &report) {
             out.push_str(&line);
         }
         if let Some(line) = rewritten_line(&p, &dump) {
@@ -1765,7 +1763,7 @@ pub fn unpack_emu_facts(
                 sec_of(&p, va).map(|n| format!("[{n}]")).unwrap_or_else(|| "the entry section".to_string())
             ));
         }
-        if let Some(line) = sec_exec_line(&report) {
+        if let Some(line) = sec_exec_line(Some(&p), &report) {
             out.push_str(&line);
         }
         if let Some(line) = rewritten_line(&p, &dump) {
@@ -3149,9 +3147,12 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     }
 }
 
-fn sec_label(name: &str, idx: usize) -> String {
+fn sec_label(name: &str, idx: usize, rva: Option<u64>) -> String {
     if name.trim().is_empty() {
-        format!("[blank #{idx}]")
+        match rva {
+            Some(r) => format!("section #{idx} (no name in the file, RVA {r:#x})"),
+            None => format!("section #{idx} (no name in the file)"),
+        }
     } else {
         name.to_string()
     }
@@ -3236,7 +3237,7 @@ fn protector_verdict(p: &crate::pe_info::Parsed, name: &str) -> String {
         format!("{name}: the static path has no method for this protector, so nothing is claimed for it.")
     };
     let mut o = format!("{opening}\nwhat the file still shows:");
-    let labels: Vec<String> = p.sections.iter().enumerate().map(|(i, s)| sec_label(&s.name, i + 1)).collect();
+    let labels: Vec<String> = p.sections.iter().enumerate().map(|(i, s)| sec_label(&s.name, i + 1, Some(s.virtual_address as u64))).collect();
     let entry_idx = p
         .sections
         .iter()
@@ -3678,7 +3679,7 @@ mod injector_tests {
         let dir = std::env::temp_dir().join("don-opened-target-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.exe");
-        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, &extra, &mut facts).unwrap();
+        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, None, &extra, &mut facts).unwrap();
         assert!(out.contains("injection target"), "{out}");
         assert!(out.contains("pid 2104"), "{out}");
         assert!(out.contains("kernel-level tracing"), "{out}");
@@ -3716,7 +3717,7 @@ mod no_oep_tests {
         let dir = std::env::temp_dir().join("don-no-oep-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.exe");
-        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, &extra, &mut facts).unwrap();
+        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, None, &extra, &mut facts).unwrap();
         assert!(out.contains("no OEP in the sample's own image"), "{out}");
         assert!(out.contains("injection shape"), "{out}");
         assert!(out.contains("WriteProcessMemory"), "{out}");
@@ -3863,6 +3864,25 @@ mod recovery_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_section_with_no_name_in_the_file_is_named_by_its_index_and_rva() {
+        let l = sec_label("", 3, Some(0x3a000));
+        assert!(l.contains("section #3"), "{l}");
+        assert!(l.contains("no name in the file"), "{l}");
+        assert!(l.contains("RVA 0x3a000"), "{l}");
+        assert!(!l.contains("[blank"), "{l}");
+        assert_eq!(sec_label(".text", 3, Some(0x3a000)), ".text");
+    }
+
+    #[test]
+    fn the_image_diff_line_says_it_is_not_the_write_log_count() {
+        let parts = vec![(".themida (no file data)".to_string(), 4_381_739usize, 5_734_400usize)];
+        let line = written_sections_line(&parts).expect("a line for a section that differs");
+        assert!(line.contains("not from the run's write log"), "{line}");
+        assert!(line.contains("not a floor"), "{line}");
+        assert!(written_sections_line(&[]).is_none(), "nothing written is no line");
+    }
+
     #[test]
     fn header_stream_reads_ignore_bytes_the_program_wrote() {
         let log = vec![
