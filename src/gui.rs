@@ -1369,7 +1369,8 @@ impl eframe::App for App {
                                     layers: 0, score: j.score, findings,
                                 };
                                 let m = rules::match_rules(&crate::java_scan::unpacked(&b), &rules::default_ruleset(), None).unwrap_or_default();
-                                self.script = Some((path, rep, m, false, String::new()));
+                                let cov = java_coverage_line(&j);
+                                self.script = Some((path, rep, m, false, cov));
                                 self.analysis = None;
                                 self.rules_out = None;
                                 self.error = None;
@@ -1380,7 +1381,7 @@ impl eframe::App for App {
                                     rep.findings.push(crate::script_scan::Finding { kind: "MITRE ATT&CK".into(), severity: "info".into(), layer: 0, value: id, note: n });
                                 }
                                 let m = rules::match_rules(&b, &rules::default_ruleset(), None).unwrap_or_default();
-                                let cov = coverage_line(&rep, &crate::script_scan::coverage(b.len()));
+                                let cov = coverage_line(&rep, &crate::script_scan::coverage(b.len(), &rep));
                                 self.script = Some((path, rep, m, false, cov));
                                 self.analysis = None;
                                 self.rules_out = None;
@@ -1766,6 +1767,9 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.set_max_width(1140.0);
                     ui.label(RichText::new(format!("{aname}: {} entries scanned, extracted and scanned in memory only - nothing executed, nothing written to disk", arep.entries_scanned)).color(fg()));
+                    let arc_lines = archive_coverage_lines(&arep, self.archive_bytes.as_ref().map(|b| b.len()).unwrap_or(0));
+                    wrap_mono(ui, &arc_lines.0, 11.5, muted());
+                    wrap_mono(ui, &arc_lines.1, 11.5, muted());
                     let wc = if arep.worst.starts_with("HIGH") { BAD } else if arep.worst.starts_with("SUSPICIOUS") { WARN } else { GOOD };
                     chip(ui, &format!("overall: {}", arep.worst), wc);
                     if !arep.findings.is_empty() {
@@ -2727,10 +2731,13 @@ fn tab_compiler(ui: &mut egui::Ui, a: &Analysis) {
             card(ui, |ui| {
                 card_title(ui, "file", ".NET method bodies (IL, pseudo-C#)", None);
                 let id = egui::Id::new(("ilsrc", a.file.clone()));
-                let src: String = ui.data_mut(|d| d.get_temp_mut_or_insert_with(id, || {
+                let (src, il_cov): (String, String) = ui.data_mut(|d| d.get_temp_mut_or_insert_with(id, || {
                     let t = crate::dotnet_il::render(&a.parsed, false);
-                    if t.len() > 150_000 { t[..t.char_indices().take_while(|(i, _)| *i < 150_000).last().map(|x| x.0).unwrap_or(0)].to_string() } else { t }
+                    let cov = il_coverage_line(&t);
+                    let t = if t.len() > 150_000 { t[..t.char_indices().take_while(|(i, _)| *i < 150_000).last().map(|x| x.0).unwrap_or(0)].to_string() } else { t };
+                    (t, cov)
                 }).clone());
+                wrap_mono(ui, &il_cov, 11.5, muted());
                 ui.label(RichText::new("method bodies are read as CIL and shown as approximate C#. Same output from the CLI: don FILE il (add --raw for the opcode listing).").size(11.5).color(muted()));
                 egui::ScrollArea::both().id_salt("ilsrc_scroll").max_height(300.0).show(ui, |ui| {
                     wrap_mono(ui, &src, 11.5, fg());
@@ -2844,7 +2851,7 @@ fn tab_network(ui: &mut egui::Ui, a: &Analysis) {
             ui.add_space(4.0);
             card(ui, |ui| {
                 heading(ui, &format!("Endpoints by region ({})", a.endpoints.endpoints.len()));
-                if a.endpoints.endpoints.is_empty() { ui.label(RichText::new("none found in the bytes that were read").color(muted())); }
+                wrap_mono(ui, &crate::netscan::coverage(&a.endpoints), 11.0, muted());
                 for e in a.endpoints.endpoints.iter().take(40) {
                     wrap_mono(ui, &format!("{}{}", e.value, e.encoding_label()), 11.5, BAD);
                     ui.label(RichText::new(&e.regions).color(muted()).size(10.5));
@@ -3724,6 +3731,7 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                 let f = filter.to_lowercase();
                 let rows: Vec<&strings::Found> = a.strings.iter().filter(|s| f.is_empty() || s.text.to_lowercase().contains(&f)).collect();
                 ui.label(RichText::new(format!("{} of {} strings", rows.len(), a.strings.len())).size(11.0).color(muted()));
+                wrap_mono(ui, &strings_coverage_line(a.strings.len(), a.parsed.bytes.len()), 11.0, muted());
                 table_header(ui, &["offset     section   enc    string"]);
                 let rh = 16.0;
                 let h = (ui.available_height() - 24.0).max(120.0);
@@ -6086,9 +6094,7 @@ fn tab_advanced(ui: &mut egui::Ui, a: &Analysis) {
                 }
             };
             card_title(ui, "layers", "Embedded payloads", Some(list.len()));
-            if list.is_empty() {
-                ui.label(RichText::new("none found (PE, ZIP, RAR, 7z, CAB, gzip, ELF, OLE, PDF, LNK, single-byte-XOR PE)").color(muted()).size(12.0));
-            }
+            wrap_mono(ui, &crate::carve::coverage(&p.bytes, &list), 11.5, muted());
             for x in list.iter().take(30) {
                 let col = if x.encoding != "plain" { BAD } else { WARN };
                 wrap_mono(ui, &format!("{:#x}  {} bytes  {}  {}", x.offset, x.size, x.kind, x.encoding), 12.0, col);
@@ -6620,13 +6626,83 @@ fn coverage_line(rep: &crate::script_scan::ScriptReport, cov: &str) -> String {
         .to_string()
 }
 
+fn java_coverage_line(j: &crate::java_scan::JavaReport) -> String {
+    if j.findings.is_empty() { crate::java_scan::quiet_line(j) } else { crate::java_scan::coverage(j) }
+}
+
+fn archive_coverage_lines(r: &crate::archive::ArchiveReport, bytes: usize) -> (String, String) {
+    (crate::archive::read_line(r, bytes), crate::archive::triaged_line(r))
+}
+
+fn strings_coverage_line(found: usize, bytes: usize) -> String {
+    crate::strings::summary_line(found, 5, bytes)
+}
+
+fn il_coverage_line(rendered: &str) -> String {
+    rendered.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string()
+}
+
+#[cfg(test)]
+mod panel_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn the_java_panel_asks_for_the_branch_it_is_in() {
+        let mut j = crate::java_scan::JavaReport { file_kind: "jar".into(), score: 0, classes: 3, entries: 5, mangled_names: 0, total_names: 0, main_class: String::new(), findings: vec![], mitre: vec![], iocs: vec![] };
+        assert_eq!(java_coverage_line(&j), crate::java_scan::quiet_line(&j));
+        j.findings.push(crate::script_scan::Finding { kind: "k".into(), severity: "warn".into(), layer: 0, value: "v".into(), note: "n".into() });
+        assert_eq!(java_coverage_line(&j), crate::java_scan::coverage(&j));
+    }
+
+    #[test]
+    fn the_archive_panel_prints_the_module_lines() {
+        let r = crate::archive::ArchiveReport { container: "zip".into(), entries_scanned: 2, entries_triaged: 1, entries_total: 4, truncated: false, findings: vec![], entries: vec![], worst: "clean".into() };
+        let (a, b) = archive_coverage_lines(&r, 777);
+        assert_eq!(a, crate::archive::read_line(&r, 777));
+        assert_eq!(b, crate::archive::triaged_line(&r));
+        assert!(a.contains("777"), "{a}");
+    }
+
+    #[test]
+    fn the_strings_panel_prints_the_module_line_in_both_branches() {
+        assert_eq!(strings_coverage_line(0, 64), crate::strings::summary_line(0, 5, 64));
+        assert_eq!(strings_coverage_line(9, 64), crate::strings::summary_line(9, 5, 64));
+        assert_ne!(strings_coverage_line(0, 64), strings_coverage_line(9, 64));
+    }
+
+    #[test]
+    fn the_netscan_panel_line_is_the_module_line() {
+        let s = crate::netscan::EndpointScan { endpoints: vec![], regions: vec![], families: vec![], candidates: 3 };
+        let line = crate::netscan::coverage(&s);
+        assert!(line.contains("none found") && line.contains('3'), "{line}");
+    }
+
+    #[test]
+    fn the_il_panel_line_is_the_last_line_of_the_module_render() {
+        let none = crate::dotnet_il::empty_bodies_line(12, 9, 3);
+        assert_eq!(il_coverage_line(&format!("{none}\n")), none);
+        let some = crate::dotnet_il::coverage(2, 5, 1, 0);
+        assert_eq!(il_coverage_line(&format!("\nbody\n\n{some}\n")), some);
+    }
+
+    #[test]
+    fn the_carve_panel_line_is_the_module_line_for_each_branch() {
+        let data = vec![0u8; 64];
+        let empty = crate::carve::coverage(&data, &[]);
+        assert!(empty.starts_with("no embedded payloads found"), "{empty}");
+        let p = crate::carve::Payload { offset: 4, size: 8, kind: "x".into(), encoding: "plain".into(), size_exact: true, md5: String::new(), sha256: String::new(), note: String::new() };
+        let found = crate::carve::coverage(&data, &[p]);
+        assert!(found.starts_with("1 embedded payload(s) found"), "{found}");
+    }
+}
+
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
 
     fn line_for(bytes: &[u8]) -> (String, String, usize) {
         let rep = crate::script_scan::scan(bytes);
-        let cov = crate::script_scan::coverage(bytes.len());
+        let cov = crate::script_scan::coverage(bytes.len(), &rep);
         let line = coverage_line(&rep, &cov);
         let text = crate::script_scan::report_text(&rep, &crate::script_scan::mitre(&rep), &cov);
         (line, text, rep.findings.len())
