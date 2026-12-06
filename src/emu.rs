@@ -4262,7 +4262,7 @@ impl Emu {
         self.in_handler = false;
         let ctx = self.seh_context;
         let eax = self.cpu.regs[RAX] & 0xFFFF_FFFF;
-        if eax == u32::MAX as u64 {
+        if eax == 0 || eax == u32::MAX as u64 {
             for (off, idx) in [(0x9c, RDI), (0xa0, RSI), (0xa4, RBX), (0xa8, RDX), (0xac, RCX), (0xb0, RAX), (0xb4, RBP)] {
                 if let Ok(v) = self.mem.read_int(ctx + off, 4) {
                     self.cpu.regs[idx] = v;
@@ -4275,7 +4275,7 @@ impl Emu {
                 self.cpu.regs[RSP] = esp;
             }
             self.report.seh.push(format!(
-                "the handler returned CONTINUE_EXECUTION and patched the context: the run resumes at {:#x}, the faulting instruction was at {:#x}",
+                "the handler returned {eax:#x} (CONTINUE_EXECUTION): the run resumes at {:#x} from the context it left, the faulting instruction was at {:#x}",
                 self.cpu.rip, self.seh_fault_rip
             ));
             self.seh_last = None;
@@ -4290,7 +4290,7 @@ impl Emu {
                 .collect();
             let calls = if calls.is_empty() { "no API calls".to_string() } else { calls.join(", ") };
             self.report.seh.push(format!(
-                "the handler returned {eax} (CONTINUE_SEARCH) after {ran} step(s), {} fault(s) inside itself, {calls}: the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
+                "the handler returned {eax:#x} (CONTINUE_SEARCH) after {ran} step(s), {} fault(s) inside itself, {calls}: the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
                 self.handler_faults, self.seh_fault_rip
             ));
             // __except_handler3 unlinks its own frame before returning
@@ -6155,7 +6155,7 @@ mod tests {
 
     #[test]
     fn a_handler_that_declines_unlinks_its_frame_from_the_chain() {
-        // A 32-bit handler returns CONTINUE_SEARCH: the frame it was called for
+        // A 32-bit handler returns 1 (CONTINUE_SEARCH): the frame it was called for
         // is unwound, so fs:[0] must become that frame's prev. Leaving the chain
         // pointing at a frame that has already been unwound is the second way to
         // reach a null, which is what the petite stub hit.
@@ -6168,7 +6168,7 @@ mod tests {
         e.mem.map(handler, PAGE);
         e.mem.write_at_load(frame, &0xFFFF_FFFFu32.to_le_bytes()).unwrap(); // prev: end of chain
         e.mem.write_at_load(frame + 4, &(handler as u32).to_le_bytes()).unwrap();
-        e.mem.write_at_load(handler, &[0x31, 0xC0, 0xC3]).unwrap(); // xor eax,eax; ret -> CONTINUE_SEARCH
+        e.mem.write_at_load(handler, &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]).unwrap(); // mov eax,1; ret -> CONTINUE_SEARCH
         e.mem.write_at_load(TEB_VA, &(frame as u32).to_le_bytes()).unwrap();
         for _ in 0..60 {
             if e.stop.is_some() || e.cpu.rip == EXIT_SENTINEL {
