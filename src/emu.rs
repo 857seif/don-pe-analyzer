@@ -1209,7 +1209,22 @@ pub struct Watch {
     pub last_step: Option<u64>,
 }
 
-/// Image data the run read outside the code it executed.
+/// Image data the run read outside the code it executed: one entry per address,
+/// the first time the run touched it.
+///
+/// `bytes` is exactly what that instruction read, not a padded machine word. A
+/// four-byte read records four bytes; padding it to sixteen would report bytes
+/// the run never touched, and a field must not carry a number it did not
+/// measure.
+///
+/// The list is capped at the first 256 distinct addresses, not the last 256.
+/// The entries are a set of addresses, deduplicated by address, so a later read
+/// of an address already listed adds nothing. The first touch of an address is
+/// the one that puts the run on the path it took, and that path is what a
+/// reader is trying to explain; the end of a run is already covered by
+/// `transfers` and `watched`, which keep both ends. The cap counts addresses,
+/// not reads: a stub that sweeps a large table can hit it, and the run keeps no
+/// count of what fell past it.
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct DataRef {
     pub step: u64,
