@@ -1533,10 +1533,29 @@ fn themida_run(report: &crate::emu::EmuReport, oep: Option<u64>) -> crate::themi
         stop_slot: report.stop_slot,
         stop_class: report.stop_class,
         stop_transfer: report.stop_transfer.clone(),
-        // transfers, wx_events, code_at, exec_growth, watched, data_refs and the
-        // import table are filled from the emulator's new exports when they land;
-        // until then they stay empty, and every check that needed them says
-        // "not measured" rather than reading an empty list as a zero
+        // the emulator's exports for the handover checks, mapped one for one. A None
+        // stays None and an empty list stays empty, so a check that needed a log the
+        // run did not keep says "not measured" instead of reading a zero
+        transfers: report.transfers.clone(),
+        transfers_dropped: report.transfers_dropped,
+        wx_events: report.wx_events.clone(),
+        code_at: report.code_at.clone(),
+        api_steps: report.api_calls.iter().map(|c| c.step).collect(),
+        api_capped: report.trace_capped,
+        exec_growth: report.exec_growth.iter().map(|w| (w.step, w.distinct)).collect(),
+        watched: report
+            .watched
+            .as_ref()
+            .map(|v| v.iter().map(|w| (w.va, w.hits, w.first_step, w.last_step)).collect()),
+        data_refs: report
+            .data_refs
+            .as_ref()
+            .map(|v| v.iter().map(|d| (d.step, d.va, d.bytes.clone())).collect()),
+        imports: report
+            .imports
+            .iter()
+            .map(|i| (i.dll.clone(), i.name.clone(), i.iat_va, i.bound_va))
+            .collect(),
         ..Default::default()
     }
 }
