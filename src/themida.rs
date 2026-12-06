@@ -548,21 +548,47 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
     Handover { transfer: t.clone(), checks, certified }
 }
 
-/// The handover is a recorded transfer into bytes the run wrote, checked against
-/// what the run did afterwards. The first transfer that passes every deciding
-/// check is the handover; when none does, the latest transfer into written bytes
-/// is returned with its failures, so the journal says what failed rather than
-/// naming an entry. None when the run recorded no such transfer.
+/// Every recorded transfer into bytes the run wrote, wherever it started, each
+/// checked against what the run did afterwards. Section membership does not pick
+/// the transfers: on a build that decrypts its whole protector section before the
+/// handoff, every transfer starts and ends inside that section. The dispatcher
+/// check and the behaviour checks do the discriminating. The first target is
+/// usually the protector's own runtime, so the program's entry is a later transfer
+/// in the same list.
+pub fn handovers(img: &Image, run: &RunFacts) -> Vec<Handover> {
+    run.transfers
+        .iter()
+        .filter(|t| t.to_written)
+        .map(|t| check_one(img, run, t))
+        .collect()
+}
+
+/// The first handover that passes every deciding check. When none does, the
+/// latest one is returned with its failures, so the journal says what failed
+/// rather than naming an entry. None when the run recorded no such transfer.
 pub fn handover(img: &Image, run: &RunFacts) -> Option<Handover> {
-    let mut last = None;
-    for t in run.transfers.iter().filter(|t| t.to_written) {
-        let h = check_one(img, run, t);
-        if h.certified {
-            return Some(h);
-        }
-        last = Some(h);
+    let all = handovers(img, run);
+    match all.iter().position(|h| h.certified) {
+        Some(i) => all.into_iter().nth(i),
+        None => all.into_iter().last(),
     }
-    last
+}
+
+fn compact(h: &Handover) -> String {
+    let marks: Vec<String> = h
+        .checks
+        .iter()
+        .map(|c| {
+            let r = match c.pass {
+                Some(true) => "pass",
+                Some(false) => "FAIL",
+                None => "n/m",
+            };
+            let letter = c.name.split(',').next().unwrap_or(c.name);
+            if c.decides { format!("{letter} {r}") } else { format!("{letter} {r} (info)") }
+        })
+        .collect();
+    marks.join(", ")
 }
 
 /// An independent route to the same address: the first write-then-execute event
@@ -599,6 +625,7 @@ fn wx_second_source(img: &Image, run: &RunFacts, target: Option<u64>) -> String 
 
 fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>) {
     let mut lines = Vec::new();
+    let all = handovers(img, run);
     let Some(h) = handover(img, run) else {
         let dropped = if run.transfers_dropped > 0 {
             format!("; the transfer log dropped {} entries, so an edge may be missing from it", run.transfers_dropped)
@@ -614,6 +641,37 @@ fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<
         lines.push("entry: none, no transfer into bytes the run wrote was recorded".to_string());
         return (lines, false, None);
     };
+    let rva0 = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
+    lines.push(format!(
+        "{} recorded transfer(s) went into bytes the run wrote; each is listed with its check results (n/m is not measured){}",
+        all.len(),
+        if run.transfers_dropped > 0 { format!(", and the transfer log dropped {} entries", run.transfers_dropped) } else { String::new() }
+    ));
+    let show: Vec<usize> = if all.len() <= 40 {
+        (0..all.len()).collect()
+    } else {
+        (0..20).chain(all.len() - 20..all.len()).collect()
+    };
+    for (n, i) in show.iter().enumerate() {
+        if all.len() > 40 && n == 20 {
+            lines.push(format!("  ... {} transfer(s) between these are not listed here", all.len() - 40));
+        }
+        let x = &all[*i];
+        lines.push(format!(
+            "  transfer {} of {}: step {}, {} to {}: {}",
+            i + 1,
+            all.len(),
+            x.transfer.step,
+            rva0(x.transfer.from),
+            rva0(x.transfer.to),
+            compact(x)
+        ));
+    }
+    lines.push(if h.certified {
+        "the transfer below is the first one that passed every deciding check".to_string()
+    } else {
+        "no transfer passed every deciding check; the latest one is detailed below".to_string()
+    });
     let t = &h.transfer;
     let from = t.from_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
     let to = t.to_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
@@ -1531,5 +1589,50 @@ mod tests {
         let agree = RunFacts { wx_events: Some(vec![(90, 0x1_400A_1000, 16)]), ..run };
         let text = journal(&img, &vec![0u8; 0x400], &agree).text();
         assert!(text.contains("it agrees with the handover target"), "{text}");
+    }
+
+    #[test]
+    fn every_crossing_is_listed_and_the_first_passing_one_is_the_entry() {
+        let img = handoff_image();
+        let mut run = RunFacts {
+            steps: 9_000,
+            transfers: vec![
+                tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP),
+                tr(2_000, 0x1_4058_2200, 0x1_400A_5000, true, &FN_BYTES),
+                tr(6_000, 0x1_4058_2300, 0x1_400A_9000, true, &FN_BYTES),
+            ],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16), (1_990, 0x1_400A_5000, 16)]),
+            api_steps: vec![2_500],
+            ..Default::default()
+        };
+        // the first crossing is the protector's own runtime: wx follows it and its bytes are the trampoline
+        let all = handovers(&img, &run);
+        assert_eq!(all.len(), 3);
+        assert!(!all[0].certified);
+        assert!(all[1].certified, "{:?}", all[1]);
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("3 recorded transfer(s) went into bytes the run wrote"), "{text}");
+        assert!(text.contains("transfer 1 of 3: step 100"), "{text}");
+        assert!(text.contains("transfer 3 of 3: step 6000"), "{text}");
+        assert!(text.contains("the first one that passed every deciding check"), "{text}");
+        assert!(text.contains("entry: RVA 0xa5000 is certified"), "{text}");
+        // the source section does not pick the list: a transfer inside one section counts
+        run.transfers[1].from_sec = Some(1);
+        run.transfers[1].to_sec = Some(1);
+        assert_eq!(handovers(&img, &run).len(), 3);
+        // a transfer into bytes the file already held is not a handover
+        run.transfers[1].to_written = false;
+        assert_eq!(handovers(&img, &run).len(), 2);
+    }
+
+    #[test]
+    fn a_long_list_is_cut_in_the_middle_and_says_how_many() {
+        let img = handoff_image();
+        let transfers: Vec<Transfer> = (0..50u64).map(|i| tr(i * 10, 0x1_4058_2100, 0x1_400A_0000 + i * 0x10, true, &TRAMP)).collect();
+        let run = RunFacts { steps: 1_000, transfers, ..Default::default() };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("50 recorded transfer(s)"), "{text}");
+        assert!(text.contains("10 transfer(s) between these are not listed here"), "{text}");
+        assert!(text.contains("transfer 50 of 50"), "{text}");
     }
 }
