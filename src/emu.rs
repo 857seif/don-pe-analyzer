@@ -691,12 +691,11 @@ fn is_crt_dll(dll: &str) -> bool {
     d.contains("msvcrt") || d.contains("msvcr") || d.contains("ucrt") || d.contains("vcruntime") || d.contains("crtdll")
 }
 
-fn stdcall_args(dll: &str, name: &str, seen: usize) -> usize {
+fn declared_args(dll: &str, name: &str) -> Option<usize> {
     if CDECL_APIS.contains(&name) || is_crt_dll(dll) {
-        return 0;
+        return Some(0);
     }
-    let known = stdcall_table(name);
-    known.max(seen)
+    STDCALL_TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c)
 }
 
 const STDCALL_TABLE: &[(&str, usize)] = &[
@@ -843,6 +842,27 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("InternetCloseHandle", 1),
     ("_guard_check_icall", 1),
     ("__security_check_cookie", 1),
+    ("DecodePointer", 1),
+    ("EncodePointer", 1),
+    ("GetACP", 0),
+    ("GetCommandLineW", 0),
+    ("GetCurrentProcessId", 0),
+    ("GetCurrentThreadId", 0),
+    ("GetEnvironmentStringsW", 0),
+    ("GetFileType", 1),
+    ("GetProcessHeap", 0),
+    ("GetStartupInfoW", 1),
+    ("GetStdHandle", 1),
+    ("GetSystemTimeAsFileTime", 1),
+    ("MultiByteToWideChar", 6),
+    ("OpenThread", 3),
+    ("QueryPerformanceCounter", 1),
+    ("RegOpenKeyExW", 5),
+    ("RegQueryValueExW", 6),
+    ("SetThreadUILanguage", 1),
+    ("VirtualQuery", 3),
+    ("GetConsoleOutputCP", 0),
+    ("SetConsoleCtrlHandler", 2),
 ];
 
 fn stdcall_table(name: &str) -> usize {
@@ -2371,6 +2391,7 @@ impl Emu {
         // API stub?
         if let Some((dll, name)) = self.apis.get(&rip).cloned() {
             self.arg_seen.set(0);
+            let sp_entry = self.cpu.regs[RSP];
             self.in_api = true;
             let logged = self.report.api_calls.len();
             let wd_logged = self.watchdog.len();
@@ -2383,9 +2404,29 @@ impl Emu {
                 let ret = format!("{:#x}", self.cpu.regs[RAX]);
                 self.watchdog.observe_api(self.steps, &name, "", &ret);
             }
-            if self.report.api_calls.len() == logged && !self.report.trace_capped && self.report.api_calls.len() < 5000 {
-                let ret = format!("{:#x}", self.cpu.regs[RAX]);
-                self.report.api_calls.push(ApiCall { step: self.steps, dll: dll.clone(), name: name.clone(), args: String::new(), ret });
+            let cleanup_words = if self.bits == 32 {
+                match declared_args(&dll, &name) {
+                    Some(n) => n,
+                    None => {
+                        self.report.unsupported.push(format!(
+                            "{dll}!{name} has no declared prototype, so the stub cannot know how many argument words the callee removes (the handler read {} of them)",
+                            self.arg_seen.get()
+                        ));
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+            if self.bits == 32
+                && !CDECL_APIS.contains(&name.as_str())
+                && !is_crt_dll(&dll)
+                && self.arg_seen.get() > cleanup_words
+            {
+                self.report.unsupported.push(format!(
+                    "{dll}!{name} declares {cleanup_words} arguments but the handler read {} of them",
+                    self.arg_seen.get()
+                ));
             }
             if self.defer_return {
                 self.defer_return = false;
@@ -2393,7 +2434,7 @@ impl Emu {
             }
             // emulate `ret`: pop return address
             let width = self.word();
-            let cleanup = if self.bits == 32 { width as u64 * stdcall_args(&dll, &name, self.arg_seen.get()) as u64 } else { 0 };
+            let cleanup = if self.bits == 32 { width as u64 * cleanup_words as u64 } else { 0 };
             match self.mem.read_int(self.cpu.regs[RSP], width) {
                 Ok(ret) => {
                     self.cpu.regs[RSP] += width as u64 + cleanup;
@@ -5932,6 +5973,77 @@ pub fn print_human(r: &EmuReport) {
 // which greps this file for any host-side fs/net/process/registry facility.
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn every_api_these_samples_call_has_a_declared_argument_count() {
+        let names = [
+            ("kernel32.dll", "GetCurrentProcessId"),
+            ("kernel32.dll", "GetCurrentThreadId"),
+            ("kernel32.dll", "GetModuleHandleA"),
+            ("kernel32.dll", "GetModuleHandleW"),
+            ("kernel32.dll", "GetProcAddress"),
+            ("kernel32.dll", "GetSystemTimeAsFileTime"),
+            ("kernel32.dll", "GetTickCount"),
+            ("kernel32.dll", "InterlockedCompareExchange"),
+            ("kernel32.dll", "InterlockedExchange"),
+            ("kernel32.dll", "LoadLibraryA"),
+            ("kernel32.dll", "OpenThread"),
+            ("kernel32.dll", "QueryPerformanceCounter"),
+            ("kernel32.dll", "SetThreadUILanguage"),
+            ("kernel32.dll", "SetUnhandledExceptionFilter"),
+            ("kernel32.dll", "VirtualAlloc"),
+            ("kernel32.dll", "VirtualFree"),
+            ("kernel32.dll", "VirtualProtect"),
+            ("kernel32.dll", "DecodePointer"),
+            ("kernel32.dll", "EncodePointer"),
+            ("kernel32.dll", "EnterCriticalSection"),
+            ("kernel32.dll", "LeaveCriticalSection"),
+            ("kernel32.dll", "FlsAlloc"),
+            ("kernel32.dll", "FlsGetValue"),
+            ("kernel32.dll", "FlsSetValue"),
+            ("kernel32.dll", "FreeEnvironmentStringsW"),
+            ("kernel32.dll", "GetACP"),
+            ("kernel32.dll", "GetCPInfo"),
+            ("kernel32.dll", "GetCommandLineW"),
+            ("kernel32.dll", "GetEnvironmentStringsW"),
+            ("kernel32.dll", "GetFileType"),
+            ("kernel32.dll", "GetLastError"),
+            ("kernel32.dll", "SetLastError"),
+            ("kernel32.dll", "GetModuleFileNameW"),
+            ("kernel32.dll", "GetProcessHeap"),
+            ("kernel32.dll", "GetStartupInfoW"),
+            ("kernel32.dll", "GetStdHandle"),
+            ("kernel32.dll", "GetStringTypeW"),
+            ("kernel32.dll", "HeapAlloc"),
+            ("kernel32.dll", "HeapFree"),
+            ("kernel32.dll", "HeapSize"),
+            ("kernel32.dll", "InitializeCriticalSectionEx"),
+            ("kernel32.dll", "IsProcessorFeaturePresent"),
+            ("kernel32.dll", "IsValidCodePage"),
+            ("kernel32.dll", "LCMapStringEx"),
+            ("kernel32.dll", "MultiByteToWideChar"),
+            ("kernel32.dll", "VirtualQuery"),
+            ("kernel32.dll", "GetConsoleOutputCP"),
+            ("kernel32.dll", "SetConsoleCtrlHandler"),
+            ("advapi32.dll", "RegCloseKey"),
+            ("advapi32.dll", "RegOpenKeyExW"),
+            ("advapi32.dll", "RegQueryValueExW"),
+            ("msvcrt.dll", "_XcptFilter"),
+            ("msvcrt.dll", "__getmainargs"),
+            ("msvcrt.dll", "__p__commode"),
+            ("msvcrt.dll", "__p__fmode"),
+            ("msvcrt.dll", "__set_app_type"),
+            ("msvcrt.dll", "_controlfp"),
+            ("msvcrt.dll", "_except_handler4_common"),
+            ("msvcrt.dll", "_initterm"),
+        ];
+        let missing: Vec<String> = names
+            .iter()
+            .filter(|(dll, name)| declared_args(dll, name).is_none())
+            .map(|(dll, name)| format!("{dll}!{name}"))
+            .collect();
+        assert!(missing.is_empty(), "no declared argument count for: {missing:?}");
+    }
 
     #[test]
     fn the_provenance_ring_keeps_the_depth_it_is_given() {
