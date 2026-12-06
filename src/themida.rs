@@ -27,6 +27,11 @@ pub const PROTECTOR_NAMES: &[&str] = &[
     ".themida", ".winlice", ".winlicense", ".oreans", ".twin", ".vlizer", ".vdata", ".boot",
 ];
 
+/// Distinct bytes a run has to write into a protector-named section before this
+/// journal treats that section as filled. One number, read by the evidence line
+/// and by the candidate note, so the two sentences cannot describe two thresholds.
+const FILL_THRESHOLD: u64 = 0x1000;
+
 pub fn is_protector_name(name: &str) -> bool {
     let n = name.trim_matches(char::from(0)).trim().to_ascii_lowercase();
     PROTECTOR_NAMES.iter().any(|p| *p == n)
@@ -448,7 +453,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         "a protector-named section is reserved space with nothing on disk, so its contents are built at run time"
     } else if candidate.is_some() {
         "the run established a candidate boundary, described on the candidate line"
-    } else if stop != StopClass::CleanExit && protector_fill >= 0x1000 {
+    } else if stop != StopClass::CleanExit && protector_fill >= FILL_THRESHOLD {
         "the run stopped before finishing after writing into a protector-named section"
     } else {
         return Journal { applicable: false, evidence: String::new(), lines: Vec::new(), candidate: None };
@@ -498,16 +503,34 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         }
     }
     if run.steps > 0 {
+        // Only sections that executed are listed under where the steps went; the
+        // ones that got none are named apart, so the frame never counts a section
+        // among the steps it did not spend.
         let mut parts = Vec::new();
+        let mut idle: Vec<String> = Vec::new();
         for (i, (name, steps, first)) in run.sec_exec.iter().enumerate() {
             let label = if i < img.sections.len() { section_label(img, i) } else { name.clone() };
+            if *steps == 0 {
+                idle.push(label);
+                continue;
+            }
             parts.push(match first {
                 Some(s) => format!("{label} {steps} steps (first entered at step {s})"),
-                None => format!("{label} {steps} steps (never entered)"),
+                None => format!("{label} {steps} steps (the run recorded no step at which it entered it)"),
             });
         }
         if !parts.is_empty() {
             lines.push(format!("where the run spent its {} steps: {}", run.steps, parts.join("; ")));
+        }
+        if !idle.is_empty() {
+            // Name a few and count the rest: the frame has to say which sections
+            // got no steps without turning into a section table.
+            let shown = idle.len().min(4);
+            let mut list = idle[..shown].join(", ");
+            if idle.len() > shown {
+                list.push_str(&format!(", and {} more", idle.len() - shown));
+            }
+            lines.push(format!("sections with no steps in this run: {list}"));
         }
         let f: Vec<String> = fill
             .iter()
@@ -516,7 +539,16 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
             .map(|f| format!("{} {} of {} bytes", f.section, f.distinct_bytes, f.span))
             .collect();
         if f.is_empty() {
-            lines.push("the run wrote nothing into the image's own sections".to_string());
+            // No count is not the same fact as a count of zero: a run whose write
+            // log dropped entries can hold no byte count for a section it wrote.
+            if run.log_dropped() {
+                lines.push(
+                    "no byte count for the image's own sections, and the write log dropped entries, so this run's record cannot say how much was written"
+                        .to_string(),
+                );
+            } else {
+                lines.push("the run wrote nothing into the image's own sections".to_string());
+            }
         } else {
             lines.push(format!(
                 "bytes the run wrote into the image: {}{}",
@@ -549,23 +581,34 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         lines.push(format!("the last fault was raised at rip {rip:#x}"));
     }
     if let Some(c) = &candidate {
-        let written = match c.section_fill {
+        // A count of zero taken from a log that dropped entries is a floor nobody
+        // can read as a measurement: the dropped stores may have gone here. The
+        // line then says the record holds no count, which is the fact it has.
+        let counted = match c.section_fill {
+            Some(0) if run.log_dropped() => None,
+            other => other,
+        };
+        let written = match counted {
             Some(n) if run.log_dropped() => {
-                format!("{n} byte(s) of that section, a floor because the write log dropped entries")
+                format!("the run wrote {n} byte(s) of that section, a floor because the write log dropped entries")
             }
-            Some(n) => format!("{n} byte(s) of that section"),
+            Some(n) => format!("the run wrote {n} byte(s) of that section"),
+            None if c.section_fill.is_some() => {
+                "the write log dropped entries, so there is no byte count for that section, and a zero would not be a measurement"
+                    .to_string()
+            }
             None => "no byte count for that section".to_string(),
         };
         let entered = match c.entered_at_step {
             Some(s) => format!("first entered it at step {s}"),
             None => "the run recorded no step at which it first entered that section".to_string(),
         };
-        lines.push(format!("candidate: RVA {:#x} in {}; the run wrote {}; {}", c.rva, c.section, written, entered));
+        lines.push(format!("candidate: RVA {:#x} in {}; {}; {}", c.rva, c.section, written, entered));
         lines.push(format!("what that address is: {}", c.source));
-        if let Some(n) = c.section_fill {
-            if n < 0x1000 {
+        if let Some(n) = counted {
+            if n < FILL_THRESHOLD {
                 lines.push(format!(
-                    "the candidate's section holds {n} byte(s) the run wrote, below the 0x1000-byte fill threshold the generic unpacker path uses before it calls a range decoded: this names where control went, not evidence of a decoded section"
+                    "the candidate's section holds {n} byte(s) the run wrote, below this journal's own {FILL_THRESHOLD:#x}-byte fill threshold, the one its evidence line uses before it treats a protector section as filled: this names where control went, not evidence of a decoded section"
                 ));
             }
         }
@@ -954,5 +997,80 @@ mod tests {
         assert_eq!(c.section_fill, None, "no fill entry means no count, not zero");
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
         assert!(text.contains("no byte count for that section"), "{text}");
+    }
+
+    #[test]
+    fn a_zero_from_a_dropped_log_is_not_printed_as_a_measurement() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 1_000,
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            handoff_return: Some(0x1_401B_A209),
+            writes: 9,
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("the write log dropped entries, so there is no byte count for that section"), "{text}");
+        assert!(!text.contains("the run wrote 0 byte(s) of that section"), "{text}");
+        assert!(!text.contains("below this journal's own"), "{text}");
+        // the same run with nothing dropped states its zero plainly
+        let kept = RunFacts { writes: 0, ..run };
+        let text = journal(&img, &vec![0u8; 0x400], &kept).text();
+        assert!(text.contains("the run wrote 0 byte(s) of that section"), "{text}");
+    }
+
+    #[test]
+    fn a_dropped_write_log_does_not_become_a_count_of_zero() {
+        // writes > write_log.len() means the log dropped stores, so "wrote nothing"
+        // would be a zero the record cannot support
+        let img = handoff_image();
+        let dropped = RunFacts {
+            steps: 10,
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            handoff_return: Some(0x1_401B_A209),
+            writes: 9,
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &dropped).text();
+        assert!(!text.contains("wrote nothing into the image's own sections"), "{text}");
+        assert!(text.contains("cannot say how much was written"), "{text}");
+        let kept = RunFacts { writes: 0, ..dropped };
+        let text = journal(&img, &vec![0u8; 0x400], &kept).text();
+        assert!(text.contains("the run wrote nothing into the image's own sections"), "{text}");
+    }
+
+    #[test]
+    fn the_step_frame_lists_only_the_sections_that_ran() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 1_000,
+            stop_reason: "step limit reached (1000 instructions)".into(),
+            sec_exec: vec![(".boot".into(), 1_000, Some(0)), (".themida".into(), 0, None)],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(
+            text.contains("where the run spent its 1000 steps: .boot 1000 steps (first entered at step 0)"),
+            "{text}"
+        );
+        assert!(!text.contains(".themida 0 steps"), "{text}");
+        assert!(text.contains("sections with no steps in this run: .themida"), "{text}");
+    }
+
+    #[test]
+    fn a_thin_fill_names_this_journals_own_threshold() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 1_000,
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            sec_exec: vec![(".boot".into(), 900, Some(0)), (".themida".into(), 100, Some(900))],
+            handoff_return: Some(0x1_401B_A209),
+            write_log: vec![(0x1_401E_E000, 0x1_401B_A208, 0, 4)],
+            writes: 1,
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("below this journal's own 0x1000-byte fill threshold"), "{text}");
+        assert!(!text.contains("generic unpacker path"), "{text}");
     }
 }
