@@ -700,6 +700,23 @@ fn is_crt_dll(dll: &str) -> bool {
     d.contains("msvcrt") || d.contains("msvcr") || d.contains("ucrt") || d.contains("vcruntime") || d.contains("crtdll")
 }
 
+#[derive(Clone, Copy)]
+enum OutWidth {
+    Word,
+    Dword,
+    Qword,
+}
+
+impl OutWidth {
+    fn bytes(self, bits: u8) -> usize {
+        match self {
+            OutWidth::Word => (bits / 8) as usize,
+            OutWidth::Dword => 4,
+            OutWidth::Qword => 8,
+        }
+    }
+}
+
 fn declared_args(dll: &str, name: &str) -> Option<usize> {
     if CDECL_APIS.contains(&name) || is_crt_dll(dll) {
         return Some(0);
@@ -1331,6 +1348,11 @@ impl Emu {
     pub fn with_prov_cap(mut self, n: usize) -> Self {
         self.mem.prov_cap = n.max(16);
         self
+    }
+
+    fn write_out(&mut self, va: u64, value: u64, w: OutWidth) {
+        let size = w.bytes(self.bits);
+        let _ = self.mem.write_int(va, value, size);
     }
 
     pub fn with_trace_at(mut self, trace_at: Option<u64>) -> Self {
@@ -4422,6 +4444,10 @@ impl Emu {
         }
         let (frame, handler) = frames[0];
         let rsp = self.cpu.regs[RSP];
+        self.report.seh.push(format!(
+            "dispatch entry: fault {fault:#x} at {rip:#x} handler {handler:#x} regs rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} rsp={:#x}",
+            self.cpu.regs[RAX], self.cpu.regs[RCX], self.cpu.regs[RDX], self.cpu.regs[RBX], self.cpu.regs[RBP], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.regs[RSP]
+        ));
         let record = SEH_SCRATCH;
         let context = SEH_SCRATCH + 0x100;
         let mut sp = (rsp.saturating_sub(0x40)) & !0xF;
@@ -5295,7 +5321,7 @@ impl Emu {
                 let sub = self.arg_str(sub_idx, wide);
                 let key = format!("{}\\{sub}", hive_name(root));
                 let h = self.handle();
-                let _ = self.mem.write_int(self.arg(out_idx), h, 8);
+                self.write_out(self.arg(out_idx), h, OutWidth::Word);
                 let persist = key.contains("CurrentVersion\\Run");
                 self.report.registry.push(FakeRegEvent { op: n.trim_end_matches(['A', 'W']).into(), key: key.clone(), detail: if persist { "PERSISTENCE LOCATION".into() } else { String::new() } });
                 self.log_api(dll, n, format!("{key}"), format!("0 (fake hkey {h:#x}){}", if persist { " - RUN KEY" } else { "" }));
@@ -5918,7 +5944,7 @@ impl Emu {
                 let nm = self.arg_str(1, wide);
                 self.log_api(dll, n, nm, "1 (fake LUID)".into());
                 let out = self.arg(2);
-                let _ = self.mem.write_int(out, 20, 4);
+                self.write_out(out, 20, OutWidth::Qword);
                 self.ret(1);
             }
             (_, "AdjustTokenPrivileges") => { self.log_api(dll, n, "enable privilege (fake)".into(), "1".into()); self.ret(1); }
@@ -6228,6 +6254,28 @@ pub fn print_human(r: &EmuReport) {
 // which greps this file for any host-side fs/net/process/registry facility.
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_out_parameter_write_stops_at_its_declared_width_so_the_next_slot_survives() {
+        let mut e = blob_emu32(&[0xC3]);
+        let at = 0x0040_5000u64;
+        e.mem.map(at, 0x1000);
+        let fill = [0xAAu8; 16];
+        e.mem.write_at_load(at, &fill).unwrap();
+        e.write_out(at, 0x1122_3344_5566_7788, OutWidth::Dword);
+        let b = e.mem.read(at, 8).unwrap();
+        assert_eq!(&b[0..4], &[0x88, 0x77, 0x66, 0x55], "the low dword lands");
+        assert_eq!(&b[4..8], &[0xAA; 4], "nothing after the declared width moves");
+        e.write_out(at, 0x1122_3344_5566_7788, OutWidth::Word);
+        let b = e.mem.read(at, 8).unwrap();
+        assert_eq!(&b[0..4], &[0x88, 0x77, 0x66, 0x55], "a handle is one word on 32-bit");
+        assert_eq!(&b[4..8], &[0xAA; 4], "and still nothing after it");
+        e.mem.write_at_load(at, &fill).unwrap();
+        e.write_out(at, 0x1122_3344_5566_7788, OutWidth::Qword);
+        let b = e.mem.read(at, 12).unwrap();
+        assert_eq!(&b[0..8], &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11], "a LARGE_INTEGER or a LUID is eight bytes");
+        assert_eq!(&b[8..12], &[0xAA; 4], "and the slot after it survives");
+    }
 
     #[test]
     fn every_api_these_samples_call_has_a_declared_argument_count() {
