@@ -112,6 +112,12 @@ pub struct Found {
     pub text: String,
 }
 
+/// The floor each caller chose, and why it is not the CLI's default of six:
+/// capa 4 - capability features are short names
+/// evasion 4 - four-character file extensions are the markers
+/// export and casereport 5 - IOC recall covers short hosts and domains
+/// yara_export 6 - a rule quotes the strings `strings` shows
+/// net 5 - a one-off short address is still an endpoint
 pub fn extract(data: &[u8], min: usize) -> Vec<Found> {
     let mut out = Vec::new();
     let printable = |b: u8| (0x20..=0x7e).contains(&b) || b == b'\t';
