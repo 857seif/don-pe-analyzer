@@ -1328,13 +1328,8 @@ fn main() -> Result<()> {
                 }
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
-                } else if list.is_empty() {
-                    println!("no embedded payloads found (PE/ZIP/RAR/7z/CAB/gzip/ELF/OLE/PDF/LNK or single-byte-XOR PE)");
                 } else {
-                    println!("{} embedded payload(s):", list.len());
-                    for x in &list {
-                        println!("  {:#010x} {:>9} bytes  {:<26} {:<10} md5 {}{}", x.offset, x.size, x.kind, x.encoding, x.md5, if x.size_exact { "" } else { "  (size approximate)" });
-                    }
+                    print!("{}", don::carve::report_text(&bytes, &list));
                 }
                 return Ok(());
             }
@@ -1609,13 +1604,8 @@ fn main() -> Result<()> {
             }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
-            } else if list.is_empty() {
-                println!("no embedded payloads found (PE/ZIP/RAR/7z/CAB/gzip/ELF/OLE/PDF/LNK or single-byte-XOR PE)");
             } else {
-                println!("{} embedded payload(s):", list.len());
-                for x in &list {
-                    println!("  {:#010x} {:>9} bytes  {:<26} {:<10} md5 {}{}", x.offset, x.size, x.kind, x.encoding, x.md5, if x.size_exact { "" } else { "  (size approximate)" });
-                }
+                print!("{}", don::carve::report_text(&p.bytes, &list));
             }
         }
         Cmd::Cert => if cli.json { println!("{}", serde_json::to_string_pretty(&p.certs)?) } else { print_certs(&p) },
