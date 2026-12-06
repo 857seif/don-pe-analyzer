@@ -914,7 +914,7 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
                         Tail::Fall(insn.next_ip())
                     }
                 };
-                let (kept, dropped) = prune_arg_setup(prune_dead_ret(stmts.clone(), ret));
+                let (kept, dropped, _) = prune_arg_setup(prune_dead_ret(stmts.clone(), ret));
                 for (i, a) in stmt_insns.iter().enumerate() {
                     record_insn(*a, if dropped.contains(&i) { ELIDED_ARG } else { "stmt" });
                 }
@@ -2046,8 +2046,15 @@ fn is_call_stmt(st: &str) -> bool {
 /// `rcx = X;` right before a call whose argument list already shows X is setup noise.
 /// Only straight-line, same-block: the register must not be read between the assignment
 /// and the call, and the assigned value must not depend on the register itself.
-fn prune_arg_setup(stmts: Vec<String>) -> (Vec<String>, Vec<usize>) {
+///
+/// The call has to show X. A call that merely stops naming the register does not prove the
+/// value went into it: the argument could have been built from something else and the
+/// assignment could still matter. Dropping the line on that reading takes a value out of the
+/// view on the strength of what the text does not say, so it is not dropped. It stays, marked,
+/// and the reader sees the setup next to the call that may or may not have used it.
+fn prune_arg_setup(stmts: Vec<String>) -> (Vec<String>, Vec<usize>, Vec<usize>) {
     let mut drop = vec![false; stmts.len()];
+    let mut unproven = vec![false; stmts.len()];
     for i in 0..stmts.len() {
         let st = &stmts[i];
         let Some((lhs, rhs)) = st.split_once(" = ") else { continue };
@@ -2060,12 +2067,18 @@ fn prune_arg_setup(stmts: Vec<String>) -> (Vec<String>, Vec<usize>) {
         }
         // find the consuming call; every statement in between must not touch the family
         let mut ok = false;
-        for (j, nxt) in stmts.iter().enumerate().skip(i + 1) {
+        let mut seen = false;
+        let mut names = false;
+        for nxt in stmts.iter().skip(i + 1) {
             if is_call_stmt(nxt) {
-                // the call text must not still show the raw register name (then the value was not folded in)
                 let args = nxt.split_once('(').map(|x| x.1).unwrap_or("");
-                ok = !words(args).any(|w| fam.contains(&w));
-                let _ = j;
+                seen = true;
+                if words(args).any(|w| fam.contains(&w)) {
+                    // the call still names the register, so the value did not fold into it
+                    names = true;
+                    break;
+                }
+                ok = shows_value(args, rhs);
                 break;
             }
             let (l, r) = nxt.split_once(" = ").unwrap_or(("", nxt.as_str()));
@@ -2082,11 +2095,34 @@ fn prune_arg_setup(stmts: Vec<String>) -> (Vec<String>, Vec<usize>) {
         }
         if ok {
             drop[i] = true;
+        } else if seen && !names {
+            unproven[i] = true;
         }
     }
     let dropped: Vec<usize> = drop.iter().enumerate().filter(|(_, d)| **d).map(|(i, _)| i).collect();
-    let kept = stmts.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(s, _)| s).collect();
-    (kept, dropped)
+    let unproven_at: Vec<usize> = unproven.iter().enumerate().filter(|(_, u)| **u).map(|(i, _)| i).collect();
+    let kept: Vec<String> = stmts
+        .into_iter()
+        .zip(drop)
+        .zip(unproven)
+        .filter(|((_, d), _)| !*d)
+        .map(|((s, _), u)| if u { format!("{s}  // arg setup kept: the call does not show this value") } else { s })
+        .collect();
+    (kept, dropped, unproven_at)
+}
+
+/// Whether the call's argument text carries this value, as a run of tokens in order.
+fn shows_value(args: &str, rhs: &str) -> bool {
+    let rhs = rhs.trim_end_matches(';').trim();
+    let want: Vec<&str> = words(rhs).collect();
+    if want.is_empty() {
+        return false;
+    }
+    let have: Vec<&str> = words(args).collect();
+    if want.len() > have.len() {
+        return false;
+    }
+    have.windows(want.len()).any(|w| w == want.as_slice())
 }
 
 /// Remove `goto L;` when `L:` is the very next line (pure fall-through), then drop labels nothing jumps to.
@@ -2416,4 +2452,38 @@ fn name_globals(d: &Disassembler, line: String) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+#[cfg(test)]
+mod arg_setup_tests {
+    use super::*;
+
+    fn run(lines: &[&str]) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+        prune_arg_setup(lines.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn a_value_the_call_shows_is_folded_into_it() {
+        let (kept, dropped, unproven) = run(&["rcx = 0x10;", "sub_1(0x10);"]);
+        assert_eq!(kept, vec!["sub_1(0x10);".to_string()]);
+        assert_eq!(dropped, vec![0]);
+        assert!(unproven.is_empty(), "{unproven:?}");
+    }
+
+    #[test]
+    fn a_value_the_call_does_not_show_stays_in_the_view() {
+        let (kept, dropped, unproven) = run(&["rcx = var_8;", "sub_1(edx);"]);
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(unproven, vec![0]);
+        assert_eq!(kept.len(), 2);
+        assert!(kept[0].contains("arg setup kept: the call does not show this value"), "{}", kept[0]);
+        assert_eq!(kept[1], "sub_1(edx);");
+    }
+
+    #[test]
+    fn a_call_that_still_names_the_register_leaves_the_setup_alone() {
+        let (kept, dropped, unproven) = run(&["rcx = var_8;", "sub_1(rcx);"]);
+        assert!(dropped.is_empty() && unproven.is_empty());
+        assert_eq!(kept, vec!["rcx = var_8;".to_string(), "sub_1(rcx);".to_string()]);
+    }
 }
