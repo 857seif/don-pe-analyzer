@@ -1,0 +1,8 @@
+# Hand count for netscan-labelled.exe:
+#   the unmodified t64.exe fixture reports one endpoint, an ip address in .rsrc, which can be
+#   checked by running the scanner on t64.exe alone
+#   the build script appends one URL, one bare ip address, one domain without a scheme and
+#   one email address, so four more
+#   the appended 10.0.0.256 is not an address (an octet over 255) and must not be counted
+# Five in total.
+endpoints=5
