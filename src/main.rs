@@ -1714,6 +1714,7 @@ fn main() -> Result<()> {
             let stack = stackstr::scan(&p);
             if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"strings": s, "stack_strings": stack}))?) } else {
                 for f in &s { println!("{:#08x} {:<7} {}", f.offset, f.encoding, f.text); }
+                println!("{}", strings::summary_line(s.len(), min_len, p.bytes.len()));
                 if !stack.is_empty() {
                     println!();
                     println!("stack strings:");
