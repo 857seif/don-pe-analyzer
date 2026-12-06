@@ -43,6 +43,8 @@ pub struct Outcome {
     /// Why a managed payload ended the run: the payload is .NET and the
     /// emulator has no CLR. None when the payload is native.
     pub managed: Option<String>,
+    /// The readable copy and its report, when one was written.
+    pub readable: Option<Readable>,
 }
 
 fn plain(s: &str) -> String {
@@ -51,6 +53,112 @@ fn plain(s: &str) -> String {
 
 pub fn finished_cleanly(stop: &str) -> bool {
     stop.contains("clean exit") || stop.contains("(code 0)") || stop == "sample called exit()"
+}
+
+/// The readable copy and the report next to it: a file a reader can open in
+/// their own tools or read by eye, and the facts that are real about those
+/// bytes. It is what the stub had produced when the run stopped, never the
+/// original program, and nothing in it was run.
+#[derive(Debug)]
+pub struct Readable {
+    pub copy: String,
+    pub report: String,
+    pub bytes: usize,
+    pub sections: usize,
+}
+
+/// Write the readable copy of `source` and a plain-text report beside it. The
+/// report leads with what the copy is and is not, then states only what the
+/// bytes support: sections and sizes, rebuilt imports, the decode layers the
+/// run peeled, the rule and capa hits, and the stop that ended the run.
+pub fn write_readable(
+    path: &str,
+    source: &str,
+    origin: &str,
+    facts: &crate::unpack::UnpackFacts,
+    notes: &[String],
+) -> std::result::Result<Readable, String> {
+    let bytes = std::fs::read(source).map_err(|e| format!("could not read {source}: {e}"))?;
+    let parsed = crate::pe_info::parse(bytes.clone()).ok();
+    let ext = if parsed.is_some() { "exe" } else { "bin" };
+    let copy = format!("{path}.readable.{ext}");
+    std::fs::write(&copy, &bytes).map_err(|e| format!("could not write {copy}: {e}"))?;
+    let mut t = String::new();
+    t.push_str(&format!("readable copy: {copy} ({} bytes, from {origin})\n", bytes.len()));
+    t.push_str("what this is: the bytes the stub had produced when the run stopped, written out to be read statically - in your own tools or by eye. Nothing in this copy has been run.\n");
+    t.push_str("what it is not: the original program. No entry point and no imports are claimed as the original's, so a reader should treat the code as the stub's output and the headers as the stub's own.\n");
+    let mut sections = 0usize;
+    match &parsed {
+        Some(p) => {
+            sections = p.sections.len();
+            t.push_str(&format!("file: {copy}, {} byte(s), {} section(s)\n", bytes.len(), sections));
+            for s in &p.sections {
+                t.push_str(&format!(
+                    "  section {}  virtual 0x{:x} ({} byte(s))  raw 0x{:x} ({} byte(s))\n",
+                    if s.name.trim().is_empty() { "[blank]" } else { s.name.trim() },
+                    s.virtual_address,
+                    s.virtual_size,
+                    s.raw_offset,
+                    s.raw_size
+                ));
+            }
+        }
+        None => t.push_str(&format!("file: {copy}, {} byte(s), not a PE: the bytes do not parse as an image, so there are no sections to list\n", bytes.len())),
+    }
+    match facts.imports {
+        Some((m, f)) => t.push_str(&format!("imports rebuilt: {f} function(s) in {m} module(s)\n")),
+        None => t.push_str("imports rebuilt: none - no import directory was rebuilt for these bytes\n"),
+    }
+    let pick = |keys: &[&str]| -> Vec<String> {
+        notes
+            .iter()
+            .filter(|l| keys.iter().any(|k| l.to_ascii_lowercase().contains(k)))
+            .map(|l| l.trim().to_string())
+            .collect()
+    };
+    let layers = pick(&["recovered layer", "decode layer", "layers peeled", "static decode of the recovered"]);
+    t.push_str(&format!("decode layers peeled: {}\n", if layers.is_empty() { "none reported".to_string() } else { String::new() }));
+    for l in &layers {
+        t.push_str(&format!("  {l}\n"));
+    }
+    let hits = pick(&["rules on the recovered", "capa on the recovered", "ip addresses inside"]);
+    t.push_str(&format!("rule and capa hits: {}\n", if hits.is_empty() { "none reported".to_string() } else { String::new() }));
+    for l in &hits {
+        t.push_str(&format!("  {l}\n"));
+    }
+    t.push_str(&format!(
+        "the stop that ended the run: {} after {} step(s)\n",
+        if facts.stop_reason.is_empty() { "no stop reason recorded" } else { facts.stop_reason.as_str() },
+        facts.steps
+    ));
+    let report = format!("{path}.readable.txt");
+    std::fs::write(&report, &t).map_err(|e| format!("could not write {report}: {e}"))?;
+    Ok(Readable { copy, report, bytes: bytes.len(), sections })
+}
+
+/// The best bytes the run produced, as a path to copy from: the largest stage
+/// file that re-parses, else the rebuilt image, else the memory image.
+fn readable_source(facts: &crate::unpack::UnpackFacts) -> Option<(String, String)> {
+    let mut best: Option<(String, usize)> = None;
+    for (p, n, _) in &facts.recovered {
+        let parses = std::fs::read(p).ok().map(|b| crate::pe_info::parse(b).is_ok()).unwrap_or(false);
+        if parses && best.as_ref().map(|(_, bn)| n > bn).unwrap_or(true) {
+            best = Some((p.clone(), *n));
+        }
+    }
+    if let Some((p, n)) = best {
+        return Some((p, format!("a stage the stub produced, {n} byte(s)")));
+    }
+    if let Some((p, n, _, ok)) = &facts.rebuilt {
+        if *ok {
+            return Some((p.clone(), format!("the rebuilt image, {n} byte(s)")));
+        }
+    }
+    if !facts.output_path.is_empty() && std::fs::metadata(&facts.output_path).map(|m| m.len() > 0).unwrap_or(false) {
+        let n = std::fs::metadata(&facts.output_path).map(|m| m.len()).unwrap_or(0);
+        return Some((facts.output_path.clone(), format!("the memory image at the stop, {n} byte(s)")));
+    }
+    None
 }
 
 /// A payload the stub produced is a managed .NET image: its entry point is IL,
@@ -149,6 +257,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
             notes: Vec::new(),
             stages: Vec::new(),
             managed: None,
+            readable: None,
         };
         return Ok(finish(path, o));
     }
@@ -252,6 +361,11 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         .map(|l| plain(l.trim()))
         .filter(|l| !l.is_empty())
         .collect();
+    // A run that ended unfinished still produced bytes a reader may want to read
+    // statically: write the readable copy and its report next to the other
+    // outputs, and say where both went.
+    let readable = readable_source(&facts)
+        .and_then(|(src, origin)| write_readable(path, &src, &origin, &facts, &notes).ok());
     let stages: Vec<(String, usize, bool)> = facts
         .recovered
         .iter()
@@ -274,6 +388,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         notes,
         stages,
         managed,
+        readable,
     };
     Ok(finish(path, o))
 }
@@ -284,6 +399,10 @@ fn finish(path: &str, mut o: Outcome) -> Outcome {
     t.push_str(&format!("run: {} instructions in Don's own emulator, stopped because: {}\n", o.steps, o.stop_reason));
     if let Some(note) = &o.managed {
         t.push_str(&format!("{note}\n"));
+    }
+    if let Some(r) = &o.readable {
+        t.push_str(&format!("readable copy: {} ({} byte(s), {} section(s)) - read it statically, it was never run\n", r.copy, r.bytes, r.sections));
+        t.push_str(&format!("readable report: {} - what the copy is and is not, then the facts about it\n", r.report));
     }
     t.push_str(&format!(
         "write-then-execute events: {} (the per-stage list is not available from the emulator yet, so this does not say which stage is the real entry)\n",
@@ -340,6 +459,7 @@ pub fn to_json(o: &Outcome) -> serde_json::Value {
         "emulator_notes": o.notes,
         "managed_payload": o.managed.is_some(),
         "managed_note": o.managed,
+        "readable": o.readable.as_ref().map(|r| json!({"copy": r.copy, "report": r.report, "bytes": r.bytes, "sections": r.sections})),
     })
 }
 
@@ -421,6 +541,38 @@ mod tests {
     }
 
     #[test]
+    fn a_readable_copy_comes_with_a_report_that_says_what_it_is() {
+        let dir = std::env::temp_dir();
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe");
+        let path = dir.join("don-readable-case").to_string_lossy().into_owned();
+        let facts = crate::unpack::UnpackFacts {
+            steps: 5_462_385,
+            stop_reason: "sample called ExitProcess (code 1)".into(),
+            imports: Some((13, 79)),
+            ..Default::default()
+        };
+        let notes = vec![
+            "recovered layer 1: PE image at dump offset 0x21438 (6144 bytes, 3 sections, 1 imported functions, entry RVA 0x2e5e)".to_string(),
+            "rules on the recovered bytes: 1 match(es): IsNET_EXE".to_string(),
+            "capa on the recovered bytes: 3 of 620 rule(s) matched: x".to_string(),
+            "an unrelated emulator note".to_string(),
+        ];
+        let r = write_readable(&path, src, "a test source", &facts, &notes).expect("the copy and its report are written");
+        assert!(r.copy.ends_with(".readable.exe") && std::path::Path::new(&r.copy).exists(), "{}", r.copy);
+        let t = std::fs::read_to_string(&r.report).unwrap();
+        assert!(t.starts_with("readable copy: "), "{t}");
+        assert!(t.contains("what this is: the bytes the stub had produced when the run stopped"), "{t}");
+        assert!(t.contains("what it is not: the original program"), "{t}");
+        assert!(t.contains("section .text"), "{t}");
+        assert!(t.contains("imports rebuilt: 79 function(s) in 13 module(s)"), "{t}");
+        assert!(t.contains("recovered layer 1") && t.contains("IsNET_EXE") && t.contains("3 of 620"), "{t}");
+        assert!(!t.contains("an unrelated emulator note"), "only the facts asked for are listed: {t}");
+        assert!(t.contains("the stop that ended the run: sample called ExitProcess (code 1) after 5462385 step(s)"), "{t}");
+        let _ = std::fs::remove_file(&r.copy);
+        let _ = std::fs::remove_file(&r.report);
+    }
+
+    #[test]
     fn the_managed_line_sits_under_the_run_line() {
         let o = Outcome {
             verdict: Verdict::PartialMemoryImage,
@@ -436,6 +588,7 @@ mod tests {
             notes: Vec::new(),
             stages: Vec::new(),
             managed: Some("why the run ended: the payload is a managed .NET image".into()),
+            readable: None,
         };
         let t = finish("mpress-real.exe", o).text;
         let lines: Vec<&str> = t.lines().collect();
