@@ -1652,6 +1652,11 @@ mod tests {
         let j = journal(&img, &vec![0u8; 0x400], &run);
         assert!(j.applicable);
         assert!(j.text().contains("detected, not unpacked"), "{}", j.text());
+        assert!(
+            !j.text().contains("detected, not decoded") && !j.text().contains("claimed as decoded"),
+            "the journal says unpacked where it means it: {}",
+            j.text()
+        );
         let want = format!("heuristic candidate: RVA 0x2000 in {}", section_label(&img, 1));
         assert!(j.text().contains(&want), "{}", j.text());
     }
