@@ -17,7 +17,8 @@ pub struct JumpTable {
     pub table_va: u64,
     pub entries: usize,
     pub kind: String,
-    /// first few targets (VA), for display
+    /// every target up to the table cap (VA): the pseudo view renders one case per entry,
+    /// so a display-sized sample here showed half a dispatch and called the rest a summary
     pub targets: Vec<u64>,
     /// addresses of instructions that reference the table
     pub referenced_from: Vec<u64>,
@@ -66,7 +67,7 @@ fn abs_table_len(p: &Parsed, rva: u32, base: u64, max: usize) -> (usize, Vec<u64
         if !is_exec_va(p, base, v) {
             break;
         }
-        if targets.len() < 8 {
+        if targets.len() < max {
             targets.push(v);
         }
         n += 1;
@@ -85,7 +86,7 @@ fn abs32_table_len(p: &Parsed, rva: u32, base: u64, max: usize) -> (usize, Vec<u
         if !is_exec_va(p, base, va) {
             break;
         }
-        if targets.len() < 8 {
+        if targets.len() < max {
             targets.push(va);
         }
         n += 1;
@@ -104,7 +105,7 @@ fn off32_table_len(p: &Parsed, rva: u32, max: usize) -> (usize, Vec<u64>) {
         if !p.section_of_rva(off).map(|s| s.executable).unwrap_or(false) {
             break;
         }
-        if targets.len() < 8 {
+        if targets.len() < max {
             targets.push(base + off as u64);
         }
         n += 1;
@@ -132,7 +133,7 @@ fn rel_table_len(p: &Parsed, rva: u32, rel_base: u64, max: usize) -> (usize, Vec
         if !is_exec_va(p, base, va) {
             break;
         }
-        if targets.len() < 8 {
+        if targets.len() < max {
             targets.push(va);
         }
         n += 1;
