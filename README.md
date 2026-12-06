@@ -2155,7 +2155,7 @@ Options specific to this command:
 
 ```text
       --output <OUTPUT>        Output path (default: <file>.unpacked)
-      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter, take the original entry point from the first executed byte the stub wrote, dump the live image, rebuild a PE from it (with a real import directory) and re-read that file statically. 64-bit only; nothing is ever run on your computer
+      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter, take the original entry point from the first executed byte the stub wrote, dump the live image, rebuild a PE from it (with a real import directory) and re-read that file statically. 32-bit and 64-bit PEs; nothing is ever run on your computer
 ```
 
 Example:
@@ -4045,7 +4045,7 @@ Usage: don <FILE> unpack [OPTIONS]
 Options:
       --json                   Print JSON instead of text
       --output <OUTPUT>        Output path (default: <file>.unpacked)
-      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter, take the original entry point from the first executed byte the stub wrote, dump the live image, rebuild a PE from it (with a real import directory) and re-read that file statically. 64-bit only; nothing is ever run on your computer
+      --emu                    Generic sandbox unpacking: run the stub in the CPU interpreter, take the original entry point from the first executed byte the stub wrote, dump the live image, rebuild a PE from it (with a real import directory) and re-read that file statically. 32-bit and 64-bit PEs; nothing is ever run on your computer
       --mode <MODE>            Analysis mode: static (default), dynamic or both. dynamic/both upload the file to YOUR OWN CAPE server (configured in the Settings tab / don.conf) and need --yes to confirm the upload. Applies to `report` and `dynamic`. Don itself never runs the file [possible values: static, dynamic, both]
       --yes                    Confirm that the sample may be uploaded to the configured CAPE server
       --csv                    With a folder and `triage`: print the batch result as CSV (file,type,verdict,score,sha256)
