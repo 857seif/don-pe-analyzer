@@ -1200,6 +1200,21 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
     let managed = |f: &str| -> Option<String> {
         std::fs::read(f).ok().and_then(|b| crate::pe_info::parse(b).ok()).and_then(|p| crate::dynunpack::managed_note(&p))
     };
+    // The readable copy and its report, from the file this hands back: a reader
+    // who does not run anything still gets something to read.
+    let readable = |f: &str| -> Option<crate::dynunpack::Readable> {
+        let notes: Vec<String> = res
+            .as_ref()
+            .map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+            .unwrap_or_default();
+        crate::dynunpack::write_readable(path, f, "the file written next to the original", facts, &notes).ok()
+    };
+    let readable_lines = |r: &crate::dynunpack::Readable| {
+        format!(
+            "\nreadable copy: {} ({} byte(s), {} section(s)) - read it statically, it was never run\nreadable report: {}",
+            r.copy, r.bytes, r.sections, r.report
+        )
+    };
     match &facts.rebuilt {
         Some((re_path, size, entry_rva, parses)) => {
             std::fs::copy(re_path, out).map_err(|e| format!("could not write {out}: {e}"))?;
@@ -1221,6 +1236,9 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
             if let Some(note) = managed(out) {
                 o.push_str(&format!("\n{note}"));
             }
+            if let Some(r) = readable(out) {
+                o.push_str(&readable_lines(&r));
+            }
             Ok(o)
         }
         None => {
@@ -1239,6 +1257,9 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                 );
                 if let Some(note) = managed(out) {
                     o.push_str(&format!("\n{note}"));
+                }
+                if let Some(r) = readable(out) {
+                    o.push_str(&readable_lines(&r));
                 }
                 return Ok(o);
             }
