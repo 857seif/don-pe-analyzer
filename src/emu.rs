@@ -905,6 +905,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("VirtualQuery", 3),
     ("GetConsoleOutputCP", 0),
     ("SetConsoleCtrlHandler", 2),
+    ("FillConsoleOutputAttribute", 5),
     ("GetConsoleScreenBufferInfo", 2),
     ("BrandingFormatString", 1),
     ("FormatMessageW", 7),
@@ -5634,6 +5635,18 @@ impl Emu {
                 self.log_api(dll, n, format!("handler {:#x}, add {}", self.arg(0), self.arg(1)), "1".into());
                 self.ret(1);
             }
+            (_, "FillConsoleOutputAttribute") if self.bits == 32 => {
+                let h = self.arg(0) as u32;
+                let attr = self.arg(1);
+                let cells = self.arg(2) as u32;
+                let out = self.arg(4);
+                let console = matches!(h, 0xB | 0xF);
+                if console && out != 0 {
+                    let _ = self.mem.write_int(out, cells as u64, 4);
+                }
+                self.log_api(dll, n, format!("h {h:#x}, attribute {attr:#x}, {cells} cell(s)"), if console { "1".into() } else { "0 (not a console output handle)".to_string() });
+                self.ret(if console { 1 } else { 0 });
+            }
             (_, "SetConsoleMode") => {
                 let h = self.arg(0) as u32;
                 let console = matches!(h, 0x7 | 0xB | 0xF);
@@ -8300,6 +8313,19 @@ mod tests {
         assert_eq!(e.cpu.regs[RAX], 437);
         e.dispatch_api("kernel32.dll", "SetConsoleCtrlHandler");
         assert_eq!(e.cpu.regs[RAX], 1);
+    }
+
+    #[test]
+    fn a_console_fill_reports_the_cells_it_filled() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.map(0x1000, PAGE);
+        let sp = e.cpu.regs[RSP];
+        for (i, v) in [(4, 0xB), (8, 0x7), (12, 2000), (16, 0), (20, 0x1000)] {
+            e.mem.write_int(sp + i, v, 4).unwrap();
+        }
+        e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
+        assert_eq!(e.cpu.regs[RAX], 1);
+        assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
     }
 
     #[test]
