@@ -201,6 +201,9 @@ pub struct Memory {
     /// only honest when this says whether the history was lost.
     prov_wraps: u64,
     mz_hits: Vec<(u64, u64, u64, Vec<u8>)>,
+    /// highest address stored to inside the thread stack, with the step and the
+    /// rip that wrote it
+    pub stack_write_high: Option<(u64, u64, u64)>,
 }
 
 impl Default for Memory {
@@ -208,7 +211,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new() }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None }
     }
 }
 
@@ -318,6 +321,12 @@ impl Memory {
         self.pages.get_mut(&(va / PAGE))
     }
     pub fn write(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
+        if !data.is_empty() && is_stack_region(va) {
+            let top = va + data.len() as u64 - 1;
+            if self.stack_write_high.is_none_or(|(a, _, _)| top > a) {
+                self.stack_write_high = Some((top, self.cur_step, self.cur_rip));
+            }
+        }
         if self.cur_rip != 0 && self.write_log.len() < 200_000 {
             let mut v = 0u64;
             for (i, b) in data.iter().take(8).enumerate() {
@@ -1050,6 +1059,14 @@ pub struct EmuReport {
     pub fault_bytes: Option<Vec<u8>>,
     /// (instruction, effective address) that sent execution out of the image
     pub stop_slot: Option<(u64, u64)>,
+    /// rsp at the stop and the word it points at
+    pub stop_stack: Option<(u64, u64)>,
+    /// the highest address the run stored to inside the thread stack, with the
+    /// step and the rip that wrote it
+    pub stack_write_high: Option<(u64, u64, u64)>,
+    /// the instruction that produced an unmapped transfer target, its text, and
+    /// where the target came from: a register, a memory slot, or the stack
+    pub stop_transfer: Option<(u64, String, String)>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -1546,7 +1563,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None,
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None,
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2023,6 +2040,9 @@ impl Emu {
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
         }
+        let sp = self.cpu.regs[RSP];
+        r.stop_stack = Some((sp, self.mem.read_int(sp, self.word() as usize).unwrap_or(0)));
+        r.stack_write_high = self.mem.stack_write_high;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
@@ -2586,9 +2606,23 @@ impl Emu {
             } else if self.dispatch_veh(rip, rip, &text) {
                 return;
             }
-            self.report.stop_slot = Some((from, self.ea_log.borrow().back().map(|(_, ea)| *ea).unwrap_or(0)));
+            let slot = self.ea_log.borrow().back().map(|(_, ea)| *ea).unwrap_or(0);
+            self.report.stop_slot = Some((from, slot));
+            let class = self.transfer_class(from);
+            self.report.stop_transfer = Some((from, self.insn_text(from), class.to_string()));
             self.report.seh.push(self.fault_origin(from, rip));
-            self.stop = Some(format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)"));
+            // A target that came out of a mapped slot as zero is a value the
+            // program read, not a target the emulator failed to model. Say
+            // which of the two it was, so the report does not call a real
+            // read a coverage limit.
+            let held_zero = slot != 0
+                && self.mem.is_mapped(slot)
+                && matches!(self.mem.read_int(slot, self.word() as usize), Ok(0));
+            self.stop = Some(if held_zero {
+                format!("jumped to unmapped memory {rip:#x}: the target was read as zero from the slot at {slot:#x}")
+            } else {
+                format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)")
+            });
             return;
         }
         // write-then-execute detection. The byte-accurate check comes first: a
@@ -4142,6 +4176,30 @@ impl Emu {
             at = at.wrapping_add(ins.len() as u64);
         }
         out
+    }
+}
+
+impl Emu {
+    fn transfer_class(&self, at: u64) -> &'static str {
+        let Ok(bytes) = self.mem.read(at, 16) else {
+            return "unknown";
+        };
+        let mut dec = Decoder::with_ip(self.bits as u32, &bytes, at, DecoderOptions::NONE);
+        let ins = dec.decode();
+        if ins.is_invalid() {
+            return "unknown";
+        }
+        if ins.mnemonic() == iced_x86::Mnemonic::Ret {
+            return "stack return";
+        }
+        for i in 0..ins.op_count() {
+            match ins.op_kind(i) {
+                OpKind::Memory => return "memory slot",
+                OpKind::Register => return "register",
+                _ => {}
+            }
+        }
+        "unknown"
     }
 }
 
@@ -7096,7 +7154,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None,
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None,
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
