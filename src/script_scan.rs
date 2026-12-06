@@ -203,15 +203,27 @@ pub fn scan(bytes: &[u8]) -> ScriptReport {
     ScriptReport { file_kind: file_kind.into(), layers: layers_seen, score, findings }
 }
 
-pub fn print_human(r: &ScriptReport) { print_human_with(r, &mitre(r)); }
+pub fn coverage(bytes: usize) -> String {
+    format!("{} pattern(s) matched against {} byte(s) of text", PATTERNS.len(), bytes)
+}
 
-pub fn print_human_with(r: &ScriptReport, m: &[(String, String)]) {
+pub fn print_human(r: &ScriptReport, coverage: &str) { print!("{}", report_text(r, &mitre(r), coverage)); }
+
+pub fn print_human_with(r: &ScriptReport, m: &[(String, String)], coverage: &str) { print!("{}", report_text(r, m, coverage)); }
+
+pub fn report_text(r: &ScriptReport, m: &[(String, String)], coverage: &str) -> String {
+    let mut s = String::new();
     let label = if r.score >= 60 { "high" } else if r.score >= 30 { "suspicious" } else if r.score > 0 { "low" } else { "clean" };
-    println!("script / text file: {} (static text scan, nothing executed)", r.file_kind);
-    println!("verdict: {label} (heuristic score {}/100, {} decode layer(s) scanned)", r.score, r.layers);
-    if r.findings.is_empty() { println!("no script indicators found (a clean result does not prove the file is safe)"); return; }
-    for f in &r.findings { println!("  [{} / layer {}] {}: {}  - {}", f.severity, f.layer, f.kind, f.value, f.note); }
-    if !m.is_empty() { println!("MITRE ATT&CK (capability, not proof):"); for (i, n) in m { println!("  {i}  {n}"); } }
+    s.push_str(&format!("script / text file: {} (static text scan, nothing executed)\n", r.file_kind));
+    s.push_str(&format!("verdict: {label} (heuristic score {}/100, {} decode layer(s) scanned)\n", r.score, r.layers));
+    if r.findings.is_empty() {
+        s.push_str(&format!("no script indicators found: {coverage} (a clean result does not prove the file is safe)\n"));
+        return s;
+    }
+    for f in &r.findings { s.push_str(&format!("  [{} / layer {}] {}: {}  - {}\n", f.severity, f.layer, f.kind, f.value, f.note)); }
+    s.push_str(&format!("covered: {coverage}\n"));
+    if !m.is_empty() { s.push_str("MITRE ATT&CK (capability, not proof):\n"); for (i, n) in m { s.push_str(&format!("  {i}  {n}\n")); } }
+    s
 }
 
 /// MITRE ATT&CK techniques suggested by the findings (capability, not proof).
@@ -234,4 +246,28 @@ pub fn mitre(r: &ScriptReport) -> Vec<(String, String)> {
     let mut set = std::collections::BTreeSet::new();
     for f in &r.findings { for (k, id, n) in MAP { if f.kind == *k { set.insert((id.to_string(), n.to_string())); } } }
     set.into_iter().collect()
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_script_scan_says_what_was_matched_against_what() {
+        let r = ScriptReport { file_kind: "text".into(), layers: 1, score: 0, findings: vec![] };
+        let t = report_text(&r, &[], &coverage(4096));
+        let line = format!("no script indicators found: {} pattern(s) matched against 4096 byte(s) of text", PATTERNS.len());
+        assert!(t.contains(&line), "{t}");
+    }
+
+    #[test]
+    fn a_hit_is_listed_and_the_coverage_line_follows_it() {
+        let r = ScriptReport { file_kind: "VBScript (probable)".into(), layers: 2, score: 25, findings: vec![
+            Finding { kind: "WScript.Shell".into(), severity: "high".into(), layer: 0, value: "wscript.shell".into(), note: "runs commands".into() },
+        ] };
+        let t = report_text(&r, &[], &coverage(1000));
+        let hit = t.find("WScript.Shell").expect("the hit is listed");
+        let cov = t.find(&format!("covered: {} pattern(s) matched against 1000 byte(s) of text", PATTERNS.len())).expect("the coverage line is printed");
+        assert!(cov > hit, "coverage line comes after the hits: {t}");
+    }
 }
