@@ -143,6 +143,9 @@ pub struct EndpointScan {
     /// what was actually read: (name, bytes, executable)
     pub regions: Vec<(String, usize, bool)>,
     pub families: Vec<String>,
+    /// values the string scan handed over (URLs, IPs, domains, emails) before any
+    /// endpoint was built from them
+    pub candidates: usize,
 }
 
 /// What kind of endpoint a value is. The family is what a reader acts on: a
@@ -221,7 +224,7 @@ pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize,
     }
     let mut regions: Vec<(String, usize, bool)> = sections.iter().filter(|s| s.2 > 0).map(|s| (s.0.clone(), s.2, s.3)).collect();
     if overlay.1 > 0 { regions.push(("overlay".into(), overlay.1, false)); }
-    EndpointScan { endpoints: out, regions, families }
+    EndpointScan { endpoints: out, regions, families, candidates: values.len() }
 }
 
 pub fn endpoints(p: &Parsed, found: &[Found]) -> EndpointScan {
@@ -261,7 +264,7 @@ pub fn endpoints_from_file(p: &Parsed, io: &crate::strings::Iocs) -> EndpointSca
 pub fn report_text(s: &EndpointScan, max: usize) -> String {
     let mut o = String::new();
     if s.endpoints.is_empty() {
-        o.push_str("Endpoints: none found in the bytes that were read.\n");
+        o.push_str(&format!("Endpoints: none found in the bytes that were read: {} URL, IP, domain or email value(s) came out of the strings.\n", s.candidates));
     } else {
         o.push_str(&format!("Endpoints ({} of {} families):\n", s.endpoints.len(), s.families.len()));
         for e in s.endpoints.iter().take(max) {
@@ -279,4 +282,17 @@ pub fn report_text(s: &EndpointScan, max: usize) -> String {
     }
     o.push_str("static only: strings built or decrypted at runtime are invisible here.\n");
     o
+}
+
+#[cfg(test)]
+mod empty_endpoints_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_endpoint_scan_names_the_candidate_values_it_got() {
+        let s = EndpointScan { endpoints: vec![], regions: vec![], families: vec![], candidates: 0 };
+        let t = report_text(&s, 60);
+        assert!(t.starts_with("Endpoints: none found in the bytes that were read: 0 URL, IP, domain or email value(s) came out of the strings."), "{t}");
+        assert!(t.contains("regions read: none (no section table)"), "{t}");
+    }
 }
