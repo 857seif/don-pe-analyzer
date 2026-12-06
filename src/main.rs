@@ -214,7 +214,7 @@ enum Cmd {
         /// Generic sandbox unpacking: run the stub in the CPU interpreter, take the
         /// original entry point from the first executed byte the stub wrote, dump the
         /// live image, rebuild a PE from it (with a real import directory) and re-read
-        /// that file statically. 64-bit only; nothing is ever run on your computer
+        /// that file statically. 32-bit and 64-bit PEs; nothing is ever run on your computer
         #[arg(long)]
         emu: bool,
     },
