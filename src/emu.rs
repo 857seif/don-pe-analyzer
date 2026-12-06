@@ -4392,19 +4392,27 @@ impl Emu {
                 .map(|c| format!("{}!{} -> {}", c.dll, c.name, c.ret))
                 .collect();
             let calls = if calls.is_empty() { "no API calls".to_string() } else { calls.join(", ") };
-            self.report.seh.push(format!(
-                "the handler returned {eax:#x} (CONTINUE_SEARCH) after {ran} step(s), {} fault(s) inside itself, {calls}: the faulting instruction at {:#x} is retried, which is what a real dispatcher does with a handler that declined",
-                self.handler_faults, self.seh_fault_rip
-            ));
             // __except_handler3 unlinks its own frame before returning
             // CONTINUE_SEARCH: fs:[0] becomes that frame's prev. Doing it here
             // too means a hand-written handler - packers write them by hand -
             // cannot leave the chain pointing at a frame already unwound.
+            let mut next = "no frame left to pass it to".to_string();
             if self.seh_frame != 0 {
                 if let Ok(prev) = self.mem.read_int(self.seh_frame, 4) {
                     let _ = self.mem.write_int(self.cpu.fs_base, prev, 4);
+                    match self.mem.read_int(prev + 4, 4) {
+                        Ok(h) if h == SEH_BASE_HANDLER => {
+                            next = "the emulator's top-level frame, which ends the thread".to_string()
+                        }
+                        Ok(h) => next = format!("the handler at {h:#x}"),
+                        Err(_) => {}
+                    }
                 }
             }
+            self.report.seh.push(format!(
+                "the handler returned {eax:#x} (CONTINUE_SEARCH) after {ran} step(s), {} fault(s) inside itself, {calls}: frame {:#x} is unlinked from fs:[0] and the fault at {:#x} goes to {next}",
+                self.handler_faults, self.seh_frame, self.seh_fault_rip
+            ));
             self.cpu.rip = self.seh_fault_rip;
         }
     }
@@ -5501,6 +5509,39 @@ impl Emu {
                     }
                 }
                 let cookie = if cookie_ptr == 0 { 0 } else { self.mem.read_int(cookie_ptr, 4).unwrap_or(0) };
+                if reg != 0 {
+                    let stored = self.mem.read_int(reg + 8, 4).unwrap_or(0);
+                    let table = stored ^ cookie;
+                    let hdr: Vec<String> = (0..4u64)
+                        .map(|i| format!("{:#x}", self.mem.read_int(table + i * 4, 4).unwrap_or(0xFFFF_FFFF)))
+                        .collect();
+                    let mut recs: Vec<String> = Vec::new();
+                    for i in 0..4u64 {
+                        let base = table + 16 + i * 12;
+                        let level = self.mem.read_int(base, 4).unwrap_or(0) as u32 as i32;
+                        let filt = self.mem.read_int(base + 4, 4).unwrap_or(0);
+                        let hand = self.mem.read_int(base + 8, 4).unwrap_or(0);
+                        if level == 0 && filt == 0 && hand == 0 {
+                            break;
+                        }
+                        let home = |v: u64| {
+                            if v >= self.img_base && v < self.img_base + self.img_size {
+                                format!("{v:#x} (rva {:#x})", v - self.img_base)
+                            } else {
+                                format!("{v:#x}")
+                            }
+                        };
+                        recs.push(format!("record {i}: level {level}, filter {}, handler {}", home(filt), home(hand)));
+                        if level == -1 || level == -2 {
+                            break;
+                        }
+                    }
+                    self.report.chains.push(format!(
+                        "SEH4 scope table: registration[8] {stored:#x} xor cookie {cookie:#x} = {table:#x}; header [{}]; {}",
+                        hdr.join(" "),
+                        if recs.is_empty() { "no records".to_string() } else { recs.join("; ") }
+                    ));
+                }
                 let roles: Vec<String> = (0..6usize)
                     .map(|i| {
                         let va = self.arg(i);
