@@ -5601,6 +5601,42 @@ impl Emu {
                 self.log_api(dll, n, format!("h {h:#x}, mode {:#x}", self.arg(1)), if console { "1".into() } else { "0".to_string() });
                 self.ret(if console { 1 } else { 0 });
             }
+            (_, "_vsnwprintf") if self.bits == 32 => {
+                let buf = self.arg(0);
+                let count = self.arg(1) as usize;
+                let fmt_va = self.arg(2);
+                let va = self.arg(3);
+                let fmt = self.mem.read_cstr(fmt_va, true, 4096);
+                match crt_format(&self.mem, &fmt, va, true) {
+                    Ok(text) => {
+                        let units: Vec<u16> = text.encode_utf16().collect();
+                        let n = units.len();
+                        let r: u64 = if n > count {
+                            for (k, u) in units.iter().take(count).enumerate() {
+                                let _ = self.mem.write_int(buf + 2 * k as u64, *u as u64, 2);
+                            }
+                            u32::MAX as u64
+                        } else {
+                            for (k, u) in units.iter().enumerate() {
+                                let _ = self.mem.write_int(buf + 2 * k as u64, *u as u64, 2);
+                            }
+                            if n < count {
+                                let _ = self.mem.write_int(buf + 2 * n as u64, 0, 2);
+                            }
+                            n as u64
+                        };
+                        self.log_api(dll, "_vsnwprintf", format!("fmt {fmt:?} -> {text:?}"), format!("{r:#x}"));
+                        self.ret(r);
+                    }
+                    Err(conv) => {
+                        self.report.unsupported.push(format!(
+                            "{dll}!_vsnwprintf: conversion '%{conv}' in format {fmt:?} is not implemented, so the call wrote nothing and returned -1"
+                        ));
+                        self.log_api(dll, "_vsnwprintf", format!("fmt {fmt:?}"), "-1 (conversion not implemented)".into());
+                        self.ret(u32::MAX as u64);
+                    }
+                }
+            }
             (_, "_setjmp3") if self.bits == 32 => {
                 let buf = self.arg(0);
                 let sp = self.cpu.regs[RSP];
@@ -6148,6 +6184,131 @@ impl Emu {
             }
         }
     }
+}
+
+fn crt_format(mem: &Memory, fmt: &str, va: u64, wide: bool) -> Result<String, char> {
+    let mut out = String::new();
+    let mut next = va;
+    let mut take = |mem: &Memory| -> u64 {
+        let v = mem.read_int(next, 4).unwrap_or(0);
+        next += 4;
+        v
+    };
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let (mut left, mut plus, mut space, mut zero) = (false, false, false, false);
+        while i < chars.len() {
+            match chars[i] {
+                '-' => left = true,
+                '+' => plus = true,
+                ' ' => space = true,
+                '0' => zero = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut width = 0usize;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            width = width * 10 + chars[i] as usize - '0' as usize;
+            i += 1;
+        }
+        let mut prec: Option<usize> = None;
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            let mut p = 0usize;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                p = p * 10 + chars[i] as usize - '0' as usize;
+                i += 1;
+            }
+            prec = Some(p);
+        }
+        let mut narrow = false;
+        while i < chars.len() && matches!(chars[i], 'h' | 'l' | 'w') {
+            if chars[i] == 'h' {
+                narrow = true;
+            } else {
+                narrow = false;
+            }
+            i += 1;
+        }
+        let Some(&conv) = chars.get(i) else { return Err('%') };
+        i += 1;
+        let body = match conv {
+            '%' => "%".to_string(),
+            'd' | 'i' => {
+                let v = take(mem) as u32 as i32;
+                let mut t = v.unsigned_abs().to_string();
+                if let Some(p) = prec {
+                    while t.len() < p {
+                        t.insert(0, '0');
+                    }
+                }
+                if v < 0 {
+                    format!("-{t}")
+                } else if plus {
+                    format!("+{t}")
+                } else if space {
+                    format!(" {t}")
+                } else {
+                    t
+                }
+            }
+            'u' | 'x' | 'X' => {
+                let v = take(mem) as u32;
+                let mut t = match conv {
+                    'u' => v.to_string(),
+                    'x' => format!("{v:x}"),
+                    _ => format!("{v:X}"),
+                };
+                if let Some(p) = prec {
+                    while t.len() < p {
+                        t.insert(0, '0');
+                    }
+                }
+                t
+            }
+            'c' => {
+                let v = take(mem) as u32;
+                let v = if narrow { v & 0xFF } else { v & 0xFFFF };
+                char::from_u32(v).unwrap_or('\u{fffd}').to_string()
+            }
+            's' => {
+                let ptr = take(mem);
+                if ptr == 0 {
+                    "(null)".to_string()
+                } else {
+                    let max = prec.unwrap_or(0x10000);
+                    mem.read_cstr(ptr, wide && !narrow, max)
+                }
+            }
+            other => return Err(other),
+        };
+        let pad = width.saturating_sub(body.chars().count());
+        let numeric = matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X');
+        if left {
+            out.push_str(&body);
+            out.extend(std::iter::repeat(' ').take(pad));
+        } else if zero && numeric && prec.is_none() {
+            let (sign, digits) = match body.chars().next() {
+                Some(s @ ('-' | '+' | ' ')) => (s.to_string(), body[1..].to_string()),
+                _ => (String::new(), body.clone()),
+            };
+            out.push_str(&sign);
+            out.extend(std::iter::repeat('0').take(pad));
+            out.push_str(&digits);
+        } else {
+            out.extend(std::iter::repeat(' ').take(pad));
+            out.push_str(&body);
+        }
+    }
+    Ok(out)
 }
 
 fn hive_name(root: u64) -> String {
@@ -8014,6 +8175,30 @@ mod tests {
     }
 
     #[test]
+    fn the_handler_returns_the_count_and_minus_one_when_the_buffer_is_too_small() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.map(0x4000, PAGE);
+        e.mem.map(0x5000, PAGE);
+        for (i, u) in "ab%d\0".encode_utf16().enumerate() {
+            e.mem.write_int(0x4000 + 2 * i as u64, u as u64, 2).unwrap();
+        }
+        e.mem.write_int(0x5100, 42, 4).unwrap();
+        let sp = e.cpu.regs[RSP];
+        for (n, count, want) in [(0u64, 8u64, 4u64), (1, 4, 4), (2, 3, 0xFFFF_FFFF)] {
+            let _ = n;
+            e.mem.write_int(sp + 4, 0x5000, 4).unwrap();
+            e.mem.write_int(sp + 8, count, 4).unwrap();
+            e.mem.write_int(sp + 12, 0x4000, 4).unwrap();
+            e.mem.write_int(sp + 16, 0x5100, 4).unwrap();
+            e.dispatch_api("msvcrt.dll", "_vsnwprintf");
+            assert_eq!(e.cpu.regs[RAX], want, "count {count}");
+        }
+        e.mem.write_int(sp + 8, 8, 4).unwrap();
+        e.dispatch_api("msvcrt.dll", "_vsnwprintf");
+        assert_eq!(e.mem.read_cstr(0x5000, true, 16), "ab42");
+    }
+
+    #[test]
     fn an_fd_maps_to_the_standard_handle_and_a_bad_one_to_invalid_handle_value() {
         let mut e = blob_emu32(&[0xC3]);
         let sp = e.cpu.regs[RSP];
@@ -8149,6 +8334,78 @@ mod tests {
     fn fake_env_expansion() {
         let e = blob_emu(&[0xC3]);
         assert_eq!(e.expand_env("%APPDATA%\\x"), "C:\\Users\\Sandbox\\AppData\\Roaming\\x");
+    }
+}
+
+#[cfg(test)]
+mod crt_format_tests {
+    use super::*;
+
+    fn run(fmt: &str, args: &[u32], wide_str: &str, narrow_str: &str) -> Result<String, char> {
+        let mut m = Memory::default();
+        m.map(0x1000, 0x2000);
+        for (i, a) in args.iter().enumerate() {
+            m.write_int(0x1000 + 4 * i as u64, *a as u64, 4).unwrap();
+        }
+        for (i, u) in wide_str.encode_utf16().enumerate() {
+            m.write_int(0x2000 + 2 * i as u64, u as u64, 2).unwrap();
+        }
+        for (i, b) in narrow_str.bytes().enumerate() {
+            m.write_int(0x2800 + i as u64, b as u64, 1).unwrap();
+        }
+        crt_format(&m, fmt, 0x1000, true)
+    }
+
+    #[test]
+    fn a_decimal_conversion_prints_a_signed_number() {
+        assert_eq!(run("%d.%d", &[10, 0xFFFF_FFFF], "", ""), Ok("10.-1".to_string()));
+    }
+
+    #[test]
+    fn a_zero_padded_width_pads_the_digits_and_keeps_the_sign_in_front() {
+        assert_eq!(run("%04d", &[7], "", ""), Ok("0007".to_string()));
+        assert_eq!(run("%04d", &[0xFFFF_FFFD], "", ""), Ok("-003".to_string()));
+    }
+
+    #[test]
+    fn a_plain_s_in_the_wide_function_reads_a_wide_string() {
+        assert_eq!(run("%s>", &[0x2000], "C:\\x", ""), Ok("C:\\x>".to_string()));
+    }
+
+    #[test]
+    fn an_hs_conversion_reads_a_narrow_string() {
+        assert_eq!(run("%hs", &[0x2800], "", "dir"), Ok("dir".to_string()));
+    }
+
+    #[test]
+    fn a_null_string_pointer_prints_null_in_brackets() {
+        assert_eq!(run("%s", &[0], "", ""), Ok("(null)".to_string()));
+    }
+
+    #[test]
+    fn a_char_conversion_prints_one_character() {
+        assert_eq!(run("%c%c", &[0x41, 0x42], "", ""), Ok("AB".to_string()));
+    }
+
+    #[test]
+    fn unsigned_and_hex_conversions_print_the_value_as_unsigned() {
+        assert_eq!(run("%u", &[0xFFFF_FFFF], "", ""), Ok("4294967295".to_string()));
+        assert_eq!(run("%x %X", &[255, 255], "", ""), Ok("ff FF".to_string()));
+    }
+
+    #[test]
+    fn a_percent_percent_prints_one_percent_and_takes_no_argument() {
+        assert_eq!(run("100%% %d", &[5], "", ""), Ok("100% 5".to_string()));
+    }
+
+    #[test]
+    fn a_left_aligned_width_pads_on_the_right() {
+        assert_eq!(run("%-4d|", &[7], "", ""), Ok("7   |".to_string()));
+    }
+
+    #[test]
+    fn a_conversion_that_is_not_implemented_is_reported_not_skipped() {
+        assert_eq!(run("%f", &[0], "", ""), Err('f'));
     }
 }
 
