@@ -272,6 +272,13 @@ pub struct Memory {
     /// address the last data read came from, so a write can name the slot its
     /// value was loaded from: the one level of provenance a copy chain needs
     last_read: std::cell::Cell<Option<u64>>,
+    /// the image range, so a read outside it is not a data reference
+    img_lo: u64,
+    img_hi: u64,
+    /// pages the run executed, so a read inside them is code, not data
+    exec_pages: HashSet<u64>,
+    /// image data the run read outside the pages it executed
+    data_refs: std::cell::RefCell<Vec<(u64, u64, Vec<u8>)>>,
     last_read_rip: std::cell::Cell<Option<u64>>,
     /// recent writes with their provenance: (step, rip, address, value, source)
     prov: std::collections::VecDeque<(u64, u64, u64, u64, u64, Option<u64>)>,
@@ -296,7 +303,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), img_lo: 0, img_hi: 0, exec_pages: HashSet::new(), data_refs: std::cell::RefCell::new(Vec::new()), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
     }
 }
 
@@ -579,6 +586,12 @@ impl Memory {
                 return Err(format!("read from no-access 0x{a:x}"));
             }
             out.push(pg[(a % PAGE) as usize]);
+        }
+        if va >= self.img_lo && va < self.img_hi && !self.exec_pages.contains(&(va / PAGE)) {
+            let mut log = self.data_refs.borrow_mut();
+            if log.len() < 256 && !log.iter().any(|(_, a, _)| *a == va) {
+                log.push((self.cur_step, va, out.clone()));
+            }
         }
         Ok(out)
     }
@@ -1424,6 +1437,9 @@ pub struct Emu {
     watch_set: HashSet<u64>,
     /// hits, first step and last step for each watched address
     watch_counts: HashMap<u64, (u64, Option<u64>, Option<u64>)>,
+    /// the page the last executed instruction was in, so the executed-page set
+    /// is only touched when execution moves
+    last_exec_page: u64,
     fake_fs: Vec<(String, Vec<u8>)>,
     fake_env: Vec<(String, String)>,
     stop: Option<String>,
@@ -1743,6 +1759,8 @@ impl Emu {
         mem.map(CALL_GUEST_RETURN, PAGE);
         mem.map(SEH_SCRATCH, PAGE * 2);
         build_peb_ldr(&mut mem, p.headers.bits as u8, base, p.headers.size_of_image as u64)?;
+        mem.img_lo = base;
+        mem.img_hi = base + p.headers.size_of_image as u64;
 
         // the entry point's own section, used to tell "called and returned" from
         // "jumped and never came back"
@@ -1845,6 +1863,7 @@ impl Emu {
             transfers_dropped: 0,
             watch_set: HashSet::new(),
             watch_counts: HashMap::new(),
+            last_exec_page: u64::MAX,
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -2306,6 +2325,14 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.data_refs = Some(
+            self.mem
+                .data_refs
+                .borrow()
+                .iter()
+                .map(|(step, va, bytes)| DataRef { step: *step, va: *va, bytes: bytes.clone() })
+                .collect(),
+        );
         r.watched = Some(
             self.watch_counts
                 .iter()
@@ -2613,6 +2640,14 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.data_refs = Some(
+            self.mem
+                .data_refs
+                .borrow()
+                .iter()
+                .map(|(step, va, bytes)| DataRef { step: *step, va: *va, bytes: bytes.clone() })
+                .collect(),
+        );
         r.watched = Some(
             self.watch_counts
                 .iter()
@@ -2753,6 +2788,11 @@ impl Emu {
         self.mem.last_read.set(None);
         self.mem.last_read_rip.set(None);
         let rip = self.cpu.rip;
+        let page = rip / PAGE;
+        if page != self.last_exec_page {
+            self.mem.exec_pages.insert(page);
+            self.last_exec_page = page;
+        }
         if !self.watch_set.is_empty() && self.watch_set.contains(&rip) {
             let e = self.watch_counts.entry(rip).or_insert((0, Some(self.steps), None));
             e.0 += 1;
@@ -7741,6 +7781,7 @@ mod tests {
             transfers_dropped: 0,
             watch_set: HashSet::new(),
             watch_counts: HashMap::new(),
+            last_exec_page: u64::MAX,
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -9031,6 +9072,24 @@ mod tests {
         let (hits, first, last) = *e.watch_counts.get(&0x0050_0000).expect("the target is watched");
         assert_eq!(hits, 1, "the execution at the target was counted, and the byte after it is a different address");
         assert!(first.is_some() && last.is_some() && first <= last);
+    }
+
+    #[test]
+    fn an_image_read_outside_executed_pages_is_a_data_reference() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.img_lo = 0x0040_0000;
+        e.mem.img_hi = 0x0041_0000;
+        e.mem.write_at_load(0x0040_0800, &[1, 2, 3, 4]).unwrap();
+        let _ = e.mem.read(0x0040_0800, 4).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 1, "a read of image data is recorded");
+        assert_eq!(e.mem.data_refs.borrow()[0].1, 0x0040_0800);
+        assert_eq!(e.mem.data_refs.borrow()[0].2, vec![1, 2, 3, 4]);
+        let _ = e.mem.read(0x0040_0800, 4).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 1, "the same address is recorded once");
+        e.mem.exec_pages.insert(0x0040_0800 / PAGE);
+        let _ = e.mem.read(0x0040_0800, 4).unwrap();
+        let _ = e.mem.read(0x0040_0900, 4).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 1, "a page the run executed is code, not data");
     }
 
     #[test]
