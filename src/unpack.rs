@@ -1533,8 +1533,10 @@ fn themida_run(report: &crate::emu::EmuReport, oep: Option<u64>) -> crate::themi
         stop_slot: report.stop_slot,
         stop_class: report.stop_class,
         stop_transfer: report.stop_transfer.clone(),
-        // transfers, wx_events, api steps and code_at are filled from the emulator's
-        // new exports when they land; until then they stay empty and say so
+        // transfers, wx_events, code_at, exec_growth, watched, data_refs and the
+        // import table are filled from the emulator's new exports when they land;
+        // until then they stay empty, and every check that needed them says
+        // "not measured" rather than reading an empty list as a zero
         ..Default::default()
     }
 }
