@@ -1737,26 +1737,33 @@ fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_si
     else {
         return Vec::new();
     };
-    if nnames == 0 || nnames > 65536 || nfuncs > 65536 {
+    if nfuncs == 0 || nnames > 65536 || nfuncs > 65536 {
         return Vec::new();
     }
     let (Some(names_off), Some(ord_off), Some(funcs_off)) = (in_section(na), in_section(oa), in_section(fa)) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut named: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
     for i in 0..nnames as usize {
         let (Some(nr), Some(ord)) = (u32_at(names_off + 4 * i), u16_at(ord_off + 2 * i)) else { break };
         if ord as u32 >= nfuncs {
             continue;
         }
-        let Some(fr) = u32_at(funcs_off + 4 * (ord as usize)) else { continue };
-        let is_forwarder = fr >= dir_rva && fr < dir_rva.saturating_add(dir_size.max(1));
         let Some(name) = in_section(nr).map(cstr).filter(|n| !n.is_empty() && n.len() <= 256 && n.chars().all(|c| c.is_ascii_graphic())) else {
             continue;
         };
+        named.entry(ord as u32).or_insert(name);
+    }
+    let mut out = Vec::with_capacity(nfuncs as usize);
+    for i in 0..nfuncs as usize {
+        let Some(fr) = u32_at(funcs_off + 4 * i) else { break };
+        if fr == 0 {
+            continue;
+        }
+        let is_forwarder = fr >= dir_rva && fr < dir_rva.saturating_add(dir_size.max(1));
         out.push(Export {
-            ordinal: Some(base.saturating_add(ord as u32)),
-            name: Some(name),
+            ordinal: Some(base.saturating_add(i as u32)),
+            name: named.remove(&(i as u32)),
             rva: if is_forwarder { 0 } else { fr },
             forwarded_to: if is_forwarder { in_section(fr).map(cstr) } else { None },
         });
@@ -5835,14 +5842,16 @@ mod depth_tests {
 mod export_ordinal_tests {
     use super::*;
 
-    fn synth_export_dll(base: u32, names: &[&str]) -> Vec<u8> {
+    fn synth_export_dll(base: u32, names: &[Option<&str>]) -> Vec<u8> {
         let nfuncs = names.len() as u32;
+        let named: Vec<(u16, &str)> = names.iter().enumerate().filter_map(|(i, n)| n.map(|s| (i as u16, s))).collect();
+        let nnames = named.len() as u32;
         let sec_rva = 0x1000u32;
         let sec_raw = 0x200usize;
         let funcs_at = 0x40usize;
         let names_at = funcs_at + nfuncs as usize * 4;
-        let ords_at = names_at + nfuncs as usize * 4;
-        let strs_at = ords_at + nfuncs as usize * 2;
+        let ords_at = names_at + nnames as usize * 4;
+        let strs_at = ords_at + nnames as usize * 2;
         let mut strings: Vec<u8> = Vec::new();
         let intern = |t: &str, strings: &mut Vec<u8>| -> u32 {
             let o = strs_at + strings.len();
@@ -5851,21 +5860,23 @@ mod export_ordinal_tests {
             sec_rva + o as u32
         };
         let module_rva = intern("synth.dll", &mut strings);
-        let name_rvas: Vec<u32> = names.iter().map(|n| intern(n, &mut strings)).collect();
+        let name_rvas: Vec<u32> = named.iter().map(|(_, n)| intern(n, &mut strings)).collect();
         let sec_size = (strs_at + strings.len() + 0x1000) & !0xfff;
         let mut sec = vec![0u8; sec_size];
         let put = |sec: &mut Vec<u8>, at: usize, v: u32| sec[at..at + 4].copy_from_slice(&v.to_le_bytes());
         put(&mut sec, 0x0c, module_rva);
         put(&mut sec, 0x10, base);
         put(&mut sec, 0x14, nfuncs);
-        put(&mut sec, 0x18, nfuncs);
+        put(&mut sec, 0x18, nnames);
         put(&mut sec, 0x1c, sec_rva + funcs_at as u32);
         put(&mut sec, 0x20, sec_rva + names_at as u32);
         put(&mut sec, 0x24, sec_rva + ords_at as u32);
         for i in 0..nfuncs as usize {
             put(&mut sec, funcs_at + i * 4, sec_rva + 0x100);
-            put(&mut sec, names_at + i * 4, name_rvas[i]);
-            sec[ords_at + i * 2..ords_at + i * 2 + 2].copy_from_slice(&(i as u16).to_le_bytes());
+        }
+        for (k, (idx, _name)) in named.iter().enumerate() {
+            put(&mut sec, names_at + k * 4, name_rvas[k]);
+            sec[ords_at + k * 2..ords_at + k * 2 + 2].copy_from_slice(&idx.to_le_bytes());
         }
         sec[strs_at..strs_at + strings.len()].copy_from_slice(&strings);
         let mut f = vec![0u8; sec_raw];
@@ -5882,11 +5893,11 @@ mod export_ordinal_tests {
         f[opt + 0x04..opt + 0x08].copy_from_slice(&(sec_size as u32).to_le_bytes());
         f[opt + 0x10..opt + 0x14].copy_from_slice(&sec_rva.to_le_bytes());
         f[opt + 0x1c..opt + 0x20].copy_from_slice(&sec_rva.to_le_bytes());
-        f[opt + 0x3c..opt + 0x40].copy_from_slice(&(sec_raw as u32).to_le_bytes());
-        f[opt + 0x44..opt + 0x46].copy_from_slice(&3u16.to_le_bytes());
         f[opt + 0x20..opt + 0x24].copy_from_slice(&0x1000u32.to_le_bytes());
         f[opt + 0x24..opt + 0x28].copy_from_slice(&(sec_raw as u32).to_le_bytes());
         f[opt + 0x38..opt + 0x3c].copy_from_slice(&(sec_rva + sec_size as u32).to_le_bytes());
+        f[opt + 0x3c..opt + 0x40].copy_from_slice(&(sec_raw as u32).to_le_bytes());
+        f[opt + 0x44..opt + 0x46].copy_from_slice(&3u16.to_le_bytes());
         f[opt + 0x5c..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
         f[opt + 0x60..opt + 0x64].copy_from_slice(&sec_rva.to_le_bytes());
         f[opt + 0x64..opt + 0x68].copy_from_slice(&40u32.to_le_bytes());
@@ -5903,7 +5914,7 @@ mod export_ordinal_tests {
 
     #[test]
     fn an_export_carries_the_ordinal_the_module_publishes() {
-        let p = parse(synth_export_dll(7, &["Alpha", "Beta"])).expect("parse");
+        let p = parse(synth_export_dll(7, &[Some("Alpha"), Some("Beta")])).expect("parse");
         assert_eq!(p.exports.len(), 2, "{:?}", p.exports);
         assert_eq!(p.exports[0].name.as_deref(), Some("Alpha"));
         assert_eq!(p.exports[0].ordinal, Some(7), "the base is added to the table index: {:?}", p.exports);
@@ -5911,9 +5922,30 @@ mod export_ordinal_tests {
     }
 
     #[test]
+    fn an_export_with_no_name_is_kept_with_its_ordinal() {
+        let p = parse(synth_export_dll(3, &[Some("Alpha"), None, Some("Gamma")])).expect("parse");
+        assert_eq!(p.exports.len(), 3, "every function in the address table is an export: {:?}", p.exports);
+        assert_eq!(p.exports[0].name.as_deref(), Some("Alpha"));
+        assert_eq!(p.exports[0].ordinal, Some(3));
+        assert_eq!(p.exports[1].name, None);
+        assert_eq!(p.exports[1].ordinal, Some(4), "{:?}", p.exports[1]);
+        assert_eq!(p.exports[2].name.as_deref(), Some("Gamma"));
+        assert_eq!(p.exports[2].ordinal, Some(5));
+    }
+
+    #[test]
+    fn a_module_that_exports_only_by_ordinal_still_lists_them() {
+        let p = parse(synth_export_dll(1, &[None, None])).expect("parse");
+        assert_eq!(p.exports.len(), 2, "{:?}", p.exports);
+        assert!(p.exports.iter().all(|e| e.name.is_none()));
+        assert_eq!(p.exports[0].ordinal, Some(1));
+        assert_eq!(p.exports[1].ordinal, Some(2));
+    }
+
+    #[test]
     fn a_module_with_more_names_than_the_old_ceiling_keeps_them_and_its_ordinals() {
         let names: Vec<String> = (0..4100).map(|i| format!("Export{i}")).collect();
-        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let refs: Vec<Option<&str>> = names.iter().map(|s| Some(s.as_str())).collect();
         let p = parse(synth_export_dll(1, &refs)).expect("parse");
         assert_eq!(p.exports.len(), 4100, "the table lists 4100 names");
         assert!(p.exports.iter().all(|e| e.ordinal.is_some()), "every entry came from our own table read");
@@ -5932,7 +5964,7 @@ mod export_ordinal_tests {
 
     #[test]
     fn a_truncated_export_directory_still_yields_no_panic_and_no_junk() {
-        let full = synth_export_dll(3, &["One", "Two"]);
+        let full = synth_export_dll(3, &[Some("One"), Some("Two")]);
         for cut in [0x200usize, 0x300, 0x400, full.len() / 2, full.len() - 1] {
             let _ = parse(full[..cut.min(full.len())].to_vec());
         }
