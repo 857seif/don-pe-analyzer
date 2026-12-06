@@ -2192,7 +2192,7 @@ impl Emu {
             .copied();
         r.stop_stack_write_capped = self.mem.stack_writes_capped;
         r.seh_dispatches = self.seh_used as u64;
-        r.write_log_capped = r.write_log.len() >= 200_000;
+        r.write_log_capped = self.mem.write_log.len() >= 200_000;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
@@ -8761,6 +8761,15 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn a_full_write_log_says_it_is_capped() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.write_log = vec![(0x401000, 0x1000, 1, 4); 200_000];
+        let (r, _, _, _) = e.run_and_dump(&[]);
+        assert_eq!(r.write_log.len(), 200_000);
+        assert!(r.write_log_capped, "a log at its cap must say so");
     }
 
     #[test]
