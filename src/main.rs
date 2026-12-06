@@ -374,6 +374,10 @@ enum Cmd {
         /// report every change of one register, with the step and the rip
         #[arg(long, value_name = "NAME")]
         watch_reg: Option<String>,
+        /// stop the run after N writes to the address given to --watch-addr, so
+        /// the provenance ring still holds the write when the run ends
+        #[arg(long, value_name = "N")]
+        watch_stop: Option<u64>,
         /// how many writes the provenance ring keeps while watching an address
         /// (default 8192). Raise it when a copy chain is longer than the ring:
         /// the report says when the ring dropped history.
@@ -2153,7 +2157,7 @@ fn main() -> Result<()> {
                 Err(e) => { println!("{e}"); std::process::exit(1); }
             }
         }
-        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump, watch_addr, watch_reg, prov_depth } => {
+        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump, watch_addr, watch_reg, watch_stop, prov_depth } => {
             let at = match trace_at.as_deref() {
                 Some(spec) => Some(parse_addr(spec).ok_or_else(|| anyhow::anyhow!("--trace-at needs a hex address, got {spec}"))?),
                 None => None,
@@ -2174,6 +2178,9 @@ fn main() -> Result<()> {
                 Some(name) => Some(emu::reg_index(name).ok_or_else(|| anyhow::anyhow!("--watch-reg needs a register name, got {name}"))?),
                 None => None,
             };
+            if watch_stop.is_some() && watch.is_none() {
+                return Err(anyhow::anyhow!("--watch-stop needs --watch-addr"));
+            }
             let mut e = emu::Emu::load(&p, steps).map_err(|e| anyhow::anyhow!("emulator: {e}"))?;
             if trace || at.is_some() {
                 e = e.with_trace(true, None).with_trace_max(256).with_trace_at(at);
@@ -2192,6 +2199,9 @@ fn main() -> Result<()> {
             }
             if watch_reg.is_some() {
                 e = e.with_watch_reg(watch_reg);
+            }
+            if watch_stop.is_some() {
+                e = e.with_watch_stop(watch_stop);
             }
             if let Some(n) = prov_depth {
                 e = e.with_prov_cap(n);
