@@ -1,0 +1,4 @@
+# Hand count for script-labelled.vbs: four pattern strings are literally present in the file,
+# which anyone can check with grep -i: WScript.Shell, ADODB.Stream, MSXML2.XMLHTTP and
+# CreateObject( . Nothing else in the file matches a pattern the table knows.
+patterns=4

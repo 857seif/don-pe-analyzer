@@ -77,3 +77,13 @@ fn the_python_report_lists_the_code_units_an_independent_parser_counts() {
     let defs = t.lines().filter(|l| l.starts_with("def ")).count();
     assert_eq!(defs, c["code_units"], "{t}");
 }
+
+#[test]
+fn the_script_report_counts_the_patterns_a_reader_can_find_by_grep() {
+    let c = hand_counts("script-labelled");
+    let b = std::fs::read("tests/fixtures/script-labelled.vbs").expect("fixture");
+    let r = don::script_scan::scan(&b);
+    let line = don::script_scan::coverage(b.len(), &r);
+    assert!(line.starts_with(&format!("{} of ", c["patterns"])), "{line}");
+    assert!(line.ends_with(&format!("{} byte(s) of text", b.len())), "{line}");
+}

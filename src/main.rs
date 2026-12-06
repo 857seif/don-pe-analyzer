@@ -1443,7 +1443,7 @@ fn main() -> Result<()> {
     }
     if don::script_scan::looks_like_script(&bytes) && pe_info::parse(bytes.clone()).is_err() {
         let r = don::script_scan::scan(&bytes);
-        if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::script_scan::print_human(&r, &don::script_scan::coverage(bytes.len())); }
+        if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::script_scan::print_human(&r, &don::script_scan::coverage(bytes.len(), &r)); }
         return Ok(());
     }
     if cli.cmd.is_none() && pe_info::parse(bytes.clone()).is_err() {
