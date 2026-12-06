@@ -1884,7 +1884,7 @@ impl eframe::App for App {
                             }
                         }
                         if self.triage_title == "Triage" {
-                            ui.checkbox(&mut self.triage_explain, "explain").on_hover_text("add a plain-language meaning line under each known reason");
+                            boxed_checkbox(ui, &mut self.triage_explain, "explain").on_hover_text("add a plain-language meaning line under each known reason");
                             if ui.button("Save JSON...").on_hover_text("save this summary as a .json file (same as triage --json; includes meanings when explain is on)").clicked() {
                                 if let Some(out) = rfd::FileDialog::new().set_file_name("don-triage.json").add_filter("json", &["json"]).save_file() {
                                     let raw = self.triage_text.clone().unwrap_or_default();
@@ -1918,7 +1918,7 @@ impl eframe::App for App {
                                     self.batch_path_input = p.display().to_string();
                                 }
                             }
-                            ui.checkbox(&mut self.batch_rec, "include sub-folders").on_hover_text("also triage files inside sub-folders (depth 8, at most 5000 files)").changed().then(|| rerun_batch = true);
+                            boxed_checkbox(ui, &mut self.batch_rec, "include sub-folders").on_hover_text("also triage files inside sub-folders (depth 8, at most 5000 files)").changed().then(|| rerun_batch = true);
                             ui.label(RichText::new("min score").color(muted()).size(12.0));
                             if ui.add(egui::DragValue::new(&mut self.batch_min).range(0..=100).speed(1)).on_hover_text("show only files whose score is at least this value").changed() { rerun_batch = true; }
                         });
@@ -4149,7 +4149,7 @@ impl App {
                 }
                 ui.label(RichText::new(&self.rules_dir).size(11.0).color(Color32::from_rgb(0x6a, 0x77, 0x88))).on_hover_text(&self.rules_dir);
             }
-            if ui.checkbox(&mut self.rules_yara, "full YARA engine")
+            if boxed_checkbox(ui, &mut self.rules_yara, "full YARA engine")
                 .on_hover_text("compile the rules with yara-x (the real YARA language) instead of the built-in subset matcher")
                 .changed()
             {
@@ -5282,7 +5282,7 @@ impl App {
                 wrap_mono(ui, &format!("sha256 {sha}"), 11.0, muted());
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.vt_relations, "also fetch relations (domains, IPs, dropped files)");
+                    boxed_checkbox(ui, &mut self.vt_relations, "also fetch relations (domains, IPs, dropped files)");
                     let busy = self.vt_pending.is_some();
                     if ui.add_enabled(has_key && !busy, egui::Button::new("\u{1f50d} look up by hash")).clicked() {
                         if let Some(key) = crate::vt::load_key() {
@@ -5353,7 +5353,7 @@ impl App {
                                 wrap_mono(ui, &&v.result, 11.5, muted());
                             });
                         }
-                        ui.checkbox(&mut self.vt_all_vendors, "show all vendors");
+                        boxed_checkbox(ui, &mut self.vt_all_vendors, "show all vendors");
                         if self.vt_all_vendors {
                             for v in r.vendors.iter().filter(|v| v.category != "malicious" && v.category != "suspicious") {
                                 wrap_mono(ui, &format!("{:<22} {:<12} {}", v.engine, v.category, v.result), 11.0, muted());
@@ -5384,7 +5384,7 @@ impl App {
             card(ui, |ui| {
                 card_title(ui, "warn", "Upload the file (separate, explicit)", None);
                 ui.label(RichText::new(crate::vt::UPLOAD_WARNING).size(12.0).color(WARN));
-                ui.checkbox(&mut self.vt_confirm, "I understand: the file becomes available to VirusTotal and its partners and cannot be unshared");
+                boxed_checkbox(ui, &mut self.vt_confirm, "I understand: the file becomes available to VirusTotal and its partners and cannot be unshared");
                 let can = has_key && self.vt_confirm && self.vt_up_pending.is_none() && size <= crate::vt::MAX_SIMPLE_UPLOAD;
                 if size > crate::vt::MAX_SIMPLE_UPLOAD { ui.label(RichText::new("file is larger than 32 MB: use the VirusTotal website").size(11.5).color(BAD)); }
                 if ui.add_enabled(can, egui::Button::new("\u{2191} upload file to VirusTotal")).clicked() {
@@ -5449,7 +5449,7 @@ impl App {
         card_title(ui, "shield", "Safety checklist", None);
         wrap_mono(ui, &crate::vmhandoff::CHECKLIST, 11.0, fg());
         ui.add_space(4.0);
-        ui.checkbox(&mut self.vm_confirm, "Every point above is true for my VM right now");
+        boxed_checkbox(ui, &mut self.vm_confirm, "Every point above is true for my VM right now");
         let can = self.vm_confirm;
         if ui.add_enabled(can, egui::Button::new("Build hand-off package")).clicked() {
             self.vm_confirm = false; // explicit confirmation required before EACH use
@@ -5531,7 +5531,7 @@ impl App {
         } else {
             card(ui, |ui| {
                 card_title(ui, "bolt", "Upload and collect", None);
-                ui.checkbox(&mut self.dyn_consent, "I control this CAPE server, its network is isolated, and I accept that this file will be uploaded to it");
+                boxed_checkbox(ui, &mut self.dyn_consent, "I control this CAPE server, its network is isolated, and I accept that this file will be uploaded to it");
                 let running = self.dyn_pending.is_some();
                 let ok = self.dyn_consent && cfg.cape_url.is_some() && !running;
                 ui.horizontal(|ui| {
@@ -6721,6 +6721,10 @@ fn archive_coverage_lines(r: &crate::archive::ArchiveReport, bytes: usize) -> (S
 fn checkbox_visuals(v: &mut egui::Visuals) {
     v.widgets.inactive.bg_fill = bg();
     v.widgets.inactive.bg_stroke = Stroke::new(1.5_f32, muted());
+    v.widgets.hovered.bg_fill = bg();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, ACCENT);
+    v.widgets.active.bg_fill = bg();
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT);
 }
 
 /// A checkbox whose box shows against the card: the theme's own fill matches the card,
@@ -6798,9 +6802,12 @@ mod panel_coverage_tests {
     fn the_checkbox_box_is_drawn_against_the_card() {
         let mut v = egui::Visuals::dark();
         checkbox_visuals(&mut v);
-        assert!(v.widgets.inactive.bg_stroke.width >= 1.0);
-        assert_ne!(v.widgets.inactive.bg_fill, card_bg());
-        assert_ne!(v.widgets.inactive.bg_stroke.color, card_bg());
+        for (name, w) in [("idle", &v.widgets.inactive), ("hovered", &v.widgets.hovered), ("pressed", &v.widgets.active)] {
+            assert!(w.bg_stroke.width >= 1.0, "{name}: no outline");
+            assert_ne!(w.bg_fill, card_bg(), "{name}: the box matches the card");
+            assert_ne!(w.bg_stroke.color, card_bg(), "{name}: the outline matches the card");
+            assert_ne!(w.bg_stroke.color, w.bg_fill, "{name}: the outline matches the fill");
+        }
     }
 
     const TRIAGE_SAMPLE: &str = "TRIAGE\nfile type : ELF executable (Linux)\nverdict   : CLEAN-LOOKING (heuristic score 0/100, capability not proof)\nlayout    : shared object / PIE, x86-64, 13 segment(s), 31 section(s)\nindicators: 4 URLs, 4 domains (see: ioc)\ntop reasons:\n  [info] stripped: no full symbol table\nnext steps:\n  don f elf\n  don f strings\nstatic analysis only: the file was never run.\n";
