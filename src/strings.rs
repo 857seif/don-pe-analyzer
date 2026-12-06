@@ -199,6 +199,14 @@ fn url_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
 }
 
+pub fn summary_line(found: usize, min: usize, bytes: usize) -> String {
+    if found == 0 {
+        format!("no string of at least {min} character(s) found in {bytes} byte(s) read; shorter runs were not counted")
+    } else {
+        format!("read: {found} string(s) of at least {min} character(s) from {bytes} byte(s)")
+    }
+}
+
 pub fn parse_ipv4(tok: &str) -> Option<String> {
     let parts: Vec<&str> = tok.split('.').collect();
     if parts.len() != 4 {
@@ -706,5 +714,20 @@ mod glued_tests {
         assert_eq!(trim_glued_url("http://a.local/feed?post="), "http://a.local/feed?post=");
         assert_eq!(trim_glued_url("http://a.local/x.php?id=1"), "http://a.local/x.php?id=1");
         assert_eq!(trim_glued_url("http://example.com"), "http://example.com");
+    }
+}
+
+#[cfg(test)]
+mod summary_line_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_listing_says_what_was_read_and_what_was_not_counted() {
+        assert_eq!(summary_line(0, 6, 4096), "no string of at least 6 character(s) found in 4096 byte(s) read; shorter runs were not counted");
+    }
+
+    #[test]
+    fn a_listing_ends_with_its_own_count() {
+        assert_eq!(summary_line(12, 5, 1024), "read: 12 string(s) of at least 5 character(s) from 1024 byte(s)");
     }
 }
