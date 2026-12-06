@@ -136,7 +136,7 @@ fn mpress_rejects_non_mpress() {
 }
 
 #[test]
-fn real_mpress_run_is_partial_stops_on_a_fault_at_0x1000_and_keeps_four_stage_files() {
+fn real_mpress_run_enters_the_payload_and_stops_on_exitprocess_and_keeps_four_stage_files() {
     let dir = std::env::temp_dir().join(format!("don-mpress-partial-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -149,8 +149,10 @@ fn real_mpress_run_is_partial_stops_on_a_fault_at_0x1000_and_keeps_four_stage_fi
         .expect("run don");
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("verdict: PARTIAL MEMORY IMAGE"), "{text}");
-    assert!(text.contains("5382533 instructions"), "{text}");
-    assert!(text.contains("the fault at 0x1000 and none of them continued execution"), "{text}");
+    assert!(text.contains("sample called ExitProcess (code 1)"), "{text}");
+    assert!(text.contains("GetModuleHandleA(mscoree.dll"), "the run asked for the CLR and got nothing back: {text}");
+    assert!(text.contains("-> 0x0"), "the mscoree lookup returned NULL: {text}");
+    assert!(text.contains("the stub produced a complete PE (6656 bytes, 3 section(s), entry RVA 0x2e5e)"), "{text}");
     assert!(text.contains("FAILED: rule 1"), "{text}");
     assert!(!text.to_lowercase().contains("unpacked"), "{text}");
     for n in 1..=4 {
