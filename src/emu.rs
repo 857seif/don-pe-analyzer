@@ -5488,7 +5488,7 @@ impl Emu {
                 self.log_api(dll, n, format!("{}x{}", self.arg(4), self.arg(5)), "1 (fake)".into());
                 self.ret(1);
             }
-            (_, "GetVersion") => { self.ret(0x0A00_0604); } // win10-ish, build 10240
+            (_, "GetVersion") => { self.ret(0x2800_000A); }
             (_, "GetVersionExA") | (_, "GetVersionExW") => {
                 let base = self.arg(0);
                 let size = self.mem.read_int(base, 4).unwrap_or(0);
@@ -8196,6 +8196,17 @@ mod tests {
         e.mem.write_int(sp + 8, 8, 4).unwrap();
         e.dispatch_api("msvcrt.dll", "_vsnwprintf");
         assert_eq!(e.mem.read_cstr(0x5000, true, 16), "ab42");
+    }
+
+    #[test]
+    fn get_version_decodes_as_windows_10_build_10240_the_way_a_caller_reads_it() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.dispatch_api("kernel32.dll", "GetVersion");
+        let v = e.cpu.regs[RAX] as u32;
+        let major = v & 0xFF;
+        let minor = (v >> 8) & 0xFF;
+        let build = if v < 0x8000_0000 { v >> 16 } else { 0 };
+        assert_eq!((major, minor, build), (10, 0, 10240));
     }
 
     #[test]
