@@ -1142,7 +1142,7 @@ impl StopClass {
 
 /// One control transfer a reader needs to see: where it came from, where it
 /// went, and how it went.
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Debug, Clone, Default, PartialEq)]
 pub struct Transfer {
     pub step: u64,
     pub from: u64,
