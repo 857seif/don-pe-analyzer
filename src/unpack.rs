@@ -1533,6 +1533,9 @@ fn themida_run(report: &crate::emu::EmuReport, oep: Option<u64>) -> crate::themi
         stop_slot: report.stop_slot,
         stop_class: report.stop_class,
         stop_transfer: report.stop_transfer.clone(),
+        // transfers, wx_events, api steps and code_at are filled from the emulator's
+        // new exports when they land; until then they stay empty and say so
+        ..Default::default()
     }
 }
 
