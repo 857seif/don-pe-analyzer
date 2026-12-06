@@ -2094,7 +2094,7 @@ fn main() -> Result<()> {
                 path: &cli.file, p: &p, hashes: &h, verdict: &v, compiler: &dets,
                 packers: &pk, net_imports: &ni, iocs: &io, endpoints: &ep, mitre: &m, score: &sc,
                 stack_strings: &stack, stack_functions, previews: &deobf::preview(&p, &keyscan::scan(&p)),
-                api_hits_checked: hits.len(), strings_examined: s.len(),
+                api_hits_checked: hits.len(), strings_examined: s.len(), strings_floor: 5,
                 api_sites: &api_sites,
             };
             let mut wrote = false;
