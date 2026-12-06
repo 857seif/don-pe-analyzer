@@ -100,6 +100,11 @@ else
     echo "packing skipped: no working upx (set DON_UPX, put upx on PATH, or use tools/upx.exe on Windows)"
 fi
 
+if [ -x mk_switch_sample.sh ]; then
+    echo "compiled fixtures"
+    ./mk_switch_sample.sh || echo "  mk_switch_sample.sh failed"
+fi
+
 echo "fixture builds that read a packed file"
 for g in mk_xoralloc_upx.py mk_upx_variants.py; do
     [ -f "$g" ] || continue
