@@ -1947,37 +1947,86 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     if d.bits == 64 {
         // A register that the body reads before anything in it writes is a parameter, and that
         // is the only evidence there is: the calling convention says which registers carry
-        // arguments, but it does not say this function takes any. Stated on the declaration so
-        // a reader knows the signature was derived from the body rather than assumed.
-        let args = ["rcx", "rdx", "r8", "r9"];
-        let mut written: BTreeSet<String> = BTreeSet::new();
-        let mut params: Vec<&str> = Vec::new();
+        // arguments, but it does not say this function takes any. Each register is followed
+        // through every width it is read at, because a body that reads ecx takes rcx just as
+        // much as one that reads rcx. Stated on the declaration so a reader knows the signature
+        // was derived from the body rather than assumed.
+        const ARGS: [(&str, [(&str, &str); 4]); 4] = [
+            ("rcx", [("rcx", "u64"), ("ecx", "u32"), ("cx", "u16"), ("cl", "u8")]),
+            ("rdx", [("rdx", "u64"), ("edx", "u32"), ("dx", "u16"), ("dl", "u8")]),
+            ("r8", [("r8", "u64"), ("r8d", "u32"), ("r8w", "u16"), ("r8b", "u8")]),
+            ("r9", [("r9", "u64"), ("r9d", "u32"), ("r9w", "u16"), ("r9b", "u8")]),
+        ];
+        let mut first: BTreeMap<&'static str, (&'static str, &'static str, usize)> = BTreeMap::new();
+        let mut narrow: BTreeMap<&'static str, (&'static str, &'static str)> = BTreeMap::new();
+        let mut determined: BTreeSet<&'static str> = BTreeSet::new();
         for line in text.lines() {
             let t = line.trim();
-            if t.starts_with("//") || t.ends_with(';') && !t.contains('=') && !t.contains('(') {
+            if t.starts_with("//") || t.starts_with("u64 ") || t.starts_with("u32 ") || t.starts_with("u16 ") || t.starts_with("u8 ") {
                 continue;
             }
             let (lhs, rhs) = t.split_once(" = ").unwrap_or(("", t));
-            if args.contains(&lhs) && written.insert(lhs.to_string()) {
-                continue;
-            }
-            for w in words(rhs) {
-                if let Some(a) = args.iter().find(|a| **a == w) {
-                    if !written.contains(*a) && !params.contains(a) {
-                        params.push(a);
+            for (reg, aliases) in &ARGS {
+                let reg: &'static str = *reg;
+                if determined.contains(reg) {
+                    continue;
+                }
+                let mut read: Option<(usize, &'static str, &'static str)> = None;
+                for (rank, (name, ty)) in aliases.iter().enumerate() {
+                    let (name, ty): (&'static str, &'static str) = (*name, *ty);
+                    if words(rhs).any(|w| w == name) && read.map_or(true, |(r, _, _)| rank < r) {
+                        read = Some((rank, name, ty));
+                    }
+                }
+                if let Some((rank, name, ty)) = read {
+                    if first.get(reg).map_or(true, |p| rank < p.2) {
+                        first.insert(reg, (name, ty, rank));
+                    }
+                }
+                let wrote = aliases.iter().enumerate().find(|(_, (n, _))| lhs == *n).map(|(rank, (n, t))| (rank, *n, *t));
+                if let Some((rank, name, _)) = wrote {
+                    let self_read = read.map_or(false, |(_, r, _)| r == name);
+                    if self_read || first.contains_key(reg) {
+                        continue;
+                    }
+                    if rank < 2 {
+                        determined.insert(reg);
+                        narrow.remove(reg);
+                    } else {
+                        let what = if rank == 2 { "its low 16 bits" } else { "its low byte" };
+                        narrow.entry(reg).or_insert((name, what));
                     }
                 }
             }
         }
-        params.sort_by_key(|a| args.iter().position(|x| x == a).unwrap_or(usize::MAX));
+        let mut params: Vec<(&'static str, &'static str, &'static str, Option<(&'static str, &'static str)>)> = Vec::new();
+        for (reg, _) in &ARGS {
+            let reg: &'static str = *reg;
+            if let Some((name, ty, _)) = first.get(reg) {
+                params.push((reg, name, ty, narrow.get(reg).copied()));
+            }
+        }
         if !params.is_empty() {
             let sig = format!("void {}(void) {{", f.name);
-            let with = format!("void {}({}) {{", f.name, params.iter().map(|a| format!("u64 {a}")).collect::<Vec<_>>().join(", "));
-            text = text.replacen(&sig, &with, 1);
-            let ev = format!(
-                "// parameters: {} read before this function writes them\n",
-                params.join(", ")
+            let with = format!(
+                "void {}({}) {{",
+                f.name,
+                params.iter().map(|(_, n, t, _)| format!("{t} {n}")).collect::<Vec<_>>().join(", ")
             );
+            text = text.replacen(&sig, &with, 1);
+            let mut ev = format!(
+                "// parameters: {} read before this function writes them\n",
+                params.iter().map(|(_, n, _, _)| *n).collect::<Vec<_>>().join(", ")
+            );
+            let partial: Vec<String> = params
+                .iter()
+                .filter_map(|(reg, _, _, nr)| {
+                    nr.map(|(a, what)| format!("{reg} is written as {a} before it is read, which sets only {what}: the rest still comes from the caller"))
+                })
+                .collect();
+            if !partial.is_empty() {
+                ev.push_str(&format!("// {}\n", partial.join("; ")));
+            }
             if let Some(at) = text.find(&with) {
                 let line_end = text[at..].find('\n').map(|i| at + i + 1).unwrap_or(text.len());
                 text.insert_str(line_end, &ev);
