@@ -5377,6 +5377,39 @@ impl Emu {
                 self.log_api(dll, n, p, "1 (fake)".into());
                 self.ret(1);
             }
+            (_, "_except_handler4_common") => {
+                let cookie_ptr = self.arg(0);
+                let filter = self.arg(1);
+                let rec = self.arg(2);
+                let reg = self.arg(3);
+                let scope = self.arg(4);
+                let mut words: Vec<String> = Vec::new();
+                for (label, va, n) in [("record", rec, 8usize), ("registration", reg, 8), ("scope", scope, 16)] {
+                    if va == 0 {
+                        continue;
+                    }
+                    if let Ok(b) = self.mem.read(va, n * 4) {
+                        let w: Vec<String> = b
+                            .chunks(4)
+                            .filter(|c| c.len() == 4)
+                            .map(|c| format!("{:#x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                            .collect();
+                        words.push(format!("{label}@{va:#x}=[{}]", w.join(" ")));
+                    }
+                }
+                let cookie = if cookie_ptr == 0 { 0 } else { self.mem.read_int(cookie_ptr, 4).unwrap_or(0) };
+                self.report.chains.push(format!(
+                    "SEH4: _except_handler4_common(cookie@{cookie_ptr:#x}={cookie:#x}, filter={filter:#x}, record={rec:#x}, registration={reg:#x}, scope={scope:#x}) {}",
+                    words.join(" ")
+                ));
+                self.log_api(
+                    dll,
+                    n,
+                    format!("cookie@{cookie_ptr:#x} filter={filter:#x} record={rec:#x} registration={reg:#x} scope={scope:#x}"),
+                    "1 (continue search; scope table dumped)".into(),
+                );
+                self.ret(1);
+            }
             _ => {
                 self.cpu.last_error = 127; // PROC_NOT_FOUND
                 self.report.unsupported.push(format!("unstubbed API {dll}!{n} (returned failure; coverage limit)"));
