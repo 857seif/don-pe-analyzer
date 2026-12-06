@@ -940,7 +940,7 @@ pub struct EmuReport {
     pub watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     pub watch_reads: Vec<(u64, u64, u64)>,
     pub mz_hits: Vec<(u64, u64, u64, Vec<u8>)>,
-    pub mz_scan: Vec<(u64, f64)>,
+    pub mz_scan: Vec<(u64, f64, u8)>,
     pub reg_watch: Vec<(u64, u64, u64, u64)>,
     pub prov_chain: Vec<(u64, u64, u64, u64, u64, Option<u64>)>,
     pub prov_origin: Option<u64>,
@@ -1866,7 +1866,21 @@ impl Emu {
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
         r.mz_hits = self.mem.mz_hits.clone();
-        r.mz_scan = self.mem.scan_pe_pages();
+        r.mz_scan = self
+            .mem
+            .scan_pe_pages()
+            .into_iter()
+            .map(|(va, e)| {
+                let kind = if va == self.img_base {
+                    1u8
+                } else if self.mem.map_log.iter().any(|(b, _)| *b == va) {
+                    2u8
+                } else {
+                    0u8
+                };
+                (va, e, kind)
+            })
+            .collect();
         r.reg_watch = self.watch_log.clone();
         let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
@@ -2126,7 +2140,21 @@ impl Emu {
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
         r.mz_hits = self.mem.mz_hits.clone();
-        r.mz_scan = self.mem.scan_pe_pages();
+        r.mz_scan = self
+            .mem
+            .scan_pe_pages()
+            .into_iter()
+            .map(|(va, e)| {
+                let kind = if va == self.img_base {
+                    1u8
+                } else if self.mem.map_log.iter().any(|(b, _)| *b == va) {
+                    2u8
+                } else {
+                    0u8
+                };
+                (va, e, kind)
+            })
+            .collect();
         r.reg_watch = self.watch_log.clone();
         let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
@@ -5501,9 +5529,20 @@ pub fn print_human(r: &EmuReport) {
         }
     }
     if !r.mz_scan.is_empty() {
-        println!("pages that still start with an MZ header when the run stopped ({}):", r.mz_scan.len());
-        for (va, e) in r.mz_scan.iter().take(20) {
-            println!("  0x{va:x} (entropy {e:.2})");
+        let appeared = r.mz_scan.iter().filter(|(_, _, k)| *k == 0).count();
+        let own = r.mz_scan.iter().filter(|(_, _, k)| *k == 1).count();
+        let mapped = r.mz_scan.iter().filter(|(_, _, k)| *k == 2).count();
+        println!(
+            "pages starting with an MZ header when the run stopped: {appeared} that appeared during the run, {own} own image, {mapped} a module mapped during the run"
+        );
+        for (va, e, _) in r.mz_scan.iter().filter(|(_, _, k)| *k == 0).take(20) {
+            println!("  appeared during the run: 0x{va:x} (entropy {e:.2})");
+        }
+        for (va, e, _) in r.mz_scan.iter().filter(|(_, _, k)| *k == 1).take(4) {
+            println!("  own image: 0x{va:x} (entropy {e:.2})");
+        }
+        for (va, e, _) in r.mz_scan.iter().filter(|(_, _, k)| *k == 2).take(8) {
+            println!("  module mapped during the run: 0x{va:x} (entropy {e:.2})");
         }
     }
     if !r.syscalls.is_empty() {
