@@ -5601,6 +5601,43 @@ impl Emu {
                 self.log_api(dll, n, format!("h {h:#x}, mode {:#x}", self.arg(1)), if console { "1".into() } else { "0".to_string() });
                 self.ret(if console { 1 } else { 0 });
             }
+            (_, "_setjmp3") if self.bits == 32 => {
+                let buf = self.arg(0);
+                let sp = self.cpu.regs[RSP];
+                let eip = self.mem.read_int(sp, 4).unwrap_or(0);
+                let reg = self.mem.read_int(self.cpu.fs_base, 4).unwrap_or(0xFFFF_FFFF);
+                let saved = [
+                    self.cpu.regs[RBP],
+                    self.cpu.regs[RBX],
+                    self.cpu.regs[RDI],
+                    self.cpu.regs[RSI],
+                    sp + 4,
+                    eip,
+                    reg,
+                ];
+                for (i, v) in saved.iter().enumerate() {
+                    let _ = self.mem.write_int(buf + 4 * i as u64, *v & 0xFFFF_FFFF, 4);
+                }
+                self.log_api(dll, n, format!("buf {buf:#x}"), "0".into());
+                self.ret(0);
+            }
+            (_, "longjmp") if self.bits == 32 => {
+                let buf = self.arg(0);
+                let v = self.arg(1) & 0xFFFF_FFFF;
+                let v = if v == 0 { 1 } else { v };
+                let rd = |e: &Self, i: u64| e.mem.read_int(buf + 4 * i, 4).unwrap_or(0);
+                let (ebp, ebx, edi, esi, esp, eip, reg) = (rd(self, 0), rd(self, 1), rd(self, 2), rd(self, 3), rd(self, 4), rd(self, 5), rd(self, 6));
+                self.cpu.regs[RBP] = ebp;
+                self.cpu.regs[RBX] = ebx;
+                self.cpu.regs[RDI] = edi;
+                self.cpu.regs[RSI] = esi;
+                self.cpu.regs[RSP] = esp;
+                let _ = self.mem.write_int(self.cpu.fs_base, reg, 4);
+                self.cpu.rip = eip;
+                self.log_api(dll, n, format!("buf {buf:#x}, value {v:#x}"), format!("resumes at {eip:#x}"));
+                self.ret(v);
+                self.defer_return = true;
+            }
             (_, "_get_osfhandle") => {
                 let fd = self.arg(0) as u32;
                 let h: u64 = match fd {
@@ -7948,6 +7985,32 @@ mod tests {
         e.mem.write_int(sp + 4, 0x1234, 4).unwrap();
         e.dispatch_api("kernel32.dll", "GetConsoleMode");
         assert_eq!(e.cpu.regs[RAX], 0);
+    }
+
+    #[test]
+    fn a_longjmp_resumes_at_its_setjmp_and_a_zero_value_comes_back_as_one() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.map(0x1000, PAGE);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp, 0x4444, 4).unwrap();
+        e.mem.write_int(sp + 4, 0x1000, 4).unwrap();
+        e.cpu.regs[RBX] = 0xB0B;
+        e.dispatch_api("msvcrt.dll", "_setjmp3");
+        assert_eq!(e.cpu.regs[RAX], 0);
+        assert_eq!(e.mem.read_int(0x1000 + 20, 4).unwrap(), 0x4444);
+        e.cpu.regs[RSP] = sp - 0x40;
+        e.cpu.regs[RBX] = 0;
+        for (v, want) in [(2u64, 2u64), (0, 1)] {
+            let s2 = e.cpu.regs[RSP];
+            e.mem.write_int(s2 + 4, 0x1000, 4).unwrap();
+            e.mem.write_int(s2 + 8, v, 4).unwrap();
+            e.dispatch_api("msvcrt.dll", "longjmp");
+            assert_eq!(e.cpu.regs[RAX], want);
+            assert_eq!(e.cpu.rip, 0x4444);
+            assert_eq!(e.cpu.regs[RSP], sp + 4);
+            assert_eq!(e.cpu.regs[RBX], 0xB0B);
+            e.cpu.regs[RSP] = sp - 0x40;
+        }
     }
 
     #[test]
