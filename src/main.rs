@@ -911,6 +911,10 @@ fn looks_like_pe(b: &[u8]) -> bool {
     b.len() >= off.saturating_add(4) && &b[off..off + 4] == b"PE\0\0"
 }
 
+fn read_line(bytes: usize, strings: usize, floor: usize) -> String {
+    format!("read      : {bytes} byte(s) read, {strings} string(s) at a floor of {floor}, before what is listed below")
+}
+
 fn print_net(p: &pe_info::Parsed, ni: &[netscan::NetImport], io: &strings::Iocs, ep: &netscan::EndpointScan) {
     println!("Network-related imports ({}):", ni.len());
     for n in ni {
@@ -1160,7 +1164,7 @@ fn main() -> Result<()> {
             let s = strings::extract(&pe.bytes, 5);
             let strs: Vec<String> = s.iter().map(|f| f.text.clone()).collect();
             let r = don::ransom::analyze(&pe, &strs);
-            if cli.json { println!("{}", serde_json::to_string_pretty(&r)?) } else { don::ransom::print_human(&r) }
+            if cli.json { println!("{}", serde_json::to_string_pretty(&r)?) } else { println!("{}", read_line(pe.bytes.len(), s.len(), 5)); don::ransom::print_human(&r) }
             return Ok(());
         }
         Some(Cmd::Why) => { print!("{}", don::knowngood::why(&bytes, &cli.file)); return Ok(()); }
@@ -1395,6 +1399,7 @@ fn main() -> Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&json!({"iocs": io}))?);
                 } else {
+                    println!("{}", read_line(bytes.len(), s.len(), 5));
                     println!("Network-related imports (0): not a PE file, strings only:");
                     for (title, v) in [("URLs", &io.urls), ("IP addresses", &io.ips), ("Domains", &io.domains), ("Emails", &io.emails)] {
                         println!("\n{title} found in strings ({}):", v.len());
@@ -1587,14 +1592,18 @@ fn main() -> Result<()> {
         }
         Cmd::Why | Cmd::Diedb { .. } | Cmd::Ransom | Cmd::Vt { .. } | Cmd::AiSummary { .. } | Cmd::KnownGood { .. } | Cmd::Ioc { .. } | Cmd::Case { .. } | Cmd::Triage | Cmd::Archive | Cmd::Asar { .. } | Cmd::Yara | Cmd::Rules { .. } | Cmd::Capa { .. } | Cmd::Decode { .. } | Cmd::Decompile { .. } | Cmd::Py { .. } | Cmd::Elf | Cmd::Deobf => {}
         Cmd::ConfigExtract => {
-            let items = don::capecfg::extract(&strings::extract(&p.bytes, 5));
+            let s = strings::extract(&p.bytes, 5);
+            let items = don::capecfg::extract(&s);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&items)?);
-            } else if items.is_empty() {
-                println!("no config-style indicators found (static, pattern based: values built or decrypted at runtime are not seen)");
             } else {
-                println!("{} config-style indicator(s) (static, pattern based, no per-family decoders):", items.len());
-                for i in &items { println!("  [{}] {:#x} ({}) {}  - {}", i.kind, i.offset, i.encoding, i.value, i.note); }
+                println!("{}", read_line(p.bytes.len(), s.len(), 5));
+                if items.is_empty() {
+                    println!("no config-style indicators found (static, pattern based: values built or decrypted at runtime are not seen)");
+                } else {
+                    println!("{} config-style indicator(s) (static, pattern based, no per-family decoders):", items.len());
+                    for i in &items { println!("  [{}] {:#x} ({}) {}  - {}", i.kind, i.offset, i.encoding, i.value, i.note); }
+                }
             }
         }
         Cmd::Carve { out } => {
@@ -1671,7 +1680,7 @@ fn main() -> Result<()> {
             let s = strings::extract(&p.bytes, 5);
             let dets = compiler::detect(&p, &s);
             let die_hits = die::run(&cli.file);
-            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"detections": dets, "rich": p.rich, "die": die_hits}))?) } else { print_compiler(&p, &dets); print_die(&die_hits); }
+            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"detections": dets, "rich": p.rich, "die": die_hits}))?) } else { println!("{}", read_line(p.bytes.len(), s.len(), 5)); print_compiler(&p, &dets); print_die(&die_hits); }
         }
         Cmd::Apis => {
             let hits = apis::scan(&p.imports, &p.delay_imports);
@@ -1727,7 +1736,7 @@ fn main() -> Result<()> {
             let io = strings::find_iocs(&s);
             let ni = netscan::net_imports(&all_imports(&p));
             let ep = netscan::endpoints(&p, &s);
-            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"network_imports": ni, "iocs": io, "endpoints": ep, "packed_verdict": verdict::analyze(&p)}))?) } else { print_net(&p, &ni, &io, &ep) }
+            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"network_imports": ni, "iocs": io, "endpoints": ep, "packed_verdict": verdict::analyze(&p)}))?) } else { println!("{}", read_line(p.bytes.len(), s.len(), 5)); print_net(&p, &ni, &io, &ep) }
         }
         Cmd::Live => {
             let conns = sys::connections();
@@ -1758,7 +1767,8 @@ fn main() -> Result<()> {
                     "rich_header": p.rich, "compiler": dets, "interesting_apis": hits,
                     "network_imports": ni, "iocs": io, "packed_verdict": v }))?);
             } else {
-                println!("=== HEADERS ==="); print_headers(&p.headers);
+                println!("{}", read_line(p.bytes.len(), s.len(), 5));
+            println!("=== HEADERS ==="); print_headers(&p.headers);
                 println!("\n=== HASHES ===\nMD5    : {}\nSHA256 : {}", h.md5, h.sha256);
                 if let Some(ih) = &h.imphash { println!("imphash: {ih}"); }
                 println!("\n=== COMPILER / LANGUAGE ==="); print_compiler(&p, &dets);
@@ -1963,6 +1973,7 @@ fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&bs)?)
             } else {
+                println!("{}", read_line(p.bytes.len(), s.len(), 5));
                 if bs.is_empty() { println!("no behavior patterns matched (static capability analysis - a miss is not proof of absence)"); }
                 for b in &bs {
                     println!("  [{} / {}] {}", b.category, b.confidence, b.name);
@@ -2006,7 +2017,7 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            if cli.json { println!("{}", serde_json::to_string_pretty(&pr)?) } else { don::profile::print_human(&pr) }
+            if cli.json { println!("{}", serde_json::to_string_pretty(&pr)?) } else { println!("{}", read_line(p.bytes.len(), s.len(), 5)); don::profile::print_human(&pr) }
         }
         Cmd::Xrefs { to, max } => {
             let r = xrefs::build(&p, max);
@@ -2027,7 +2038,7 @@ fn main() -> Result<()> {
         Cmd::Classify => {
             let s = strings::extract(&p.bytes, 5);
             let c = classify::classify(&s);
-            if cli.json { println!("{}", serde_json::to_string_pretty(&c)?) } else { classify::print_human(&c) }
+            if cli.json { println!("{}", serde_json::to_string_pretty(&c)?) } else { println!("{}", read_line(p.bytes.len(), s.len(), 5)); classify::print_human(&c) }
         }
         Cmd::Loadconfig => {
             if cli.json {
