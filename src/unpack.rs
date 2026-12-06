@@ -182,10 +182,10 @@ fn injection_calls(report: &crate::emu::EmuReport) -> Vec<String> {
 
 fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     let fault = report.recent.last().map(|(rip, _, _, _)| *rip)?;
-    let mut slots: Vec<u64> = Vec::new();
+    let mut slots: Vec<(u64, u64)> = Vec::new();
     for (rip, ea) in report.ea_log.iter().rev() {
-        if *rip != fault && !slots.contains(ea) {
-            slots.push(*ea);
+        if *rip != fault && !slots.iter().any(|(_, a)| a == ea) {
+            slots.push((*rip, *ea));
         }
         if slots.len() >= 4 {
             break;
@@ -195,25 +195,73 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
-    for slot in slots {
+    for (rip, slot) in slots {
         let hits: Vec<&(u64, u64, u64, u64)> = report.write_log.iter().filter(|(_, addr, _, _)| *addr == slot).collect();
-        if hits.is_empty() {
-            if slot >= crate::emu::INITIAL_SP {
-                parts.push(format!(
-                    "{slot:#x} was never written after load and lies at or above the initial stack pointer {:#x}: read from the unmodeled initial frame",
-                    crate::emu::INITIAL_SP
-                ));
+        let origin = if hits.is_empty() {
+            if crate::emu::is_stack_region(slot) {
+                if slot >= crate::emu::INITIAL_SP {
+                    format!(
+                        "was never written after load and sits at or above the initial stack pointer {:#x}, above the frame the loader built: loader territory, not a slot a frame used",
+                        crate::emu::INITIAL_SP
+                    )
+                } else {
+                    String::from("was never written after load: a stack slot below the initial frame that the run never touched")
+                }
             } else {
-                parts.push(format!(
-                    "{slot:#x} was never written after load: a zero-filled stack slot below the initial frame that the run never touched"
-                ));
+                String::from("was never written after load and is not on the thread stack: it holds the file's own bytes, and a section with no file data starts as zero")
             }
         } else {
             let w: Vec<String> = hits.iter().rev().take(2).map(|(rip, _, v, _)| format!("{rip:#x} stored {v:#x}")).collect();
-            parts.push(format!("{slot:#x}: {}", w.join(", ")));
-        }
+            w.join(", ")
+        };
+        parts.push(format!("{rip:#x} read [{slot:#x}]: {origin}"));
     }
     Some(format!("\nwhere the operands before the stop came from: {}", parts.join("; ")))
+}
+
+fn stop_transfer_line(base: u64, dump: &[u8], report: &crate::emu::EmuReport) -> Option<String> {
+    let (from, last_ea) = report.stop_slot?;
+    if from == 0 {
+        return None;
+    }
+    let Some(ea) = report.ea_log.iter().rev().find(|(rip, _)| *rip == from).map(|(_, ea)| *ea) else {
+        let tail = if last_ea == 0 {
+            String::from("the target came from a register or from the stack, not from memory")
+        } else {
+            format!(
+                "the target came from a register or from the stack, not from [{last_ea:#x}], which is the last data operand an earlier instruction read"
+            )
+        };
+        return Some(format!(
+            "\nexecution left the image from the instruction at {from:#x}, and that instruction read no memory operand: {tail}"
+        ));
+    };
+    let mut line = format!("\nexecution left the image from the instruction at {from:#x}, which read its target through [{ea:#x}]");
+    match ea.checked_sub(base).map(|off| off as usize).filter(|off| *off + 8 <= dump.len()) {
+        Some(off) => {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&dump[off..off + 8]);
+            line.push_str(&format!(
+                ": the memory image holds {:#x} there at the stop, so the target came from that slot",
+                u64::from_le_bytes(word)
+            ));
+        }
+        None => line.push_str(", which is outside the memory image, so the value it read is not in the capture"),
+    }
+    let wrote: Option<String> = report
+        .write_log
+        .iter()
+        .rev()
+        .find(|(_, addr, _, _)| *addr == ea)
+        .map(|(rip, _, v, _)| format!("the run wrote {v:#x} there at {rip:#x}"));
+    match wrote {
+        Some(w) => line.push_str(&format!("; {w}")),
+        None if report.writes > report.write_log.len() as u64 => {
+            line.push_str("; the write log holds no store to it, and the log dropped entries, so that is a floor")
+        }
+        None => line.push_str("; the run never stored to it"),
+    }
+    Some(line)
 }
 
 fn audit_line(report: &crate::emu::EmuReport) -> Option<String> {
@@ -1734,10 +1782,8 @@ pub fn unpack_emu_facts(
             out.push_str(&format!("\n{line}"));
         }
         if report.stop_reason.contains("jumped to unmapped memory") {
-            if let Some((from, slot)) = report.stop_slot.filter(|(_, s)| *s != 0) {
-                out.push_str(&format!(
-                    "\nexecution left the image from the instruction at {from:#x}; the last memory operand the run read before that was [{slot:#x}]"
-                ));
+            if let Some(line) = stop_transfer_line(base, &dump, &report) {
+                out.push_str(&line);
             }
         }
         let judged = entry_is_judgeable(oep, from_handoff);

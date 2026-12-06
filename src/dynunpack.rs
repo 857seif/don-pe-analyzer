@@ -107,7 +107,23 @@ pub fn write_readable(
     }
     match facts.imports {
         Some((m, f)) => t.push_str(&format!("imports rebuilt: {f} function(s) in {m} module(s)\n")),
-        None => t.push_str("imports rebuilt: none - no import directory was rebuilt for these bytes\n"),
+        None => {
+            let why = match facts.imports_note.as_str() {
+                "no stubs were referenced" => "the run resolved no API stub it could rebuild from",
+                "no room for a new section header" => "the rebuilt headers had no room for a new section header",
+                "" => "no import directory was rebuilt for these bytes",
+                other => other,
+            };
+            t.push_str(&format!("imports rebuilt: none - {why}\n"));
+            let own = parsed.as_ref().map(|p| p.imports.len()).unwrap_or(0);
+            if own == 0 {
+                t.push_str("  that is what the rebuild did, not a claim about these bytes: this copy's own import directory lists no function(s) either, so any imports the layer lines below report belong to images found inside these bytes\n");
+            } else {
+                t.push_str(&format!(
+                    "  that is what the rebuild did, not a claim about these bytes: this copy's own import directory lists {own} function(s)\n"
+                ));
+            }
+        }
     }
     let pick = |keys: &[&str]| -> Vec<String> {
         notes
@@ -116,10 +132,46 @@ pub fn write_readable(
             .map(|l| l.trim().to_string())
             .collect()
     };
-    let layers = pick(&["recovered layer", "decode layer", "layers peeled", "static decode of the recovered"]);
-    t.push_str(&format!("decode layers peeled: {}\n", if layers.is_empty() { "none reported".to_string() } else { String::new() }));
-    for l in &layers {
-        t.push_str(&format!("  {l}\n"));
+    let mut layers: Vec<(String, Vec<String>, usize)> = Vec::new();
+    for l in notes {
+        let low = l.to_ascii_lowercase();
+        if !(low.contains("recovered layer") || low.contains("decode layer") || low.contains("layers peeled") || low.contains("static decode of the recovered")) {
+            continue;
+        }
+        let line = l.trim().to_string();
+        let (key, off) = match line.split_once(" at dump offset ") {
+            Some((head, tail)) => {
+                let (off, rest) = tail.split_once(' ').unwrap_or((tail, ""));
+                (format!("{head} {rest}").trim().to_string(), Some(off.to_string()))
+            }
+            None => (line.clone(), None),
+        };
+        match layers.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, offs, n)) => {
+                *n += 1;
+                if let Some(o) = off {
+                    if !offs.contains(&o) {
+                        offs.push(o);
+                    }
+                }
+            }
+            None => layers.push((key, off.into_iter().collect(), 1)),
+        }
+    }
+    let total: usize = layers.iter().map(|(_, _, n)| *n).sum();
+    t.push_str(&format!(
+        "decode layers peeled: {}\n",
+        if layers.is_empty() { "none reported".to_string() } else { format!("{} distinct layer(s) from {total} report(s)", layers.len()) }
+    ));
+    for (line, offs, n) in &layers {
+        match offs.len() {
+            0 => t.push_str(&format!("  {line}\n")),
+            1 => t.push_str(&format!("  {line} - at dump offset {}\n", offs[0])),
+            _ => t.push_str(&format!("  {line} - at dump offsets {}\n", offs.join(", "))),
+        }
+        if *n > offs.len().max(1) {
+            t.push_str(&format!("    the same layer was reported {n} times\n"));
+        }
     }
     let hits = pick(&["rules on the recovered", "capa on the recovered", "ip addresses inside"]);
     t.push_str(&format!("rule and capa hits: {}\n", if hits.is_empty() { "none reported".to_string() } else { String::new() }));
