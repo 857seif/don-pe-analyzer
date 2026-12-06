@@ -1041,6 +1041,7 @@ pub struct Emu {
     ring: Vec<(u64, [u64; 16], u8, String)>,
     shape: crate::packer_tail::Window,
     watch_reg: Option<usize>,
+    watch_stop: Option<u64>,
     reg_src: [Option<u64>; 16],
     reg_rip: [u64; 16],
     prov_regs: [u64; 16],
@@ -1183,6 +1184,11 @@ impl Emu {
 
     pub fn with_watch_reg(mut self, reg: Option<usize>) -> Self {
         self.watch_reg = reg;
+        self
+    }
+
+    pub fn with_watch_stop(mut self, n: Option<u64>) -> Self {
+        self.watch_stop = n;
         self
     }
 
@@ -1395,6 +1401,7 @@ impl Emu {
             ring: Vec::new(),
             shape: Default::default(),
             watch_reg: None,
+            watch_stop: None,
             reg_src: [None; 16],
             reg_rip: [0; 16],
             prov_regs: [0; 16],
@@ -1772,6 +1779,11 @@ impl Emu {
                 }
             }
             self.steps += 1;
+            if let Some(n) = self.watch_stop {
+                if self.mem.watch_count >= n {
+                    self.stop = Some(format!("stopped after {n} write(s) to the watched address"));
+                }
+            }
         }
         self.print_trace();
         let oep_va = self.oep_va;
@@ -2025,6 +2037,11 @@ impl Emu {
                 self.cov_samples.push((self.steps, self.exec_counts.len()));
                 if self.cov_samples.len() > 16 {
                     self.cov_samples.remove(0);
+                }
+            }
+            if let Some(n) = self.watch_stop {
+                if self.mem.watch_count >= n {
+                    self.stop = Some(format!("stopped after {n} write(s) to the watched address"));
                 }
             }
         }
@@ -5791,6 +5808,7 @@ mod tests {
             watchdog: crate::watchdog::Watchdog::new(),
             shape: Default::default(),
             watch_reg: None,
+            watch_stop: None,
             reg_src: [None; 16],
             reg_rip: [0; 16],
             prov_regs: [0; 16],
