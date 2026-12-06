@@ -85,6 +85,10 @@ fn build_teb(mem: &mut Memory, bits: u8) -> Result<(), String> {
 }
 
 const PAGE: u64 = 0x1000;
+/// How many distinct image addresses a run records as data references. The first
+/// 256 addresses were not enough: the PECompact cmd sample filled all 256 before
+/// its first 20 million steps, so the cap was hiding the rest of the run.
+const DATA_REFS_CAP: usize = 4096;
 
 /// The fake pointer cookie, one per process width.
 ///
@@ -279,6 +283,11 @@ pub struct Memory {
     exec_pages: HashSet<u64>,
     /// image data the run read outside the pages it executed
     data_refs: std::cell::RefCell<Vec<(u64, u64, Vec<u8>)>>,
+    /// every image address read outside executed pages, so an address past the
+    /// cap is counted once rather than once per read
+    data_refs_seen: std::cell::RefCell<HashSet<u64>>,
+    /// distinct addresses that fell past DATA_REFS_CAP
+    data_refs_dropped: std::cell::Cell<u64>,
     last_read_rip: std::cell::Cell<Option<u64>>,
     /// recent writes with their provenance: (step, rip, address, value, source)
     prov: std::collections::VecDeque<(u64, u64, u64, u64, u64, Option<u64>)>,
@@ -303,7 +312,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), img_lo: 0, img_hi: 0, exec_pages: HashSet::new(), data_refs: std::cell::RefCell::new(Vec::new()), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), img_lo: 0, img_hi: 0, exec_pages: HashSet::new(), data_refs: std::cell::RefCell::new(Vec::new()), data_refs_seen: std::cell::RefCell::new(HashSet::new()), data_refs_dropped: std::cell::Cell::new(0), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
     }
 }
 
@@ -588,9 +597,13 @@ impl Memory {
             out.push(pg[(a % PAGE) as usize]);
         }
         if va >= self.img_lo && va < self.img_hi && !self.exec_pages.contains(&(va / PAGE)) {
-            let mut log = self.data_refs.borrow_mut();
-            if log.len() < 256 && !log.iter().any(|(_, a, _)| *a == va) {
-                log.push((self.cur_step, va, out.clone()));
+            if self.data_refs_seen.borrow_mut().insert(va) {
+                let mut log = self.data_refs.borrow_mut();
+                if log.len() < DATA_REFS_CAP {
+                    log.push((self.cur_step, va, out.clone()));
+                } else {
+                    self.data_refs_dropped.set(self.data_refs_dropped.get() + 1);
+                }
             }
         }
         Ok(out)
@@ -1217,14 +1230,17 @@ pub struct Watch {
 /// the run never touched, and a field must not carry a number it did not
 /// measure.
 ///
-/// The list is capped at the first 256 distinct addresses, not the last 256.
-/// The entries are a set of addresses, deduplicated by address, so a later read
-/// of an address already listed adds nothing. The first touch of an address is
-/// the one that puts the run on the path it took, and that path is what a
-/// reader is trying to explain; the end of a run is already covered by
-/// `transfers` and `watched`, which keep both ends. The cap counts addresses,
-/// not reads: a stub that sweeps a large table can hit it, and the run keeps no
-/// count of what fell past it.
+/// The list keeps the first 4,096 distinct addresses, not the last 4,096. The
+/// entries are a set of addresses, deduplicated by address, so a later read of
+/// an address already listed adds nothing. The first touch of an address is the
+/// one that puts the run on the path it took, and that path is what a reader is
+/// trying to explain; the end of a run is already covered by `transfers` and
+/// `watched`, which keep both ends. The cap counts addresses, not reads.
+///
+/// The cap is 4,096 because 256 bound in practice: the PECompact cmd sample
+/// filled all 256 addresses before step 20 million and the run could not say how
+/// many it had missed. `data_refs_dropped` now carries that count, so a capped
+/// list never reads as a complete one.
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct DataRef {
     pub step: u64,
@@ -1332,6 +1348,9 @@ pub struct EmuReport {
     pub watched: Option<Vec<Watch>>,
     /// image data the run read outside the pages it executed
     pub data_refs: Option<Vec<DataRef>>,
+    /// distinct addresses that fell past the data_refs cap; 0 when the list is
+    /// the whole set
+    pub data_refs_dropped: u64,
     /// every import the image declares, in table order
     pub imports: Vec<ImportSlot>,
     /// code the stub wrote and ran inside its own section: not an entry point
@@ -1849,7 +1868,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, imports: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2340,6 +2359,7 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.data_refs_dropped = self.mem.data_refs_dropped.get();
         r.data_refs = Some(
             self.mem
                 .data_refs
@@ -2655,6 +2675,7 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.data_refs_dropped = self.mem.data_refs_dropped.get();
         r.data_refs = Some(
             self.mem
                 .data_refs
@@ -7770,7 +7791,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, imports: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -9105,6 +9126,23 @@ mod tests {
         let _ = e.mem.read(0x0040_0800, 4).unwrap();
         let _ = e.mem.read(0x0040_0900, 4).unwrap();
         assert_eq!(e.mem.data_refs.borrow().len(), 1, "a page the run executed is code, not data");
+    }
+
+    #[test]
+    fn addresses_past_the_data_refs_cap_are_counted_not_lost() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.img_lo = 0x0040_0000;
+        e.mem.img_hi = 0x0042_0000;
+        e.mem.write_at_load(0x0040_0000, &vec![7u8; 0x8000]).unwrap();
+        let over = 3usize;
+        for i in 0..DATA_REFS_CAP + over {
+            let _ = e.mem.read(0x0040_0000 + i as u64, 1).unwrap();
+        }
+        assert_eq!(e.mem.data_refs.borrow().len(), DATA_REFS_CAP, "the list stops at the cap");
+        assert_eq!(e.mem.data_refs_dropped.get(), over as u64, "every address past the cap is counted once");
+        let _ = e.mem.read(0x0040_0000, 1).unwrap();
+        let _ = e.mem.read(0x0040_0000 + DATA_REFS_CAP as u64, 1).unwrap();
+        assert_eq!(e.mem.data_refs_dropped.get(), over as u64, "a repeat read of a dropped address is not counted again");
     }
 
     #[test]
