@@ -126,6 +126,19 @@ pub fn prot_from_win(p: u64) -> u8 {
         _ => P_READ | P_WRITE,
     }
 }
+/// Windows page protection for the emulator's three flags.
+pub fn prot_to_win(p: u8) -> u64 {
+    match (p & P_READ != 0, p & P_WRITE != 0, p & P_EXEC != 0) {
+        (true, true, true) => 0x40,
+        (true, false, true) => 0x20,
+        (false, false, true) => 0x10,
+        (true, true, false) => 0x04,
+        (true, false, false) => 0x02,
+        (false, true, false) => 0x04,
+        _ => 0x01,
+    }
+}
+
 const STACK_BASE: u64 = 0x10_0000;
 const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
@@ -5958,6 +5971,69 @@ impl Emu {
                 );
                 self.ret(h);
             }
+            (_, "VirtualQuery") if self.bits == 32 => {
+                let addr = self.arg(0);
+                let out = self.arg(1);
+                let page = addr / PAGE * PAGE;
+                let mapped = self.mem.is_mapped(addr);
+                let p = self.mem.prot.get(&(page / PAGE)).copied().unwrap_or(P_READ | P_WRITE);
+                let protect = prot_to_win(p);
+                let in_image = addr >= self.img_base && addr < self.img_base + self.img_size;
+                let state = if mapped { 0x1000u64 } else { 0x10000 };
+                let ty = if !mapped { 0 } else if in_image { 0x1000000 } else { 0x20000 };
+                if out != 0 {
+                    for (i, v) in [page, page, protect, PAGE, state, protect, ty].into_iter().enumerate() {
+                        let _ = self.mem.write_int(out + (i as u64) * 4, v, 4);
+                    }
+                }
+                self.log_api(
+                    dll,
+                    n,
+                    format!("{addr:#x}"),
+                    format!("28 (base {page:#x}, state {state:#x}, protect {protect:#x}, type {ty:#x})"),
+                );
+                self.ret(28);
+            }
+            (_, "towupper") => {
+                let c = self.arg(0) as u32;
+                let up = if (0x61..=0x7A).contains(&c) { c - 0x20 } else { c };
+                self.log_api(dll, n, format!("{c:#x}"), format!("{up:#x}"));
+                self.ret(up as u64);
+            }
+            (_, "iswalpha") => {
+                let c = self.arg(0) as u32;
+                let alpha = (0x41..=0x5A).contains(&c) || (0x61..=0x7A).contains(&c);
+                self.log_api(dll, n, format!("{c:#x}"), format!("{}", alpha as u64));
+                self.ret(alpha as u64);
+            }
+            (_, "_ultoa") => {
+                let v = self.arg(0) as u32;
+                let buf = self.arg(1);
+                let radix = (self.arg(2) as u32).clamp(2, 36);
+                let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+                let mut left = v;
+                let mut out = Vec::new();
+                if left == 0 {
+                    out.push(b'0');
+                }
+                while left > 0 {
+                    out.push(digits[(left % radix) as usize]);
+                    left /= radix;
+                }
+                out.reverse();
+                out.push(0);
+                if buf != 0 {
+                    let _ = self.mem.write(buf, &out);
+                }
+                self.log_api(dll, n, format!("{v}, radix {radix}"), format!("{buf:#x}"));
+                self.ret(buf);
+            }
+            (_, "SetEnvironmentVariableW") => {
+                let name = self.arg_str(0, true);
+                let val = self.arg_str(1, true);
+                self.log_api(dll, n, format!("\"{name}\" = \"{val}\""), "1".into());
+                self.ret(1);
+            }
             (_, "SetConsoleMode") => {
                 let h = self.arg(0) as u32;
                 let console = matches!(h, 0x7 | 0xB | 0xF);
@@ -8645,6 +8721,28 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn virtual_query_and_ultoa_answer_a_caller_that_reads_the_result() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.img_base = 0x0040_0000;
+        e.img_size = 0x1_0000;
+        e.mem.map(0x2000, PAGE);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 0x0040_1010, 4).unwrap();
+        e.mem.write_int(sp + 8, 0x2000, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "VirtualQuery");
+        assert_eq!(e.cpu.regs[RAX], 28);
+        assert_eq!(e.mem.read_int(0x2000 + 4, 4).unwrap(), 0x0040_1000);
+        assert_eq!(e.mem.read_int(0x2000 + 16, 4).unwrap(), 0x1000);
+        assert_eq!(e.mem.read_int(0x2000 + 24, 4).unwrap(), 0x1000000);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 255, 4).unwrap();
+        e.mem.write_int(sp + 8, 0x2000, 4).unwrap();
+        e.mem.write_int(sp + 12, 16, 4).unwrap();
+        e.dispatch_api("msvcrt.dll", "_ultoa");
+        assert_eq!(&e.mem.read(0x2000, 3).unwrap(), b"ff\0");
     }
 
     #[test]
