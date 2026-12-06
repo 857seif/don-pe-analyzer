@@ -449,6 +449,7 @@ fn print_watch(r: &emu::EmuReport, want: u64) {
         }
         if let Some(rip) = r.prov_origin {
             println!("  the value was produced by the instruction at {rip:#x}");
+            println!("  the chain ends on {}", r.prov_end);
         } else if r.prov_truncated {
             println!(
                 "  the chain stops here because the ring dropped {} earlier write(s), not because the value had no producer: rerun with --prov-depth {}",
