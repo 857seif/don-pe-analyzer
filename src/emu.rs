@@ -1696,6 +1696,15 @@ impl Emu {
         if self.bits == 32 { 4 } else { 8 }
     }
 
+    /// How far the stack moves for a push or pop: the operand size the
+    /// instruction actually uses, not the mode's default. `push word ptr [x]`
+    /// moves two bytes in 32-bit mode, and moving four shifts every value above
+    /// it by two - which is how a record walk ends up reading its own code.
+    fn stack_step(&self, ins: &iced_x86::Instruction) -> usize {
+        let d = ins.stack_pointer_increment().unsigned_abs() as usize;
+        if d == 0 { self.word() } else { d }
+    }
+
     fn arg(&self, n: usize) -> u64 {
         if n + 1 > self.arg_seen.get() {
             self.arg_seen.set(n + 1);
@@ -2680,7 +2689,7 @@ impl Emu {
             }
             Mnemonic::Push => {
                 let v = self.op_value(ins, 0)?;
-                let w = self.word();
+                let w = self.stack_step(&ins);
                 if let OpKind::Register = ins.op_kind(0) {
                     if let Some((i, _, _)) = reg_part(ins.op_register(0)) {
                         self.mem.last_read.set(self.reg_src[i]);
@@ -2700,7 +2709,7 @@ impl Emu {
                 self.mem.write_int(self.cpu.regs[RSP], self.flags_word(), 2)?;
             }
             Mnemonic::Pop => {
-                let w = self.word();
+                let w = self.stack_step(&ins);
                 let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
                 self.cpu.regs[RSP] += w as u64;
                 self.set_op(ins, 0, v)?;
@@ -5525,6 +5534,33 @@ mod tests {
         assert_eq!(e.cpu.regs[RSP], sp - 8, "an indirect call pushes the same eight bytes");
         assert_eq!(e.mem.read_int(sp - 8, 8).unwrap(), 0x14000100C, "the return address is the instruction after the call");
         assert_eq!(e.cpu.rip, 0x14000100C, "control reaches the register's target");
+    }
+
+    #[test]
+    fn a_word_push_moves_the_stack_two_bytes_not_four() {
+        // push word ptr [esi+12h]
+        let code = [0x66, 0xFF, 0x76, 0x12];
+        let mut e = blob_emu32(&code);
+        let sp = STACK_BASE + 0x300;
+        e.cpu.regs[RSP] = sp;
+        e.cpu.regs[RSI] = STACK_BASE + 0x400;
+        e.mem.write(STACK_BASE + 0x412, &0xBEEFu16.to_le_bytes()).unwrap();
+        e.step();
+        assert_eq!(e.cpu.regs[RSP], sp - 2, "a 16-bit operand moves the stack two bytes");
+        assert_eq!(e.mem.read_int(sp - 2, 2).unwrap(), 0xBEEF, "and the value lands where the stack now points");
+    }
+
+    #[test]
+    fn a_word_pop_moves_the_stack_two_bytes_not_four() {
+        // pop cx
+        let code = [0x66, 0x59];
+        let mut e = blob_emu32(&code);
+        let sp = STACK_BASE + 0x500;
+        e.cpu.regs[RSP] = sp;
+        e.mem.write(sp, &0x1234_5678u32.to_le_bytes()).unwrap();
+        e.step();
+        assert_eq!(e.cpu.regs[RSP], sp + 2, "a 16-bit pop moves the stack two bytes");
+        assert_eq!(e.cpu.regs[RCX] & 0xFFFF, 0x5678, "and cx takes the low word");
     }
 
     #[test]
