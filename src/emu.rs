@@ -6364,7 +6364,13 @@ impl Emu {
                 let _ = self.mem.write(d, &vec![c; len]);
                 self.ret(d);
             }
-            (_, "_cexit") | (_, "exit") => { self.report.stop_class = Some(StopClass::CleanExit); self.stop = Some("sample called exit()".into()); }
+            (_, "_cexit") | (_, "exit") => {
+                let code = self.arg(0) as u32;
+                self.log_api(dll, n, format!("code {code}"), "".into());
+                self.report.exit_code = Some(code);
+                self.report.stop_class = Some(if code == 0 { StopClass::CleanExit } else { StopClass::ExitedNonZero });
+                self.stop = Some(format!("sample called {n}() (code {code})"));
+            }
             // --- beta 63: deeper fake-API coverage (launch, download, services, recon, crypto) ---
             (_, "WinExec") => {
                 let cmd = self.arg_str(0, wide);
@@ -8783,6 +8789,18 @@ mod tests {
         e.dispatch_api("kernel32.dll", "ExitThread");
         assert_eq!(e.report.exit_code, Some(1));
         assert_eq!(e.report.stop_class, Some(StopClass::ExitedNonZero));
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 1, 4).unwrap();
+        e.dispatch_api("msvcrt.dll", "exit");
+        assert_eq!(e.report.exit_code, Some(1));
+        assert_eq!(e.report.stop_class, Some(StopClass::ExitedNonZero));
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 0, 4).unwrap();
+        e.dispatch_api("msvcrt.dll", "_cexit");
+        assert_eq!(e.report.exit_code, Some(0));
+        assert_eq!(e.report.stop_class, Some(StopClass::CleanExit));
     }
 
     #[test]
