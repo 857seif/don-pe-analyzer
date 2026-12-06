@@ -1066,6 +1066,7 @@ pub struct FakeNetEvent {
 #[serde(rename_all = "snake_case")]
 pub enum StopClass {
     CleanExit,
+    ExitedNonZero,
     ReturnedToLoader,
     StepLimit,
     CoverageLimit,
@@ -1083,6 +1084,7 @@ impl StopClass {
     pub fn label(self) -> &'static str {
         match self {
             StopClass::CleanExit => "the run finished",
+            StopClass::ExitedNonZero => "the process left on its own terms with a non-zero exit code",
             StopClass::ReturnedToLoader => "the entry point returned to the loader, so the run did not finish",
             StopClass::StepLimit => "the step budget ran out",
             StopClass::CoverageLimit => "the interpreter could not follow the code",
@@ -1165,6 +1167,8 @@ pub struct EmuReport {
     /// why the run stopped, as a class set where the stop is set, so nothing
     /// has to infer it from the sentence
     pub stop_class: Option<StopClass>,
+    /// the code the program passed to ExitProcess or ExitThread, when it exited
+    pub exit_code: Option<u32>,
     /// calls that returned failure only because the emulator does not implement
     /// them: name and count
     pub not_implemented: Vec<(String, u64)>,
@@ -1665,7 +1669,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, not_implemented: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -5649,9 +5653,11 @@ impl Emu {
                 self.ret(v);
             }
             (_, "ExitProcess") | (_, "ExitThread") => {
-                self.log_api(dll, n, format!("code {}", self.arg(0)), "".into());
-                self.report.stop_class = Some(StopClass::CleanExit);
-                self.stop = Some(format!("sample called {n} (code {})", self.arg(0)));
+                let code = self.arg(0) as u32;
+                self.log_api(dll, n, format!("code {code}"), "".into());
+                self.report.exit_code = Some(code);
+                self.report.stop_class = Some(if code == 0 { StopClass::CleanExit } else { StopClass::ExitedNonZero });
+                self.stop = Some(format!("sample called {n} (code {code})"));
             }
             (_, "TerminateProcess") => { self.log_api(dll, n, format!("h {:#x}, code {}", self.arg(0), self.arg(1)), "1".into()); self.ret(1); }
             // -------- fake registry --------
@@ -7443,7 +7449,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, not_implemented: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -8721,6 +8727,22 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn a_non_zero_exit_is_not_a_clean_exit() {
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 0, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "ExitProcess");
+        assert_eq!(e.report.exit_code, Some(0));
+        assert_eq!(e.report.stop_class, Some(StopClass::CleanExit));
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 1, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "ExitThread");
+        assert_eq!(e.report.exit_code, Some(1));
+        assert_eq!(e.report.stop_class, Some(StopClass::ExitedNonZero));
     }
 
     #[test]
