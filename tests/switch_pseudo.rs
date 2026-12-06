@@ -79,8 +79,11 @@ fn the_compiled_sample_shows_its_jump_table() {
     let c = pseudo::render(&d, f);
     assert!(c.contains("jump table @ 0x402000: 16 cases"), "{c}");
     assert!(c.contains("case 0:"), "{c}");
-    // The table has sixteen entries and the view renders eight, so the view has to say so
-    // rather than quietly showing half a dispatch. If the dispatch path starts rendering all
-    // sixteen this line changes and the test says which way it changed.
-    assert!(c.contains("+8 more cases"), "{c}");
+    // Every entry has to be rendered. The table reader used to keep only the first eight
+    // targets for display, so the view showed eight cases and summarised the rest; the count
+    // in the header said sixteen while the dispatch below it was half.
+    for i in 0..16 {
+        assert!(c.contains(&format!("case {i}:")), "case {i} missing: {c}");
+    }
+    assert!(!c.contains("more cases"), "the dispatch is complete, nothing to summarise: {c}");
 }
