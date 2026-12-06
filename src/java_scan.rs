@@ -468,11 +468,15 @@ pub fn scan(bytes: &[u8]) -> JavaReport {
     }
 }
 
+pub fn quiet_line(r: &JavaReport) -> String {
+    format!("no findings: {} API rule(s) and {} string rule(s) matched against {} class(es) in {} entry(ies)", APIS.len(), STRS.len(), r.classes, r.entries)
+}
+
 pub fn print_human(r: &JavaReport) {
     println!("{}: {} classes, {} entries, score {}/100 (static heuristics, nothing was run)", r.file_kind, r.classes, r.entries, r.score);
     if !r.main_class.is_empty() { println!("Main-Class: {}", r.main_class); }
     println!("names: {} of {} look-alike mangled", r.mangled_names, r.total_names);
-    if r.findings.is_empty() { println!("no findings"); }
+    if r.findings.is_empty() { println!("{}", quiet_line(r)); }
     for f in &r.findings { println!("  [{}] {}  {}\n      {}", f.severity, f.kind, f.value, f.note); }
     if !r.mitre.is_empty() { println!("MITRE ATT&CK (capability, not proof):"); for (i, n) in &r.mitre { println!("  {i}  {n}"); } }
     if !r.iocs.is_empty() { println!("IOCs:"); for (k, v) in &r.iocs { println!("  [{k}] {v}"); } }
@@ -485,4 +489,19 @@ pub fn unpacked(bytes: &[u8]) -> Vec<u8> {
         for e in es { if out.len() > 48 * 1024 * 1024 { break; } out.extend_from_slice(&e.data); out.push(0); }
     } else { out.extend_from_slice(bytes); }
     out
+}
+
+#[cfg(test)]
+mod quiet_line_tests {
+    use super::*;
+
+    #[test]
+    fn a_quiet_jar_names_the_rules_and_the_classes_it_judged() {
+        let r = JavaReport {
+            file_kind: "JAR".into(), score: 0, classes: 3, entries: 7, mangled_names: 0, total_names: 12,
+            main_class: String::new(), findings: vec![], mitre: vec![], iocs: vec![],
+        };
+        let l = quiet_line(&r);
+        assert_eq!(l, format!("no findings: {} API rule(s) and {} string rule(s) matched against 3 class(es) in 7 entry(ies)", APIS.len(), STRS.len()));
+    }
 }
