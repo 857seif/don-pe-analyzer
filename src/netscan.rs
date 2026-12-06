@@ -265,7 +265,8 @@ pub fn header_line(s: &EndpointScan) -> String {
     if s.endpoints.is_empty() {
         format!("Endpoints: none found in the bytes that were read: {} URL, IP, domain or email value(s) came out of the strings.\n", s.candidates)
     } else {
-        format!("Endpoints: {} found across {} families:\n", s.endpoints.len(), s.families.len())
+        let f = s.families.len();
+        format!("Endpoints: {} found across {} {}:\n", s.endpoints.len(), f, if f == 1 { "family" } else { "families" })
     }
 }
 
@@ -302,6 +303,8 @@ mod empty_endpoints_tests {
             regions: vec![], families: vec!["URL".into(), "ip address".into(), "domain".into(), "email address".into()], candidates: 5,
         };
         assert_eq!(header_line(&s), "Endpoints: 5 found across 4 families:\n");
+        let one = EndpointScan { endpoints: vec![e("1.1.0.14", "ip address")], regions: vec![], families: vec!["ip address".into()], candidates: 1 };
+        assert_eq!(header_line(&one), "Endpoints: 1 found across 1 family:\n");
         assert!(report_text(&s, 60).starts_with("Endpoints: 5 found across 4 families:"), "{}", report_text(&s, 60));
     }
 
