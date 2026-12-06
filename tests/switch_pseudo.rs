@@ -68,3 +68,19 @@ fn jump_table_is_recognized_and_shown_in_pseudo_c() {
     assert!(c.contains("return rax;"), "{c}");
     assert!(!c.contains("goto loc_140001013"), "{c}");
 }
+
+#[test]
+fn the_compiled_sample_shows_its_jump_table() {
+    let bytes = std::fs::read("tests/fixtures/switch-sample.exe").expect("fixture present");
+    let p = pe_info::parse(bytes).expect("parses");
+    let mut d = disasm::Disassembler::new(&p);
+    let funcs = d.discover(50);
+    let f = funcs.iter().find(|f| f.start == 0x401000).expect("entry function");
+    let c = pseudo::render(&d, f);
+    assert!(c.contains("jump table @ 0x402000: 16 cases"), "{c}");
+    assert!(c.contains("case 0:"), "{c}");
+    // The table has sixteen entries and the view renders eight, so the view has to say so
+    // rather than quietly showing half a dispatch. If the dispatch path starts rendering all
+    // sixteen this line changes and the test says which way it changed.
+    assert!(c.contains("+8 more cases"), "{c}");
+}
