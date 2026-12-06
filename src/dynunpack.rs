@@ -40,6 +40,9 @@ pub struct Outcome {
     pub text: String,
     pub notes: Vec<String>,
     pub stages: Vec<(String, usize, bool)>,
+    /// Why a managed payload ended the run: the payload is .NET and the
+    /// emulator has no CLR. None when the payload is native.
+    pub managed: Option<String>,
 }
 
 fn plain(s: &str) -> String {
@@ -48,6 +51,36 @@ fn plain(s: &str) -> String {
 
 pub fn finished_cleanly(stop: &str) -> bool {
     stop.contains("clean exit") || stop.contains("(code 0)") || stop == "sample called exit()"
+}
+
+/// A payload the stub produced is a managed .NET image: its entry point is IL,
+/// which only a CLR can run, and Don's emulator has no CLR. The run report says
+/// this where the verdict is printed, so the exit code is never the only signal
+/// and a missing CLR does not read as a crash of the unpack.
+pub fn managed_note(p: &Parsed) -> Option<String> {
+    let clr = p.clr.as_ref()?;
+    let version = if clr.runtime_version.is_empty() { String::new() } else { format!(", runtime {}", clr.runtime_version) };
+    let entry = if clr.entry_point == 0 { String::new() } else { format!(", entry token {:#010x}", clr.entry_point) };
+    Some(format!(
+        "why the run ended: the payload is a managed .NET image (CLR header{version}{entry}). Its entry point is IL that only a CLR can run, and Don's emulator has no CLR, so the .NET startup finds no runtime and leaves: that stop is the missing CLR, not a crash of the decode and not evidence about what the payload does"
+    ))
+}
+
+/// The payload the stub produced, not the packed file: the recovered stages
+/// first, since a stage file is the complete PE, then the memory image.
+fn managed_payload(facts: &crate::unpack::UnpackFacts, image: Option<&[u8]>) -> Option<String> {
+    for (path, _, _) in &facts.recovered {
+        let note = std::fs::read(path)
+            .ok()
+            .and_then(|b| crate::pe_info::parse(b).ok())
+            .and_then(|p| managed_note(&p));
+        if note.is_some() {
+            return note;
+        }
+    }
+    image
+        .and_then(|b| crate::pe_info::parse(b.to_vec()).ok())
+        .and_then(|p| managed_note(&p))
 }
 
 pub const TUNED_MIN_CHANGED_PERCENT: usize = 10;
@@ -115,6 +148,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
             text: String::new(),
             notes: Vec::new(),
             stages: Vec::new(),
+            managed: None,
         };
         return Ok(finish(path, o));
     }
@@ -130,6 +164,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
     }
 
     let image = std::fs::read(&work).ok();
+    let managed = managed_payload(&facts, image.as_deref());
     let mut entry_section = None;
     match (facts.oep_rva, &image) {
         (Some(rva), Some(img)) => match section_diff(&p, img, rva) {
@@ -238,6 +273,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         text: String::new(),
         notes,
         stages,
+        managed,
     };
     Ok(finish(path, o))
 }
@@ -246,6 +282,9 @@ fn finish(path: &str, mut o: Outcome) -> Outcome {
     let mut t = String::new();
     t.push_str(&format!("verdict: {} for {path}\n", o.verdict.label()));
     t.push_str(&format!("run: {} instructions in Don's own emulator, stopped because: {}\n", o.steps, o.stop_reason));
+    if let Some(note) = &o.managed {
+        t.push_str(&format!("{note}\n"));
+    }
     t.push_str(&format!(
         "write-then-execute events: {} (the per-stage list is not available from the emulator yet, so this does not say which stage is the real entry)\n",
         o.stage_events
@@ -299,6 +338,8 @@ pub fn to_json(o: &Outcome) -> serde_json::Value {
         "stage_list_available": false,
         "stage_files": o.stages.iter().map(|(p, n, ok)| json!({"path": p, "bytes": n, "re_parses": ok})).collect::<Vec<_>>(),
         "emulator_notes": o.notes,
+        "managed_payload": o.managed.is_some(),
+        "managed_note": o.managed,
     })
 }
 
@@ -336,5 +377,69 @@ mod tests {
     #[test]
     fn emulator_prose_never_says_unpacked() {
         assert!(!plain("an unpacked stub").contains("unpacked"));
+    }
+
+    /// A native PE with a minimal COR20 header and a "BSJB" metadata root in its
+    /// first section: the parsed headers then carry a CLR header, which is what a
+    /// managed payload Don recovers looks like.
+    fn clr_fixture() -> Vec<u8> {
+        let mut b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).unwrap();
+        let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let pe = u32at(&b, 0x3c) as usize;
+        let soh = u16::from_le_bytes(b[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let sec = pe + 24 + soh;
+        let (rva, off) = (u32at(&b, sec + 12), u32at(&b, sec + 20) as usize);
+        let mut cor = Vec::new();
+        cor.extend_from_slice(&72u32.to_le_bytes());
+        cor.extend_from_slice(&2u16.to_le_bytes());
+        cor.extend_from_slice(&5u16.to_le_bytes());
+        cor.extend_from_slice(&(rva + 0x80).to_le_bytes());
+        cor.extend_from_slice(&0x40u32.to_le_bytes());
+        cor.extend_from_slice(&0u32.to_le_bytes());
+        cor.extend_from_slice(&0x0600_0001u32.to_le_bytes());
+        cor.resize(72, 0);
+        b[off..off + 72].copy_from_slice(&cor);
+        let mut md = b"BSJB".to_vec();
+        md.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0, 0, 12, 0, 0, 0]);
+        md.extend_from_slice(b"v4.0.30319\0\0\0\0\0\0");
+        b[off + 0x80..off + 0x80 + md.len()].copy_from_slice(&md);
+        let dd = pe + 24 + 112 + 14 * 8;
+        b[dd..dd + 4].copy_from_slice(&rva.to_le_bytes());
+        b[dd + 4..dd + 8].copy_from_slice(&72u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_managed_payload_says_the_clr_is_missing() {
+        let p = crate::pe_info::parse(clr_fixture()).unwrap();
+        let n = managed_note(&p).expect("a CLR header makes the payload managed");
+        assert!(n.starts_with("why the run ended:"), "{n}");
+        assert!(n.contains("managed .NET image") && n.contains("no CLR"), "{n}");
+        assert!(n.contains("0x06000001"), "the entry token is named: {n}");
+        let native = crate::pe_info::parse(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).unwrap()).unwrap();
+        assert!(managed_note(&native).is_none(), "a native PE has no CLR header");
+    }
+
+    #[test]
+    fn the_managed_line_sits_under_the_run_line() {
+        let o = Outcome {
+            verdict: Verdict::PartialMemoryImage,
+            steps: 5_462_385,
+            stop_reason: "sample called ExitProcess (code 1)".into(),
+            entry_rva: Some(0x1baf9),
+            entry_section: Some(".MPRESS1".into()),
+            failed: Vec::new(),
+            passed: Vec::new(),
+            files: Vec::new(),
+            stage_events: 16,
+            text: String::new(),
+            notes: Vec::new(),
+            stages: Vec::new(),
+            managed: Some("why the run ended: the payload is a managed .NET image".into()),
+        };
+        let t = finish("mpress-real.exe", o).text;
+        let lines: Vec<&str> = t.lines().collect();
+        let run = lines.iter().position(|l| l.starts_with("run: ")).expect("the run line is printed");
+        assert!(lines[run + 1].starts_with("why the run ended:"), "{t}");
     }
 }
