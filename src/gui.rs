@@ -2809,7 +2809,7 @@ fn tab_network(ui: &mut egui::Ui, a: &Analysis) {
         chip(ui, &format!("{} domains", a.iocs.domains.len()), ACCENT);
         chip(ui, &format!("{} emails", a.iocs.emails.len()), ACCENT);
         chip(ui, &format!("{} cert/CRL/OCSP/schema (hidden by default)", noise.len()), muted());
-        ui.checkbox(&mut show_noise, "show noise");
+        boxed_checkbox(ui, &mut show_noise, "show noise");
     });
     ui.data_mut(|d| d.insert_temp(noise_id, show_noise));
     ui.label(RichText::new("static analysis cannot see strings built or decrypted at runtime; an empty list does not prove the file is clean").size(10.5).italics().color(muted()));
@@ -3731,7 +3731,7 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                 });
                 let all_id = egui::Id::new("str_show_all");
                 let mut show_all: bool = ui.data(|d| d.get_temp(all_id)).unwrap_or(false);
-                ui.checkbox(&mut show_all, "show all (including runs that do not read as words)");
+                boxed_checkbox(ui, &mut show_all, "show all (including runs that do not read as words)");
                 ui.data_mut(|d| d.insert_temp(all_id, show_all));
                 let f = filter.to_lowercase();
                 let found: Vec<&strings::Found> = a.strings.iter().filter(|s| s.text.chars().count() >= STRINGS_MIN).collect();
@@ -6641,6 +6641,20 @@ fn archive_coverage_lines(r: &crate::archive::ArchiveReport, bytes: usize) -> (S
     (crate::archive::read_line(r, bytes), crate::archive::triaged_line(r))
 }
 
+fn checkbox_visuals(v: &mut egui::Visuals) {
+    v.widgets.inactive.bg_fill = bg();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.5_f32, muted());
+}
+
+/// A checkbox whose box shows against the card: the theme's own fill matches the card,
+/// so the stock box is invisible and the line reads as plain text.
+fn boxed_checkbox(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        checkbox_visuals(ui.visuals_mut());
+        ui.checkbox(on, label)
+    }).inner
+}
+
 const STRINGS_MIN: usize = 6;
 
 fn strings_coverage_line(found: usize, bytes: usize) -> String {
@@ -6701,6 +6715,15 @@ mod panel_coverage_tests {
         assert_eq!(strings_coverage_line(0, 64), crate::strings::summary_line(0, 6, 64));
         assert_eq!(strings_coverage_line(9, 64), crate::strings::summary_line(9, 6, 64));
         assert_ne!(strings_coverage_line(0, 64), strings_coverage_line(9, 64));
+    }
+
+    #[test]
+    fn the_checkbox_box_is_drawn_against_the_card() {
+        let mut v = egui::Visuals::dark();
+        checkbox_visuals(&mut v);
+        assert!(v.widgets.inactive.bg_stroke.width >= 1.0);
+        assert_ne!(v.widgets.inactive.bg_fill, card_bg());
+        assert_ne!(v.widgets.inactive.bg_stroke.color, card_bg());
     }
 
     #[test]
