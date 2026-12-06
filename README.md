@@ -139,22 +139,23 @@ If you leave out the command, Don runs `info`. Add `--json` to almost any comman
 cargo build --release
 ```
 
-The binaries land in `target/release/` (`don` and `don-gui`). Always pass `--release`: a debug build is several times larger and much slower, and it is not what you want to hand to anyone. The release profile in `Cargo.toml` already strips symbols, uses thin LTO and builds one codegen unit, so a release build is a single self-contained executable with no runtime to install.
+The binaries land in `target/release/` (`don` and `don-gui`). Always pass `--release`: a debug build is several times larger and much slower, and it is not what you want to hand to anyone. The release profile in `Cargo.toml` strips symbols; otherwise it is the default release profile - optimised, no LTO, the default number of codegen units. A release build is a single self-contained executable with no runtime to install.
 
-A release build works on Windows 10 or newer, and on Linux and macOS. Windows 7 needs the extra step in 3.4.
+A released Windows build runs on Windows 10 and newer. It does not run on Windows 7 or 8.x: the Rust toolchain that builds it takes Windows 10 as its minimum, and the standard library imports `GetSystemTimePreciseAsFileTime`, which those versions do not have. Section 3.4 describes building your own copy for Windows 7. That build is not a supported artifact and it is not what a release produces.
 
 ### 3.4 Windows 7
+
+A released artifact does not run on Windows 7. This section is for building your own copy, on your own machine. It is not a supported artifact and the release build does not produce it.
 
 Don's own code uses nothing newer than `GetSystemTimeAsFileTime`, which exists since Windows 2000. The obstacle is the standard library: a current Rust toolchain targets Windows 10+, and its `SystemTime` imports `GetSystemTimePreciseAsFileTime`, which Windows 7 does not have. The fix is to build the standard library for the Windows 7 target:
 
 ```
 rustup toolchain install nightly
 rustup component add rust-src --toolchain nightly
-rustup target add x86_64-win7-windows-msvc --toolchain nightly
 cargo +nightly build --release -Z build-std --target x86_64-win7-windows-msvc
 ```
 
-`x86_64-win7-windows-msvc` is a tier 3 target: it has no prebuilt standard library and no automated testing, which is why `-Z build-std` compiles std from source. The Visual Studio C++ workload must be installed, because the target links with the MSVC linker. The binaries land in `target/x86_64-win7-windows-msvc/release/`.
+`x86_64-win7-windows-msvc` is a tier 3 target, which means rustup does not ship it: `rustup target add` has nothing to install for it, and that is why the build above uses `-Z build-std` and compiles std from source. It is an MSVC-ABI target, so the Visual Studio C++ workload must be installed for its linker, and the build is run on Windows. The binaries land in `target/x86_64-win7-windows-msvc/release/`.
 
 This has not been run on Windows 7 here, so treat it as a recipe, not a tested result: only a run on the target machine proves it.
 
