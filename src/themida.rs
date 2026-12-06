@@ -149,6 +149,10 @@ pub struct RunFacts {
     pub code_at: Vec<(u64, Vec<u8>)>,
     /// the step of every API call the run logged
     pub api_steps: Vec<u64>,
+    /// an address named by static analysis of the rebuilt image, when a lane has
+    /// one. The run neither confirms nor creates it: the journal prints the two
+    /// side by side.
+    pub static_entry_va: Option<u64>,
     /// the API log hit its cap, so calls after the cap are not in api_steps
     pub api_capped: bool,
     /// (step, distinct instruction addresses executed so far), sampled; empty when
@@ -623,7 +627,33 @@ fn wx_second_source(img: &Image, run: &RunFacts, target: Option<u64>) -> String 
     }
 }
 
+/// The static address beside what the run established. Two sources, printed
+/// together; when they differ both numbers are printed and neither is preferred.
+fn static_cross_check(img: &Image, run: &RunFacts, certified: Option<u64>) -> Option<String> {
+    let va = run.static_entry_va?;
+    let r = |va: u64| va.checked_sub(img.base).map(|x| format!("RVA {x:#x}")).unwrap_or_else(|| format!("{va:#x}"));
+    Some(match certified {
+        Some(c) if img.base + c == va => format!("static cross-check: the static analysis names {} and the run's certified entry is the same address", r(va)),
+        Some(c) => format!(
+            "static cross-check: the static analysis names {} and the run certified RVA {c:#x}; they DISAGREE, both are reported, neither is preferred",
+            r(va)
+        ),
+        None => format!(
+            "static cross-check: the static analysis names {}; the run certified no entry, so it neither confirms nor contradicts that address",
+            r(va)
+        ),
+    })
+}
+
 fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>) {
+    let (mut lines, certified, entry) = handover_lines_inner(img, run, stop);
+    if let Some(l) = static_cross_check(img, run, entry) {
+        lines.push(l);
+    }
+    (lines, certified, entry)
+}
+
+fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>) {
     let mut lines = Vec::new();
     let all = handovers(img, run);
     let Some(h) = handover(img, run) else {
@@ -638,7 +668,7 @@ fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<
             stop.map(|c| c.label()).unwrap_or("the emulator recorded no class for this stop")
         ));
         lines.push(wx_second_source(img, run, None));
-        lines.push("entry: none, no transfer into bytes the run wrote was recorded".to_string());
+        lines.push("entry: none, no transfer into bytes the run wrote was recorded. That is what this run showed, not a missing result".to_string());
         return (lines, false, None);
     };
     let rva0 = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
@@ -705,7 +735,7 @@ fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<
             .map(|c| c.name.split(',').next().unwrap_or(c.name))
             .collect();
         lines.push(format!(
-            "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry",
+            "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry. That is what this run showed, not a missing result: a run that stays inside the protector's runtime shows no entry",
             rva(t.to),
             bad.join(", ")
         ));
@@ -1634,5 +1664,28 @@ mod tests {
         assert!(text.contains("50 recorded transfer(s)"), "{text}");
         assert!(text.contains("10 transfer(s) between these are not listed here"), "{text}");
         assert!(text.contains("transfer 50 of 50"), "{text}");
+    }
+
+    #[test]
+    fn the_static_address_is_printed_beside_the_run_and_never_replaces_it() {
+        let img = handoff_image();
+        let base = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            static_entry_va: Some(0x1_400A_1000),
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &base).text();
+        assert!(text.contains("the run's certified entry is the same address"), "{text}");
+        let other = RunFacts { static_entry_va: Some(0x1_400B_0000), ..base.clone() };
+        let text = journal(&img, &vec![0u8; 0x400], &other).text();
+        assert!(text.contains("they DISAGREE, both are reported, neither is preferred"), "{text}");
+        assert!(text.contains("entry: RVA 0xa1000 is certified"), "{text}");
+        let none = RunFacts { api_steps: vec![], ..base };
+        let text = journal(&img, &vec![0u8; 0x400], &none).text();
+        assert!(text.contains("the run certified no entry, so it neither confirms nor contradicts"), "{text}");
+        assert!(text.contains("not a missing result"), "{text}");
     }
 }
