@@ -862,6 +862,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("GetAsyncKeyState", 1),
     ("GetClipboardData", 1),
     ("GetConsoleMode", 2),
+    ("SetConsoleTextAttribute", 2),
     ("SetConsoleMode", 2),
     ("GetCPInfo", 2),
     ("IsValidCodePage", 1),
@@ -5595,6 +5596,12 @@ impl Emu {
                 self.log_api(dll, n, format!("h {h:#x}"), if console { "1 (console mode written)".into() } else { "0 (not a console handle)".to_string() });
                 self.ret(if console { 1 } else { 0 });
             }
+            (_, "SetConsoleTextAttribute") => {
+                let h = self.arg(0) as u32;
+                let console = matches!(h, 0xB | 0xF);
+                self.log_api(dll, n, format!("h {h:#x}, attributes {:#x}", self.arg(1)), if console { "1".into() } else { "0".to_string() });
+                self.ret(if console { 1 } else { 0 });
+            }
             (_, "SetConsoleMode") => {
                 let h = self.arg(0) as u32;
                 let console = matches!(h, 0x7 | 0xB | 0xF);
@@ -8207,6 +8214,19 @@ mod tests {
         let minor = (v >> 8) & 0xFF;
         let build = if v < 0x8000_0000 { v >> 16 } else { 0 };
         assert_eq!((major, minor, build), (10, 0, 10240));
+    }
+
+    #[test]
+    fn set_console_text_attribute_removes_both_its_arguments_and_succeeds_on_an_output_handle() {
+        assert_eq!(declared_args("kernel32.dll", "SetConsoleTextAttribute"), Some(2));
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        for (h, want) in [(0xBu64, 1u64), (0xF, 1), (0x7, 0), (0x1234, 0)] {
+            e.mem.write_int(sp + 4, h, 4).unwrap();
+            e.mem.write_int(sp + 8, 0x0F, 4).unwrap();
+            e.dispatch_api("kernel32.dll", "SetConsoleTextAttribute");
+            assert_eq!(e.cpu.regs[RAX], want, "handle {h:#x}");
+        }
     }
 
     #[test]
