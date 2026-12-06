@@ -120,6 +120,8 @@ const SEH_RETURN: u64 = 0xDEAD_1000;
 const INITTERM_RETURN: u64 = 0xDEAD_2000;
 const VEH_RETURN: u64 = 0xDEAD_3000;
 const CALL_GUEST_RETURN: u64 = 0xDEAD_6000;
+const GUEST_SCRATCH: u64 = 0xDEAD_6100;
+const SEH_SCRATCH: u64 = 0xDEAD_7000;
 /// The exception frame a real thread already has installed when it starts: the
 /// one the loader puts there to end the thread. It belongs to the emulator, not
 /// to the program. Programs walk the chain from fs:[0] to find their caller's
@@ -1361,6 +1363,7 @@ impl Emu {
         }
         mem.map(EXIT_SENTINEL, PAGE * 4);
         mem.map(CALL_GUEST_RETURN, PAGE);
+        mem.map(SEH_SCRATCH, PAGE * 2);
         build_peb_ldr(&mut mem, p.headers.bits as u8, base, p.headers.size_of_image as u64)?;
 
         // the entry point's own section, used to tell "called and returned" from
@@ -4204,8 +4207,8 @@ impl Emu {
         }
         let (frame, handler) = frames[0];
         let rsp = self.cpu.regs[RSP];
-        let record = (rsp.saturating_sub(0x200)) & !0xF;
-        let context = record + 0x50;
+        let record = SEH_SCRATCH;
+        let context = SEH_SCRATCH + 0x100;
         let mut sp = context + 0xCC + 0x20;
         self.mem.map(record & !0xFFF, 0x400);
         let _ = self.mem.write_int(record, 0xC000_0005, 4);
@@ -4491,6 +4494,9 @@ impl Emu {
         c.level = level;
         if filter != 0 {
             c.phase = 1;
+            let _ = self.mem.write_int(GUEST_SCRATCH, c.record, 4);
+            let _ = self.mem.write_int(GUEST_SCRATCH + 4, c.context, 4);
+            let _ = self.mem.write_int(c.frame_ebp.wrapping_sub(0x14), GUEST_SCRATCH, 4);
             self.call_guest(filter, &[c.record, base], c);
         } else if handler != 0 {
             c.phase = 2;
