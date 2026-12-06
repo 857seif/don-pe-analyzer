@@ -1510,7 +1510,7 @@ fn main() -> Result<()> {
         Cmd::Dotnet => match don::dotnet::info(&p) {
             None => match don::dotnet::apphost_hint(&p, &cli.file) {
                 Some(h) => println!("{h}"),
-                None => println!("not a .NET file (no CLR header) or the metadata could not be read"),
+                None => println!("{}", don::dotnet::miss_text(&p)),
             },
             Some(d) => {
                 if cli.json {
