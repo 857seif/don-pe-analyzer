@@ -1152,6 +1152,9 @@ pub struct EmuReport {
     /// why the run stopped, as a class set where the stop is set, so nothing
     /// has to infer it from the sentence
     pub stop_class: Option<StopClass>,
+    /// calls that returned failure only because the emulator does not implement
+    /// them: name and count
+    pub not_implemented: Vec<(String, u64)>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -1649,7 +1652,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None,
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, not_implemented: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -4388,6 +4391,16 @@ fn fmt_insn(ins: &Instruction) -> String {
 
 fn summarize(r: &EmuReport) -> Vec<String> {
     let mut out = Vec::new();
+    if !r.not_implemented.is_empty() {
+        let mut names: Vec<String> = r.not_implemented.iter().map(|(n, c)| format!("{n} ({c})")).collect();
+        names.sort();
+        let total: u64 = r.not_implemented.iter().map(|(_, c)| *c).sum();
+        out.push(format!(
+            "{total} call(s) to {} API(s) returned failure because the emulator does not implement them: {}",
+            r.not_implemented.len(),
+            names.join(", ")
+        ));
+    }
     out.push(format!("{} instructions executed, {} API calls observed", r.steps, r.api_calls.len()));
     if let Some((lo, hi)) = r.esp_range {
         let line = match r.esp_off_stack {
@@ -5928,6 +5941,23 @@ impl Emu {
                 self.log_api(dll, n, format!("h {h:#x}, attribute {attr:#x}, {cells} cell(s)"), if console { "1".into() } else { "0 (not a console output handle)".to_string() });
                 self.ret(if console { 1 } else { 0 });
             }
+            (_, "OpenThread") => {
+                let tid = self.arg(2) as u32;
+                let h = if tid == 0 {
+                    0
+                } else {
+                    let h = self.next_handle;
+                    self.next_handle += 4;
+                    h
+                };
+                self.log_api(
+                    dll,
+                    n,
+                    format!("access {:#x}, inherit {}, thread {tid}", self.arg(0), self.arg(1)),
+                    if h == 0 { "0 (no such thread)".to_string() } else { format!("handle {h:#x} (fake)") },
+                );
+                self.ret(h);
+            }
             (_, "SetConsoleMode") => {
                 let h = self.arg(0) as u32;
                 let console = matches!(h, 0x7 | 0xB | 0xF);
@@ -6513,6 +6543,13 @@ impl Emu {
             _ => {
                 self.cpu.last_error = 127; // PROC_NOT_FOUND
                 self.report.unsupported.push(format!("unstubbed API {dll}!{n} (returned failure; coverage limit)"));
+                {
+                    let key = format!("{dll}!{n}");
+                    match self.report.not_implemented.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, c)) => *c += 1,
+                        None => self.report.not_implemented.push((key, 1)),
+                    }
+                }
                 self.log_api(dll, n, "(unstubbed)".into(), "0 (failure - not implemented)".into());
                 self.ret(0);
             }
@@ -7330,7 +7367,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None,
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, not_implemented: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
