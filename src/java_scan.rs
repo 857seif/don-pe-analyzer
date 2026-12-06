@@ -468,8 +468,12 @@ pub fn scan(bytes: &[u8]) -> JavaReport {
     }
 }
 
+pub fn coverage(r: &JavaReport) -> String {
+    format!("{} API rule(s) and {} string rule(s) matched against {} class(es) in {} entry(ies)", APIS.len(), STRS.len(), r.classes, r.entries)
+}
+
 pub fn quiet_line(r: &JavaReport) -> String {
-    format!("no findings: {} API rule(s) and {} string rule(s) matched against {} class(es) in {} entry(ies)", APIS.len(), STRS.len(), r.classes, r.entries)
+    format!("no findings: {}", coverage(r))
 }
 
 pub fn print_human(r: &JavaReport) {

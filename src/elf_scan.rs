@@ -281,12 +281,14 @@ pub fn scan(b: &[u8]) -> Result<ElfReport, String> {
 
 fn yn(v: bool) -> &'static str { if v { "yes" } else { "no" } }
 
-pub fn findings_line(r: &ElfReport) -> String {
+pub fn coverage(r: &ElfReport) -> String {
     format!(
         "findings : none across {} section(s), {} imported and {} exported symbol(s) read; the hardening flags above are the whole of what was judged",
         r.sections.len(), r.imported.len(), r.exported.len()
     )
 }
+
+pub fn findings_line(r: &ElfReport) -> String { coverage(r) }
 
 pub fn report(b: &[u8]) -> String {
     match scan(b) {

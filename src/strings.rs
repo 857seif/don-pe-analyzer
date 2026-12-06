@@ -199,12 +199,16 @@ fn url_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
 }
 
-pub fn summary_line(found: usize, min: usize, bytes: usize) -> String {
+pub fn coverage(found: usize, min: usize, bytes: usize) -> String {
     if found == 0 {
         format!("no string of at least {min} character(s) found in {bytes} byte(s) read; shorter runs were not counted")
     } else {
-        format!("read: {found} string(s) of at least {min} character(s) from {bytes} byte(s)")
+        format!("{found} string(s) of at least {min} character(s) from {bytes} byte(s)")
     }
+}
+
+pub fn summary_line(found: usize, min: usize, bytes: usize) -> String {
+    if found == 0 { coverage(found, min, bytes) } else { format!("read: {}", coverage(found, min, bytes)) }
 }
 
 pub fn parse_ipv4(tok: &str) -> Option<String> {

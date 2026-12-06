@@ -389,6 +389,10 @@ pub fn parse_metadata(md: &[u8]) -> Option<DotnetInfo> {
     })
 }
 
+pub fn coverage(d: &DotnetInfo) -> String {
+    format!("types     : {} ({} methods)", d.types_total, d.methods_total)
+}
+
 pub fn info(p: &Parsed) -> Option<DotnetInfo> {
     let clr = p.clr.as_ref()?;
     let off = p.rva_to_offset(clr.metadata_rva)?;

@@ -261,14 +261,16 @@ pub fn endpoints_from_file(p: &Parsed, io: &crate::strings::Iocs) -> EndpointSca
 
 /// The lines a reader needs, including the "nothing there" case: it names the
 /// regions that were read, so an empty result is not mistaken for a clean file.
-pub fn header_line(s: &EndpointScan) -> String {
+pub fn coverage(s: &EndpointScan) -> String {
     if s.endpoints.is_empty() {
-        format!("Endpoints: none found in the bytes that were read: {} URL, IP, domain or email value(s) came out of the strings.\n", s.candidates)
+        format!("Endpoints: none found in the bytes that were read: {} URL, IP, domain or email value(s) came out of the strings.", s.candidates)
     } else {
         let f = s.families.len();
-        format!("Endpoints: {} found across {} {}:\n", s.endpoints.len(), f, if f == 1 { "family" } else { "families" })
+        format!("Endpoints: {} found across {} {}:", s.endpoints.len(), f, if f == 1 { "family" } else { "families" })
     }
 }
+
+pub fn header_line(s: &EndpointScan) -> String { format!("{}\n", coverage(s)) }
 
 pub fn report_text(s: &EndpointScan, max: usize) -> String {
     let mut o = String::new();
