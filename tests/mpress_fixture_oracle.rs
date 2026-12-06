@@ -29,7 +29,9 @@ fn mpress_real_fixture_payload_is_recovered_while_the_run_verdict_stays_partial(
     );
     assert!(o.status.success(), "{text}");
     assert!(text.contains("verdict: PARTIAL MEMORY IMAGE"), "{text}");
-    assert!(text.contains("5382533 instructions"), "{text}");
+    assert!(text.contains("sample called ExitProcess (code 1)"), "{text}");
+    assert!(text.contains("GetModuleHandleA(mscoree.dll"), "the run asked for the CLR and got nothing back: {text}");
+    assert!(text.contains("-> 0x0"), "the mscoree lookup returned NULL: {text}");
     assert!(!text.to_lowercase().contains("unpacked"), "{text}");
     assert!(text.contains("the stub produced a complete PE"), "{text}");
     assert!(text.contains("entry RVA 0x2e5e"), "{text}");
