@@ -158,6 +158,15 @@ pub struct RunFacts {
     /// (step, distinct instruction addresses executed so far), sampled; empty when
     /// the run kept no such series
     pub exec_growth: Vec<(u64, u64)>,
+    /// (address, executions, first step, last step) for the addresses the emulator
+    /// watched. None when the run kept no counts, which is not the same as zero.
+    pub watched: Option<Vec<(u64, u64, Option<u64>, Option<u64>)>>,
+    /// image data the run read outside the pages it executed, as
+    /// (step, address, bytes read). None when the run kept no such log.
+    pub data_refs: Option<Vec<(u64, u64, Vec<u8>)>>,
+    /// every import the image declares, as (dll, name, slot address, the target in
+    /// the slot when the run stopped). An empty list is "the run exported no table".
+    pub imports: Vec<(String, String, u64, Option<u64>)>,
 }
 
 impl RunFacts {
@@ -407,6 +416,185 @@ fn bytes_at<'a>(run: &'a RunFacts, va: u64) -> Option<&'a [u8]> {
     run.code_at.iter().find(|(a, _)| *a == va).map(|(_, b)| b.as_slice()).filter(|b| !b.is_empty())
 }
 
+/// The section an address sits in, read from the file's section table. The run's
+/// own section index is a second reading of the same fact; when the two disagree
+/// both are printed and neither is preferred, so this module never says an address
+/// left a section without having checked the table.
+fn section_of_va(img: &Image, va: u64) -> Option<usize> {
+    va.checked_sub(img.base).and_then(|r| img.section_of(r)).map(|(i, _)| i)
+}
+
+fn section_text(img: &Image, va: u64, recorded: Option<usize>) -> String {
+    match (section_of_va(img, va), recorded) {
+        (Some(t), Some(r)) if t != r => format!(
+            "{} by the section table and {} by the run's own index, and both are printed",
+            section_label(img, t),
+            section_label(img, r)
+        ),
+        (Some(t), _) => section_label(img, t),
+        (None, Some(r)) => format!(
+            "outside every section in the table, though the run's own index says {}",
+            section_label(img, r)
+        ),
+        (None, None) => "outside every section in the table".to_string(),
+    }
+}
+
+/// The execution counts the emulator kept for the 16 bytes starting at `va`, as
+/// (address, executions). None when the run kept no counts covering that window,
+/// which is not the same fact as zero executions.
+fn watch_window(run: &RunFacts, va: u64) -> Option<Vec<(u64, u64)>> {
+    let w = run.watched.as_ref()?;
+    if !w.iter().any(|(a, _, _, _)| *a == va) {
+        return None;
+    }
+    Some(
+        (va..va.saturating_add(16))
+            .map(|a| {
+                let hits = w.iter().find(|(x, _, _, _)| *x == a).map(|(_, h, _, _)| *h).unwrap_or(0);
+                (a, hits)
+            })
+            .collect(),
+    )
+}
+
+/// One hop of a chain followed out of a transfer target: control moved from `from`
+/// to `to`, and whether that came from the run's own transfer log or from the bytes
+/// the run left behind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hop {
+    pub from: u64,
+    pub to: u64,
+    pub by: String,
+    pub from_run: bool,
+    pub step: Option<u64>,
+    pub bytes: Vec<u8>,
+}
+
+fn jmp_rel32(b: &[u8]) -> Option<i64> {
+    if b.len() >= 5 && b[0] == 0xe9 {
+        Some(i32::from_le_bytes([b[1], b[2], b[3], b[4]]) as i64)
+    } else {
+        None
+    }
+}
+
+fn next_hop(run: &RunFacts, va: u64) -> Option<Hop> {
+    // the run's own record first: it is what actually happened
+    if let Some(t) = run.transfers.iter().find(|t| t.from == va) {
+        let bytes = if t.to_bytes.is_empty() {
+            bytes_at(run, t.to).map(|b| b.to_vec()).unwrap_or_default()
+        } else {
+            t.to_bytes.clone()
+        };
+        return Some(Hop { from: t.from, to: t.to, by: format!("{} taken from a {}", t.kind, t.via), from_run: true, step: Some(t.step), bytes });
+    }
+    // otherwise the bytes: only a direct rel32 jump is followed, and it is labelled
+    let b = bytes_at(run, va)?;
+    let d = jmp_rel32(b)?;
+    let to = (va as i64 + 5 + d) as u64;
+    Some(Hop {
+        from: va,
+        to,
+        by: "jmp rel32, read from the bytes because the run recorded no transfer from there".to_string(),
+        from_run: false,
+        step: None,
+        bytes: bytes_at(run, to).map(|x| x.to_vec()).unwrap_or_default(),
+    })
+}
+
+/// Follow a chain out of a handover target, up to `hops` deep. It stops when the
+/// run kept no bytes and recorded no transfer at the current address.
+pub fn follow_chain(run: &RunFacts, start_va: u64, hops: usize) -> Vec<Hop> {
+    let mut out = Vec::new();
+    let mut cur = start_va;
+    for _ in 0..hops {
+        match next_hop(run, cur) {
+            Some(h) => {
+                cur = h.to;
+                out.push(h);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// The chain in one line per hop, and what it amounts to. The reading is printed,
+/// never asserted: the same two jumps fit a dispatcher trampoline and a prologue
+/// the mutation engine split in two.
+fn chain_lines(img: &Image, run: &RunFacts, start_va: u64, hops: usize) -> Vec<String> {
+    let rva = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
+    let chain = follow_chain(run, start_va, hops);
+    if chain.is_empty() {
+        return vec![format!("chain: the run kept nothing at {} to follow, so this is not measured", rva(start_va))];
+    }
+    let mut lines = Vec::new();
+    let mut shaped = 0usize;
+    for (i, h) in chain.iter().enumerate() {
+        let shape = is_dispatcher_trampoline(&h.bytes);
+        if shape {
+            shaped += 1;
+        }
+        lines.push(format!(
+            "chain hop {}: {} to {} by {}{}; the bytes there are {}",
+            i + 1,
+            rva(h.from),
+            rva(h.to),
+            h.by,
+            h.step.map(|s| format!(" at step {s}")).unwrap_or_default(),
+            if h.bytes.is_empty() {
+                "not kept by the run".to_string()
+            } else if shape {
+                format!("{}, push rbp then jmp with no frame setup: the same dispatcher shape", hex_head(&h.bytes))
+            } else {
+                format!("{}, which is not the dispatcher shape", hex_head(&h.bytes))
+            }
+        ));
+    }
+    lines.push(if shaped == chain.len() {
+        format!("chain: all {} hop(s) kept the dispatcher shape, which is what following a dispatcher looks like; a split prologue would reach its second half and stop", chain.len())
+    } else {
+        let first_other = chain.iter().find(|h| !is_dispatcher_trampoline(&h.bytes));
+        format!(
+            "chain: {} of {} hop(s) kept the dispatcher shape; the first that did not is at {}",
+            shaped,
+            chain.len(),
+            first_other.map(|h| rva(h.to)).unwrap_or_default()
+        )
+    });
+    lines
+}
+
+/// How many import slots were bound when the run stopped. Printed beside the
+/// handover and never folded into a verdict: a call through an unbound slot cannot
+/// reach the program's API, so a run that stops with slots unbound has no import
+/// call to show, and that absence is not evidence against an entry.
+fn import_state_line(run: &RunFacts) -> String {
+    if run.imports.is_empty() {
+        return "imports at the stop: the run exported no import table, so how many were bound is not measured".to_string();
+    }
+    let total = run.imports.len();
+    let bound = run.imports.iter().filter(|(_, _, _, b)| b.is_some()).count();
+    let unbound: Vec<String> = run
+        .imports
+        .iter()
+        .filter(|(_, _, _, b)| b.is_none())
+        .map(|(d, n, _, _)| format!("{d}!{n}"))
+        .collect();
+    let mut s = format!("imports at the stop: {bound} of {total} slot(s) bound, {} unbound", total - bound);
+    if !unbound.is_empty() {
+        let head: Vec<&str> = unbound.iter().take(4).map(|x| x.as_str()).collect();
+        s.push_str(&format!(
+            " (first: {}{})",
+            head.join(", "),
+            if unbound.len() > head.len() { format!(", and {} more", unbound.len() - head.len()) } else { String::new() }
+        ));
+        s.push_str("; a call through an unbound slot cannot reach the program's API, so no import call after the handover is not evidence against an entry");
+    }
+    s
+}
+
 /// One condition the handover has to meet, with its result. `pass` is None when
 /// the run did not record what the condition needs: not measured is not a fail,
 /// and it is not a pass either.
@@ -439,10 +627,11 @@ pub struct Handover {
 }
 
 fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
+    let rva = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
     let mut checks = vec![Check {
         name: "a, a transfer into bytes the run wrote",
         pass: Some(t.to_written),
-        detail: format!("the transfer at step {} landed on {:#x}, whose byte the run wrote before it ran", t.step, t.to),
+        detail: format!("the transfer at step {} landed on {}, whose byte the run wrote before it ran", t.step, rva(t.to)),
         decides: true,
     }];
     let wx_steps: Option<Vec<u64>> = run.wx_events.as_ref().map(|v| v.iter().map(|e| e.0).collect());
@@ -502,53 +691,145 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
             detail: "the API log hit its cap, so calls after it are not recorded".to_string(),
             decides: true,
         }
+    } else if run.exec_growth.is_empty() {
+        // no call and no series: nothing here was measured, and a run that stops with
+        // its imports unbound has no call to show, which is not the same as a failure
+        Check {
+            name: "c, API calls or a stable stretch after the transfer",
+            pass: None,
+            detail: format!(
+                "no API call after step {} and the run kept no series of new addresses to test a stable stretch, so this is not measured; {} step(s) ran after the transfer",
+                t.step,
+                run.steps.saturating_sub(t.step)
+            ),
+            decides: true,
+        }
     } else {
         Check {
             name: "c, API calls or a stable stretch after the transfer",
             pass: Some(false),
             detail: format!(
-                "0 API calls after step {}, {} step(s) ran after it, and {}",
+                "0 API calls after step {}, {} step(s) ran after it, and the sampled series of new addresses does not grow throughout",
                 t.step,
-                run.steps.saturating_sub(t.step),
-                if run.exec_growth.is_empty() {
-                    "the run kept no series of new addresses to test a stable stretch"
-                } else {
-                    "the sampled series does not show new addresses throughout"
-                }
+                run.steps.saturating_sub(t.step)
             ),
             decides: true,
         }
     });
-    let sec = t.to_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
-    let in_protector = t.to_sec.and_then(|i| img.sections.get(i)).map(|s| is_protector_name(&s.name));
+    // d is informational: the section is read from the table, and membership of a
+    // protector section never decides, because on a build that decrypts its whole
+    // section before the handoff the program's own code sits inside it too.
+    let in_protector = section_of_va(img, t.to).and_then(|i| img.sections.get(i)).map(|s| is_protector_name(&s.name));
     checks.push(Check {
         name: "d, target outside the protector's own sections",
         pass: in_protector.map(|b| !b),
-        detail: format!("the target is in {sec}"),
+        detail: format!("the target is in {}", section_text(img, t.to, t.to_sec)),
         decides: false,
     });
+    // e is informational: the byte shape fits both a dispatcher trampoline and a
+    // prologue the mutation engine split, so it is printed and never decides.
     let tb = if t.to_bytes.is_empty() { bytes_at(run, t.to) } else { Some(t.to_bytes.as_slice()) };
     checks.push(match tb {
         Some(b) if is_dispatcher_trampoline(b) => Check {
-            name: "e, target is not the protector's dispatcher trampoline",
+            name: "e, the target's byte shape",
             pass: Some(false),
-            detail: format!("the target starts {}, push rbp then jmp with no frame setup, the dispatcher shape", hex_head(b)),
-            decides: true,
+            detail: format!(
+                "the target starts {}, push rbp then jmp with no frame setup: the dispatcher trampoline shape. A prologue the mutation engine split in two has the same shape, so this is reported and does not decide",
+                hex_head(b)
+            ),
+            decides: false,
         },
         Some(b) => Check {
-            name: "e, target is not the protector's dispatcher trampoline",
+            name: "e, the target's byte shape",
             pass: Some(true),
-            detail: format!("the target starts {}, not the dispatcher shape", hex_head(b)),
-            decides: true,
+            detail: format!("the target starts {}, not the dispatcher trampoline shape", hex_head(b)),
+            decides: false,
         },
         None => Check {
-            name: "e, target is not the protector's dispatcher trampoline",
+            name: "e, the target's byte shape",
             pass: None,
             detail: "the run kept no bytes at the target".to_string(),
-            decides: true,
+            decides: false,
         },
     });
-    let certified = checks.iter().filter(|c| c.decides).all(|c| c.pass == Some(true));
+    // f decides: a dispatcher round trip comes back to the target and resumes in its
+    // first bytes once per round, while a split prologue resumes there once.
+    let window = watch_window(run, t.to);
+    let back_into: Vec<(u64, u64)> = match section_of_va(img, t.from) {
+        Some(src) => run.transfers.iter().filter(|x| x.step > t.step).filter(|x| section_of_va(img, x.to) == Some(src)).map(|x| (x.step, x.to)).collect(),
+        None => Vec::new(),
+    };
+    let returns_measured = !run.transfers.is_empty() && run.transfers_dropped == 0;
+    let returns_back = format!(
+        "{} transfer(s) after it went back into {}",
+        back_into.len(),
+        section_text(img, t.from, t.from_sec)
+    );
+    let (f_pass, f_detail) = match &window {
+        Some(w) => {
+            let (busy_va, busy_hits) = w.iter().copied().max_by_key(|(_, h)| *h).unwrap_or((t.to, 0));
+            let pass = busy_hits <= 1 && back_into.is_empty();
+            (
+                Some(pass),
+                format!(
+                    "the target's first 16 bytes were watched: the busiest, {}, ran {} time(s); a split prologue resumes there once, a dispatcher round trip once per round, and {}",
+                    rva(busy_va),
+                    busy_hits,
+                    returns_back
+                ),
+            )
+        }
+        None if returns_measured => (
+            Some(back_into.is_empty()),
+            format!("the run kept no execution counts for the target's bytes, so only the transfer log speaks: {returns_back}"),
+        ),
+        None => (
+            None,
+            format!("the run kept no execution counts for the target's bytes and dropped transfers, so neither reading is available; {returns_back}"),
+        ),
+    };
+    checks.push(Check { name: "f, the run does not come back to the transfer target", pass: f_pass, detail: f_detail, decides: true });
+    // g decides: program code reaches the world outside itself, a dispatcher does not.
+    let data_after: Vec<&(u64, u64, Vec<u8>)> = run.data_refs.as_ref().map(|v| v.iter().filter(|(s, _, _)| *s > t.step).collect()).unwrap_or_default();
+    let (g_pass, g_detail) = if api_after > 0 || !data_after.is_empty() {
+        let first = data_after.first().map(|(s, va, b)| {
+            format!(
+                ", and it read image data at {} at step {}{}",
+                rva(*va),
+                s,
+                if b.is_empty() { String::new() } else { format!(" ({} byte(s) starting {})", b.len(), hex_head(b)) }
+            )
+        });
+        (
+            Some(true),
+            format!(
+                "{api_after} API call(s) after step {}{}",
+                t.step,
+                first.unwrap_or_else(|| ", and the run recorded no image data read after it".to_string())
+            ),
+        )
+    } else if run.data_refs.is_some() && !run.api_capped {
+        (
+            Some(false),
+            format!("no API call and no image data read after step {}, and both logs were kept", t.step),
+        )
+    } else {
+        (
+            None,
+            format!(
+                "neither reading is available: the run kept {} and {}",
+                if run.data_refs.is_some() { "an image data read log with nothing after the transfer" } else { "no log of image data reads" },
+                if run.api_capped { "an API log that hit its cap" } else { "an API log with nothing after the transfer" }
+            ),
+        )
+    };
+    checks.push(Check { name: "g, after the transfer the code reads image data or calls an import", pass: g_pass, detail: g_detail, decides: true });
+    // A deciding check that could not be measured does not block certification: it is
+    // named as not measured on the entry line instead. A deciding check that failed
+    // always does. One behavioural check must have passed, or nothing was measured.
+    let failed = checks.iter().any(|c| c.decides && c.pass == Some(false));
+    let passed = checks.iter().filter(|c| c.decides && c.pass == Some(true)).count();
+    let certified = !failed && passed >= 2;
     Handover { transfer: t.clone(), checks, certified }
 }
 
@@ -668,6 +949,7 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
             stop.map(|c| c.label()).unwrap_or("the emulator recorded no class for this stop")
         ));
         lines.push(wx_second_source(img, run, None));
+        lines.push(import_state_line(run));
         lines.push("entry: none, no transfer into bytes the run wrote was recorded. That is what this run showed, not a missing result".to_string());
         return (lines, false, None);
     };
@@ -703,16 +985,13 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
         "no transfer passed every deciding check; the latest one is detailed below".to_string()
     });
     let t = &h.transfer;
-    let from = t.from_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
-    let to = t.to_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
-    let rva = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
     lines.push(format!(
         "handover: step {}, from {} ({}) to {} ({}), a {} taken from a {}; the target byte was {}",
         t.step,
-        rva(t.from),
-        from,
-        rva(t.to),
-        to,
+        rva0(t.from),
+        section_text(img, t.from, t.from_sec),
+        rva0(t.to),
+        section_text(img, t.to, t.to_sec),
         t.kind,
         t.via,
         if t.to_written { "written by the run" } else { "present in the file" }
@@ -721,23 +1000,42 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
         lines.push(c.line());
     }
     lines.push(wx_second_source(img, run, Some(t.to)));
+    for l in chain_lines(img, run, t.to, 5) {
+        lines.push(l);
+    }
+    lines.push(import_state_line(run));
+    let short = |n: &'static str| n.split(',').next().unwrap_or(n).to_string();
+    let deciding: Vec<&Check> = h.checks.iter().filter(|c| c.decides).collect();
+    let passed_names: Vec<String> = deciding.iter().filter(|c| c.pass == Some(true)).map(|c| short(c.name)).collect();
+    let missing: Vec<String> = deciding.iter().filter(|c| c.pass.is_none()).map(|c| short(c.name)).collect();
+    let failed: Vec<String> = deciding.iter().filter(|c| c.pass == Some(false)).map(|c| short(c.name)).collect();
     let entry = t.to.checked_sub(img.base);
     if h.certified {
+        if missing.is_empty() {
+            lines.push(format!(
+                "entry: {} is certified by behaviour, condition(s) {} all passed; d and e are reported above and do not decide it",
+                rva0(t.to),
+                passed_names.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "entry: {} is certified by behaviour, with condition(s) {} not measured; condition(s) {} passed. Not measured is neither a pass nor a failure, and d and e are reported above and do not decide it",
+                rva0(t.to),
+                missing.join(", "),
+                passed_names.join(", ")
+            ));
+        }
+    } else if !failed.is_empty() {
         lines.push(format!(
-            "entry: {} is certified by behaviour, conditions a, b and c all passed; condition d is reported above and does not decide it",
-            rva(t.to)
+            "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry. That is what this run showed, not a missing result",
+            rva0(t.to),
+            failed.join(", ")
         ));
     } else {
-        let bad: Vec<&str> = h
-            .checks
-            .iter()
-            .filter(|c| c.decides && c.pass != Some(true))
-            .map(|c| c.name.split(',').next().unwrap_or(c.name))
-            .collect();
         lines.push(format!(
-            "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry. That is what this run showed, not a missing result: a run that stays inside the protector's runtime shows no entry",
-            rva(t.to),
-            bad.join(", ")
+            "entry: none certified. The latest transfer into written bytes is at {}, and no behavioural check after it could be measured ({}), so nothing about it is claimed either way. That is what this run showed, not a missing result",
+            rva0(t.to),
+            if missing.is_empty() { "none passed".to_string() } else { format!("{} not measured", missing.join(", ")) }
         ));
     }
     (lines, h.certified, if h.certified { entry } else { None })
@@ -809,7 +1107,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         if let Some(b) = bytes_at(run, img.base + c.rva) {
             if is_dispatcher_trampoline(b) {
                 dispatcher_note = Some(format!(
-                    "no entry candidate: the address the run reached at RVA {:#x} starts {}, push rbp then jmp with no frame setup. That is the protector's dispatcher code, not an entry, so it is not presented as a candidate",
+                    "no entry candidate offered: the address the run reached at RVA {:#x} starts {}, push rbp then jmp with no frame setup. That is the shape of the protector's dispatcher trampoline and the same shape a prologue has when the mutation engine splits the push from the rest, so the shape alone does not settle what it is. It is not offered as a candidate here; the handover checks below decide it on behaviour",
                     c.rva,
                     hex_head(b)
                 ));
@@ -1484,7 +1782,7 @@ mod tests {
             kind: "jmp",
             via: "register",
             to_written: written,
-            from_sec: Some(1),
+            from_sec: Some(0),
             to_sec: Some(1),
             to_bytes: bytes.to_vec(),
         }
@@ -1514,7 +1812,8 @@ mod tests {
         };
         let j = journal(&img, &vec![0u8; 0x400], &run);
         let text = j.text();
-        assert!(text.contains("no entry candidate: the address the run reached at RVA 0x1ba209 starts 55 e9"), "{text}");
+        assert!(text.contains("no entry candidate offered: the address the run reached at RVA 0x1ba209 starts 55 e9"), "{text}");
+        assert!(text.contains("the shape alone does not settle what it is"), "{text}");
         assert!(!text.contains("heuristic candidate: RVA"), "{text}");
         assert!(j.candidate.is_none());
     }
@@ -1553,13 +1852,15 @@ mod tests {
         assert_eq!(j.entry_rva, None);
         let text = j.text();
         assert!(text.contains("handover check, b, no write-then-execute after the transfer: FAIL"), "{text}");
-        assert!(text.contains("handover check, c, API calls or a stable stretch after the transfer: FAIL"), "{text}");
+        assert!(text.contains("handover check, c, API calls or a stable stretch after the transfer: not measured"), "{text}");
         assert!(text.contains("entry: none certified"), "{text}");
-        assert!(text.contains("condition(s) b, c did not pass"), "{text}");
+        assert!(text.contains("condition(s) b did not pass"), "{text}");
     }
 
     #[test]
-    fn written_bytes_alone_do_not_certify() {
+    fn the_dispatcher_shape_is_information_and_does_not_refuse_an_entry() {
+        // the same two jumps fit a dispatcher trampoline and a prologue the mutation
+        // engine split, so the shape is printed and never decides on its own
         let img = handoff_image();
         let run = RunFacts {
             steps: 5_000,
@@ -1569,8 +1870,13 @@ mod tests {
             ..Default::default()
         };
         let h = handover(&img, &run).expect("handover");
-        assert!(!h.certified, "a and b and c pass but the target is the dispatcher trampoline");
-        assert!(journal(&img, &vec![0u8; 0x400], &run).text().contains("e, target is not the protector's dispatcher trampoline: FAIL"));
+        assert!(h.certified, "a, b and c passed, and the shape is not allowed to refuse it");
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("handover check, e, the target's byte shape: FAIL"), "{text}");
+        assert!(text.contains("does not decide"), "{text}");
+        assert!(text.contains("entry: RVA 0xa1000 is certified by behaviour"), "{text}");
+        assert!(text.contains("condition(s) a, b, c, f, g all passed"), "{text}");
+        assert!(text.contains("d and e are reported above and do not decide it"), "{text}");
     }
 
     #[test]
@@ -1583,10 +1889,11 @@ mod tests {
             ..Default::default()
         };
         let h = handover(&img, &run).expect("handover");
-        assert!(!h.certified);
+        assert!(h.certified, "a and c passed; what could not be measured is named, not counted as a failure");
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
         assert!(text.contains("b, no write-then-execute after the transfer: not measured"), "{text}");
-        assert!(text.contains("e, target is not the protector's dispatcher trampoline: not measured"), "{text}");
+        assert!(text.contains("e, the target's byte shape: not measured"), "{text}");
+        assert!(text.contains("Not measured is neither a pass nor a failure"), "{text}");
     }
 
     #[test]
@@ -1667,6 +1974,191 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_site_that_runs_again_fails_f() {
+        // a dispatcher round trip comes back to the target and resumes once per round
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_1006, 40, Some(400), Some(4_900)),
+            ]),
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(!h.certified, "the code came back to the target 40 times");
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("handover check, f, the run does not come back to the transfer target: FAIL"), "{text}");
+        assert!(text.contains("ran 40 time(s)"), "{text}");
+        assert!(text.contains("condition(s) f did not pass"), "{text}");
+    }
+
+    #[test]
+    fn a_resume_site_that_runs_once_passes_f() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_1006, 1, Some(101), Some(101)),
+            ]),
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(h.certified, "{h:?}");
+        assert!(journal(&img, &vec![0u8; 0x400], &run).text().contains("f, the run does not come back to the transfer target: pass"));
+    }
+
+    #[test]
+    fn no_watch_and_a_dropped_transfer_log_leaves_f_not_measured() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            transfers_dropped: 2,
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("handover check, f, the run does not come back to the transfer target: not measured"), "{text}");
+        assert!(text.contains("dropped transfers"), "{text}");
+    }
+
+    #[test]
+    fn unbound_imports_are_printed_beside_the_handover_and_do_not_fail_g() {
+        // 67 of 71 unbound at the stop: a call through an unbound slot cannot reach
+        // the program's API, so no import call is not evidence against an entry
+        let img = handoff_image();
+        let imports = vec![
+            ("KERNEL32.dll".to_string(), "GetProcAddress".to_string(), 0x1_4000_1000u64, Some(0x1_4060_0000u64)),
+            ("KERNEL32.dll".to_string(), "LoadLibraryA".to_string(), 0x1_4000_1008, Some(0x1_4060_0100)),
+            ("USER32.dll".to_string(), "MessageBoxA".to_string(), 0x1_4000_1010, None),
+            ("USER32.dll".to_string(), "GetDC".to_string(), 0x1_4000_1018, None),
+            ("ADVAPI32.dll".to_string(), "RegOpenKeyExA".to_string(), 0x1_4000_1020, None),
+            ("ADVAPI32.dll".to_string(), "RegQueryValueExA".to_string(), 0x1_4000_1028, None),
+        ];
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            imports,
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(h.certified, "f measured, g not measured: that is not a failure");
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("imports at the stop: 2 of 6 slot(s) bound, 4 unbound"), "{text}");
+        assert!(text.contains("USER32.dll!MessageBoxA"), "{text}");
+        assert!(text.contains("not evidence against an entry"), "{text}");
+        assert!(text.contains("g, after the transfer the code reads image data or calls an import: not measured"), "{text}");
+    }
+
+    #[test]
+    fn an_image_data_read_after_the_transfer_passes_g() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![(400, 0x1_400A_4000, b"license".to_vec())]),
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("g, after the transfer the code reads image data or calls an import: pass"), "{text}");
+        assert!(text.contains("RVA 0xa4000"), "{text}");
+        assert!(text.contains("6c 69 63 65 6e 73 65"), "{text}");
+    }
+
+    #[test]
+    fn a_deciding_check_that_was_kept_and_found_nothing_fails_g() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![]),
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("g, after the transfer the code reads image data or calls an import: FAIL"), "{text}");
+        assert!(text.contains("both logs were kept"), "{text}");
+    }
+
+    #[test]
+    fn the_chain_follows_the_jumps_and_asserts_neither_reading() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![
+                tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP),
+                tr(120, 0x1_400A_1000, 0x1_400A_2000, true, &TRAMP),
+                tr(140, 0x1_400A_2000, 0x1_400A_3000, true, &FN_BYTES),
+            ],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("chain hop 1: RVA 0xa1000 to RVA 0xa2000 by jmp taken from a register at step 120"), "{text}");
+        assert!(text.contains("chain hop 2: RVA 0xa2000 to RVA 0xa3000"), "{text}");
+        assert!(text.contains("chain: 1 of 2 hop(s) kept the dispatcher shape; the first that did not is at RVA 0xa3000"), "{text}");
+    }
+
+    #[test]
+    fn a_chain_with_nothing_kept_says_not_measured() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &[])],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("chain: the run kept nothing at RVA 0xa1000 to follow, so this is not measured"), "{text}");
+    }
+
+    #[test]
+    fn a_section_index_that_disagrees_with_the_table_prints_both() {
+        let img = handoff_image();
+        let mut t = tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES);
+        t.to_sec = Some(0); // the run says .boot; the table says .themida
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![t],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains(".themida by the section table and .boot by the run's own index, and both are printed"), "{text}");
+    }
+
+    #[test]
+    fn a_target_in_a_section_is_never_called_outside_every_section() {
+        let img = handoff_image();
+        let mut t = tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES);
+        t.to_sec = None; // the run recorded no index, but the table holds the address
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![t],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("to RVA 0xa1000 (.themida)"), "{text}");
+        assert!(!text.contains("to RVA 0xa1000 (outside every section"), "{text}");
+    }
+
+    #[test]
     fn the_static_address_is_printed_beside_the_run_and_never_replaces_it() {
         let img = handoff_image();
         let base = RunFacts {
@@ -1683,7 +2175,7 @@ mod tests {
         let text = journal(&img, &vec![0u8; 0x400], &other).text();
         assert!(text.contains("they DISAGREE, both are reported, neither is preferred"), "{text}");
         assert!(text.contains("entry: RVA 0xa1000 is certified"), "{text}");
-        let none = RunFacts { api_steps: vec![], ..base };
+        let none = RunFacts { api_steps: vec![], wx_events: Some(vec![(90, 0x1_400A_1000, 16), (400, 0x1_400A_9000, 16)]), ..base };
         let text = journal(&img, &vec![0u8; 0x400], &none).text();
         assert!(text.contains("the run certified no entry, so it neither confirms nor contradicts"), "{text}");
         assert!(text.contains("not a missing result"), "{text}");
