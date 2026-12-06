@@ -285,19 +285,24 @@ pub const SIGNATURES: &[&str] = &[
 /// The lines the carve command prints, including the empty case: it names how
 /// many bytes were read, at which offsets, against how many signatures and with
 /// which extra passes, so "nothing found" is a result rather than a gap.
+/// The two extra passes, and whether the size cap let them run. One function so the
+/// found and empty reports cannot describe the same passes differently.
+pub fn passes_for(len: usize) -> String {
+    if len > 128 << 20 {
+        "a base64 pass and a single-byte XOR pass, both skipped over the 128 MB cap".to_string()
+    } else {
+        "a base64 pass and a single-byte XOR pass over every byte".to_string()
+    }
+}
+
 pub fn report_text(data: &[u8], list: &[Payload]) -> String {
     if list.is_empty() {
-        let xor = if data.len() > 128 << 20 {
-            "a single-byte XOR pass skipped over the 128 MB cap".to_string()
-        } else {
-            "a single-byte XOR pass over every byte".to_string()
-        };
         return format!(
-            "no embedded payloads found: {} byte(s) read, every offset after 0 tried against {} signature(s) ({}), plus a base64 pass and {}. The file itself is not counted as its own payload, and nothing was executed.",
+            "no embedded payloads found: {} byte(s) read, every offset after 0 tried against {} signature(s) ({}), plus {}. The file itself is not counted as its own payload, and nothing was executed.",
             data.len(),
             SIGNATURES.len(),
             SIGNATURES.join(", "),
-            xor
+            passes_for(data.len())
         );
     }
     let mut o = format!("{} embedded payload(s):\n", list.len());
@@ -313,9 +318,10 @@ pub fn report_text(data: &[u8], list: &[Payload]) -> String {
         ));
     }
     o.push_str(&format!(
-        "read from {} byte(s); {} signature(s) tried at every offset after 0, plus a base64 pass and a single-byte XOR pass. Nothing was executed.\n",
+        "read from {} byte(s); {} signature(s) tried at every offset after 0, plus {}. Nothing was executed.\n",
         data.len(),
-        SIGNATURES.len()
+        SIGNATURES.len(),
+        passes_for(data.len())
     ));
     o
 }
@@ -346,5 +352,16 @@ mod tests {
         let t = report_text(&data, &list);
         assert!(t.contains("ZIP archive"), "{t}");
         assert!(t.contains(&format!("read from {} byte(s)", data.len())), "{t}");
+    }
+}
+
+#[cfg(test)]
+mod passes_tests {
+    use super::*;
+
+    #[test]
+    fn the_passes_line_says_when_the_cap_stopped_them() {
+        assert_eq!(passes_for(1024), "a base64 pass and a single-byte XOR pass over every byte");
+        assert_eq!(passes_for((128 << 20) + 1), "a base64 pass and a single-byte XOR pass, both skipped over the 128 MB cap");
     }
 }
