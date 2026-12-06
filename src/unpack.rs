@@ -927,12 +927,15 @@ fn recovered_that_reparse(facts: &UnpackFacts) -> usize {
         .count()
 }
 
-fn run_is_unfinished(stop: &str) -> bool {
-    stop.contains("coverage limit")
-        || stop.contains("step limit")
-        || stop.contains("step budget")
-        || stop.contains("unsupported")
-        || stop.contains("direct syscall")
+fn run_is_unfinished(class: Option<crate::emu::StopClass>) -> bool {
+    !matches!(class, Some(crate::emu::StopClass::CleanExit))
+}
+
+fn unfinished_basis(class: Option<crate::emu::StopClass>) -> String {
+    match class {
+        Some(c) => format!("the emulator's stop class is \"{}\"", c.label()),
+        None => "the emulator recorded no stop class, and a run with no recorded class is treated as unfinished".to_string(),
+    }
 }
 
 fn pick_entry(
@@ -1660,11 +1663,12 @@ pub fn unpack_emu_facts(
             live.len()
         ));
     }
-    let partial = run_is_unfinished(&report.stop_reason);
+    let partial = run_is_unfinished(report.stop_class);
     if partial {
         out.push_str(&format!(
-            "\nthe run is unfinished, not a completed unpack: it stopped before the stub finished ({}). What is written below is what the stub had produced up to that point, not a complete image, and the entry point and imports are not claimed",
-            report.stop_reason
+            "\nthe run is unfinished, not a completed unpack: it stopped before the stub finished ({}). Decided by: {}. What is written below is what the stub had produced up to that point, not a complete image, and the entry point and imports are not claimed",
+            report.stop_reason,
+            unfinished_basis(report.stop_class)
         ));
         if let Some(line) = recent_line(&report) {
             out.push_str(&line);
@@ -4035,12 +4039,15 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_hit_its_step_cap_is_unfinished() {
-        assert!(run_is_unfinished("step limit reached (2000000 instructions)"));
-        assert!(run_is_unfinished("step budget raised from 100 to 200"));
-        assert!(run_is_unfinished("coverage limit reached at 0x401000"));
-        assert!(!run_is_unfinished("clean exit via the sentinel return address"));
-        assert!(!run_is_unfinished(""));
+    fn only_a_clean_exit_class_is_a_finished_run() {
+        use crate::emu::StopClass as C;
+        assert!(!run_is_unfinished(Some(C::CleanExit)));
+        for c in [C::ReturnedToLoader, C::StepLimit, C::CoverageLimit, C::UnsupportedInstruction, C::HandlerChainExhausted, C::StuckInstruction, C::FastFail, C::WaitingForInput, C::StackError, C::UserStop, C::WatchStop] {
+            assert!(run_is_unfinished(Some(c)), "{c:?}");
+        }
+        assert!(run_is_unfinished(None), "no recorded class defaults to unfinished");
+        assert!(unfinished_basis(None).contains("no stop class"));
+        assert!(unfinished_basis(Some(C::FastFail)).contains("fast fail"));
     }
 
     #[test]
