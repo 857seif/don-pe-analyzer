@@ -1944,6 +1944,46 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         text = text.replace(&format!("*({ty}*)({name})"), name);
     }
     let mut text = text.lines().map(|l| name_globals(d, l.to_string())).collect::<Vec<_>>().join("\n") + "\n";
+    if d.bits == 64 {
+        // A register that the body reads before anything in it writes is a parameter, and that
+        // is the only evidence there is: the calling convention says which registers carry
+        // arguments, but it does not say this function takes any. Stated on the declaration so
+        // a reader knows the signature was derived from the body rather than assumed.
+        let args = ["rcx", "rdx", "r8", "r9"];
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        let mut params: Vec<&str> = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("//") || t.ends_with(';') && !t.contains('=') && !t.contains('(') {
+                continue;
+            }
+            let (lhs, rhs) = t.split_once(" = ").unwrap_or(("", t));
+            if args.contains(&lhs) && written.insert(lhs.to_string()) {
+                continue;
+            }
+            for w in words(rhs) {
+                if let Some(a) = args.iter().find(|a| **a == w) {
+                    if !written.contains(*a) && !params.contains(a) {
+                        params.push(a);
+                    }
+                }
+            }
+        }
+        params.sort_by_key(|a| args.iter().position(|x| x == a).unwrap_or(usize::MAX));
+        if !params.is_empty() {
+            let sig = format!("void {}(void) {{", f.name);
+            let with = format!("void {}({}) {{", f.name, params.iter().map(|a| format!("u64 {a}")).collect::<Vec<_>>().join(", "));
+            text = text.replacen(&sig, &with, 1);
+            let ev = format!(
+                "// parameters: {} read before this function writes them\n",
+                params.join(", ")
+            );
+            if let Some(at) = text.find(&with) {
+                let line_end = text[at..].find('\n').map(|i| at + i + 1).unwrap_or(text.len());
+                text.insert_str(line_end, &ev);
+            }
+        }
+    }
     if !slot_ty.is_empty() {
         // What each slot is used for is the only evidence that it is anything at all: the name
         // is an offset and the type is a width, so the accesses are counted from the text the
