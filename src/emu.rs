@@ -5602,6 +5602,38 @@ impl Emu {
                 self.log_api(dll, n, format!("h {h:#x}, attributes {:#x}", self.arg(1)), if console { "1".into() } else { "0".to_string() });
                 self.ret(if console { 1 } else { 0 });
             }
+            (_, "GetConsoleScreenBufferInfo") if self.bits == 32 => {
+                let h = self.arg(0) as u32;
+                let out = self.arg(1);
+                let console = matches!(h, 0xB | 0xF);
+                if console {
+                    let words: [(u64, usize); 11] = [(80, 2), (25, 2), (0, 2), (0, 2), (0x07, 2), (0, 2), (0, 2), (79, 2), (24, 2), (80, 2), (25, 2)];
+                    let mut at = out;
+                    for (v, w) in words {
+                        let _ = self.mem.write_int(at, v, w);
+                        at += w as u64;
+                    }
+                }
+                self.log_api(dll, n, format!("h {h:#x}"), if console { "1 (80x25 buffer, cursor 0,0, attributes 0x07)".into() } else { "0 (not a console output handle)".to_string() });
+                self.ret(if console { 1 } else { 0 });
+            }
+            (_, "ReadConsoleW") if self.bits == 32 => {
+                let h = self.arg(0) as u32;
+                let from = self.mem.read_int(self.cpu.regs[RSP], 4).unwrap_or(0);
+                self.log_api(dll, n, format!("h {h:#x}"), "blocks: the run stops here".into());
+                self.stop = Some(format!(
+                    "the program is waiting for console input: ReadConsoleW on handle {h:#x}, called from {from:#x}; no input is supplied, so the run stops instead of inventing any"
+                ));
+                self.ret(0);
+            }
+            (_, "GetConsoleOutputCP") => {
+                self.log_api(dll, n, "".into(), "437".into());
+                self.ret(437);
+            }
+            (_, "SetConsoleCtrlHandler") => {
+                self.log_api(dll, n, format!("handler {:#x}, add {}", self.arg(0), self.arg(1)), "1".into());
+                self.ret(1);
+            }
             (_, "SetConsoleMode") => {
                 let h = self.arg(0) as u32;
                 let console = matches!(h, 0x7 | 0xB | 0xF);
@@ -8227,6 +8259,47 @@ mod tests {
             e.dispatch_api("kernel32.dll", "SetConsoleTextAttribute");
             assert_eq!(e.cpu.regs[RAX], want, "handle {h:#x}");
         }
+    }
+
+    #[test]
+    fn a_console_output_handle_gets_an_80_by_25_buffer_and_an_input_handle_does_not() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.map(0x1000, PAGE);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp + 4, 0xB, 4).unwrap();
+        e.mem.write_int(sp + 8, 0x1000, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "GetConsoleScreenBufferInfo");
+        assert_eq!(e.cpu.regs[RAX], 1);
+        let rd = |e: &Emu, o: u64, w: usize| e.mem.read_int(0x1000 + o, w).unwrap();
+        assert_eq!((rd(&e, 0, 2), rd(&e, 2, 2)), (80, 25));
+        assert_eq!((rd(&e, 4, 2), rd(&e, 6, 2)), (0, 0));
+        assert_eq!(rd(&e, 8, 2), 0x07);
+        assert_eq!((rd(&e, 14, 2), rd(&e, 16, 2)), (79, 24));
+        assert_eq!((rd(&e, 18, 2), rd(&e, 20, 2)), (80, 25));
+        e.mem.write_int(sp + 4, 0x7, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "GetConsoleScreenBufferInfo");
+        assert_eq!(e.cpu.regs[RAX], 0);
+    }
+
+    #[test]
+    fn a_console_read_stops_the_run_and_names_the_handle_and_the_caller() {
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = e.cpu.regs[RSP];
+        e.mem.write_int(sp, 0x4444, 4).unwrap();
+        e.mem.write_int(sp + 4, 0x7, 4).unwrap();
+        e.dispatch_api("kernel32.dll", "ReadConsoleW");
+        let why = e.stop.clone().unwrap();
+        assert!(why.contains("waiting for console input"), "{why}");
+        assert!(why.contains("0x7") && why.contains("0x4444"), "{why}");
+    }
+
+    #[test]
+    fn the_console_code_page_and_ctrl_handler_succeed() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.dispatch_api("kernel32.dll", "GetConsoleOutputCP");
+        assert_eq!(e.cpu.regs[RAX], 437);
+        e.dispatch_api("kernel32.dll", "SetConsoleCtrlHandler");
+        assert_eq!(e.cpu.regs[RAX], 1);
     }
 
     #[test]
