@@ -3303,7 +3303,7 @@ impl Emu {
                 } else if first {
                     format!("write-then-execute: executing code at {rip:#x} that the program wrote itself (step {})", self.steps)
                 } else {
-                    format!("write-then-execute: the stub decrypted its own section first and then handed control to {rip:#x}, outside it - that is the entry point of the code it unpacked (step {})", self.steps)
+                    format!("write-then-execute: the stub decrypted its own section first and then handed control to {rip:#x}, outside it - that is the entry point of the code it wrote (step {})", self.steps)
                 });
             } else if !self.oep_precise {
                 self.oep_precise = true;
@@ -3345,7 +3345,7 @@ impl Emu {
                 if !still_writing {
                     self.report.stop_class = Some(StopClass::CleanExit);
                     self.stop = Some(format!(
-                        "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program and stopped there",
+                        "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the program it handed control to and stopped there",
                         self.oep_label(),
                         self.steps - os
                     ));
@@ -3362,7 +3362,7 @@ impl Emu {
                     } else {
                         self.report.stop_class = Some(StopClass::CleanExit);
                         self.stop = Some(format!(
-                            "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the unpacked program, which was still writing memory when the window closed",
+                            "the stub handed control to code it wrote itself at {} (step {os}); the emulator ran {} more steps of the program it handed control to, which was still writing memory when the window closed",
                             self.oep_label(),
                             self.steps - os
                         ));
@@ -3411,7 +3411,7 @@ impl Emu {
         let ins = dec.decode();
         if ins.is_invalid() {
             self.report.stop_class = Some(StopClass::UnsupportedInstruction);
-            self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
+            self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or a stub the subset cannot decode)"));
             return;
         }
         self.mem.mark_exec(rip, ins.len() as u64);
@@ -5878,8 +5878,8 @@ impl Emu {
             }
             (_, "VirtualProtect") => {
                 self.mem.set_prot(self.arg(0), self.arg(1), prot_from_win(self.arg(2)));
-                self.report.mem_events.push(MemEvent { op: "VirtualProtect".into(), addr: self.arg(0), size: self.arg(1), detail: format!("new prot {:#x} (often: make unpacked code executable)", self.arg(2)) });
-                self.log_api(dll, n, format!("addr {:#x}, size {:#x}, new-prot {:#x} (often: make unpacked code executable)", self.arg(0), self.arg(1), self.arg(2)), "1".into());
+                self.report.mem_events.push(MemEvent { op: "VirtualProtect".into(), addr: self.arg(0), size: self.arg(1), detail: format!("new prot {:#x} (often: make the code it wrote executable)", self.arg(2)) });
+                self.log_api(dll, n, format!("addr {:#x}, size {:#x}, new-prot {:#x} (often: make the code it wrote executable)", self.arg(0), self.arg(1), self.arg(2)), "1".into());
                 self.ret(1);
             }
             (_, "ZwAllocateVirtualMemory") | (_, "NtAllocateVirtualMemory") => {

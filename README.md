@@ -298,7 +298,7 @@ What happens, in order:
 3b. The waiting window is adaptive. A fixed budget used to cut long decryption loops in half, so Don keeps running while memory is still being written and stops 2,000 quiet steps after the last write. A hard ceiling ends a stub that never finishes, and says so.
 4. Don dumps the memory and looks for a complete PE image in what the stub produced: inside the loaded image when the stub decrypts in place, and inside the buffers the stub allocated for itself when it decrypts into fresh memory.
 4b. If there is no complete PE anywhere - the usual custom-packer shape, where the original sections are decrypted in place and execution jumps straight to the recovered code - Don rebuilds one from the live image: header block, section map and section table from the dump, entry point set to the OEP candidate, written next to the original as `<name>.rebuilt.exe`. That file is then parsed and re-read like any other, and the report says it is *structurally valid and re-parsed, never run*.
-4c. Imports are rebuilt in that file. The interpreter hands every imported function a fake stub address, so the unpacked code's IAT slots hold addresses that mean nothing outside Don. Don finds every such address the payload actually uses, groups them by module (a `GetProcAddress` call is attributed to the module handle it came from), and appends a new `.idata` section: descriptors, import name table, IAT and hint/name strings, with each used slot repointed at its thunk. A rebuilt image therefore lists real imports instead of fake addresses.
+4c. Imports are rebuilt in that file. The interpreter hands every imported function a fake stub address, so the payload code's IAT slots hold addresses that mean nothing outside Don. Don finds every such address the payload actually uses, groups them by module (a `GetProcAddress` call is attributed to the module handle it came from), and appends a new `.idata` section: descriptors, import name table, IAT and hint/name strings, with each used slot repointed at its thunk. A rebuilt image therefore lists real imports instead of fake addresses.
 5. A recovered image is analysed as a new file: sections, imports, strings, indicators and packer hits, and the payload itself is written next to the original as `<name>.recovered1.exe` (then `2`, `3` for further layers) so you can hand it to another tool. Writing a file is still not running it: the line in the report says "structurally valid and re-parsed, never run". A recovered layer is searched again for another layer, up to three deep, so a stub that unpacks twice reports *stub -> layer 1 -> layer 2* with what was found at each step.
 
 On a self-built XOR crypter the outer file shows nothing at all, and the recovered layer prints the hidden address, for example:
@@ -2139,7 +2139,7 @@ Example:
 
 ```text
 $ don t64-upx.exe unpack
-unpacked -> t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38640 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltr
+t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38640 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltr
 ```
 
 #### `carve`
@@ -5423,7 +5423,7 @@ diec: not found (set its path in the GUI Settings tab, set DON_DIEC, or install 
 ### B: `don t64-upx.exe unpack`
 
 ```text
-unpacked -> t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38640 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltr
+t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38640 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltr
 ```
 
 ### B: `don crypt-iatcall.exe unpack --emu`

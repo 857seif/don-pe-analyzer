@@ -2114,7 +2114,7 @@ pub fn unpack_emu_facts(
                         IatOutcome::NoStubs => {
                             facts.imports_note = "no stubs were referenced".into();
                             out.push_str(
-                                "\nno import stubs were referenced by the unpacked code, so the rebuilt image needs no new import directory",
+                                "\nno import stubs were referenced by the code in the rebuilt image, so the rebuilt image needs no new import directory",
                             );
                         }
                         IatOutcome::NoRoom => {
@@ -2772,7 +2772,7 @@ fn gates_block(
             }
         }
         IatOutcome::NoStubs => {
-            push(true, "imports", "the unpacked code calls no API the stub resolved, so no import directory is needed".into());
+            push(true, "imports", "the code in the rebuilt image calls no API the stub resolved, so no import directory is needed".into());
             push(true, "loader-ready IAT", "no slot is left holding an interpreter address".into());
             push(true, "import descriptors", "none needed".into());
         }

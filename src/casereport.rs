@@ -219,7 +219,7 @@ pub fn html(f: &CaseFacts) -> String {
     }
     if !f.recovered_iocs.is_empty() {
         ind.push_str(&format!(
-            "<p class=warn>this list includes indicators found inside the unpacked image ({})</p>",
+            "<p class=warn>this list includes indicators found inside the recovered image ({})</p>",
             esc(&f.recovered_iocs.join(", "))
         ));
     }

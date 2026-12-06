@@ -53,10 +53,6 @@ pub struct Outcome {
     pub wx_events: Option<Vec<(u64, u64, u64)>>,
 }
 
-fn plain(s: &str) -> String {
-    s.replace("an unpacked", "a decoded").replace("unpacked", "decoded").replace("Unpacked", "Decoded")
-}
-
 pub fn finished_cleanly(class: Option<crate::emu::StopClass>) -> bool {
     matches!(class, Some(crate::emu::StopClass::CleanExit))
 }
@@ -300,11 +296,11 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
     let mut files: Vec<(String, usize)> = Vec::new();
 
     if let Err(e) = &res {
-        failed.push(format!("the run produced no image: {}", plain(&e.to_string())));
+        failed.push(format!("the run produced no image: {e}"));
         let o = Outcome {
             verdict: Verdict::NotRecovered,
             steps: facts.steps,
-            stop_reason: plain(&facts.stop_reason),
+            stop_reason: facts.stop_reason.clone(),
             entry_rva: None,
             entry_section: None,
             failed,
@@ -324,12 +320,12 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
     }
 
     if finished_cleanly(facts.stop_class) {
-        passed.push(format!("rule 1: the run finished cleanly ({})", plain(&facts.stop_reason)));
+        passed.push(format!("rule 1: the run finished cleanly ({})", facts.stop_reason));
     } else {
         failed.push(format!(
             "rule 1: the run stopped after {} instructions without a clean finish: {}",
             facts.steps,
-            plain(&facts.stop_reason)
+            facts.stop_reason
         ));
     }
 
@@ -419,7 +415,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         .as_deref()
         .unwrap_or("")
         .lines()
-        .map(|l| plain(l.trim()))
+        .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
     // A run that ended unfinished still produced bytes a reader may want to read
@@ -432,13 +428,13 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         .iter()
         .map(|(p, n, from)| {
             let ok = std::fs::read(p).ok().map(|b| crate::pe_info::parse(b).is_ok()).unwrap_or(false);
-            (format!("{p} ({})", plain(from)), *n, ok)
+            (format!("{p} ({from})"), *n, ok)
         })
         .collect();
     let o = Outcome {
         verdict,
         steps: facts.steps,
-        stop_reason: plain(&facts.stop_reason),
+        stop_reason: facts.stop_reason,
         entry_rva: facts.oep_rva,
         entry_section,
         failed,
@@ -563,9 +559,106 @@ mod tests {
         assert!(data_only_section(".rsrc") && data_only_section(".RELOC") && !data_only_section(".text"));
     }
 
+    /// Does this line of the emulator's own text claim that something was unpacked?
+    ///
+    /// A negation is not a claim: "detected, not unpacked" and "no unpacked image" say
+    /// what did not happen, and they are the honest lines this tool must keep. A file
+    /// name is not a sentence either: "sample.exe.unpacked.bin" only says where the bytes
+    /// went. Anything else that says "unpacked" is a claim, and the emulator may not make
+    /// one, because what it holds is a memory image at the step the run stopped.
+    fn unpack_claim(line: &str) -> bool {
+        // Two things are removed before the check, both named here so a reader can see
+        // what is being let through: a file name, and the one denial in this tool whose
+        // negation sits in the subject instead of beside the word. Everything else that
+        // says "unpacked" has to carry its own "not" or "no" right beside it.
+        let mut s = line.replace("nothing is claimed as unpacked", "");
+        let words: Vec<&str> = s
+            .split_whitespace()
+            .filter(|w| !w.contains(".unpacked") && !w.contains("_unpacked"))
+            .collect();
+        s = words.join(" ").to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(i) = s[from..].find("unpacked") {
+            let at = from + i;
+            let before = &s[at.saturating_sub(9)..at];
+            let denied = ["not ", "no ", "never ", "cannot ", "n't ", "without "]
+                .iter()
+                .any(|m| before.ends_with(m));
+            if !denied {
+                return true;
+            }
+            from = at + "unpacked".len();
+        }
+        false
+    }
+
     #[test]
-    fn emulator_prose_never_says_unpacked() {
-        assert!(!plain("an unpacked stub").contains("unpacked"));
+    fn the_claim_checker_tells_a_claim_from_a_denial() {
+        for claim in [
+            "unpacked: /tmp/a.exe",
+            "the emulator ran 900 more steps of the unpacked program",
+            "that is the entry point of the code it unpacked",
+            "no import stubs were referenced by the unpacked code",
+            "(often: make unpacked code executable)",
+        ] {
+            assert!(unpack_claim(claim), "a positive claim must be caught: {claim}");
+        }
+        for denied in [
+            "verdict: detected, not unpacked: this run produced no candidate boundary",
+            "Themida / WinLicense journal (file bytes and this run only; nothing is claimed as unpacked):",
+            "the run is unfinished, not a completed unpack: it stopped before the stub finished",
+            "no unpacked image was written",
+            "the stub did not unpack in the sandbox",
+            "which no unpacker had rewritten yet: the stub jumped into data it had not unpacked",
+            "wrote: sample.exe.unpacked.bin (12800 bytes, OEP candidate 0x140002000)",
+        ] {
+            assert!(!unpack_claim(denied), "a denial or a file name is not a claim: {denied}");
+        }
+    }
+
+    #[test]
+    fn the_json_and_the_text_carry_the_emulators_own_words() {
+        // A copy under the temp dir: the verdict layer writes its image next to the file it
+        // was given, and a test must not leave files inside the repository. One short run:
+        // what is being checked is that nothing rewrites the emulator's lines on the way
+        // out, and that is the same question at 60,000 steps as at 400,000.
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/crypt-iatcall.exe");
+        let dir = std::env::temp_dir().join("don-json-words");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crypt-iatcall.exe");
+        std::fs::copy(src, &path).unwrap();
+        let path = path.to_str().unwrap();
+        let o = run(path, Some("/tmp/don-json-words.bin"), 60_000).expect("the verdict layer runs");
+        assert!(!o.notes.is_empty(), "the run left no notes to check: {}", o.text);
+        let j = to_json(&o);
+        let json_notes: Vec<String> = j["emulator_notes"]
+            .as_array()
+            .expect("emulator_notes")
+            .iter()
+            .map(|v| v.as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(json_notes, o.notes, "the JSON and the text disagree about the emulator's words");
+        for n in &o.notes {
+            assert!(o.text.contains(n.as_str()), "a note is missing from the printed text: {n}");
+        }
+        let joined = json_notes.join("\n");
+        for s in [o.text.as_str(), joined.as_str()] {
+            assert!(!s.contains("detected, not decoded"), "the scrubber's word reached the reader: {s}");
+            assert!(!s.contains("claimed as decoded"), "the scrubber's word reached the reader: {s}");
+        }
+    }
+
+    #[test]
+    fn the_emulators_own_text_makes_no_claim_that_something_was_unpacked() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/crypt-iatcall.exe");
+        let out = std::env::temp_dir().join("don-prose-test.bin");
+        let mut facts = crate::unpack::UnpackFacts::default();
+        let text = crate::unpack::unpack_emu_facts(path, out.to_str(), 60_000, &mut facts)
+            .expect("the fixture runs in the interpreter");
+        assert!(!text.is_empty(), "the run produced no text to read");
+        let claims: Vec<&str> = text.lines().filter(|l| unpack_claim(l)).collect();
+        assert!(claims.is_empty(), "the emulator text claims something was unpacked: {claims:?}\n{text}");
+        println!("TEXT-BEGIN\n{text}\nTEXT-END");
     }
 
     /// A native PE with a minimal COR20 header and a "BSJB" metadata root in its
