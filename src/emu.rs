@@ -909,6 +909,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("FormatMessageW", 7),
     ("GetVersion", 0),
     ("ReadConsoleW", 5),
+    ("SetConsoleInputExeNameW", 1),
 ];
 
 fn stdcall_table(name: &str) -> usize {
@@ -8088,6 +8089,7 @@ mod declared_arity_tests {
             ("ntdll.dll", "NtQueryInformationToken", 5),
             ("advapi32.dll", "RegCreateKeyExW", 9),
             ("kernel32.dll", "ReadConsoleW", 5),
+            ("kernel32.dll", "SetConsoleInputExeNameW", 1),
             ("ntdll.dll", "NtOpenThreadToken", 4),
         ] {
             assert_eq!(declared_args(dll, name), Some(args), "{name}");
