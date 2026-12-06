@@ -792,27 +792,62 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
         None => Vec::new(),
     };
     let returns_measured = !run.transfers.is_empty() && run.transfers_dropped == 0;
-    let returns_back = format!(
-        "{} transfer(s) after it went back into {}",
-        back_into.len(),
-        section_text(img, t.from, t.from_sec)
-    );
-    let (f_pass, f_detail) = if !back_into.is_empty() {
+    // f has two routes to the same fact and they are different evidence, so the line
+    // says which one answered: the watch counts for the target's own bytes, or a later
+    // transfer in the log that went back into the section the handover came from.
+    let when = |va: u64| {
+        run.watched
+            .as_ref()
+            .and_then(|v| v.iter().find(|(a, _, _, _)| *a == va))
+            .map(|(_, _, f, l)| (*f, *l))
+            .unwrap_or((None, None))
+    };
+    let span = |f: Option<u64>, l: Option<u64>| match (f, l) {
+        (Some(a), Some(b)) => format!(", first at step {a} and last at step {b}"),
+        (Some(a), None) => format!(", first at step {a}"),
+        _ => String::new(),
+    };
+    let (f_pass, f_detail) = if let Some(w) = &window {
+        let target_hits = w.iter().find(|(a, _)| *a == t.to).map(|(_, h)| *h).unwrap_or(0);
+        let other = w.iter().filter(|(a, _)| *a != t.to).copied().max_by_key(|(_, h)| *h);
+        let busy_hits = other.map(|(_, h)| h).unwrap_or(0);
+        let (tf, tl) = when(t.to);
+        let worst = target_hits.max(busy_hits);
+        let reading = if worst == 0 {
+            "0 times is a count and not an absence: control never came back to the target or to its first bytes"
+        } else if worst == 1 {
+            "once is a prologue resuming, not a round trip"
+        } else {
+            "more than once is the round trip a dispatcher makes"
+        };
+        let busy_text = match other {
+            Some((va, _)) => {
+                let (bf, bl) = when(va);
+                format!(
+                    "the busiest other address in its first 16 bytes, {}, ran {busy_hits} time(s){}",
+                    rva(va),
+                    span(bf, bl)
+                )
+            }
+            None => "no other address in its first 16 bytes ran at all".to_string(),
+        };
+        (
+            Some(worst <= 1),
+            format!(
+                "the watch answered: the target itself ran {target_hits} time(s){}, and {busy_text} - {reading}",
+                span(tf, tl)
+            ),
+        )
+    } else if !back_into.is_empty() {
+        let (step, to) = back_into[0];
         (
             Some(false),
             format!(
-                "the transfer log is measured and {returns_back}, which is the round trip a dispatcher makes; the run kept {}",
-                if window.is_some() { "execution counts for the target's bytes as well" } else { "no execution counts for the target's bytes" }
-            ),
-        )
-    } else if let Some(w) = &window {
-        let (busy_va, busy_hits) = w.iter().copied().max_by_key(|(_, h)| *h).unwrap_or((t.to, 0));
-        (
-            Some(busy_hits <= 1),
-            format!(
-                "the target's first 16 bytes were watched: the busiest, {}, ran {} time(s); a split prologue resumes there once, a dispatcher round trip once per round, and {returns_back}",
-                rva(busy_va),
-                busy_hits
+                "the transfer log answered: {} later transfer(s) went back into {}, the first at step {step} to {} - that is the round trip a dispatcher makes, and the run kept {}",
+                back_into.len(),
+                section_text(img, t.from, t.from_sec),
+                rva(to),
+                if run.watched.is_some() { "counts, but not for the target's bytes" } else { "no counts for the target's bytes" }
             ),
         )
     } else {
@@ -826,11 +861,14 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
         (
             None,
             format!(
-                "{why}, so whether control comes back to it was not measured; a check that was not measured cannot certify an entry, and {}",
+                "{why}, and the transfer log {} - so neither route answered, whether control comes back to it was not measured, and a check that was not measured cannot certify an entry",
                 if returns_measured {
-                    format!("the transfer log is measured and {returns_back}")
+                    format!(
+                        "recorded no return into {} (a return inside the same section would not be a crossing it records)",
+                        section_text(img, t.from, t.from_sec)
+                    )
                 } else {
-                    format!("the transfer log dropped entries as well, so neither reading is available; {returns_back}")
+                    "dropped entries as well".to_string()
                 }
             ),
         )
@@ -2131,7 +2169,7 @@ mod tests {
         let all = handovers(&img, &run);
         let f = all[0].checks.iter().find(|c| c.name.starts_with("f,")).expect("f");
         assert_eq!(f.pass, Some(false), "the log shows a transfer back into .boot: {f:?}");
-        assert!(f.detail.contains("1 transfer(s) after it went back into .boot"), "{:?}", f.detail);
+        assert!(f.detail.contains("1 later transfer(s) went back into .boot"), "{:?}", f.detail);
     }
 
     const VM_ENTRY: [u8; 12] = [0x9c, 0x48, 0xb8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
