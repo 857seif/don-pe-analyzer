@@ -686,6 +686,15 @@ const CDECL_APIS: &[&str] = &[
     "strlen", "wcslen", "strcmp", "wcscmp", "strncmp", "wcsncmp", "_stricmp", "_strnicmp", "_wcsicmp", "_wcsnicmp", "strcpy", "wcscpy", "strcat", "wcscat", "strncpy", "strchr", "strrchr", "wcschr", "wcsrchr", "_errno", "_lock", "_unlock", "_onexit", "atexit",
 ];
 
+fn ret_value(s: &str) -> Option<u64> {
+    let t = s.trim().trim_start_matches("0x");
+    let hex: String = t.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    if hex.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(&hex, 16).ok()
+}
+
 fn is_crt_dll(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
     d.contains("msvcrt") || d.contains("msvcr") || d.contains("ucrt") || d.contains("vcruntime") || d.contains("crtdll")
@@ -991,6 +1000,8 @@ pub struct EmuReport {
     pub steps: u64,
     pub api_calls: Vec<ApiCall>,
     pub watchdog: Vec<crate::watchdog::Event>,
+    pub stack_leaks: Vec<String>,
+    pub stack_audit: String,
     pub watchdog_dropped: u64,
     pub files: Vec<FakeFsEvent>,
     pub registry: Vec<FakeRegEvent>,
@@ -1150,6 +1161,10 @@ pub struct Emu {
     ring: Vec<(u64, [u64; 16], u8, String)>,
     shape: crate::packer_tail::Window,
     watch_reg: Option<usize>,
+    call_stack: Vec<(u64, u64)>,
+    call_leaks: Vec<(u64, u64, u64)>,
+    calls_tracked: u64,
+    rets_compared: u64,
     watch_stop: Option<u64>,
     reg_src: [Option<u64>; 16],
     reg_rip: [u64; 16],
@@ -1457,6 +1472,8 @@ impl Emu {
                 api_calls: Vec::new(),
                 watchdog: Vec::new(),
                 watchdog_dropped: 0,
+                stack_leaks: Vec::new(),
+                stack_audit: String::new(),
                 files: Vec::new(),
                 registry: Vec::new(),
                 network: Vec::new(),
@@ -1525,6 +1542,10 @@ impl Emu {
             ring: Vec::new(),
             shape: Default::default(),
             watch_reg: None,
+            call_stack: Vec::new(),
+            call_leaks: Vec::new(),
+            calls_tracked: 0,
+            rets_compared: 0,
             watch_stop: None,
             reg_src: [None; 16],
             reg_rip: [0; 16],
@@ -1916,7 +1937,23 @@ impl Emu {
         self.print_trace();
         let oep_va = self.oep_va;
         let mut r = std::mem::take(&mut self.report);
+        r.stack_leaks = self
+            .call_leaks
+            .iter()
+            .map(|(site, entry, here)| {
+                let diff = *here as i64 - *entry as i64;
+                format!(
+                    "the call at {site:#x} returned with esp {here:#x} where it entered with {entry:#x} - {diff} byte(s) off, so the callee did not leave the stack the way its caller built it"
+                )
+            })
+            .collect();
         r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
+        r.stack_audit = format!(
+            "{} call(s) tracked and {} return(s) compared against the esp their call left, {} call(s) still open at the stop, and the audit restarts at every exception dispatch because a dispatch rewrites the stack",
+            self.calls_tracked,
+            self.rets_compared,
+            self.call_stack.len()
+        );
         r.api_stubs.sort_by_key(|(va, _, _)| *va);
         r.watchdog = self.watchdog.events().to_vec();
         r.watchdog_dropped = self.watchdog.dropped();
@@ -2492,6 +2529,7 @@ impl Emu {
                 return;
             }
             self.report.stop_slot = Some((from, self.ea_log.borrow().back().map(|(_, ea)| *ea).unwrap_or(0)));
+            self.report.seh.push(self.fault_origin(rip, rip));
             self.stop = Some(format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)"));
             return;
         }
@@ -3252,6 +3290,11 @@ impl Emu {
             Mnemonic::Call => {
                 let t = self.target(ins)?;
                 let w = self.word();
+                if !self.apis.contains_key(&t) && self.call_stack.len() < 512 {
+                    let entry = (self.cpu.regs[RSP] - w as u64) & 0xFFFF_FFFF;
+                    self.call_stack.push((ins.ip(), entry));
+                    self.calls_tracked += 1;
+                }
                 self.cpu.regs[RSP] -= w as u64;
                 self.mem.write_int(self.cpu.regs[RSP], next, w)?;
                 self.cpu.rip = t;
@@ -3259,6 +3302,13 @@ impl Emu {
             }
             Mnemonic::Ret => {
                 let w = self.word();
+                if let Some((site, entry)) = self.call_stack.pop() {
+                    let here = self.cpu.regs[RSP] & 0xFFFF_FFFF;
+                    self.rets_compared += 1;
+                    if here != entry && self.call_leaks.len() < 32 {
+                        self.call_leaks.push((site, entry, here));
+                    }
+                }
                 let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
                 self.cpu.regs[RSP] += w as u64;
                 // ret imm16
@@ -3911,6 +3961,56 @@ impl Emu {
         fmt_insn(&ins)
     }
 
+    fn fault_origin(&self, rip: u64, fault: u64) -> String {
+        let text = self.insn_text(rip);
+        let mut operand = String::new();
+        if let Ok(bytes) = self.mem.read(rip, 16) {
+            if !bytes.is_empty() {
+                let mut dec = Decoder::with_ip(self.bits as u32, &bytes, rip, DecoderOptions::NONE);
+                let ins = dec.decode();
+                if !ins.is_invalid() {
+                    for i in 0..ins.op_count() {
+                        if ins.op_kind(i) != OpKind::Memory {
+                            continue;
+                        }
+                        let base = ins.memory_base();
+                        let index = ins.memory_index();
+                        let disp = ins.memory_displacement64();
+                        let mut parts: Vec<String> = Vec::new();
+                        if base != Register::None {
+                            parts.push(format!("{base:?}={:#x}", self.cpu.read_reg(base).unwrap_or(0)));
+                        }
+                        if index != Register::None {
+                            parts.push(format!("{index:?}={:#x}", self.cpu.read_reg(index).unwrap_or(0)));
+                        }
+                        parts.push(format!("disp={disp:#x}"));
+                        operand = format!(", addressing it through [{}]", parts.join(" "));
+                        break;
+                    }
+                }
+            }
+        }
+        let mut named: Vec<String> = Vec::new();
+        for (idx, rn) in [(RAX, "rax"), (RBX, "rbx"), (RCX, "rcx"), (RDX, "rdx"), (RSI, "rsi"), (RDI, "rdi"), (RBP, "rbp")] {
+            let v = self.cpu.regs[idx] & 0xFFFF_FFFF;
+            if v == 0 {
+                continue;
+            }
+            if let Some(c) = self.report.api_calls.iter().rev().find(|c| ret_value(&c.ret) == Some(v)) {
+                named.push(format!(
+                    "{rn}={v:#x} is what {}!{} returned at step {}",
+                    c.dll, c.name, c.step
+                ));
+            }
+        }
+        let named = if named.is_empty() {
+            "no register holds a value a stub returned".to_string()
+        } else {
+            named.join("; ")
+        };
+        format!("the fault at {fault:#x} is taken by `{text}` at {rip:#x}{operand}; {named}")
+    }
+
     fn disasm_now(&self) -> Vec<String> {
         let Some((va, n)) = self.asm_spec else {
             return Vec::new();
@@ -4237,6 +4337,7 @@ impl Emu {
             Err(_) => return false,
         };
         let mut frames: Vec<(u64, u64)> = Vec::new();
+        self.call_stack.clear();
         while list != 0 && list != u32::MAX as u64 && frames.len() < 8 {
             let next = match self.mem.read_int(list, 4) {
                 Ok(v) => v,
@@ -4263,6 +4364,21 @@ impl Emu {
         if frames.iter().any(|(_, h)| *h == SEH_BASE_HANDLER) {
             frames.retain(|(_, h)| *h != SEH_BASE_HANDLER);
             if frames.is_empty() {
+                let audit = format!(
+                    "stack audit at the stop: {} call(s) tracked, {} return(s) compared against the esp their call left, {} call(s) still open - the audit restarts at every exception dispatch, because a dispatch rewrites the stack",
+                    self.calls_tracked,
+                    self.rets_compared,
+                    self.call_stack.len()
+                );
+                self.report.seh.push(audit);
+                let leaks: Vec<(u64, u64, u64)> = self.call_leaks.clone();
+                for (site, entry, here) in leaks.iter() {
+                    let line = format!(
+                        "the call at {site:#x} returned with esp {here:#x} where it entered with {entry:#x} - {} byte(s) off",
+                        *here as i64 - *entry as i64
+                    );
+                    self.report.seh.push(line);
+                }
                 self.stop = Some(format!(
                     "the program's own exception chain is exhausted: the fault at {fault:#x} reached the thread's top-level frame, which ends the thread - the run stops here"
                 ));
@@ -4329,6 +4445,7 @@ impl Emu {
             "fault {fault:#x} at {rip:#x} (`{text}`) handed to the handler at {handler:#x} from frame {frame:#x} ({} frame(s) walked from fs:[0]); the 32-bit dispatch is emulated, not a real exception dispatcher",
             frames.len()
         ));
+        self.report.seh.push(self.fault_origin(rip, fault));
         true
     }
 
@@ -4635,6 +4752,11 @@ impl Emu {
             self.report.seh.push(format!(
                 "the handler returned {eax:#x} (CONTINUE_EXECUTION): the run resumes at {:#x} from the context it left, the faulting instruction was at {:#x}",
                 self.cpu.rip, self.seh_fault_rip
+            ));
+            let r = &self.cpu.regs;
+            self.report.seh.push(format!(
+                "resumed with the register file the context held: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} eip={:#x}",
+                r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP], self.cpu.rip
             ));
             self.seh_last = None;
         } else {
@@ -6487,6 +6609,10 @@ mod tests {
             watchdog: crate::watchdog::Watchdog::new(),
             shape: Default::default(),
             watch_reg: None,
+            call_stack: Vec::new(),
+            call_leaks: Vec::new(),
+            calls_tracked: 0,
+            rets_compared: 0,
             watch_stop: None,
             reg_src: [None; 16],
             reg_rip: [0; 16],
