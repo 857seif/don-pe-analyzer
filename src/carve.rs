@@ -274,3 +274,77 @@ fn carve_b64(data: &[u8]) -> Vec<Payload> {
     out.truncate(10);
     out
 }
+
+/// The formats the offset scan looks for. The count is printed with an empty
+/// result, so the reader knows how many signatures were tried rather than only
+/// that nothing matched.
+pub const SIGNATURES: &[&str] = &[
+    "PE", "ZIP", "gzip", "RAR", "7z", "CAB", "ELF", "OLE2", "PDF", "LNK", "DEX", "Java class",
+];
+
+/// The lines the carve command prints, including the empty case: it names how
+/// many bytes were read, at which offsets, against how many signatures and with
+/// which extra passes, so "nothing found" is a result rather than a gap.
+pub fn report_text(data: &[u8], list: &[Payload]) -> String {
+    if list.is_empty() {
+        let xor = if data.len() > 128 << 20 {
+            "a single-byte XOR pass skipped over the 128 MB cap".to_string()
+        } else {
+            "a single-byte XOR pass over every byte".to_string()
+        };
+        return format!(
+            "no embedded payloads found: {} byte(s) read, every offset after 0 tried against {} signature(s) ({}), plus a base64 pass and {}. The file itself is not counted as its own payload, and nothing was executed.",
+            data.len(),
+            SIGNATURES.len(),
+            SIGNATURES.join(", "),
+            xor
+        );
+    }
+    let mut o = format!("{} embedded payload(s):\n", list.len());
+    for x in list {
+        o.push_str(&format!(
+            "  {:#010x} {:>9} bytes  {:<26} {:<10} md5 {}{}\n",
+            x.offset,
+            x.size,
+            x.kind,
+            x.encoding,
+            x.md5,
+            if x.size_exact { "" } else { "  (size approximate)" }
+        ));
+    }
+    o.push_str(&format!(
+        "read from {} byte(s); {} signature(s) tried at every offset after 0, plus a base64 pass and a single-byte XOR pass. Nothing was executed.\n",
+        data.len(),
+        SIGNATURES.len()
+    ));
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_carve_says_how_much_was_read_and_how_it_was_searched() {
+        let data = vec![0u8; 4096];
+        let list = carve(&data);
+        assert!(list.is_empty(), "{:?}", list);
+        let t = report_text(&data, &list);
+        assert!(t.contains("4096 byte(s) read"), "{t}");
+        assert!(t.contains(&format!("{} signature(s)", SIGNATURES.len())), "{t}");
+        assert!(t.contains("base64 pass"), "{t}");
+        assert!(t.contains("nothing was executed"), "{t}");
+    }
+
+    #[test]
+    fn a_found_payload_is_listed_with_the_bytes_it_was_read_from() {
+        let mut data = vec![0u8; 512];
+        data.extend_from_slice(b"PK\x03\x04");
+        data.extend_from_slice(&[0u8; 64]);
+        let list = carve(&data);
+        assert!(!list.is_empty(), "the ZIP header at offset 512 was not carved");
+        let t = report_text(&data, &list);
+        assert!(t.contains("ZIP archive"), "{t}");
+        assert!(t.contains(&format!("read from {} byte(s)", data.len())), "{t}");
+    }
+}
