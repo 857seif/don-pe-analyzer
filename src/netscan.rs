@@ -261,12 +261,18 @@ pub fn endpoints_from_file(p: &Parsed, io: &crate::strings::Iocs) -> EndpointSca
 
 /// The lines a reader needs, including the "nothing there" case: it names the
 /// regions that were read, so an empty result is not mistaken for a clean file.
+pub fn header_line(s: &EndpointScan) -> String {
+    if s.endpoints.is_empty() {
+        format!("Endpoints: none found in the bytes that were read: {} URL, IP, domain or email value(s) came out of the strings.\n", s.candidates)
+    } else {
+        format!("Endpoints: {} found across {} families:\n", s.endpoints.len(), s.families.len())
+    }
+}
+
 pub fn report_text(s: &EndpointScan, max: usize) -> String {
     let mut o = String::new();
-    if s.endpoints.is_empty() {
-        o.push_str(&format!("Endpoints: none found in the bytes that were read: {} URL, IP, domain or email value(s) came out of the strings.\n", s.candidates));
-    } else {
-        o.push_str(&format!("Endpoints ({} of {} families):\n", s.endpoints.len(), s.families.len()));
+    o.push_str(&header_line(s));
+    if !s.endpoints.is_empty() {
         for e in s.endpoints.iter().take(max) {
             o.push_str(&format!("  {:<20} {:<48} [{}]{}\n", e.family, e.value.chars().take(48).collect::<String>(), e.regions, e.encoding_label()));
         }
@@ -289,10 +295,22 @@ mod empty_endpoints_tests {
     use super::*;
 
     #[test]
+    fn a_scan_with_endpoints_says_how_many_across_how_many_families() {
+        let e = |v: &str, f: &'static str| Endpoint { value: v.into(), family: f, regions: "overlay".into(), note: String::new(), encoding: "ascii".into() };
+        let s = EndpointScan {
+            endpoints: vec![e("http://a.example.com/p", "URL"), e("1.1.0.14", "ip address"), e("203.0.113.9", "ip address"), e("bare-domain.org", "domain"), e("user@mail.example.com", "email address")],
+            regions: vec![], families: vec!["URL".into(), "ip address".into(), "domain".into(), "email address".into()], candidates: 5,
+        };
+        assert_eq!(header_line(&s), "Endpoints: 5 found across 4 families:\n");
+        assert!(report_text(&s, 60).starts_with("Endpoints: 5 found across 4 families:"), "{}", report_text(&s, 60));
+    }
+
+    #[test]
     fn an_empty_endpoint_scan_names_the_candidate_values_it_got() {
         let s = EndpointScan { endpoints: vec![], regions: vec![], families: vec![], candidates: 0 };
         let t = report_text(&s, 60);
         assert!(t.starts_with("Endpoints: none found in the bytes that were read: 0 URL, IP, domain or email value(s) came out of the strings."), "{t}");
+        assert_eq!(header_line(&s), "Endpoints: none found in the bytes that were read: 0 URL, IP, domain or email value(s) came out of the strings.\n");
         assert!(t.contains("regions read: none (no section table)"), "{t}");
     }
 }
