@@ -85,6 +85,7 @@ pub mod export;
 pub mod strings;
 pub mod switch;
 pub mod sys;
+pub mod themida;
 pub mod triage;
 pub mod verdict;
 pub mod vmprotect;

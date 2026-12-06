@@ -1306,6 +1306,54 @@ fn entry_is_judgeable(oep: Option<u64>, from_handoff: bool) -> bool {
     oep.is_some() || from_handoff
 }
 
+fn themida_image(p: &crate::pe_info::Parsed) -> crate::themida::Image {
+    crate::themida::Image {
+        base: p.headers.image_base,
+        entry_rva: p.headers.entry_rva as u64,
+        size_of_image: p.headers.size_of_image as u64,
+        sections: p
+            .sections
+            .iter()
+            .map(|s| crate::themida::SectionView {
+                name: s.name.clone(),
+                rva: s.virtual_address as u64,
+                virtual_size: s.virtual_size as u64,
+                raw_size: s.raw_size as u64,
+                raw_offset: s.raw_offset as u64,
+                executable: s.executable,
+            })
+            .collect(),
+    }
+}
+
+fn themida_run(report: &crate::emu::EmuReport) -> crate::themida::RunFacts {
+    crate::themida::RunFacts {
+        steps: report.steps,
+        stop_reason: report.stop_reason.clone(),
+        sec_exec: report.sec_exec.clone(),
+        perm_faults: report.perm_faults,
+        perm_sites: report.perm_sites.clone(),
+        oep_own_section: report.oep_own_section,
+        handoff_return: report.handoff_return,
+        fault_rip: report.fault_rip,
+        seh: report.seh.clone(),
+        writes: report.writes,
+        write_log: report.write_log.clone(),
+        map_events: report.map_events.clone(),
+        stop_slot: report.stop_slot,
+    }
+}
+
+/// The Themida journal for a file that carries a protector-named section, from
+/// the file bytes and this run's own report. Empty for every other file.
+fn themida_journal(p: &crate::pe_info::Parsed, report: &crate::emu::EmuReport) -> String {
+    let img = themida_image(p);
+    if !img.has_protector_name() {
+        return String::new();
+    }
+    crate::themida::journal(&img, &p.bytes, &themida_run(report)).text()
+}
+
 pub fn unpack_emu_facts(
     path: &str,
     output: Option<&str>,
@@ -1381,12 +1429,16 @@ pub fn unpack_emu_facts(
         .with_no_entry_ranges(pecompact_stub_range(&p.bytes, base, &p.sections))
         .with_entry_in_image_only(crate::pecompact::analyse(&p.bytes).is_ok());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
+    let journal = themida_journal(&p, &report);
     let Some(dump) = dump else {
         if extra.is_empty() {
-            bail!("{}no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}",
+            let head = format!("{}no write-then-execute behavior observed in {} steps ({}); the stub did not unpack in the sandbox. Stop reason: {}",
                 header_note.as_ref().map(|n| format!("note: {n}; {}\n", header_suffix(report.steps))).unwrap_or_default(), report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
+            bail!("{head}{journal}");
         }
-        return recovered_without_oep(path, output, &report, &extra, facts);
+        let mut early = recovered_without_oep(path, output, &report, &extra, facts)?;
+        early.push_str(&journal);
+        return Ok(early);
     };
     let out_path = match output {
         Some(o) => o.to_string(),
@@ -1931,6 +1983,7 @@ pub fn unpack_emu_facts(
             ));
         }
     }
+    out.push_str(&journal);
     if let Some(n) = note {
         if let Some(pos) = out.find('\n') {
             out.insert_str(pos, &format!("\n{n}"));
