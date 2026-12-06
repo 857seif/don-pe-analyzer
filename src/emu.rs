@@ -1039,6 +1039,7 @@ pub struct Emu {
     pub cpu: Cpu,
     pub bits: u8,
     img_base: u64,
+    img_size: u64,
     arg_seen: std::cell::Cell<usize>,
     extra_exports: std::collections::BTreeSet<String>,
     /// stub VA -> (dll, name)
@@ -1354,6 +1355,7 @@ impl Emu {
             cpu: Cpu { rip: base + p.headers.entry_rva as u64, fs_base: TEB_VA, ..Default::default() },
             bits: p.headers.bits as u8,
             img_base: base,
+            img_size: p.headers.size_of_image as u64,
             arg_seen: std::cell::Cell::new(0),
             extra_exports: Default::default(),
             apis: HashMap::new(),
@@ -1881,6 +1883,7 @@ impl Emu {
                 (va, e, kind)
             })
             .collect();
+        self.seh_chain_report(&mut r);
         r.reg_watch = self.watch_log.clone();
         let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
@@ -2121,7 +2124,7 @@ impl Emu {
         self.print_trace();
         let budget_note = self.stop.as_deref().and_then(|s| self.step_budget_note(s));
         let ds = self.disasm_now();
-        let mut r = self.report;
+        let mut r = std::mem::take(&mut self.report);
         r.watchdog = self.watchdog.events().to_vec();
         r.watchdog_dropped = self.watchdog.dropped();
         r.disasm = ds;
@@ -2155,6 +2158,7 @@ impl Emu {
                 (va, e, kind)
             })
             .collect();
+        self.seh_chain_report(&mut r);
         r.reg_watch = self.watch_log.clone();
         let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
@@ -4315,6 +4319,48 @@ impl Emu {
         "unknown (matches none of the four shapes)"
     }
 
+    fn seh_chain_report(&self, r: &mut EmuReport) {
+        if self.bits != 32 || self.seh_used == 0 {
+            return;
+        }
+        let mut list = match self.mem.read_int(self.cpu.fs_base, 4) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let mut rows: Vec<String> = Vec::new();
+        for _ in 0..12 {
+            if list == 0 || list == u32::MAX as u64 {
+                break;
+            }
+            let next = match self.mem.read_int(list, 4) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let handler = match self.mem.read_int(list + 4, 4) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let home = if handler == SEH_BASE_HANDLER {
+                "the emulator's own top-level frame".to_string()
+            } else if handler >= self.img_base && handler < self.img_base + self.img_size {
+                format!("the program's own image at rva {:#x}", handler - self.img_base)
+            } else if (0x7ff0_0000..0x8000_0000).contains(&handler) {
+                "a fake API stub".to_string()
+            } else if self.mem.map_log.iter().any(|(b, _)| *b <= handler && handler < b + PAGE) {
+                "a module mapped during the run".to_string()
+            } else {
+                "outside every image the emulator mapped".to_string()
+            };
+            rows.push(format!("frame {list:#x} handler {handler:#x} in {home}"));
+            list = next;
+        }
+        if rows.is_empty() {
+            r.seh.push("the SEH chain at the stop is empty".to_string());
+        } else {
+            r.seh.push(format!("the SEH chain at the stop, from fs:[0] down: {}", rows.join("; ")));
+        }
+    }
+
     fn finish_seh(&mut self) {
         self.in_handler = false;
         let ctx = self.seh_context;
@@ -6007,6 +6053,7 @@ mod tests {
             mem,
             cpu: Cpu { rip: 0x140001000, fs_base: TEB_VA, ..Default::default() },
             img_base: 0x140000000,
+            img_size: 0x10000000,
             apis: HashMap::new(),
             bits: 64,
             arg_seen: std::cell::Cell::new(0),
@@ -6662,7 +6709,8 @@ mod tests {
         ]);
         let mut e = blob_emu32(&code);
         let r = e.run();
-        assert_eq!(r.seh.len(), 2, "{:?}", r.seh);
+        assert_eq!(r.seh.len(), 3, "{:?}", r.seh);
+        assert!(r.seh[2].contains("the SEH chain at the stop"), "{:?}", r.seh);
         assert!(r.seh[0].contains("handed to the handler at 0x401100"), "{:?}", r.seh);
         assert!(r.seh[1].contains("CONTINUE_EXECUTION"), "{:?}", r.seh);
         assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
@@ -6693,7 +6741,8 @@ mod tests {
         e.mem.set_prot(0x0040_2000, PAGE, P_READ);
         let r = e.run();
         assert_eq!(r.perm_faults, 1, "one write the page flags forbid: {:?}", r.perm_sites);
-        assert_eq!(r.seh.len(), 2, "{:?}", r.seh);
+        assert_eq!(r.seh.len(), 3, "{:?}", r.seh);
+        assert!(r.seh[2].contains("the SEH chain at the stop"), "{:?}", r.seh);
         assert!(r.seh[0].contains("handed to the handler at 0x401100"), "{:?}", r.seh);
         assert!(r.stop_reason.contains("returned from entry point"), "{}", r.stop_reason);
         assert!(r.write_log.iter().any(|(rip, va, v, _)| *rip == 0x0040_1200 && *va == 0x0040_3000 && *v == 0x1234), "the handler's continuation must run: {:?}", r.write_log.iter().take(4).collect::<Vec<_>>());
