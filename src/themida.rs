@@ -765,28 +765,36 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
         back_into.len(),
         section_text(img, t.from, t.from_sec)
     );
-    let (f_pass, f_detail) = match &window {
-        Some(w) => {
-            let (busy_va, busy_hits) = w.iter().copied().max_by_key(|(_, h)| *h).unwrap_or((t.to, 0));
-            let pass = busy_hits <= 1 && back_into.is_empty();
-            (
-                Some(pass),
-                format!(
-                    "the target's first 16 bytes were watched: the busiest, {}, ran {} time(s); a split prologue resumes there once, a dispatcher round trip once per round, and {}",
-                    rva(busy_va),
-                    busy_hits,
-                    returns_back
-                ),
-            )
-        }
-        None if returns_measured => (
-            Some(back_into.is_empty()),
-            format!("the run kept no execution counts for the target's bytes, so only the transfer log speaks: {returns_back}"),
-        ),
-        None => (
+    let (f_pass, f_detail) = if !back_into.is_empty() {
+        (
+            Some(false),
+            format!(
+                "the transfer log is measured and {returns_back}, which is the round trip a dispatcher makes; the run kept {}",
+                if window.is_some() { "execution counts for the target's bytes as well" } else { "no execution counts for the target's bytes" }
+            ),
+        )
+    } else if let Some(w) = &window {
+        let (busy_va, busy_hits) = w.iter().copied().max_by_key(|(_, h)| *h).unwrap_or((t.to, 0));
+        (
+            Some(busy_hits <= 1),
+            format!(
+                "the target's first 16 bytes were watched: the busiest, {}, ran {} time(s); a split prologue resumes there once, a dispatcher round trip once per round, and {returns_back}",
+                rva(busy_va),
+                busy_hits
+            ),
+        )
+    } else {
+        (
             None,
-            format!("the run kept no execution counts for the target's bytes and dropped transfers, so neither reading is available; {returns_back}"),
-        ),
+            format!(
+                "the run kept no execution counts for the target's bytes, so whether control comes back to it was not measured; a check that was not measured cannot certify an entry, and {}",
+                if returns_measured {
+                    format!("the transfer log is measured and {returns_back}")
+                } else {
+                    format!("the transfer log dropped entries as well, so neither reading is available; {returns_back}")
+                }
+            ),
+        )
     };
     checks.push(Check { name: "f, the run does not come back to the transfer target", pass: f_pass, detail: f_detail, decides: true });
     // g decides: program code reaches the world outside itself, a dispatcher does not.
@@ -827,9 +835,11 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
     // A deciding check that could not be measured does not block certification: it is
     // named as not measured on the entry line instead. A deciding check that failed
     // always does. One behavioural check must have passed, or nothing was measured.
+    // f is the check that discriminates an entry from a dispatcher round trip, so a run
+    // that could not measure it certifies nothing: absence of evidence is not evidence.
     let failed = checks.iter().any(|c| c.decides && c.pass == Some(false));
-    let passed = checks.iter().filter(|c| c.decides && c.pass == Some(true)).count();
-    let certified = !failed && passed >= 2;
+    let f_passed = checks.iter().any(|c| c.decides && c.pass == Some(true) && c.name.starts_with("f,"));
+    let certified = !failed && f_passed;
     Handover { transfer: t.clone(), checks, certified }
 }
 
@@ -1033,9 +1043,9 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
         ));
     } else {
         lines.push(format!(
-            "entry: none certified. The latest transfer into written bytes is at {}, and no behavioural check after it could be measured ({}), so nothing about it is claimed either way. That is what this run showed, not a missing result",
+            "entry: none certified. The latest transfer into written bytes is at {}, and condition f, the one that tells an entry from a dispatcher round trip, was not measured ({}), so nothing about it is claimed either way. A check that was not measured cannot certify an entry. That is what this run showed, not a missing result",
             rva0(t.to),
-            if missing.is_empty() { "none passed".to_string() } else { format!("{} not measured", missing.join(", ")) }
+            if missing.is_empty() { "no counts kept".to_string() } else { format!("{} not measured", missing.join(", ")) }
         ));
     }
     (lines, h.certified, if h.certified { entry } else { None })
@@ -1826,6 +1836,7 @@ mod tests {
             transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
             wx_events: Some(vec![(50, 0x1_400A_0000, 16), (90, 0x1_400A_1000, 16)]),
             api_steps: vec![150, 160],
+            watched: Some(vec![(0x1_400A_1000, 1, Some(100), Some(100))]),
             ..Default::default()
         };
         let h = handover(&img, &run).expect("handover");
@@ -1867,10 +1878,11 @@ mod tests {
             transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
             wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
             api_steps: vec![150],
+            watched: Some(vec![(0x1_400A_1000, 1, Some(100), Some(100))]),
             ..Default::default()
         };
         let h = handover(&img, &run).expect("handover");
-        assert!(h.certified, "a, b and c passed, and the shape is not allowed to refuse it");
+        assert!(h.certified, "a, b, c and f passed, and the shape is not allowed to refuse it");
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
         assert!(text.contains("handover check, e, the target's byte shape: FAIL"), "{text}");
         assert!(text.contains("does not decide"), "{text}");
@@ -1889,11 +1901,11 @@ mod tests {
             ..Default::default()
         };
         let h = handover(&img, &run).expect("handover");
-        assert!(h.certified, "a and c passed; what could not be measured is named, not counted as a failure");
+        assert!(!h.certified, "f was not measured, and a check that was not measured cannot certify an entry");
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
         assert!(text.contains("b, no write-then-execute after the transfer: not measured"), "{text}");
         assert!(text.contains("e, the target's byte shape: not measured"), "{text}");
-        assert!(text.contains("Not measured is neither a pass nor a failure"), "{text}");
+        assert!(text.contains("A check that was not measured cannot certify an entry"), "{text}");
     }
 
     #[test]
@@ -1940,6 +1952,11 @@ mod tests {
             ],
             wx_events: Some(vec![(90, 0x1_400A_1000, 16), (1_990, 0x1_400A_5000, 16)]),
             api_steps: vec![2_500],
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_5000, 1, Some(2_000), Some(2_000)),
+                (0x1_400A_9000, 1, Some(6_000), Some(6_000)),
+            ]),
             ..Default::default()
         };
         // the first crossing is the protector's own runtime: wx follows it and its bytes are the trampoline
@@ -1997,6 +2014,49 @@ mod tests {
     }
 
     #[test]
+    fn no_watch_counts_at_all_is_not_measured_and_certifies_nothing() {
+        // the transfer log alone cannot say whether control came back, so a run with no
+        // counts must not certify on the absence of evidence
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150, 160],
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        let f = h.checks.iter().find(|c| c.name.starts_with("f,")).expect("f");
+        assert_eq!(f.pass, None, "no counts kept is not a pass: {f:?}");
+        assert!(!h.certified, "a, b, c and g passed, but f could not be measured");
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert_eq!(j.entry_rva, None);
+        let text = j.text();
+        assert!(text.contains("f, the run does not come back to the transfer target: not measured"), "{text}");
+        assert!(text.contains("condition f, the one that tells an entry from a dispatcher round trip, was not measured"), "{text}");
+        assert!(text.contains("A check that was not measured cannot certify an entry"), "{text}");
+    }
+
+    #[test]
+    fn a_return_seen_in_the_transfer_log_fails_f_even_with_no_counts() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![
+                tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES),
+                tr(300, 0x1_400A_1000, 0x1_4058_4000, true, &FN_BYTES),
+            ],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let all = handovers(&img, &run);
+        let f = all[0].checks.iter().find(|c| c.name.starts_with("f,")).expect("f");
+        assert_eq!(f.pass, Some(false), "the log shows a transfer back into .boot: {f:?}");
+        assert!(f.detail.contains("1 transfer(s) after it went back into .boot"), "{:?}", f.detail);
+    }
+
+    #[test]
     fn a_resume_site_that_runs_once_passes_f() {
         let img = handoff_image();
         let run = RunFacts {
@@ -2028,7 +2088,7 @@ mod tests {
         };
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
         assert!(text.contains("handover check, f, the run does not come back to the transfer target: not measured"), "{text}");
-        assert!(text.contains("dropped transfers"), "{text}");
+        assert!(text.contains("the transfer log dropped entries as well"), "{text}");
     }
 
     #[test]
@@ -2049,6 +2109,7 @@ mod tests {
             transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
             wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
             imports,
+            watched: Some(vec![(0x1_400A_1000, 1, Some(100), Some(100))]),
             ..Default::default()
         };
         let h = handover(&img, &run).expect("handover");
@@ -2103,6 +2164,11 @@ mod tests {
             ],
             wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
             api_steps: vec![150],
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_2000, 1, Some(120), Some(120)),
+                (0x1_400A_3000, 1, Some(140), Some(140)),
+            ]),
             ..Default::default()
         };
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
@@ -2166,6 +2232,7 @@ mod tests {
             transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
             wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
             api_steps: vec![150],
+            watched: Some(vec![(0x1_400A_1000, 1, Some(100), Some(100))]),
             static_entry_va: Some(0x1_400A_1000),
             ..Default::default()
         };
