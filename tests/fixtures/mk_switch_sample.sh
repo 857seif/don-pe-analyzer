@@ -7,5 +7,5 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gcc -O2 -c -ffreestanding -fno-pic -fno-stack-protector -fno-ident -mno-red-zone switch_sample.c -o "$tmp/switch_sample.o"
-ld -m i386pep --image-base 0x400000 -e switch_entry --subsystem console -o switch-sample.exe "$tmp/switch_sample.o"
+ld -m i386pep --image-base 0x400000 -e switch_entry --subsystem console --no-insert-timestamp -o switch-sample.exe "$tmp/switch_sample.o"
 echo "switch-sample.exe"
