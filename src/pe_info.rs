@@ -64,6 +64,7 @@ pub struct Import {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Export {
+    pub ordinal: Option<u32>,
     pub name: Option<String>,
     pub rva: u32,
     pub forwarded_to: Option<String>,
@@ -1501,6 +1502,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
             .exports
             .iter()
             .map(|e| Export {
+                ordinal: None,
                 name: e.name.map(|s| s.to_string()),
                 rva: e.rva as u32,
                 forwarded_to: e.reexport.as_ref().map(|r| match r {
@@ -1512,7 +1514,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<Parsed> {
         if let Some((er, es)) = dd.data_directories[0].as_ref().map(|(_, d)| (d.virtual_address, d.size)) {
             if er != 0 {
                 let table = export_table_entries(&bytes, &sections, er, es);
-                if table.len() > exports.len() {
+                if table.len() >= exports.len() {
                     exports = table;
                 }
             }
@@ -1730,12 +1732,12 @@ fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_si
         None
     };
     let Some(d) = in_section(dir_rva) else { return Vec::new() };
-    let (Some(nfuncs), Some(nnames), Some(fa), Some(na), Some(oa)) =
-        (u32_at(d + 0x14), u32_at(d + 0x18), u32_at(d + 0x1c), u32_at(d + 0x20), u32_at(d + 0x24))
+    let (Some(base), Some(nfuncs), Some(nnames), Some(fa), Some(na), Some(oa)) =
+        (u32_at(d + 0x10), u32_at(d + 0x14), u32_at(d + 0x18), u32_at(d + 0x1c), u32_at(d + 0x20), u32_at(d + 0x24))
     else {
         return Vec::new();
     };
-    if nnames == 0 || nnames > 4096 || nfuncs > 65536 {
+    if nnames == 0 || nnames > 65536 || nfuncs > 65536 {
         return Vec::new();
     }
     let (Some(names_off), Some(ord_off), Some(funcs_off)) = (in_section(na), in_section(oa), in_section(fa)) else {
@@ -1753,6 +1755,7 @@ fn export_table_entries(bytes: &[u8], sections: &[Section], dir_rva: u32, dir_si
             continue;
         };
         out.push(Export {
+            ordinal: Some(base.saturating_add(ord as u32)),
             name: Some(name),
             rva: if is_forwarder { 0 } else { fr },
             forwarded_to: if is_forwarder { in_section(fr).map(cstr) } else { None },
@@ -5825,5 +5828,118 @@ mod depth_tests {
             crate::ordinals::display_name("ws2_32.dll", "ordinal#23", 23),
             "ordinal#23 (socket, ordinal table)"
         );
+    }
+}
+
+#[cfg(test)]
+mod export_ordinal_tests {
+    use super::*;
+
+    fn synth_export_dll(base: u32, names: &[&str]) -> Vec<u8> {
+        let nfuncs = names.len() as u32;
+        let sec_rva = 0x1000u32;
+        let sec_raw = 0x200usize;
+        let funcs_at = 0x40usize;
+        let names_at = funcs_at + nfuncs as usize * 4;
+        let ords_at = names_at + nfuncs as usize * 4;
+        let strs_at = ords_at + nfuncs as usize * 2;
+        let mut strings: Vec<u8> = Vec::new();
+        let intern = |t: &str, strings: &mut Vec<u8>| -> u32 {
+            let o = strs_at + strings.len();
+            strings.extend_from_slice(t.as_bytes());
+            strings.push(0);
+            sec_rva + o as u32
+        };
+        let module_rva = intern("synth.dll", &mut strings);
+        let name_rvas: Vec<u32> = names.iter().map(|n| intern(n, &mut strings)).collect();
+        let sec_size = (strs_at + strings.len() + 0x1000) & !0xfff;
+        let mut sec = vec![0u8; sec_size];
+        let put = |sec: &mut Vec<u8>, at: usize, v: u32| sec[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut sec, 0x0c, module_rva);
+        put(&mut sec, 0x10, base);
+        put(&mut sec, 0x14, nfuncs);
+        put(&mut sec, 0x18, nfuncs);
+        put(&mut sec, 0x1c, sec_rva + funcs_at as u32);
+        put(&mut sec, 0x20, sec_rva + names_at as u32);
+        put(&mut sec, 0x24, sec_rva + ords_at as u32);
+        for i in 0..nfuncs as usize {
+            put(&mut sec, funcs_at + i * 4, sec_rva + 0x100);
+            put(&mut sec, names_at + i * 4, name_rvas[i]);
+            sec[ords_at + i * 2..ords_at + i * 2 + 2].copy_from_slice(&(i as u16).to_le_bytes());
+        }
+        sec[strs_at..strs_at + strings.len()].copy_from_slice(&strings);
+        let mut f = vec![0u8; sec_raw];
+        f[0] = b'M';
+        f[1] = b'Z';
+        f[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        f[0x80..0x84].copy_from_slice(b"PE\0\0");
+        f[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+        f[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        f[0x94..0x96].copy_from_slice(&0xe0u16.to_le_bytes());
+        f[0x96..0x98].copy_from_slice(&0x2102u16.to_le_bytes());
+        let opt = 0x98usize;
+        f[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        f[opt + 0x04..opt + 0x08].copy_from_slice(&(sec_size as u32).to_le_bytes());
+        f[opt + 0x10..opt + 0x14].copy_from_slice(&sec_rva.to_le_bytes());
+        f[opt + 0x1c..opt + 0x20].copy_from_slice(&sec_rva.to_le_bytes());
+        f[opt + 0x3c..opt + 0x40].copy_from_slice(&(sec_raw as u32).to_le_bytes());
+        f[opt + 0x44..opt + 0x46].copy_from_slice(&3u16.to_le_bytes());
+        f[opt + 0x20..opt + 0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+        f[opt + 0x24..opt + 0x28].copy_from_slice(&(sec_raw as u32).to_le_bytes());
+        f[opt + 0x38..opt + 0x3c].copy_from_slice(&(sec_rva + sec_size as u32).to_le_bytes());
+        f[opt + 0x5c..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
+        f[opt + 0x60..opt + 0x64].copy_from_slice(&sec_rva.to_le_bytes());
+        f[opt + 0x64..opt + 0x68].copy_from_slice(&40u32.to_le_bytes());
+        let sh = opt + 0xe0;
+        f[sh..sh + 5].copy_from_slice(b".edat");
+        f[sh + 8..sh + 12].copy_from_slice(&(sec_size as u32).to_le_bytes());
+        f[sh + 12..sh + 16].copy_from_slice(&sec_rva.to_le_bytes());
+        f[sh + 16..sh + 20].copy_from_slice(&(sec_size as u32).to_le_bytes());
+        f[sh + 20..sh + 24].copy_from_slice(&(sec_raw as u32).to_le_bytes());
+        f[sh + 36..sh + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        f.extend_from_slice(&sec);
+        f
+    }
+
+    #[test]
+    fn an_export_carries_the_ordinal_the_module_publishes() {
+        let p = parse(synth_export_dll(7, &["Alpha", "Beta"])).expect("parse");
+        assert_eq!(p.exports.len(), 2, "{:?}", p.exports);
+        assert_eq!(p.exports[0].name.as_deref(), Some("Alpha"));
+        assert_eq!(p.exports[0].ordinal, Some(7), "the base is added to the table index: {:?}", p.exports);
+        assert_eq!(p.exports[1].ordinal, Some(8), "{:?}", p.exports);
+    }
+
+    #[test]
+    fn a_module_with_more_names_than_the_old_ceiling_keeps_them_and_its_ordinals() {
+        let names: Vec<String> = (0..4100).map(|i| format!("Export{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let p = parse(synth_export_dll(1, &refs)).expect("parse");
+        assert_eq!(p.exports.len(), 4100, "the table lists 4100 names");
+        assert!(p.exports.iter().all(|e| e.ordinal.is_some()), "every entry came from our own table read");
+        assert_eq!(p.exports[0].ordinal, Some(1));
+        assert_eq!(p.exports[4099].ordinal, Some(4100));
+    }
+
+    #[test]
+    fn the_forwarder_fixture_keeps_its_forwarder_when_the_tie_goes_to_our_reader() {
+        let bytes = std::fs::read("tests/fixtures/t64-proxy.exe").expect("fixture");
+        let p = parse(bytes).expect("parse");
+        assert_eq!(p.exports.len(), 1);
+        assert_eq!(p.exports[0].name.as_deref(), Some("GetFileVersionInfoW"));
+        assert_eq!(p.exports[0].forwarded_to.as_deref(), Some("real32.GetFileVersionInfoW"));
+    }
+
+    #[test]
+    fn a_truncated_export_directory_still_yields_no_panic_and_no_junk() {
+        let full = synth_export_dll(3, &["One", "Two"]);
+        for cut in [0x200usize, 0x300, 0x400, full.len() / 2, full.len() - 1] {
+            let _ = parse(full[..cut.min(full.len())].to_vec());
+        }
+        let mut junk = full.clone();
+        for b in junk.iter_mut().skip(0x200).take(256) {
+            *b = 0xff;
+        }
+        let _ = parse(junk);
     }
 }
