@@ -50,6 +50,7 @@
 | see why a verdict was reached | [5.1 Overview](#51-overview) ("Why this verdict"), the `why` command ([14.1](#141-looking-inside-a-pe-file)) |
 | identify the packer and get the payload out | [6.5 Packers](#65-packers), [6.5a emulator-assisted unpack](#65a-recovering-an-encrypted-payload-emulator-assisted-unpack) |
 | decode an encrypted or compressed blob | [6.5b Decode](#65b-reading-a-payload-that-is-encrypted-or-compressed-decode) |
+| know whether a protector virtualizes the entry | [6.5c the virtualization journal](#65c-how-don-decides-a-sample-is-virtualized-and-what-it-will-not-claim) |
 | analyse a JAR, APK, Office document, script or ELF | [17 Other file types](#17-other-file-types) |
 | watch the emulator step through a stub | [9.1 Sandbox](#91-sandbox-emulator) |
 | find out why a run stopped where it did | [9.1a Asking the emulator what happened](#911a-asking-the-emulator-what-happened-command-line) |
@@ -330,6 +331,8 @@ Honest limits, unchanged: this is 64-bit only; the interpreter models ordinary x
 The unpack block on the Packers tab is always there, including when no packer signature matched - a custom stub has no name for Don to match, and that is exactly when the emulator path is the useful one. Press **unpack (static)**. Don decodes UPX itself (the official `upx -d` is only an optional fallback), writes the result next to the original with `.unpacked` in the name, then re-reads the new file and reports whether the structure is valid. *Structurally valid means the headers parse correctly. It does not mean the program is safe to run, and Don never runs it.* MPRESS, ASPack and packrec engines are built in as well. Be careful with what that means: MPRESS decodes a real MPRESS file (2.12-2.19, LZMAT stub) and writes an image with a rebuilt import table, while on every real ASPack file in our test corpus the static path still stops before it produces an image, says which stage failed, and the emulator-assisted button is what recovers the payload. The engines are real and they are tested against fixtures, but only MPRESS is proven end to end on a packed file today. Commercial protectors are detected but not unpacked, and failures are reported honestly. **try emulator-assisted** is the other button in the same block: it is the window's `unpack --emu` (section 6.5a), it shows the same lines the terminal prints, and it is the one to press when the file says "no packer detected" but still looks wrong.
 
 
+How Don decides that an entry is virtualized, and what the journal refuses to claim, is section 6.5c.
+
 <!-- VIDEO-PLACEHOLDER-03 -->
 > ### 🎬 VIDEO 3 of 13: Packers and unpacking
 >
@@ -365,6 +368,18 @@ recovered: PE image (2288 bytes)
 `--json` prints the same thing as data (`region`, `layers[]` with `method`, `key`, `in`, `out`, `confidence`, then `artifact` with the kind, size, indicators and strings). `--out FILE` writes the recovered blob if you want to look at it separately.
 
 Two honest limits. A file that decodes to something is only *structurally valid and re-parsed*: Don reads the recovered bytes as a file, it does not run them, and "recovered PE image" means the headers parsed, not that the program is safe. And a payload whose key is not in the file at all - derived at runtime from something else - cannot be recovered this way; the report says nothing was decoded rather than inventing a result. When the stub itself can be followed, `unpack --emu` (section 6.5a) is the next step.
+
+### 6.5c How Don decides a sample is virtualized, and what it will not claim
+
+On a Themida or WinLicense sample, `unpack --emu` writes a journal. The first line is the evidence that earned it a journal at all: the entry point's first byte is a `call` whose target starts with a `pop`, the decompressor shape; or a protector-named section is reserved space with nothing on disk; or the run established a candidate boundary; or the run stopped before finishing after writing into a protector-named section. A section name on its own is not a reason. The test suite carries a file whose entry sits in a section called `.themida` and holds none of the protector's structure, and it gets no journal.
+
+Every transfer the run recorded into bytes it wrote is listed with its handover checks. Five decide: **a**, a transfer into bytes the run wrote; **b**, no write-then-execute after the transfer; **c**, API calls or a stable stretch after the transfer; **f**, the run does not come back to the transfer target; **g**, after the transfer the code reads image data or calls an import. Two are printed and never decide: **d**, the target's section, and **e**, the target's byte shape, because on a build that decrypts its whole section before the hand-off the program's own code sits inside the protector's section too, and a prologue the mutation engine split has the same bytes as a dispatcher trampoline.
+
+A check has three results, not two: `pass`, `FAIL`, and `not measured`. Not measured is what the journal says when the run did not record what the check needs, such as an API log that hit its cap or a write-then-execute event with no step. Not measured is not a fail, and it is not a pass either. The rule is one sentence: **a check that was not measured cannot certify an entry.** So when condition f cannot be measured, the entry line says none is certified, that nothing about it is claimed either way, and that this is what the run showed rather than a missing result.
+
+There is a third outcome, and it is not a refusal. When the handover target, or a hop within thirteen of it, starts with `pushfq` (or holds a `pushfq` and a `movabs` key inside its first 16 bytes), and the executed code made no rip-relative data reference at all, the protector is running its own interpreter. The original program's native code is not in the image to name as an entry, so the journal says the protector virtualizes the entry: nothing failed, and there was nothing to certify. Condition g fails on such an entry by construction, and the journal says so where it prints the checks, so the failure is not read as evidence against the sample.
+
+What the journal refuses to claim is that the sample is unpacked. Every verdict branch begins "detected, not unpacked:", and each one names what still has to pass: imports, and a rebuilt image. A byte count taken from a log that dropped entries is printed as a floor, or not printed at all, because a zero taken from a log with holes would not be a measurement.
 
 ### 6.6 Advanced
 
