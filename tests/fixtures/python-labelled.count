@@ -2,3 +2,7 @@
 # sizes, which wc -c gives without running the scanner.
 bytes_pyc=368
 bytes_pyi=513
+# The code unit count comes from an independent parser, not from Don: python3's marshal
+# module loads tests/fixtures/py-sample.pyc after its 16 byte header and walks co_consts,
+# which gives two code objects, the module body and run.
+code_units=2
