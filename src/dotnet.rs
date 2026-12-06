@@ -396,6 +396,26 @@ pub fn info(p: &Parsed) -> Option<DotnetInfo> {
     parse_metadata(p.bytes.get(off..end)?)
 }
 
+pub fn miss_text(p: &Parsed) -> String {
+    let sig = p.bytes.windows(4).position(|w| w == b"BSJB");
+    let off = p.clr.as_ref().and_then(|c| p.rva_to_offset(c.metadata_rva));
+    miss_text_parts(p.sections.len(), p.bytes.len(), p.clr.as_ref().map(|c| (c.metadata_rva, c.metadata_size)), off, sig)
+}
+
+fn miss_text_parts(sections: usize, bytes: usize, clr: Option<(u32, u32)>, offset: Option<usize>, sig: Option<usize>) -> String {
+    let sig_note = match sig {
+        Some(o) => format!("a BSJB metadata root does exist at file offset {o:#x}"),
+        None => "no BSJB metadata root anywhere in the file".to_string(),
+    };
+    match clr {
+        None => format!("not a .NET file: no CLR header (data directory 14 is absent or zero) in {sections} section(s), {bytes} byte(s) read; {sig_note}"),
+        Some((rva, size)) => match offset {
+            None => format!("CLR header present but its metadata RVA {rva:#x} maps into no section of {sections} section(s); {sig_note}"),
+            Some(off) => format!("CLR header present, metadata RVA {rva:#x} at file offset {off:#x} ({size} byte(s) declared) could not be parsed as metadata; {sig_note}"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,4 +590,27 @@ pub fn apphost_hint(p: &crate::pe_info::Parsed, path: &str) -> Option<String> {
         }
     }
     Some(o)
+}
+
+#[cfg(test)]
+mod miss_text_tests {
+    use super::*;
+
+    #[test]
+    fn no_clr_header_names_the_sections_and_bytes_it_read() {
+        let t = miss_text_parts(4, 1024, None, None, None);
+        assert_eq!(t, "not a .NET file: no CLR header (data directory 14 is absent or zero) in 4 section(s), 1024 byte(s) read; no BSJB metadata root anywhere in the file");
+    }
+
+    #[test]
+    fn a_clr_header_that_maps_nowhere_says_so() {
+        let t = miss_text_parts(3, 512, Some((0x2000, 96)), None, Some(0x40));
+        assert_eq!(t, "CLR header present but its metadata RVA 0x2000 maps into no section of 3 section(s); a BSJB metadata root does exist at file offset 0x40");
+    }
+
+    #[test]
+    fn metadata_that_will_not_parse_names_the_offset_and_the_declared_size() {
+        let t = miss_text_parts(2, 256, Some((0x1000, 4096)), Some(0x200), None);
+        assert_eq!(t, "CLR header present, metadata RVA 0x1000 at file offset 0x200 (4096 byte(s) declared) could not be parsed as metadata; no BSJB metadata root anywhere in the file");
+    }
 }
