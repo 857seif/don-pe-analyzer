@@ -208,7 +208,9 @@ enum Cmd {
         /// Output path (default: <file>.unpacked)
         #[arg(long)]
         output: Option<String>,
-        /// Instruction budget for `--emu` (default 20000000)
+        /// Initial instruction budget for `--emu` (default 20000000). While the stub is
+        /// still writing memory the emulator may raise it, up to 5x and never above
+        /// 100,000,000; the report always states the budget it actually ran.
         #[arg(long)]
         steps: Option<u64>,
         /// Generic sandbox unpacking: run the stub in the CPU interpreter, take the
