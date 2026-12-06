@@ -734,6 +734,8 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("NtAllocateVirtualMemory", 6),
     ("NtFreeVirtualMemory", 4),
     ("NtProtectVirtualMemory", 5),
+    ("NtClose", 1),
+    ("NtQueryInformationToken", 5),
     ("RtlInitUnicodeString", 2),
     ("RtlAddFunctionTable", 3),
     ("LdrLoadDll", 4),
@@ -895,6 +897,7 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("OpenThread", 3),
     ("QueryPerformanceCounter", 1),
     ("RegOpenKeyExW", 5),
+    ("RegCreateKeyExW", 9),
     ("RegQueryValueExW", 6),
     ("SetThreadUILanguage", 1),
     ("VirtualQuery", 3),
@@ -902,6 +905,8 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("SetConsoleCtrlHandler", 2),
     ("GetConsoleScreenBufferInfo", 2),
     ("BrandingFormatString", 1),
+    ("FormatMessageW", 7),
+    ("GetVersion", 0),
 ];
 
 fn stdcall_table(name: &str) -> usize {
@@ -8071,5 +8076,18 @@ mod declared_arity_tests {
     fn the_two_names_that_arrived_with_no_declaration_now_remove_their_arguments() {
         assert_eq!(declared_args("kernel32.dll", "GetConsoleScreenBufferInfo"), Some(2));
         assert_eq!(declared_args("winbrand.dll", "BrandingFormatString"), Some(1));
+    }
+
+    #[test]
+    fn the_names_the_second_run_reached_carry_their_documented_counts() {
+        for (dll, name, args) in [
+            ("kernel32.dll", "FormatMessageW", 7),
+            ("kernel32.dll", "GetVersion", 0),
+            ("ntdll.dll", "NtClose", 1),
+            ("ntdll.dll", "NtQueryInformationToken", 5),
+            ("advapi32.dll", "RegCreateKeyExW", 9),
+        ] {
+            assert_eq!(declared_args(dll, name), Some(args), "{name}");
+        }
     }
 }
