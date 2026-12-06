@@ -4040,11 +4040,15 @@ impl Emu {
     fn fault_origin(&self, rip: u64, fault: u64) -> String {
         let text = self.insn_text(rip);
         let mut operand = String::new();
+        let mut operand_regs: Vec<(&'static str, u64)> = Vec::new();
+        let mut slot: Option<u64> = None;
+        let mut from_stack = false;
         if let Ok(bytes) = self.mem.read(rip, 16) {
             if !bytes.is_empty() {
                 let mut dec = Decoder::with_ip(self.bits as u32, &bytes, rip, DecoderOptions::NONE);
                 let ins = dec.decode();
                 if !ins.is_invalid() {
+                    from_stack = ins.mnemonic() == iced_x86::Mnemonic::Ret;
                     for i in 0..ins.op_count() {
                         if ins.op_kind(i) != OpKind::Memory {
                             continue;
@@ -4059,11 +4063,17 @@ impl Emu {
                             let v = self.cpu.read_reg(base).unwrap_or(0);
                             ea = ea.wrapping_add(v);
                             parts.push(format!("{base:?}={v:#x}"));
+                            if let Some(rn) = reg_name(base) {
+                                operand_regs.push((rn, v));
+                            }
                         }
                         if index != Register::None {
                             let v = self.cpu.read_reg(index).unwrap_or(0);
                             ea = ea.wrapping_add(v.wrapping_mul(scale as u64));
                             parts.push(format!("{index:?}={v:#x} scale={scale}"));
+                            if let Some(rn) = reg_name(index) {
+                                operand_regs.push((rn, v));
+                            }
                         }
                         parts.push(format!("disp={disp:#x}"));
                         if self.bits == 32 {
@@ -4074,15 +4084,19 @@ impl Emu {
                             Ok(v) => format!(", ea {ea:#x} held {v:#x}"),
                             Err(_) => format!(", ea {ea:#x} is not mapped"),
                         };
+                        slot = Some(ea);
                         operand = format!(", addressing it through [{}]{held}", parts.join(" "));
                         break;
                     }
                 }
             }
         }
+        // Only the registers the transfer itself used can be where the target
+        // came from. Naming any other register that happens to hold an API
+        // return points at a value that never reached the target.
         let mut named: Vec<String> = Vec::new();
-        for (idx, rn) in [(RAX, "rax"), (RBX, "rbx"), (RCX, "rcx"), (RDX, "rdx"), (RSI, "rsi"), (RDI, "rdi"), (RBP, "rbp")] {
-            let v = self.cpu.regs[idx] & 0xFFFF_FFFF;
+        for (rn, v) in operand_regs.iter().copied() {
+            let v = v & 0xFFFF_FFFF;
             if v == 0 {
                 continue;
             }
@@ -4093,10 +4107,16 @@ impl Emu {
                 ));
             }
         }
-        let named = if named.is_empty() {
-            "no register holds a value a stub returned".to_string()
-        } else {
+        let named = if !named.is_empty() {
             named.join("; ")
+        } else if let Some(ea) = slot {
+            format!("the target came from the memory slot at {ea:#x}, not from a register")
+        } else if from_stack {
+            "the target came from the return address on the stack".to_string()
+        } else if operand_regs.is_empty() {
+            "the transfer names no register or slot the target could come from".to_string()
+        } else {
+            "no register the transfer used holds a value a stub returned".to_string()
         };
         format!("the fault at {fault:#x} is taken by `{text}` at {rip:#x}{operand}; {named}")
     }
@@ -4123,6 +4143,20 @@ impl Emu {
         }
         out
     }
+}
+
+fn reg_name(r: Register) -> Option<&'static str> {
+    Some(match r {
+        Register::EAX | Register::RAX => "rax",
+        Register::EBX | Register::RBX => "rbx",
+        Register::ECX | Register::RCX => "rcx",
+        Register::EDX | Register::RDX => "rdx",
+        Register::ESI | Register::RSI => "rsi",
+        Register::EDI | Register::RDI => "rdi",
+        Register::EBP | Register::RBP => "rbp",
+        Register::ESP | Register::RSP => "rsp",
+        _ => return None,
+    })
 }
 
 fn fmt_insn(ins: &Instruction) -> String {
