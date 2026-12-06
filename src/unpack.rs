@@ -1528,6 +1528,8 @@ fn themida_run(report: &crate::emu::EmuReport, oep: Option<u64>) -> crate::themi
         write_log: report.write_log.clone(),
         map_events: report.map_events.clone(),
         stop_slot: report.stop_slot,
+        stop_class: report.stop_class,
+        stop_transfer: report.stop_transfer.clone(),
     }
 }
 
