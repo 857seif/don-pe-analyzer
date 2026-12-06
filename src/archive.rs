@@ -266,9 +266,14 @@ fn print_entries(entries: &[ArchiveEntry], indent: usize, out: &mut String) {
     }
 }
 
-pub fn print_human(r: &ArchiveReport, name: &str) {
+pub fn read_line(r: &ArchiveReport, bytes: usize) -> String {
+    format!("read      : {} byte(s) of the file, {} item(s) listed by the container, {} scanned", bytes, r.entries_total, r.entries_scanned)
+}
+
+pub fn print_human(r: &ArchiveReport, name: &str, bytes: usize) {
     println!("ARCHIVE SCAN: {name} ({}, extracted and scanned in memory only - nothing executed, nothing written to disk)", r.container);
     println!("entries   : {} scanned{}", r.entries_scanned, if r.truncated { " (limits reached, listing truncated)" } else { "" });
+    println!("{}", read_line(r, bytes));
     println!("overall   : {} (worst verdict found inside)", r.worst);
     if !r.findings.is_empty() {
         println!("findings:");
@@ -278,6 +283,9 @@ pub fn print_human(r: &ArchiveReport, name: &str) {
     }
     let mut s = String::new();
     print_entries(&r.entries, 0, &mut s);
+    if r.entries.is_empty() {
+        println!("no entries listed: the container named {} item(s) and none could be scanned", r.entries_total);
+    }
     println!("{s}");
     println!("static analysis only: the archive and everything in it was never run.");
 }
@@ -295,4 +303,16 @@ pub fn entry_bytes(archive: &[u8], path: &str) -> Option<Vec<u8>> {
         cur = e.data;
     }
     None
+}
+
+#[cfg(test)]
+mod read_line_tests {
+    use super::*;
+
+    #[test]
+    fn the_read_line_names_the_file_bytes_and_the_container_listing() {
+        let r = ArchiveReport { container: "ZIP".into(), entries_scanned: 0, entries_total: 0, truncated: false, findings: vec![], entries: vec![], worst: "CLEAN-LOOKING".into() };
+        let l = read_line(&r, 2048);
+        assert_eq!(l, "read      : 2048 byte(s) of the file, 0 item(s) listed by the container, 0 scanned");
+    }
 }

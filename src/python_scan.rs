@@ -237,19 +237,27 @@ pub fn report(b: &[u8], raw: bool) -> String {
         s.push_str(&format!("PyInstaller archive: Python {}.{} runtime, {} entries\n\n", p.py_version / 100, p.py_version % 100, p.entries.len()));
         for e in &p.entries { s.push_str(&format!("  {:<14} {:>9} bytes  {}\n", kind_name(e.kind), e.size, e.name)); }
         let pyv311 = p.py_version >= 311;
+        let mut candidates = 0usize;
+        let mut read = 0usize;
         for e in &p.entries {
             if matches!(e.kind, 's' | 'm' | 'M') && !e.name.starts_with("pyi_") && !e.name.starts_with("pyimod") && !e.name.contains('/') && !e.name.contains('.') || e.kind == 's' {
+                candidates += 1;
                 if let Some(d) = p.extract(e) {
                     s.push_str(&format!("\n=== {} ({}) ===\n", e.name, kind_name(e.kind)));
                     let code = if magic_version(&d).is_some() { parse_pyc(&d).map(|x| x.1) } else { match unmarshal(&d, pyv311) { Some(Obj::Code(c)) => Some(*c), _ => None } };
-                    match code { Some(c) => s.push_str(&code_text(&e.name, &c, raw)), None => s.push_str("could not read this unit as marshalled code\n") }
+                    match code { Some(c) => { read += 1; s.push_str(&code_text(&e.name, &c, raw)) }, None => s.push_str("could not read this unit as marshalled code\n") }
                 }
             }
         }
+        s.push_str(&format!("read: {read} code unit(s) parsed of {candidates} candidate(s), {} byte(s) of the archive\n", b.len()));
         return s;
     }
-    if let Some((v, c)) = parse_pyc(b) { s.push_str(&format!("Python {} bytecode file\n\n", v)); s.push_str(&code_text("pyc", &c, raw)); return s; }
-    "not a PyInstaller archive or .pyc file\n".into()
+    if let Some((v, c)) = parse_pyc(b) {
+        s.push_str(&format!("Python {v} bytecode file: {} byte(s) read\n\n", b.len()));
+        s.push_str(&code_text("pyc", &c, raw));
+        return s;
+    }
+    format!("not a PyInstaller archive or .pyc file: {} byte(s) read, no PyInstaller cookie and no .pyc magic found\n", b.len())
 }
 
 pub fn code_text(unit: &str, c: &Code, raw: bool) -> String {
@@ -274,6 +282,18 @@ mod tests {
         let (_, c) = parse_pyc(&b).unwrap();
         assert!(findings("t", &c).iter().any(|f| f.name == "exec" || f.name == "b64decode"));
         assert!(code_text("t", &c, true).contains("LOAD_NAME") || code_text("t", &c, true).contains("LOAD_CONST"));
+    }
+    #[test]
+    fn a_file_that_is_not_python_says_how_much_was_read() {
+        let t = report(b"hello", false);
+        assert!(t.contains("5 byte(s) read, no PyInstaller cookie and no .pyc magic found"), "{t}");
+    }
+    #[test]
+    fn a_pyinstaller_report_counts_the_units_it_parsed() {
+        let b = std::fs::read("tests/fixtures/py-fake-pyi.bin").unwrap();
+        let t = report(&b, false);
+        assert!(t.contains("code unit(s) parsed of"), "{t}");
+        assert!(t.contains(&format!("{} byte(s) of the archive", b.len())), "{t}");
     }
     #[test]
     fn pyi_fixture() {

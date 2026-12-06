@@ -84,8 +84,13 @@ const VBA_PATTERNS: &[(&str, &str, &str, &str)] = &[
             ("rtlmovememory", "high", "RtlMoveMemory", "shellcode loader shape in VBA"), ("mshta", "warn", "mshta", "runs HTA code"),
 ];
 
-pub fn coverage(b: &[u8]) -> String {
-    format!("{} VBA pattern(s) matched against the recovered source, {} byte(s) of the document searched", VBA_PATTERNS.len(), b.len())
+pub fn coverage(b: &[u8], r: &ScriptReport) -> String {
+    let recovered = r.findings.iter().any(|f| f.kind == "VBA source recovered");
+    if recovered {
+        format!("{} VBA pattern(s) matched against the recovered VBA source, {} byte(s) of the document searched", VBA_PATTERNS.len(), b.len())
+    } else {
+        format!("{} byte(s) of the document searched for a VBA project marker; no VBA source was recovered, so the {} VBA pattern(s) had nothing to match", b.len(), VBA_PATTERNS.len())
+    }
 }
 
 pub fn scan(b: &[u8]) -> ScriptReport {
@@ -225,4 +230,25 @@ pub fn mitre(r: &ScriptReport) -> Vec<(String, String)> {
         for (i, n) in t { s.insert((i.to_string(), n.to_string())); }
     }
     s.into_iter().collect()
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    fn report(kinds: &[&str]) -> ScriptReport {
+        ScriptReport { file_kind: "Office Open XML document".into(), layers: 0, score: 0, findings: kinds.iter().map(|k| Finding { kind: (*k).into(), severity: "info".into(), layer: 0, value: String::new(), note: String::new() }).collect() }
+    }
+
+    #[test]
+    fn a_document_with_recovered_vba_names_the_source_it_matched() {
+        let c = coverage(&[0u8; 100], &report(&["VBA source recovered"]));
+        assert_eq!(c, format!("{} VBA pattern(s) matched against the recovered VBA source, 100 byte(s) of the document searched", VBA_PATTERNS.len()));
+    }
+
+    #[test]
+    fn a_document_with_no_recovered_vba_says_the_patterns_had_nothing_to_match() {
+        let c = coverage(&[0u8; 100], &report(&["no macros, no embedded objects"]));
+        assert_eq!(c, format!("100 byte(s) of the document searched for a VBA project marker; no VBA source was recovered, so the {} VBA pattern(s) had nothing to match", VBA_PATTERNS.len()));
+    }
 }

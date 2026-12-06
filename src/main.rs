@@ -1102,7 +1102,7 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Archive) => {
             match don::archive::scan_archive(&bytes, &cli.file) {
-                Some(r) => { if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::archive::print_human(&r, &cli.file); } }
+                Some(r) => { if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::archive::print_human(&r, &cli.file, bytes.len()); } }
                 None => { println!("not a ZIP archive (this command scans ZIP-family containers; the file's true type: {})", don::filetype::true_type(&bytes)); }
             }
             return Ok(());
@@ -1431,7 +1431,7 @@ fn main() -> Result<()> {
     if don::office_scan::is_office(&bytes) {
         let r = don::office_scan::scan(&bytes);
         if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else {
-            don::script_scan::print_human_with(&r, &don::office_scan::mitre(&r), &don::office_scan::coverage(&bytes));
+            don::script_scan::print_human_with(&r, &don::office_scan::mitre(&r), &don::office_scan::coverage(&bytes, &r));
         }
         return Ok(());
     }
