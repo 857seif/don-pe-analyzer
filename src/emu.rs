@@ -2641,7 +2641,8 @@ impl Emu {
             // program read, not a target the emulator failed to model. Say
             // which of the two it was, so the report does not call a real
             // read a coverage limit.
-            let held_zero = slot != 0
+            let held_zero = class == "memory slot"
+                && slot != 0
                 && self.mem.is_mapped(slot)
                 && matches!(self.mem.read_int(slot, self.word() as usize), Ok(0));
             self.stop = Some(if held_zero {
