@@ -57,3 +57,14 @@ fn the_netscan_report_prints_the_hand_counted_population() {
     let s = don::netscan::endpoints(&p, &found);
     assert_eq!(s.endpoints.len(), c["endpoints"], "{}", don::netscan::report_text(&s, 60));
 }
+
+#[test]
+fn the_python_report_prints_the_hand_counted_byte_counts() {
+    let c = hand_counts("python-labelled");
+    let pyc = std::fs::read("tests/fixtures/py-sample.pyc").expect("fixture");
+    let pyi = std::fs::read("tests/fixtures/py-fake-pyi.bin").expect("fixture");
+    assert_eq!(pyc.len(), c["bytes_pyc"], "wc -c says {}", pyc.len());
+    assert_eq!(pyi.len(), c["bytes_pyi"], "wc -c says {}", pyi.len());
+    assert!(don::python_scan::report(&pyc, false).contains(&format!("{} byte(s) read", c["bytes_pyc"])));
+    assert!(don::python_scan::report(&pyi, false).contains(&format!("{} byte(s) of the archive", c["bytes_pyi"])));
+}

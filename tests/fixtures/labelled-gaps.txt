@@ -14,3 +14,27 @@ elf
 
 Both scanners are covered by tests that pin the printed line to the scanner's own table
 length or parsed field. What they lack is an independent hand count of the population.
+
+office and script
+  The printed numbers are the size of the VBA and script pattern tables and the bytes read.
+  The matches themselves are printed one per line and never as a number, so there is no
+  printed population to hand-count against; adding one would be a change to the report, not
+  a fixture.
+
+crypto
+  The printed numbers are the signature and import-rule table sizes, the bytes read and the
+  imports read. The import count is a property of the PE import table, which is not countable
+  by hand from the bytes without walking the same table.
+
+deobf
+  The printed numbers are key candidates and sections. A key candidate only exists after the
+  entry-point scan, so a hand count means reading the disassembly by hand.
+
+dotnet and dotnet_il
+  Both need a compiled managed assembly, which is deferred until one falls out of work we
+  already trust. Until then their counts are exercised on the line builders only.
+
+python candidate count
+  The byte counts are hand-checkable (file size) and are covered by tests/labelled_counts.rs.
+  The candidate count of the fake PyInstaller fixture comes from the TOC listing the report
+  prints itself, so it is not an independent count.
