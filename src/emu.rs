@@ -1208,6 +1208,7 @@ pub struct Emu {
     returned_after_oep: bool,
     sec_ranges: Vec<(String, u64, u64)>,
     sec_code: Vec<bool>,
+    no_entry: Vec<(u64, u64)>,
     sec_steps: Vec<u64>,
     sec_first: Vec<Option<u64>>,
     exec_rips: HashSet<u64>,
@@ -1333,6 +1334,15 @@ impl Emu {
     pub fn with_probe(mut self, rip: Option<u64>) -> Self {
         self.probe = rip;
         self
+    }
+
+    pub fn with_no_entry_ranges(mut self, ranges: Vec<(u64, u64)>) -> Self {
+        self.no_entry = ranges;
+        self
+    }
+
+    fn rip_in_image(&self, rip: u64) -> bool {
+        self.sec_ranges.iter().any(|(_, lo, hi)| rip >= *lo && rip < *hi)
     }
 
     pub fn with_watch_addr(mut self, addr: Option<u64>) -> Self {
@@ -1598,6 +1608,7 @@ impl Emu {
                 .map(|s| (s.name.clone(), base + s.virtual_address as u64, base + s.virtual_address as u64 + s.virtual_size as u64))
                 .collect(),
             sec_code: p.sections.iter().map(|s| s.executable).collect(),
+            no_entry: Vec::new(),
             sec_steps: vec![0; p.sections.len()],
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
@@ -2365,7 +2376,8 @@ impl Emu {
                     Some((lo, hi)) => !(rip >= lo && rip < hi),
                     None => true,
                 };
-                if code && outside_entry && !self.seh_handlers.contains(&rip) && !self.in_handler {
+                let excluded = self.no_entry.iter().any(|(lo, hi)| rip >= *lo && rip < *hi);
+                if code && outside_entry && !excluded && !self.seh_handlers.contains(&rip) && !self.in_handler {
                     let name = self.sec_ranges[i].0.clone();
                     self.oep_step = Some(self.steps);
                     self.oep_va = Some(rip);
@@ -2582,7 +2594,7 @@ impl Emu {
             let outside = match self.entry_span {
                 Some((lo, hi)) => !(rip >= lo && rip < hi),
                 None => true,
-            } && !self.seh_handlers.contains(&rip) && !self.in_handler;
+            } && !self.seh_handlers.contains(&rip) && !self.in_handler && self.rip_in_image(rip);
             if outside {
                 let first = self.oep_va.is_none();
                 self.oep_precise = true;
@@ -2614,7 +2626,7 @@ impl Emu {
                 let outside = match self.entry_span {
                     Some((lo, hi)) => !(rip >= lo && rip < hi),
                     None => true,
-                } && !self.seh_handlers.contains(&rip) && !self.in_handler;
+                } && !self.seh_handlers.contains(&rip) && !self.in_handler && self.rip_in_image(rip);
                 if outside {
                     self.oep_va = Some(rip);
                 } else {
@@ -6714,6 +6726,7 @@ mod tests {
             next_stub: STUB_BASE,
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
+            no_entry: Vec::new(),
             tls_slots: HashMap::new(),
             fls_slots: HashMap::new(),
             next_tls_index: 0,
@@ -7354,6 +7367,15 @@ mod tests {
         e.cpu.fs_base = TEB_VA;
         e.cpu.regs[RSP] = STACK_TOP - 0x1000;
         e
+    }
+
+
+    #[test]
+    fn an_execution_target_outside_the_image_sections_is_not_an_entry_candidate() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.sec_ranges = vec![(".text".to_string(), 0x0040_1000, 0x0040_2000)];
+        assert!(e.rip_in_image(0x0040_1500), "code inside the image's own section is a candidate");
+        assert!(!e.rip_in_image(0x0500_0980), "code the stub allocated is not, however it got there");
     }
 
     #[test]
