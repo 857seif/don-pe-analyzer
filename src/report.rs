@@ -178,6 +178,7 @@ pub struct ReportData<'a> {
     pub stack_functions: usize,
     pub api_hits_checked: usize,
     pub strings_examined: usize,
+    pub strings_floor: usize,
     pub api_sites: &'a [(String, Vec<u64>)],
     pub previews: &'a [DecodePreview],
 }
@@ -275,7 +276,7 @@ pub fn html(d: &ReportData) -> String {
         .collect();
     mitre_html.push_str(&behaviour_html(&d.verdict.threat));
     let ioc_html = format!(
-        "<h3>URLs ({})</h3>{}<h3>IPv4 ({})</h3>{}<h3>domains ({})</h3>{}<h3>emails ({})</h3>{}<p class=dim>searched {} extracted string(s); no other source feeds these lists</p>",
+        "<h3>URLs ({})</h3>{}<h3>IPv4 ({})</h3>{}<h3>domains ({})</h3>{}<h3>emails ({})</h3>{}<p class=dim>searched {} extracted string(s) at a floor of {}; no other source feeds these lists</p>",
         d.iocs.urls.len(),
         list(&d.iocs.urls),
         d.iocs.ips.len(),
@@ -285,6 +286,7 @@ pub fn html(d: &ReportData) -> String {
         d.iocs.emails.len(),
         list(&d.iocs.emails),
         d.strings_examined,
+        d.strings_floor,
     );
     let ep_html: String = {
         let mut t = String::new();
@@ -532,7 +534,7 @@ pub fn markdown(d: &ReportData) -> String {
         }
         s.push('\n');
     }
-    s.push_str(&format!("searched {} extracted string(s) for these four kinds; no other source feeds these lists\n\n", d.strings_examined));
+    s.push_str(&format!("searched {} extracted string(s) at a floor of {} for these four kinds; no other source feeds these lists\n\n", d.strings_examined, d.strings_floor));
     s.push_str("### endpoints by region\n\n");
     if d.endpoints.endpoints.is_empty() {
         s.push_str("- none found in the bytes that were read\n");

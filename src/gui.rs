@@ -457,6 +457,7 @@ fn analyze(path: &str) -> Result<Analysis, String> {
     let p = pe_info::parse(bytes).map_err(|e| e.to_string())?;
     let all: Vec<pe_info::Import> = p.imports.iter().chain(p.delay_imports.iter()).cloned().collect();
     let s = strings::extract(&p.bytes, 5);
+    let shown = strings::extract(&p.bytes, 6);
     let io = strings::find_iocs(&s);
     let cl = classify::classify(&s);
     let ni = netscan::net_imports(&all);
@@ -537,7 +538,7 @@ fn analyze(path: &str) -> Result<Analysis, String> {
         mitre: mh,
         score: sc,
         verdict: v,
-        strings: s,
+        strings: shown,
         functions,
         pseudo_entry,
         fn_names,
@@ -1601,7 +1602,7 @@ impl eframe::App for App {
                                         path: &a.file, p: &a.parsed, hashes: &a.hashes, verdict: &a.verdict,
                                         compiler: &a.detections, packers: &a.packers, net_imports: &a.net_imports,
                                         iocs: &a.iocs, endpoints: &a.endpoints, mitre: &a.mitre, score: &a.score,
-                                        api_hits_checked: a.api_hits.len(), strings_examined: a.strings_all.len(),
+                                        api_hits_checked: a.api_hits.len(), strings_examined: a.strings_all.len(), strings_floor: 5,
                                         stack_strings: &a.stack_strings, stack_functions: a.stack_functions, previews: &a.previews, api_sites: &a.api_sites,
                                     };
                                     let is_md = out.extension().map(|e| e == "md").unwrap_or(false);
@@ -6635,7 +6636,7 @@ fn archive_coverage_lines(r: &crate::archive::ArchiveReport, bytes: usize) -> (S
 }
 
 fn strings_coverage_line(found: usize, bytes: usize) -> String {
-    crate::strings::summary_line(found, 5, bytes)
+    crate::strings::summary_line(found, 6, bytes)
 }
 
 fn il_coverage_line(rendered: &str) -> String {
@@ -6665,8 +6666,8 @@ mod panel_coverage_tests {
 
     #[test]
     fn the_strings_panel_prints_the_module_line_in_both_branches() {
-        assert_eq!(strings_coverage_line(0, 64), crate::strings::summary_line(0, 5, 64));
-        assert_eq!(strings_coverage_line(9, 64), crate::strings::summary_line(9, 5, 64));
+        assert_eq!(strings_coverage_line(0, 64), crate::strings::summary_line(0, 6, 64));
+        assert_eq!(strings_coverage_line(9, 64), crate::strings::summary_line(9, 6, 64));
         assert_ne!(strings_coverage_line(0, 64), strings_coverage_line(9, 64));
     }
 
