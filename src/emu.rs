@@ -128,6 +128,25 @@ const SEH_BASE_FRAME: u64 = 0x7F00_4000;
 const SEH_BASE_HANDLER: u64 = 0x7F00_5000;
 const VEH_SCRATCH: u64 = 0xDEAD_4000;
 
+pub fn shannon(b: &[u8]) -> f64 {
+    if b.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    for x in b {
+        counts[*x as usize] += 1;
+    }
+    let n = b.len() as f64;
+    let mut h = 0.0;
+    for c in counts {
+        if c > 0 {
+            let p = c as f64 / n;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
 pub fn is_stack_region(va: u64) -> bool {
     va >= STACK_BASE && va < STACK_TOP
 }
@@ -178,6 +197,7 @@ pub struct Memory {
     /// writes the ring dropped because it was full. A chain that stops early is
     /// only honest when this says whether the history was lost.
     prov_wraps: u64,
+    mz_hits: Vec<(u64, u64, u64, Vec<u8>)>,
 }
 
 impl Default for Memory {
@@ -185,7 +205,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0 }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new() }
     }
 }
 
@@ -274,6 +294,20 @@ impl Memory {
         (out, origin, end)
     }
 
+    pub fn scan_pe_pages(&self) -> Vec<(u64, f64)> {
+        let mut out = Vec::new();
+        for p in self.dirty.iter() {
+            let base = p * PAGE;
+            if let Ok(b) = self.read(base, PAGE as usize) {
+                if b.len() == PAGE as usize && b[0] == b'M' && b[1] == b'Z' {
+                    out.push((base, shannon(&b)));
+                }
+            }
+        }
+        out.sort_by_key(|(a, _)| *a);
+        out
+    }
+
     pub fn is_mapped(&self, va: u64) -> bool {
         self.pages.contains_key(&(va / PAGE))
     }
@@ -333,6 +367,10 @@ impl Memory {
             pg[off..off + take].copy_from_slice(&data[i..i + take]);
             self.dirty.insert(pgno);
             i += take;
+        }
+        if data.len() >= 2 && (va & (PAGE - 1)) == 0 && data[0] == b'M' && data[1] == b'Z' && self.mz_hits.len() < 8 {
+            let page = self.read(va, PAGE as usize).unwrap_or_default();
+            self.mz_hits.push((self.cur_step, self.cur_rip, va, page));
         }
         self.writes += 1;
         if !is_stack_region(va) {
@@ -901,6 +939,8 @@ pub struct EmuReport {
     pub packer_shapes: Vec<String>,
     pub watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     pub watch_reads: Vec<(u64, u64, u64)>,
+    pub mz_hits: Vec<(u64, u64, u64, Vec<u8>)>,
+    pub mz_scan: Vec<(u64, f64)>,
     pub reg_watch: Vec<(u64, u64, u64, u64)>,
     pub prov_chain: Vec<(u64, u64, u64, u64, u64, Option<u64>)>,
     pub prov_origin: Option<u64>,
@@ -1333,6 +1373,8 @@ impl Emu {
                 perm_sites: Vec::new(),
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
+                mz_hits: Vec::new(),
+                mz_scan: Vec::new(),
                 reg_watch: Vec::new(),
                 prov_chain: Vec::new(),
                 prov_origin: None,
@@ -1823,6 +1865,8 @@ impl Emu {
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
+        r.mz_hits = self.mem.mz_hits.clone();
+        r.mz_scan = self.mem.scan_pe_pages();
         r.reg_watch = self.watch_log.clone();
         let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
@@ -2081,6 +2125,8 @@ impl Emu {
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
+        r.mz_hits = self.mem.mz_hits.clone();
+        r.mz_scan = self.mem.scan_pe_pages();
         r.reg_watch = self.watch_log.clone();
         let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
@@ -5410,6 +5456,23 @@ pub fn detect_chains(r: &mut EmuReport) {
 pub fn print_human(r: &EmuReport) {
     println!("emulation stopped: {}", r.stop_reason);
     println!("{}\n", r.summary.join("\n"));
+    if !r.mz_hits.is_empty() {
+        println!("PE images written during the run ({}):", r.mz_hits.len());
+        for (step, rip, va, page) in &r.mz_hits {
+            let head: Vec<String> = page.iter().take(16).map(|b| format!("{b:02x}")).collect();
+            println!(
+                "  step {step}: 0x{va:x} got an MZ header from 0x{rip:x} (page entropy {:.2}, first bytes {})",
+                shannon(page),
+                head.join(" ")
+            );
+        }
+    }
+    if !r.mz_scan.is_empty() {
+        println!("pages that still start with an MZ header when the run stopped ({}):", r.mz_scan.len());
+        for (va, e) in r.mz_scan.iter().take(20) {
+            println!("  0x{va:x} (entropy {e:.2})");
+        }
+    }
     if !r.syscalls.is_empty() {
         println!("direct syscalls the interpreter cannot follow ({}):", r.syscalls.len());
         for c in &r.syscalls {
@@ -5873,6 +5936,8 @@ mod tests {
                 packer_shapes: Vec::new(),
                 watch_hits: Vec::new(),
                 watch_reads: Vec::new(),
+                mz_hits: Vec::new(),
+                mz_scan: Vec::new(),
                 probe_hits: Vec::new(),
                 watch_count: 0,
                 reg_watch: Vec::new(),
