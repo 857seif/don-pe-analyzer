@@ -1951,14 +1951,7 @@ fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&hits)?)
             } else {
-                if hits.is_empty() { println!("no known crypto constants, encodings or crypto API imports found"); }
-                for h in &hits {
-                    let loc = match (h.section.as_ref(), h.offset) {
-                        (Some(s), Some(o)) => format!(" ({s} @ {o:#x})"),
-                        _ => String::new(),
-                    };
-                    println!("  [{}] {}{} - {}", h.kind, h.algo, loc, h.detail);
-                }
+                print!("{}", crypto::report_text(p.bytes.len(), p.imports.len() + p.delay_imports.len(), &hits));
             }
         }
         Cmd::Behavior => {
