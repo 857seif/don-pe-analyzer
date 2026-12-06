@@ -88,7 +88,7 @@ pub fn coverage(b: &[u8], r: &ScriptReport) -> String {
     let recovered = r.findings.iter().any(|f| f.kind == "VBA source recovered");
     if recovered {
         let hits = r.findings.iter().filter(|f| VBA_PATTERNS.iter().any(|(pat, _, _, _)| f.value == *pat)).count();
-        format!("{hits} of {} VBA pattern(s) appear in the recovered VBA source (each is listed above), {} byte(s) of the document searched", VBA_PATTERNS.len(), b.len())
+        format!("{hits} of {} VBA pattern(s) appear in the recovered VBA source, {} byte(s) of the document searched", VBA_PATTERNS.len(), b.len())
     } else {
         format!("{} byte(s) of the document searched for a VBA project marker; no VBA source was recovered, so the {} VBA pattern(s) had nothing to match", b.len(), VBA_PATTERNS.len())
     }
@@ -248,7 +248,14 @@ mod coverage_tests {
             r.findings.push(Finding { kind: (*kind).into(), severity: "warn".into(), layer: 0, value: (*pat).into(), note: String::new() });
         }
         let c = coverage(&[0u8; 100], &r);
-        assert_eq!(c, format!("3 of {} VBA pattern(s) appear in the recovered VBA source (each is listed above), 100 byte(s) of the document searched", VBA_PATTERNS.len()));
+        assert_eq!(c, format!("3 of {} VBA pattern(s) appear in the recovered VBA source, 100 byte(s) of the document searched", VBA_PATTERNS.len()));
+    }
+
+    #[test]
+    fn recovered_source_with_no_pattern_hit_points_at_no_list() {
+        let r = report(&["VBA source recovered"]);
+        let c = coverage(&[0u8; 100], &r);
+        assert_eq!(c, format!("0 of {} VBA pattern(s) appear in the recovered VBA source, 100 byte(s) of the document searched", VBA_PATTERNS.len()));
     }
 
     #[test]
