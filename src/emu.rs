@@ -240,28 +240,38 @@ impl Memory {
     /// Walk back from the last write to the watched address through the slots
     /// its value came from: each link names the step, the instruction, the
     /// address written, the value and the slot that value was loaded from.
-    pub fn chase(&self) -> (Vec<(u64, u64, u64, u64, u64, Option<u64>)>, Option<u64>) {
-        let Some(w) = self.watch else { return (Vec::new(), None) };
+    pub fn chase(&self) -> (Vec<(u64, u64, u64, u64, u64, Option<u64>)>, Option<u64>, &'static str) {
+        let Some(w) = self.watch else { return (Vec::new(), None, "no address watched") };
         let mut out: Vec<(u64, u64, u64, u64, u64, Option<u64>)> = Vec::new();
         let mut origin = None;
         let mut want = w;
         let mut before = u64::MAX;
+        let mut end = "the link cap";
         for _ in 0..12 {
             let hit = self
                 .prov
                 .iter()
                 .rev()
                 .find(|(step, _, addr, _, _, _)| *addr == want && *step < before);
-            let Some(&(step, rip, addr, value, src, src_rip)) = hit else { break };
+            let Some(&(step, rip, addr, value, src, src_rip)) = hit else {
+                end = "a write the ring no longer holds";
+                break;
+            };
             out.push((step, rip, addr, value, src, src_rip));
             before = step;
-            if src == 0 || src == addr {
+            if src == 0 {
                 origin = src_rip;
+                end = "an instruction that computed the value";
+                break;
+            }
+            if src == addr {
+                origin = src_rip;
+                end = "a self-reference, the value handed back to the slot it came from";
                 break;
             }
             want = src;
         }
-        (out, origin)
+        (out, origin, end)
     }
 
     pub fn is_mapped(&self, va: u64) -> bool {
@@ -898,6 +908,9 @@ pub struct EmuReport {
     pub prov_truncated: bool,
     /// how many writes the provenance ring dropped over the run
     pub prov_dropped: u64,
+    /// why the chain stopped: an instruction, a self-reference, the link cap,
+    /// or a write the ring no longer holds
+    pub prov_end: String,
     pub probe_hits: Vec<(u64, u64, u64)>,
     pub watch_count: u64,
     pub stop_reason: String,
@@ -1325,6 +1338,7 @@ impl Emu {
                 prov_origin: None,
                 prov_truncated: false,
                 prov_dropped: 0,
+                prov_end: String::new(),
                 probe_hits: Vec::new(),
                 watch_count: 0,
                 stop_reason: String::new(),
@@ -1810,11 +1824,12 @@ impl Emu {
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
         r.reg_watch = self.watch_log.clone();
-        let (chain, origin) = self.mem.chase();
+        let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
         r.prov_origin = origin;
+        r.prov_end = end.to_string();
         r.prov_dropped = self.mem.prov_wraps;
-        r.prov_truncated = origin.is_none() && self.mem.prov_wraps > 0;
+        r.prov_truncated = end.starts_with("a write the ring") && self.mem.prov_wraps > 0;
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
@@ -2067,11 +2082,12 @@ impl Emu {
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
         r.reg_watch = self.watch_log.clone();
-        let (chain, origin) = self.mem.chase();
+        let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
         r.prov_origin = origin;
+        r.prov_end = end.to_string();
         r.prov_dropped = self.mem.prov_wraps;
-        r.prov_truncated = origin.is_none() && self.mem.prov_wraps > 0;
+        r.prov_truncated = end.starts_with("a write the ring") && self.mem.prov_wraps > 0;
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
@@ -5554,6 +5570,29 @@ mod tests {
     }
 
     #[test]
+    fn a_self_referential_chain_is_not_reported_as_lost_history() {
+        // The pivot hands a value back to the slot it came from. That ends the
+        // chain, but it is not the ring losing history, and the two must not
+        // share one flag: a chain that stops on a self-reference is complete.
+        let mut m = Memory::default();
+        m.map(0x1000, 0x1000);
+        m.cur_rip = 0x401000;
+        m.cur_step = 7;
+        m.watch = Some(0x1000);
+        m.prov_cap = 2;
+        for i in 0..6u64 {
+            m.last_read.set(Some(0x1000));
+            m.last_read_rip.set(Some(0x401000 + i));
+            m.write(0x1000, &(i as u32).to_le_bytes()).unwrap();
+        }
+        let (chain, origin, end) = m.chase();
+        assert!(m.prov_wraps > 0, "the ring did drop earlier writes");
+        assert_eq!(chain.len(), 1, "the chain ends at the first self-reference");
+        assert_eq!(end, "a self-reference, the value handed back to the slot it came from");
+        assert!(origin.is_some(), "and it still names the instruction that wrote it");
+    }
+
+    #[test]
     fn a_word_push_moves_the_stack_two_bytes_not_four() {
         // push word ptr [esi+12h]
         let code = [0x66, 0xFF, 0x76, 0x12];
@@ -5841,6 +5880,7 @@ mod tests {
                                 prov_origin: None,
                 prov_truncated: false,
                 prov_dropped: 0,
+                prov_end: String::new(),
                 watchdog: Vec::new(), watchdog_dropped: 0,
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
