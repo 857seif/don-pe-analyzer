@@ -197,18 +197,23 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for (rip, slot) in slots {
         let hits: Vec<&(u64, u64, u64, u64)> = report.write_log.iter().filter(|(_, addr, _, _)| *addr == slot).collect();
+        let capped = if report.writes > report.write_log.len() as u64 {
+            " (the write log dropped entries, so an absent record is not proof the run left it alone)"
+        } else {
+            ""
+        };
         let origin = if hits.is_empty() {
             if crate::emu::is_stack_region(slot) {
                 if slot >= crate::emu::INITIAL_SP {
                     format!(
-                        "was never written after load and sits at or above the initial stack pointer {:#x}, above the frame the loader built: loader territory, not a slot a frame used",
+                        "no write to it is recorded and it sits at or above the initial stack pointer {:#x}, above the frame the loader built: loader territory, not a slot a frame used{capped}",
                         crate::emu::INITIAL_SP
                     )
                 } else {
-                    String::from("was never written after load: a stack slot below the initial frame that the run never touched")
+                    format!("no write to it is recorded: a stack slot below the initial frame that the run never touched{capped}")
                 }
             } else {
-                String::from("was never written after load and is not on the thread stack: it holds the file's own bytes, and a section with no file data starts as zero")
+                format!("no write to it is recorded and it is not on the thread stack: it holds the file's own bytes, and a section with no file data starts as zero{capped}")
             }
         } else {
             let w: Vec<String> = hits.iter().rev().take(2).map(|(rip, _, v, _)| format!("{rip:#x} stored {v:#x}")).collect();
@@ -223,6 +228,29 @@ fn stop_transfer_line(base: u64, dump: &[u8], report: &crate::emu::EmuReport) ->
     let (from, last_ea) = report.stop_slot?;
     if from == 0 {
         return None;
+    }
+    let (text, class) = match &report.stop_transfer {
+        Some((_, t, c)) => (t.clone(), c.clone()),
+        None => (String::new(), String::new()),
+    };
+    let insn = if text.is_empty() { String::new() } else { format!(" (`{text}`)") };
+    let stale = if last_ea == 0 {
+        String::new()
+    } else {
+        format!("; [{last_ea:#x}] is only the last data operand an earlier instruction read, not this one's")
+    };
+    match class.as_str() {
+        "stack return" => {
+            return Some(format!(
+                "\nexecution left the image from the instruction at {from:#x}{insn}, a return: the target came from the stack, not from memory{stale}"
+            ))
+        }
+        "register" => {
+            return Some(format!(
+                "\nexecution left the image from the instruction at {from:#x}{insn}, which took its target from a register{stale}"
+            ))
+        }
+        _ => {}
     }
     let Some(ea) = report.ea_log.iter().rev().find(|(rip, _)| *rip == from).map(|(_, ea)| *ea) else {
         let tail = if last_ea == 0 {
@@ -257,10 +285,42 @@ fn stop_transfer_line(base: u64, dump: &[u8], report: &crate::emu::EmuReport) ->
     match wrote {
         Some(w) => line.push_str(&format!("; {w}")),
         None if report.writes > report.write_log.len() as u64 => {
-            line.push_str("; the write log holds no store to it, and the log dropped entries, so that is a floor")
+            line.push_str("; no write to it is recorded, and the write log dropped entries, so that is a floor")
         }
-        None => line.push_str("; the run never stored to it"),
+        None => line.push_str("; the run stored nothing there"),
     }
+    Some(line)
+}
+
+fn stop_stack_line(report: &crate::emu::EmuReport) -> Option<String> {
+    let (rsp, word) = report.stop_stack?;
+    let class = report.stop_transfer.as_ref().map(|(_, _, c)| c.as_str()).unwrap_or("");
+    if class != "stack return" {
+        return None;
+    }
+    let mut line = format!(
+        "\nthe return consumed the word at {rsp:#x}, which held {word:#x} (the initial stack pointer is {:#x})",
+        crate::emu::INITIAL_SP
+    );
+    let Some((addr, step, rip)) = report.stack_write_high else {
+        line.push_str("; the run recorded no store to the stack at all, so there is no frame to compare the slot against");
+        return Some(line);
+    };
+    if rsp == addr.wrapping_add(8) {
+        line.push_str(&format!(
+            "; the highest stack address the run ever wrote was {addr:#x} (step {step}, rip {rip:#x}), so the restore consumed exactly the frame the run had saved and the slot it consumed was never written by anyone: the routine was entered without a call and no return address was ever pushed there, so the fix is on the entry path, not the epilogue"
+        ));
+    } else if rsp > addr {
+        line.push_str(&format!(
+            "; the highest stack address the run ever wrote was {addr:#x} (step {step}, rip {rip:#x}), so the restore ran past everything the run ever wrote by {} slot(s): the pops consumed the caller's frame or loader territory, and the fix is the pop count or the prologue and epilogue pairing",
+            (rsp - addr) / 8
+        ));
+    } else {
+        line.push_str(&format!(
+            "; the highest stack address the run ever wrote was {addr:#x} (step {step}, rip {rip:#x}), which is above the slot, so the slot sits inside the frame the run built and no return address was ever pushed there"
+        ));
+    }
+    line.push_str("; this rests on the highest stack write, because the slot's own write record is not reported yet");
     Some(line)
 }
 
@@ -1783,6 +1843,9 @@ pub fn unpack_emu_facts(
         }
         if report.stop_reason.contains("jumped to unmapped memory") {
             if let Some(line) = stop_transfer_line(base, &dump, &report) {
+                out.push_str(&line);
+            }
+            if let Some(line) = stop_stack_line(&report) {
                 out.push_str(&line);
             }
         }
@@ -4169,4 +4232,52 @@ fn pop_handover(bytes: &[u8], entry_off: usize) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn a_return_says_the_target_came_from_the_stack_and_not_from_the_last_slot() {
+        let mut r = crate::emu::EmuReport::default();
+        r.stop_slot = Some((0x1401ee89d, 0x1400a8d88));
+        r.stop_transfer = Some((0x1401ee89d, "ret".into(), "stack return".into()));
+        r.stop_stack = Some((0x1fff30, 0));
+        r.stack_write_high = Some((0x1ffea8, 78_463_040, 0x140582218));
+        let t = stop_transfer_line(0x140000000, &[], &r).expect("a line for the transfer");
+        assert!(t.contains("a return"), "{t}");
+        assert!(!t.contains("read its target through"), "{t}");
+        let s = stop_stack_line(&r).expect("a line for the consumed slot");
+        assert!(s.contains("0x1fff30") && s.contains("held 0x0"), "{s}");
+        assert!(s.contains("ran past everything the run ever wrote by 17 slot(s)"), "{s}");
+        assert!(s.contains("rests on the highest stack write"), "{s}");
+    }
+
+    #[test]
+    fn a_memory_slot_transfer_names_the_slot_and_the_value_read() {
+        let mut r = crate::emu::EmuReport::default();
+        r.stop_slot = Some((0x401000, 0x402000));
+        r.stop_transfer = Some((0x401000, "jmp qword ptr [402000h]".into(), "memory slot".into()));
+        r.ea_log = vec![(0x401000, 0x402000)];
+        r.write_log = vec![(0x400100, 0x402000, 0x7ff0, 8)];
+        let mut dump = vec![0u8; 0x3000];
+        dump[0x2000..0x2008].copy_from_slice(&0x7ff0u64.to_le_bytes());
+        let t = stop_transfer_line(0x400000, &dump, &r).expect("a line for the transfer");
+        assert!(t.contains("read its target through [0x402000]"), "{t}");
+        assert!(t.contains("holds 0x7ff0"), "{t}");
+        assert!(t.contains("the run wrote 0x7ff0 there at 0x400100"), "{t}");
+        assert!(stop_stack_line(&r).is_none(), "a memory slot has no stack slot to explain");
+    }
+
+    #[test]
+    fn an_image_slot_is_not_called_an_initial_frame() {
+        let mut r = crate::emu::EmuReport::default();
+        r.recent = vec![(0, 0, 0, 0)];
+        r.ea_log = vec![(0x1401ee84c, 0x1400a8d88)];
+        let t = write_origin_line(&r).expect("a line for the operands");
+        assert!(!t.contains("unmodeled initial frame"), "{t}");
+        assert!(t.contains("not on the thread stack"), "{t}");
+        assert!(t.contains("0x1401ee84c read [0x1400a8d88]"), "{t}");
+    }
 }
