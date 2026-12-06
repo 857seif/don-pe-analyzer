@@ -21,6 +21,8 @@
 
 use std::collections::HashSet;
 
+pub use crate::emu::StopClass;
+
 /// Section names the Oreans protectors use. A name is evidence of a claim, not
 /// proof of the protector: the report says which of the two it is looking at.
 pub const PROTECTOR_NAMES: &[&str] = &[
@@ -128,6 +130,11 @@ pub struct RunFacts {
     pub write_log: Vec<(u64, u64, u64, u64)>,
     pub map_events: Vec<(u64, u64)>,
     pub stop_slot: Option<(u64, u64)>,
+    /// the emulator's own class for why the run ended, set where the stop is set
+    pub stop_class: Option<StopClass>,
+    /// (address of the transferring instruction, its text, how it took the target)
+    /// when the run stopped on a transfer to unmapped memory
+    pub stop_transfer: Option<(u64, String, String)>,
 }
 
 impl RunFacts {
@@ -136,51 +143,19 @@ impl RunFacts {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopClass {
-    CleanExit,
-    StepLimit,
-    Unsupported,
-    ExceptionChain,
-    LeftImage,
-    Other,
+/// The stop class the emulator assigned where it set the stop. This module has no
+/// vocabulary of its own for why a run ended: it reads the emulator's class and
+/// the transfer field, and prints the emulator's label.
+pub fn classify_stop(run: &RunFacts) -> Option<StopClass> {
+    run.stop_class
 }
 
-impl StopClass {
-    pub fn label(self) -> &'static str {
-        match self {
-            StopClass::CleanExit => "the run finished",
-            StopClass::StepLimit => "the step budget ran out",
-            StopClass::Unsupported => "the interpreter reached an instruction it does not model",
-            StopClass::ExceptionChain => "the program's own exception chain was exhausted",
-            StopClass::LeftImage => "execution left the image",
-            StopClass::Other => "the run stopped",
-        }
-    }
-}
-
-pub fn classify_stop(run: &RunFacts) -> StopClass {
-    let s = run.stop_reason.to_ascii_lowercase();
-    if s.contains("clean exit") || s.contains("exitprocess (code 0)") || s.contains("exit()") {
-        return StopClass::CleanExit;
-    }
-    if !run.seh.is_empty() || s.contains("exception chain is exhausted") {
-        return StopClass::ExceptionChain;
-    }
-    // A transfer to an address nobody mapped is the run leaving the image, which is
-    // a different fact from an instruction the interpreter cannot decode. The
-    // emulator reports both through the same coverage-limit sentence, so the
-    // unmapped transfer is matched first and keeps its own class.
-    if run.stop_slot.is_some() || s.contains("unmapped memory") || s.contains("left the image") {
-        return StopClass::LeftImage;
-    }
-    if s.contains("coverage limit") || s.contains("unsupported instruction") {
-        return StopClass::Unsupported;
-    }
-    if s.contains("step limit") || s.contains("step budget") {
-        return StopClass::StepLimit;
-    }
-    StopClass::Other
+/// The run stopped on a transfer to an address nobody mapped. The class alone
+/// does not say so (a coverage limit is also an instruction the interpreter
+/// cannot follow), so this keys on the transfer field the emulator filled in at
+/// the same site.
+fn left_image(run: &RunFacts) -> Option<&(u64, String, String)> {
+    run.stop_transfer.as_ref()
 }
 
 /// The entry point's call/pop decompressor, as bytes.
@@ -453,7 +428,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         "a protector-named section is reserved space with nothing on disk, so its contents are built at run time"
     } else if candidate.is_some() {
         "the run established a candidate boundary, described on the candidate line"
-    } else if stop != StopClass::CleanExit && protector_fill >= FILL_THRESHOLD {
+    } else if stop != Some(StopClass::CleanExit) && protector_fill >= FILL_THRESHOLD {
         "the run stopped before finishing after writing into a protector-named section"
     } else {
         return Journal { applicable: false, evidence: String::new(), lines: Vec::new(), candidate: None };
@@ -572,7 +547,15 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
             run.map_events.len()
         ));
     }
-    lines.push(format!("stop class: {}", stop.label()));
+    lines.push(format!(
+        "stop class: {}",
+        stop.map(|c| c.label()).unwrap_or("the emulator recorded no class for this stop")
+    ));
+    if let Some((from, insn, how)) = left_image(run) {
+        lines.push(format!(
+            "execution left the image: the transfer at {from:#x} ({insn}) took its target from a {how}, and that address is not mapped"
+        ));
+    }
     lines.push(format!(
         "stop reason: {}",
         if run.stop_reason.is_empty() { "none recorded" } else { run.stop_reason.as_str() }
@@ -880,30 +863,42 @@ mod tests {
     }
 
     #[test]
-    fn a_delivered_exception_is_not_a_step_limit() {
+    fn the_stop_class_is_the_emulators_not_a_reading_of_the_sentence() {
+        // the sentence says "coverage limit" and the run left the image; the
+        // class and the transfer field decide, so the order of any test on the
+        // sentence cannot matter because there is none
         let run = RunFacts {
-            stop_reason: "the program's own exception chain is exhausted".into(),
-            seh: vec!["fault 0xc0000005 handed to the handler".into()],
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            stop_class: Some(StopClass::CoverageLimit),
+            stop_transfer: Some((0x1401ee89d, "ret".into(), "stack return".into())),
             ..Default::default()
         };
-        assert_eq!(classify_stop(&run), StopClass::ExceptionChain);
-        let limit = RunFacts { stop_reason: "step limit reached (20000000 instructions)".into(), ..Default::default() };
-        assert_eq!(classify_stop(&limit), StopClass::StepLimit);
+        assert_eq!(classify_stop(&run), Some(StopClass::CoverageLimit));
+        assert!(left_image(&run).is_some());
+        let limit = RunFacts { stop_class: Some(StopClass::StepLimit), ..Default::default() };
+        assert_eq!(classify_stop(&limit), Some(StopClass::StepLimit));
+        assert!(left_image(&limit).is_none());
+        assert_eq!(classify_stop(&RunFacts::default()), None);
     }
 
     #[test]
-    fn a_ret_to_unmapped_zero_is_execution_leaving_the_image() {
-        // the measured 3.x x64 stop: a context restore ends in a ret whose slot
-        // held 0. The emulator reports it through the coverage-limit sentence,
-        // but the fact is that execution left the image, not an opcode the
-        // interpreter cannot decode.
+    fn a_transfer_out_of_the_image_is_named_from_the_transfer_field() {
+        let img = handoff_image();
         let run = RunFacts {
+            steps: 10,
             stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            stop_class: Some(StopClass::CoverageLimit),
+            stop_transfer: Some((0x1401ee89d, "ret".into(), "stack return".into())),
+            handoff_return: Some(0x1_401B_A209),
             ..Default::default()
         };
-        assert_eq!(classify_stop(&run), StopClass::LeftImage);
-        let undecodable = RunFacts { stop_reason: "unsupported instruction at 0x401000".into(), ..Default::default() };
-        assert_eq!(classify_stop(&undecodable), StopClass::Unsupported);
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("stop class: the interpreter could not follow the code"), "{text}");
+        assert!(text.contains("execution left the image: the transfer at 0x1401ee89d (ret) took its target from a stack return"), "{text}");
+        let none = RunFacts { stop_class: None, stop_transfer: None, ..run };
+        let text = journal(&img, &vec![0u8; 0x400], &none).text();
+        assert!(text.contains("the emulator recorded no class for this stop"), "{text}");
+        assert!(!text.contains("execution left the image"), "{text}");
     }
 
     fn handoff_image() -> Image {
