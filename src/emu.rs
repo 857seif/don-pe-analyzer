@@ -1140,6 +1140,58 @@ impl StopClass {
     }
 }
 
+/// One control transfer a reader needs to see: where it came from, where it
+/// went, and how it went.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct Transfer {
+    pub step: u64,
+    pub from: u64,
+    pub to: u64,
+    pub kind: &'static str,
+    pub via: &'static str,
+    pub to_written: bool,
+    pub from_sec: Option<usize>,
+    pub to_sec: Option<usize>,
+    pub to_bytes: Vec<u8>,
+}
+
+/// One sampled window of execution activity, so a reader can see when the
+/// interpreter stopped dominating and real code started.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct ExecWindow {
+    pub step: u64,
+    pub distinct: u64,
+    pub busiest_va: u64,
+    pub busiest_hits: u64,
+}
+
+/// How often one address ran, and when it first and last did.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct Watch {
+    pub va: u64,
+    pub hits: u64,
+    pub first_step: Option<u64>,
+    pub last_step: Option<u64>,
+}
+
+/// Image data the run read outside the code it executed.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct DataRef {
+    pub step: u64,
+    pub va: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// One import the image declares and whether the run bound it.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct ImportSlot {
+    pub dll: String,
+    pub name: String,
+    pub iat_va: u64,
+    pub bound_va: Option<u64>,
+    pub step: Option<u64>,
+}
+
 #[derive(Serialize, Debug, Default)]
 pub struct EmuReport {
     pub packer_shapes: Vec<String>,
@@ -1212,6 +1264,26 @@ pub struct EmuReport {
     /// calls that returned failure only because the emulator does not implement
     /// them: name and count
     pub not_implemented: Vec<(String, u64)>,
+    /// control transfers that crossed a section boundary or entered a page of
+    /// written memory for the first time, ordered by step
+    pub transfers: Vec<Transfer>,
+    /// how many transfers the cap dropped from the middle
+    pub transfers_dropped: u64,
+    /// write-then-execute events as (step, address, length); None when the run
+    /// kept no counts, Some(empty) when it kept them and none happened
+    pub wx_events: Option<Vec<(u64, u64, u64)>>,
+    /// the first bytes at each address a reader needs after the run, snapshotted
+    /// while memory still exists
+    pub code_at: Vec<(u64, Vec<u8>)>,
+    /// one record per sampled step window
+    pub exec_growth: Vec<ExecWindow>,
+    /// execution counts for the addresses a reader asked about; None when the
+    /// run kept no counts
+    pub watched: Option<Vec<Watch>>,
+    /// image data the run read outside the pages it executed
+    pub data_refs: Option<Vec<DataRef>>,
+    /// every import the image declares, in table order
+    pub imports: Vec<ImportSlot>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -1709,7 +1781,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -7503,7 +7575,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
