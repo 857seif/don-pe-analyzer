@@ -31,6 +31,8 @@ pub struct ArchiveEntry {
 pub struct ArchiveReport {
     pub container: String,
     pub entries_scanned: usize,
+    /// how many of the scanned entries were actually put through the triage rules
+    pub entries_triaged: usize,
     pub entries_total: usize,
     pub truncated: bool,
     pub findings: Vec<String>,
@@ -208,9 +210,11 @@ fn scan_items(items: &[Item], prefix: &str, depth: usize, budget: &mut Budget, f
                     findings.extend(cf);
                     let worst = scanned.iter().map(|k| k.worst_child()).fold("unknown".to_string(), |a, b| if verdict_rank(&b) > verdict_rank(&a) { b } else { a });
                     flags.push(format!("opened as {inner_kind}"));
+                    let inner_triaged = scanned.iter().filter(|k| !k.verdict.starts_with("not scanned") && !k.verdict.starts_with("cannot scan")).count();
                     Some(ArchiveReport {
                         container: inner_kind.to_string(),
                         entries_scanned: scanned.len(),
+                        entries_triaged: inner_triaged,
                         entries_total: kids.len(),
                         truncated: false,
                         findings: Vec::new(),
@@ -251,7 +255,8 @@ pub fn scan_archive(bytes: &[u8], _name: &str) -> Option<ArchiveReport> {
     let truncated = budget.total_bytes > MAX_TOTAL || entries.len() >= MAX_ENTRIES;
     let worst = entries.iter().map(|e| e.worst_child()).fold("CLEAN-LOOKING".to_string(), |a, b| if verdict_rank(&b) > verdict_rank(&a) { b } else { a });
     let total = entries.len();
-    Some(ArchiveReport { container: kind.to_string(), entries_scanned: total, entries_total: items.len(), truncated, findings, entries, worst })
+    let triaged = entries.iter().filter(|e| !e.verdict.starts_with("not scanned") && !e.verdict.starts_with("cannot scan")).count();
+    Some(ArchiveReport { container: kind.to_string(), entries_scanned: total, entries_triaged: triaged, entries_total: items.len(), truncated, findings, entries, worst })
 }
 
 fn print_entries(entries: &[ArchiveEntry], indent: usize, out: &mut String) {
@@ -270,10 +275,20 @@ pub fn read_line(r: &ArchiveReport, bytes: usize) -> String {
     format!("read      : {} byte(s) of the file, {} item(s) listed by the container, {} scanned", bytes, r.entries_total, r.entries_scanned)
 }
 
+pub fn triaged_line(r: &ArchiveReport) -> String {
+    format!(
+        "triaged   : {} of {} entry(ies) put through the triage rules, {} not scanned (encrypted, over the size cap or over the entry limit)",
+        r.entries_triaged,
+        r.entries_scanned,
+        r.entries_scanned.saturating_sub(r.entries_triaged)
+    )
+}
+
 pub fn print_human(r: &ArchiveReport, name: &str, bytes: usize) {
     println!("ARCHIVE SCAN: {name} ({}, extracted and scanned in memory only - nothing executed, nothing written to disk)", r.container);
     println!("entries   : {} scanned{}", r.entries_scanned, if r.truncated { " (limits reached, listing truncated)" } else { "" });
     println!("{}", read_line(r, bytes));
+    println!("{}", triaged_line(r));
     println!("overall   : {} (worst verdict found inside)", r.worst);
     if !r.findings.is_empty() {
         println!("findings:");
@@ -311,8 +326,16 @@ mod read_line_tests {
 
     #[test]
     fn the_read_line_names_the_file_bytes_and_the_container_listing() {
-        let r = ArchiveReport { container: "ZIP".into(), entries_scanned: 0, entries_total: 0, truncated: false, findings: vec![], entries: vec![], worst: "CLEAN-LOOKING".into() };
+        let r = ArchiveReport { container: "ZIP".into(), entries_scanned: 0, entries_triaged: 0, entries_total: 0, truncated: false, findings: vec![], entries: vec![], worst: "CLEAN-LOOKING".into() };
         let l = read_line(&r, 2048);
         assert_eq!(l, "read      : 2048 byte(s) of the file, 0 item(s) listed by the container, 0 scanned");
+    }
+
+    #[test]
+    fn the_triaged_line_says_how_many_entries_went_through_the_rules() {
+        let mut r = ArchiveReport { container: "ZIP".into(), entries_scanned: 5, entries_triaged: 3, entries_total: 6, truncated: false, findings: vec![], entries: vec![], worst: "CLEAN-LOOKING".into() };
+        assert_eq!(triaged_line(&r), "triaged   : 3 of 5 entry(ies) put through the triage rules, 2 not scanned (encrypted, over the size cap or over the entry limit)");
+        r.entries_triaged = 5;
+        assert_eq!(triaged_line(&r), "triaged   : 5 of 5 entry(ies) put through the triage rules, 0 not scanned (encrypted, over the size cap or over the entry limit)");
     }
 }
