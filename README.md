@@ -52,6 +52,7 @@
 | decode an encrypted or compressed blob | [6.5b Decode](#65b-reading-a-payload-that-is-encrypted-or-compressed-decode) |
 | analyse a JAR, APK, Office document, script or ELF | [17 Other file types](#17-other-file-types) |
 | watch the emulator step through a stub | [9.1 Sandbox](#91-sandbox-emulator) |
+| find out why a run stopped where it did | [9.1a Asking the emulator what happened](#911a-asking-the-emulator-what-happened-command-line) |
 | send a sample to my own CAPE server | [9.2 Dynamic](#92-dynamic) |
 | hand a sample to an isolated VM | [9.3 VM hand-off](#93-vm-hand-off) |
 | export a report, a case folder or YARA | [12 Triage, exports and shortcuts](#12-triage-exports-and-shortcuts) |
@@ -421,6 +422,18 @@ Runtime holds the optional extras. Tabs: **Sandbox, Dynamic, VM hand-off, Live, 
 ### 9.1 Sandbox (emulator)
 
 The Sandbox is an **emulator**. Don interprets the instructions one by one inside the program, and the file itself is never run on your computer. Any files, registry or network the program seems to touch are fake: the emulator answers with made-up values (for example a fixed fake time). Press **Emulate** and you see how many instructions were stepped and which API calls were observed. It covers part of the code and stops with a clear message when it meets an instruction it does not support. For the test program the result looks like: *emulation stopped: unsupported instruction ... 30903 instructions executed, 122 API calls observed*, followed by an API trace. Emulation is a way to read behavior; it is never presented as execution.
+
+### 9.1a Asking the emulator what happened (command line)
+
+The window shows the result of a run. When a run stops somewhere you did not expect, the command line can show the run itself: the instructions it executed, the memory it wrote, and where a value came from.
+
+`don FILE emulate --trace` prints the last 256 instructions before the stop, with registers and flags. `--trace-at <address>` prints the last executions of one address only. `--asm <address:count>` decodes instructions at the stop, which is the only way to read code the program wrote for itself. `--dump <address:length>` copies live memory at the stop.
+
+Two of them answer "who changed this": `--watch-addr <address>` prints every write and read of one address with the step and the instruction, and `--watch-reg <name>` does the same for one register. With an address watched, the report also carries a provenance chain: for each write, the slot the value was read from, and for each register, the instruction that last set it. A value that is copied through ten places before it matters is then one run instead of ten. The write ring holds the last 8192 writes, so a chain longer than that is reported as truncated rather than guessed.
+
+`--trace-copy` adds a line for every string copy the emulator performs. It is off by default, because one run can print half a million lines and take three times as long.
+
+A stop caused by the step limit now says whether it was progress or a loop. The run samples its own coverage every million steps, so the message reads either *coverage stopped growing ... no new instruction address in that window* or *coverage was still growing ... K new instruction addresses in the last N steps*. The same report carries the stack pointer range and whether it ever left the thread stack, which settles in one run whether a program switched stacks or stayed on the thread's own.
 
 ### 9.2 Dynamic
 
