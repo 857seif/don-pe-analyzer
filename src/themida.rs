@@ -21,7 +21,7 @@
 
 use std::collections::HashSet;
 
-pub use crate::emu::StopClass;
+pub use crate::emu::{StopClass, Transfer};
 
 /// Section names the Oreans protectors use. A name is evidence of a claim, not
 /// proof of the protector: the report says which of the two it is looking at.
@@ -135,6 +135,25 @@ pub struct RunFacts {
     /// (address of the transferring instruction, its text, how it took the target)
     /// when the run stopped on a transfer to unmapped memory
     pub stop_transfer: Option<(u64, String, String)>,
+    /// every recorded control transfer that crossed from one image section to
+    /// another or left the image, as the emulator logged it
+    pub transfers: Vec<Transfer>,
+    /// transfers the emulator's log dropped past its cap
+    pub transfers_dropped: u64,
+    /// every write-then-execute event as (step, address, length); None when the
+    /// run did not export them, which is a different fact from "there were none"
+    pub wx_events: Option<Vec<(u64, u64, u64)>>,
+    /// the first bytes the run held at an address this module may name, as
+    /// (address, bytes). The module cannot read a section with nothing on disk,
+    /// so these come from the run's memory.
+    pub code_at: Vec<(u64, Vec<u8>)>,
+    /// the step of every API call the run logged
+    pub api_steps: Vec<u64>,
+    /// the API log hit its cap, so calls after the cap are not in api_steps
+    pub api_capped: bool,
+    /// (step, distinct instruction addresses executed so far), sampled; empty when
+    /// the run kept no such series
+    pub exec_growth: Vec<(u64, u64)>,
 }
 
 impl RunFacts {
@@ -361,16 +380,296 @@ pub fn boundary(img: &Image, run: &RunFacts) -> Option<Candidate> {
     best
 }
 
+/// The protector's dispatcher trampoline: `push rbp` straight into a `jmp rel32`
+/// (and usually `pop rbp; jmp rel32` after it), with none of the frame setup a
+/// compiled function opens with. Two unrelated programs protected by the same
+/// build show the identical shape at their reported candidate, so these bytes
+/// are the protector's dispatcher, not a program's first instruction.
+pub fn is_dispatcher_trampoline(b: &[u8]) -> bool {
+    if b.len() < 6 || b[0] != 0x55 || b[1] != 0xe9 {
+        return false;
+    }
+    let head = &b[..b.len().min(16)];
+    let frame_setup = head.windows(3).any(|w| w == [0x48, 0x89, 0xe5] || w == [0x48, 0x83, 0xec])
+        || head.windows(2).any(|w| w == [0x8b, 0xec]);
+    !frame_setup
+}
+
+fn hex_head(b: &[u8]) -> String {
+    b.iter().take(8).map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+fn bytes_at<'a>(run: &'a RunFacts, va: u64) -> Option<&'a [u8]> {
+    run.code_at.iter().find(|(a, _)| *a == va).map(|(_, b)| b.as_slice()).filter(|b| !b.is_empty())
+}
+
+/// One condition the handover has to meet, with its result. `pass` is None when
+/// the run did not record what the condition needs: not measured is not a fail,
+/// and it is not a pass either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: &'static str,
+    pub pass: Option<bool>,
+    pub detail: String,
+    /// informational conditions are printed and never decide the certification
+    pub decides: bool,
+}
+
+impl Check {
+    fn line(&self) -> String {
+        let r = match self.pass {
+            Some(true) => "pass",
+            Some(false) => "FAIL",
+            None => "not measured",
+        };
+        let tail = if self.decides { "" } else { " (informational, not decisive)" };
+        format!("handover check, {}: {r} - {}{tail}", self.name, self.detail)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handover {
+    pub transfer: Transfer,
+    pub checks: Vec<Check>,
+    pub certified: bool,
+}
+
+fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
+    let mut checks = vec![Check {
+        name: "a, a transfer into bytes the run wrote",
+        pass: Some(t.to_written),
+        detail: format!("the transfer at step {} landed on {:#x}, whose byte the run wrote before it ran", t.step, t.to),
+        decides: true,
+    }];
+    let wx_steps: Option<Vec<u64>> = run.wx_events.as_ref().map(|v| v.iter().map(|e| e.0).collect());
+    let wx_after = wx_steps.as_ref().map(|v| v.iter().filter(|s| **s > t.step).count());
+    checks.push(match (&wx_steps, wx_after) {
+        (Some(v), Some(0)) => Check {
+            name: "b, no write-then-execute after the transfer",
+            pass: Some(true),
+            detail: format!("0 of {} write-then-execute event(s) came after step {}", v.len(), t.step),
+            decides: true,
+        },
+        (Some(v), Some(n)) => Check {
+            name: "b, no write-then-execute after the transfer",
+            pass: Some(false),
+            detail: format!(
+                "{n} of {} write-then-execute event(s) came after step {}, the last at step {}: the run was still writing code",
+                v.len(),
+                t.step,
+                v.iter().max().copied().unwrap_or(0)
+            ),
+            decides: true,
+        },
+        _ => Check {
+            name: "b, no write-then-execute after the transfer",
+            pass: None,
+            detail: "the run recorded no step for its write-then-execute events".to_string(),
+            decides: true,
+        },
+    });
+    let api_after = run.api_steps.iter().filter(|s| **s > t.step).count();
+    let growth_after: Vec<&(u64, u64)> = run.exec_growth.iter().filter(|(s, _)| *s > t.step).collect();
+    let stable_stretch = growth_after.len() >= 2
+        && growth_after.windows(2).all(|w| w[1].1 > w[0].1)
+        && wx_after == Some(0);
+    checks.push(if api_after > 0 {
+        Check {
+            name: "c, API calls or a stable stretch after the transfer",
+            pass: Some(true),
+            detail: format!("{api_after} API call(s) after step {}", t.step),
+            decides: true,
+        }
+    } else if stable_stretch {
+        Check {
+            name: "c, API calls or a stable stretch after the transfer",
+            pass: Some(true),
+            detail: format!(
+                "0 API calls, but {} samples after step {} each reached new addresses, with no further writes",
+                growth_after.len(),
+                t.step
+            ),
+            decides: true,
+        }
+    } else if run.api_capped {
+        Check {
+            name: "c, API calls or a stable stretch after the transfer",
+            pass: None,
+            detail: "the API log hit its cap, so calls after it are not recorded".to_string(),
+            decides: true,
+        }
+    } else {
+        Check {
+            name: "c, API calls or a stable stretch after the transfer",
+            pass: Some(false),
+            detail: format!(
+                "0 API calls after step {}, {} step(s) ran after it, and {}",
+                t.step,
+                run.steps.saturating_sub(t.step),
+                if run.exec_growth.is_empty() {
+                    "the run kept no series of new addresses to test a stable stretch"
+                } else {
+                    "the sampled series does not show new addresses throughout"
+                }
+            ),
+            decides: true,
+        }
+    });
+    let sec = t.to_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
+    let in_protector = t.to_sec.and_then(|i| img.sections.get(i)).map(|s| is_protector_name(&s.name));
+    checks.push(Check {
+        name: "d, target outside the protector's own sections",
+        pass: in_protector.map(|b| !b),
+        detail: format!("the target is in {sec}"),
+        decides: false,
+    });
+    let tb = if t.to_bytes.is_empty() { bytes_at(run, t.to) } else { Some(t.to_bytes.as_slice()) };
+    checks.push(match tb {
+        Some(b) if is_dispatcher_trampoline(b) => Check {
+            name: "e, target is not the protector's dispatcher trampoline",
+            pass: Some(false),
+            detail: format!("the target starts {}, push rbp then jmp with no frame setup, the dispatcher shape", hex_head(b)),
+            decides: true,
+        },
+        Some(b) => Check {
+            name: "e, target is not the protector's dispatcher trampoline",
+            pass: Some(true),
+            detail: format!("the target starts {}, not the dispatcher shape", hex_head(b)),
+            decides: true,
+        },
+        None => Check {
+            name: "e, target is not the protector's dispatcher trampoline",
+            pass: None,
+            detail: "the run kept no bytes at the target".to_string(),
+            decides: true,
+        },
+    });
+    let certified = checks.iter().filter(|c| c.decides).all(|c| c.pass == Some(true));
+    Handover { transfer: t.clone(), checks, certified }
+}
+
+/// The handover is a recorded transfer into bytes the run wrote, checked against
+/// what the run did afterwards. The first transfer that passes every deciding
+/// check is the handover; when none does, the latest transfer into written bytes
+/// is returned with its failures, so the journal says what failed rather than
+/// naming an entry. None when the run recorded no such transfer.
+pub fn handover(img: &Image, run: &RunFacts) -> Option<Handover> {
+    let mut last = None;
+    for t in run.transfers.iter().filter(|t| t.to_written) {
+        let h = check_one(img, run, t);
+        if h.certified {
+            return Some(h);
+        }
+        last = Some(h);
+    }
+    last
+}
+
+/// An independent route to the same address: the first write-then-execute event
+/// inside a protector-named section. It is printed beside the handover target and
+/// never replaces it. When the two differ, both are printed and nothing is chosen.
+fn wx_second_source(img: &Image, run: &RunFacts, target: Option<u64>) -> String {
+    let Some(ev) = &run.wx_events else {
+        return "second source, first write-then-execute event in a protector section: not measured, the run did not export the events".to_string();
+    };
+    let first = ev.iter().find(|(_, va, _)| {
+        va.checked_sub(img.base)
+            .and_then(|r| img.section_of(r))
+            .is_some_and(|(_, sec)| is_protector_name(&sec.name))
+    });
+    let Some((step, va, len)) = first else {
+        return format!(
+            "second source, first write-then-execute event in a protector section: none among {} event(s)",
+            ev.len()
+        );
+    };
+    let rva = va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
+    let base = format!(
+        "second source, first write-then-execute event in a protector section: step {step}, {rva}, {len} byte(s)"
+    );
+    match target {
+        Some(t) if t == *va => format!("{base}; it agrees with the handover target"),
+        Some(t) => {
+            let trva = t.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{t:#x}"));
+            format!("{base}; it DISAGREES with the handover target {trva}, and both are reported, neither is preferred")
+        }
+        None => format!("{base}; there is no handover target to compare it with"),
+    }
+}
+
+fn handover_lines(img: &Image, run: &RunFacts, stop: Option<StopClass>) -> (Vec<String>, bool, Option<u64>) {
+    let mut lines = Vec::new();
+    let Some(h) = handover(img, run) else {
+        let dropped = if run.transfers_dropped > 0 {
+            format!("; the transfer log dropped {} entries, so an edge may be missing from it", run.transfers_dropped)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "handover: none recorded. The run ended before one, at step {}, class: {}{dropped}",
+            run.steps,
+            stop.map(|c| c.label()).unwrap_or("the emulator recorded no class for this stop")
+        ));
+        lines.push(wx_second_source(img, run, None));
+        lines.push("entry: none, no transfer into bytes the run wrote was recorded".to_string());
+        return (lines, false, None);
+    };
+    let t = &h.transfer;
+    let from = t.from_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
+    let to = t.to_sec.map(|i| section_label(img, i)).unwrap_or_else(|| "outside every section".to_string());
+    let rva = |va: u64| va.checked_sub(img.base).map(|r| format!("RVA {r:#x}")).unwrap_or_else(|| format!("{va:#x}"));
+    lines.push(format!(
+        "handover: step {}, from {} ({}) to {} ({}), a {} taken from a {}; the target byte was {}",
+        t.step,
+        rva(t.from),
+        from,
+        rva(t.to),
+        to,
+        t.kind,
+        t.via,
+        if t.to_written { "written by the run" } else { "present in the file" }
+    ));
+    for c in &h.checks {
+        lines.push(c.line());
+    }
+    lines.push(wx_second_source(img, run, Some(t.to)));
+    let entry = t.to.checked_sub(img.base);
+    if h.certified {
+        lines.push(format!(
+            "entry: {} is certified by behaviour, conditions a, b and c all passed; condition d is reported above and does not decide it",
+            rva(t.to)
+        ));
+    } else {
+        let bad: Vec<&str> = h
+            .checks
+            .iter()
+            .filter(|c| c.decides && c.pass != Some(true))
+            .map(|c| c.name.split(',').next().unwrap_or(c.name))
+            .collect();
+        lines.push(format!(
+            "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry",
+            rva(t.to),
+            bad.join(", ")
+        ));
+    }
+    (lines, h.certified, if h.certified { entry } else { None })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Journal {
     pub applicable: bool,
     pub evidence: String,
     pub lines: Vec<String>,
     pub candidate: Option<Candidate>,
+    /// the entry the handover certified, as an RVA; None unless every deciding check passed
+    pub entry_rva: Option<u64>,
 }
 
 impl Journal {
     pub fn verdict(&self) -> &'static str {
+        if self.entry_rva.is_some() {
+            return "detected, not unpacked: a handover passed its behaviour checks and its target is named on the entry line; imports and a rebuilt image still have to pass their gates";
+        }
         match &self.candidate {
             Some(c) if c.inside_protector_section => {
                 "detected, not unpacked: the only candidate is inside a protector section, so the boundary between the stub and the program was not observed on this run"
@@ -414,7 +713,22 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         .collect();
     let boot = boot_shape(bytes, img);
     let decompressor_entry = boot.map(|b| b.starts_with_pop()).unwrap_or(false);
-    let candidate = boundary(img, run);
+    let mut candidate = boundary(img, run);
+    // A candidate whose bytes are the protector's own dispatcher trampoline is not
+    // offered as a candidate: it is named for what it is and dropped.
+    let mut dispatcher_note: Option<String> = None;
+    if let Some(c) = &candidate {
+        if let Some(b) = bytes_at(run, img.base + c.rva) {
+            if is_dispatcher_trampoline(b) {
+                dispatcher_note = Some(format!(
+                    "no entry candidate: the address the run reached at RVA {:#x} starts {}, push rbp then jmp with no frame setup. That is the protector's dispatcher code, not an entry, so it is not presented as a candidate",
+                    c.rva,
+                    hex_head(b)
+                ));
+                candidate = None;
+            }
+        }
+    }
     let stop = classify_stop(run);
     let fill = fills(img, run);
     let protector_fill: u64 = fill
@@ -431,7 +745,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
     } else if stop != Some(StopClass::CleanExit) && protector_fill >= FILL_THRESHOLD {
         "the run stopped before finishing after writing into a protector-named section"
     } else {
-        return Journal { applicable: false, evidence: String::new(), lines: Vec::new(), candidate: None };
+        return Journal { applicable: false, evidence: String::new(), lines: Vec::new(), candidate: None, entry_rva: None };
     };
     let mut lines = Vec::new();
     if let Some((i, s)) = entry_sec {
@@ -586,8 +900,8 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
             Some(s) => format!("first entered it at step {s}"),
             None => "the run recorded no step at which it first entered that section".to_string(),
         };
-        lines.push(format!("candidate: RVA {:#x} in {}; {}; {}", c.rva, c.section, written, entered));
-        lines.push(format!("what that address is: {}", c.source));
+        lines.push(format!("heuristic candidate: RVA {:#x} in {}; {}; {}", c.rva, c.section, written, entered));
+        lines.push(format!("what that address is: an earlier heuristic, not the entry. {}", c.source));
         if let Some(n) = counted {
             if n < FILL_THRESHOLD {
                 lines.push(format!(
@@ -596,9 +910,14 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
             }
         }
     } else {
-        lines.push("candidate: none - no section outside the stub's own was entered by this run".to_string());
+        match &dispatcher_note {
+            Some(n) => lines.push(n.clone()),
+            None => lines.push("heuristic candidate: none - no section outside the stub's own was entered by this run".to_string()),
+        }
     }
-    Journal { applicable: true, evidence: evidence.to_string(), lines, candidate }
+    let (hlines, _certified, entry_rva) = handover_lines(img, run, stop);
+    lines.extend(hlines);
+    Journal { applicable: true, evidence: evidence.to_string(), lines, candidate, entry_rva }
 }
 
 #[cfg(test)]
@@ -768,7 +1087,7 @@ mod tests {
         let j = journal(&img, &vec![0u8; 0x400], &run);
         assert!(j.applicable);
         assert!(j.text().contains("detected, not unpacked"), "{}", j.text());
-        let want = format!("candidate: RVA 0x2000 in {}", section_label(&img, 1));
+        let want = format!("heuristic candidate: RVA 0x2000 in {}", section_label(&img, 1));
         assert!(j.text().contains(&want), "{}", j.text());
     }
 
@@ -1067,5 +1386,150 @@ mod tests {
         let text = journal(&img, &vec![0u8; 0x400], &run).text();
         assert!(text.contains("below this journal's own 0x1000-byte fill threshold"), "{text}");
         assert!(!text.contains("generic unpacker path"), "{text}");
+    }
+
+    fn tr(step: u64, from: u64, to: u64, written: bool, bytes: &[u8]) -> Transfer {
+        Transfer {
+            step,
+            from,
+            to,
+            kind: "jmp",
+            via: "register",
+            to_written: written,
+            from_sec: Some(1),
+            to_sec: Some(1),
+            to_bytes: bytes.to_vec(),
+        }
+    }
+
+    const FN_BYTES: [u8; 8] = [0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20, 0x90];
+    const TRAMP: [u8; 12] = [0x55, 0xe9, 0xce, 0x4b, 0xf1, 0xff, 0x5d, 0xe9, 0x41, 0x9e, 0xe8, 0xff];
+
+    #[test]
+    fn the_dispatcher_trampoline_is_a_shape_and_a_prologue_is_not() {
+        assert!(is_dispatcher_trampoline(&TRAMP));
+        assert!(is_dispatcher_trampoline(&[0x55, 0xe9, 0x83, 0x1d, 0xec, 0xff]));
+        assert!(!is_dispatcher_trampoline(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20]));
+        assert!(!is_dispatcher_trampoline(&[0x55, 0xe9, 0, 0, 0, 0, 0x48, 0x89, 0xe5]));
+        assert!(!is_dispatcher_trampoline(&[0x55]));
+    }
+
+    #[test]
+    fn a_trampoline_candidate_is_named_and_not_offered() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 1_000,
+            stop_reason: "jumped to unmapped memory 0x0".into(),
+            handoff_return: Some(0x1_401B_A209),
+            code_at: vec![(0x1_401B_A209, TRAMP.to_vec())],
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        let text = j.text();
+        assert!(text.contains("no entry candidate: the address the run reached at RVA 0x1ba209 starts 55 e9"), "{text}");
+        assert!(!text.contains("heuristic candidate: RVA"), "{text}");
+        assert!(j.candidate.is_none());
+    }
+
+    #[test]
+    fn a_handover_that_passes_every_deciding_check_is_certified_even_inside_a_protector_section() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
+            wx_events: Some(vec![(50, 0x1_400A_0000, 16), (90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150, 160],
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(h.certified, "{h:?}");
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert_eq!(j.entry_rva, Some(0xa1000));
+        let text = j.text();
+        assert!(text.contains("entry: RVA 0xa1000 is certified by behaviour"), "{text}");
+        assert!(text.contains("handover check, d, target outside the protector's own sections: FAIL"), "{text}");
+        assert!(text.contains("(informational, not decisive)"), "{text}");
+    }
+
+    #[test]
+    fn a_runtime_still_decrypting_is_not_certified() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            stop_class: Some(StopClass::StepLimit),
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16), (200, 0x1_400A_2000, 16), (300, 0x1_400A_3000, 16)]),
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert_eq!(j.entry_rva, None);
+        let text = j.text();
+        assert!(text.contains("handover check, b, no write-then-execute after the transfer: FAIL"), "{text}");
+        assert!(text.contains("handover check, c, API calls or a stable stretch after the transfer: FAIL"), "{text}");
+        assert!(text.contains("entry: none certified"), "{text}");
+        assert!(text.contains("condition(s) b, c did not pass"), "{text}");
+    }
+
+    #[test]
+    fn written_bytes_alone_do_not_certify() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(!h.certified, "a and b and c pass but the target is the dispatcher trampoline");
+        assert!(journal(&img, &vec![0u8; 0x400], &run).text().contains("e, target is not the protector's dispatcher trampoline: FAIL"));
+    }
+
+    #[test]
+    fn unmeasured_is_neither_pass_nor_fail() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &[])],
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(!h.certified);
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("b, no write-then-execute after the transfer: not measured"), "{text}");
+        assert!(text.contains("e, target is not the protector's dispatcher trampoline: not measured"), "{text}");
+    }
+
+    #[test]
+    fn no_handover_says_the_run_ended_before_one_with_step_and_class() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 77,
+            stop_class: Some(StopClass::StepLimit),
+            transfers_dropped: 3,
+            transfers: vec![tr(5, 0x1_4058_2100, 0x1_4058_3000, false, &[])],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("handover: none recorded. The run ended before one, at step 77, class: the step budget ran out"), "{text}");
+        assert!(text.contains("dropped 3 entries"), "{text}");
+    }
+
+    #[test]
+    fn a_disagreeing_second_source_prints_both_addresses() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
+            wx_events: Some(vec![(40, 0x1_400A_0040, 8), (90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("step 40, RVA 0xa0040, 8 byte(s); it DISAGREES with the handover target RVA 0xa1000"), "{text}");
+        let agree = RunFacts { wx_events: Some(vec![(90, 0x1_400A_1000, 16)]), ..run };
+        let text = journal(&img, &vec![0u8; 0x400], &agree).text();
+        assert!(text.contains("it agrees with the handover target"), "{text}");
     }
 }
