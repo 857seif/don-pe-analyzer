@@ -241,3 +241,58 @@ mod gate_tests {
         assert_eq!(gate_rc4(b"", hits).len(), 1);
     }
 }
+
+/// The lines the crypto command prints, including the empty case: it names how
+/// many signatures and import rules were tried, over how many bytes and imports,
+/// so an empty result is a result and not a gap.
+pub fn report_text(bytes: usize, imports: usize, hits: &[CryptoHit]) -> String {
+    let coverage = format!(
+        "{} signature(s) matched against {} byte(s), and {} import rule(s) matched against {} import(s).",
+        SIGS.len(),
+        bytes,
+        IMPORT_RULES.len(),
+        imports
+    );
+    if hits.is_empty() {
+        return format!(
+            "no known crypto constants, encodings or crypto API imports found: {coverage} A hit would mean the tables are embedded in the file, not that anything is encrypted with them.\n"
+        );
+    }
+    let mut o = format!("{} crypto hit(s):\n", hits.len());
+    for h in hits {
+        let loc = match (h.section.as_ref(), h.offset) {
+            (Some(s), Some(off)) => format!(" ({s} @ {off:#x})"),
+            _ => String::new(),
+        };
+        o.push_str(&format!("  [{}] {}{} - {}\n", h.kind, h.algo, loc, h.detail));
+    }
+    o.push_str(&format!("{coverage}\n"));
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_crypto_scan_says_what_it_covered() {
+        let data = vec![0u8; 1024];
+        let hits = scan_bytes(&data);
+        assert!(hits.is_empty(), "{:?}", hits);
+        let t = report_text(data.len(), 7, &hits);
+        assert!(t.contains("no known crypto constants"), "{t}");
+        assert!(t.contains(&format!("{} signature(s) matched against 1024 byte(s)", SIGS.len())), "{t}");
+        assert!(t.contains(&format!("{} import rule(s) matched against 7 import(s)", IMPORT_RULES.len())), "{t}");
+    }
+
+    #[test]
+    fn a_hit_is_listed_with_its_section_and_the_coverage_line_follows() {
+        let mut data = vec![0u8; 64];
+        data.extend_from_slice(&[0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76]);
+        let hits = scan_bytes(&data);
+        assert!(!hits.is_empty(), "the AES S-box was not matched");
+        let t = report_text(data.len(), 0, &hits);
+        assert!(t.contains("AES (Rijndael)"), "{t}");
+        assert!(t.contains("byte(s), and"), "{t}");
+    }
+}
