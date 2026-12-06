@@ -1419,6 +1419,11 @@ pub struct Emu {
     transfers_tail: std::collections::VecDeque<Transfer>,
     /// how many recorded transfers the cap dropped from the middle
     transfers_dropped: u64,
+    /// addresses a reader asked to be counted: every recorded transfer target
+    /// and the bytes after it
+    watch_set: HashSet<u64>,
+    /// hits, first step and last step for each watched address
+    watch_counts: HashMap<u64, (u64, Option<u64>, Option<u64>)>,
     fake_fs: Vec<(String, Vec<u8>)>,
     fake_env: Vec<(String, String)>,
     stop: Option<String>,
@@ -1838,6 +1843,8 @@ impl Emu {
             transfers_head: Vec::new(),
             transfers_tail: std::collections::VecDeque::new(),
             transfers_dropped: 0,
+            watch_set: HashSet::new(),
+            watch_counts: HashMap::new(),
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -2299,6 +2306,12 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.watched = Some(
+            self.watch_counts
+                .iter()
+                .map(|(va, (hits, first, last))| Watch { va: *va, hits: *hits, first_step: *first, last_step: *last })
+                .collect(),
+        );
         r.distinct_exec = self.exec_rips.len();
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
@@ -2600,6 +2613,12 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.watched = Some(
+            self.watch_counts
+                .iter()
+                .map(|(va, (hits, first, last))| Watch { va: *va, hits: *hits, first_step: *first, last_step: *last })
+                .collect(),
+        );
         r.distinct_exec = self.exec_rips.len();
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
@@ -2701,6 +2720,13 @@ impl Emu {
         if first_written {
             self.written_pages_seen.insert(page);
         }
+        // A null target left the image; there is nothing there to count, and
+        // watching it would report executions at address zero.
+        if to != 0 {
+            for a in to..to.saturating_add(16) {
+                self.watch_set.insert(a);
+            }
+        }
         let rec = Transfer {
             step: self.steps,
             from,
@@ -2727,6 +2753,14 @@ impl Emu {
         self.mem.last_read.set(None);
         self.mem.last_read_rip.set(None);
         let rip = self.cpu.rip;
+        if !self.watch_set.is_empty() && self.watch_set.contains(&rip) {
+            let e = self.watch_counts.entry(rip).or_insert((0, Some(self.steps), None));
+            e.0 += 1;
+            if e.1.is_none() {
+                e.1 = Some(self.steps);
+            }
+            e.2 = Some(self.steps);
+        }
         if let Some(c) = self.exec_counts.get_mut(&rip) {
             *c += 1;
         } else if self.exec_counts.len() < 4_000_000 {
@@ -7705,6 +7739,8 @@ mod tests {
             transfers_head: Vec::new(),
             transfers_tail: std::collections::VecDeque::new(),
             transfers_dropped: 0,
+            watch_set: HashSet::new(),
+            watch_counts: HashMap::new(),
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -8987,6 +9023,14 @@ mod tests {
         assert_eq!(t.via, "rel32");
         assert_eq!((t.from_sec, t.to_sec), (Some(0), Some(1)));
         assert!(!t.to_written, "nothing has written the target page");
+        // the target is watched from the moment it is recorded, so a reader can
+        // count how often control comes back to it
+        e.mem.write_at_load(0x0050_0000, &[0x90, 0x90]).unwrap();
+        e.step();
+        e.step();
+        let (hits, first, last) = *e.watch_counts.get(&0x0050_0000).expect("the target is watched");
+        assert_eq!(hits, 1, "the execution at the target was counted, and the byte after it is a different address");
+        assert!(first.is_some() && last.is_some() && first <= last);
     }
 
     #[test]
