@@ -2148,7 +2148,7 @@ impl Emu {
             .copied();
         r.stop_stack_write_capped = self.mem.stack_writes_capped;
         r.seh_dispatches = self.seh_used as u64;
-        r.write_log_capped = self.mem.write_log.len() >= 200_000;
+        r.write_log_capped = r.write_log.len() >= 200_000;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
@@ -2343,7 +2343,7 @@ impl Emu {
         }
         match self.trace_at {
             Some(at) => eprintln!("[emu trace] the last {} execution(s) of {at:#x} (each register line is the state before its instruction):", self.ring.len()),
-            None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}) (each register line is the state before its instruction):", self.ring.len().min(40), self.cpu.rip),
+            None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}) (each register line is the state before its instruction):", self.ring.len(), self.cpu.rip),
         }
         let show = self.ring.len();
         for (a, r, f, t) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
@@ -2355,8 +2355,12 @@ impl Emu {
             );
         }
         if let Some(i) = self.watch_reg {
-            eprintln!("[emu trace] register {i} changed {} time(s), newest last:", self.watch_log.len());
-            for (st, at, from, to) in self.watch_log.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+            let shown = self.watch_log.len().min(20);
+            eprintln!(
+                "[emu trace] register {i} changed {} time(s); the {shown} newest are listed, newest last:",
+                self.watch_log.len()
+            );
+            for (st, at, from, to) in self.watch_log.iter().rev().take(shown).collect::<Vec<_>>().into_iter().rev() {
                 eprintln!("  step {st} at {at:#x}: {from:#x} -> {to:#x}  {}", self.insn_text(*at));
             }
         }
@@ -4668,6 +4672,10 @@ fn fault_addr(err: &str) -> Option<u64> {
 
 impl Emu {
     fn dispatch_seh(&mut self, fault: u64, rip: u64, text: &str) -> bool {
+        if self.report.fault_rip.is_none() {
+            self.report.fault_rip = Some(rip);
+            self.report.fault_bytes = self.mem.read(rip, 8).ok();
+        }
         if self.seh_used >= 8 {
             return false;
         }
@@ -8625,6 +8633,14 @@ mod tests {
         assert!(r.stop_reason.contains("returned to the loader"), "{}", r.stop_reason);
         assert!(!r.stop_reason.contains("clean exit"), "{}", r.stop_reason);
         assert!(!r.stop_reason.starts_with("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_return_whose_target_is_zero_is_a_stack_error_not_a_coverage_limit() {
+        let e = blob_emu32(&[0xC3]);
+        let r = e.run();
+        assert_eq!(r.stop_class, Some(StopClass::StackError), "{}", r.stop_reason);
+        assert!(r.stop_reason.contains("came from the stack"), "{}", r.stop_reason);
     }
 
     #[test]
