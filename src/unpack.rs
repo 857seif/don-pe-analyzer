@@ -638,7 +638,12 @@ fn watch_line(report: &crate::emu::EmuReport) -> Option<String> {
             .take(12)
             .map(|(rip, a, v, len)| format!("{rip:#x} wrote {v:#x} at {a:#x} ({len} byte(s))"))
             .collect();
-        line.push_str(&format!("\n  every write, oldest first: {}", all.join("; ")));
+        let label = if all.len() < hits.len() {
+            format!("the first {} of {} writes, oldest first", all.len(), hits.len())
+        } else {
+            "every write, oldest first".to_string()
+        };
+        line.push_str(&format!("\n  {label}: {}", all.join("; ")));
     }
     Some(line)
 }
@@ -892,6 +897,36 @@ fn handover_line(p: &crate::pe_info::Parsed, bytes: &[u8]) -> Option<String> {
     ))
 }
 
+/// True when the reason says the run ended without being stopped: the emulator
+/// defaults the field to the word "finished" on a normal end.
+fn ended_without_a_stop(reason: &str) -> bool {
+    let r = reason.trim();
+    r.eq_ignore_ascii_case("finished") || crate::dynunpack::finished_cleanly(r)
+}
+
+/// The run's ending as a phrase that stays true whether or not anything stopped
+/// it, and that never prints an empty field.
+fn run_outcome(reason: &str) -> String {
+    let r = reason.trim();
+    if r.is_empty() {
+        "outcome: not recorded".to_string()
+    } else if ended_without_a_stop(r) {
+        format!("outcome: the run finished ({r}), so nothing stopped it")
+    } else {
+        format!("stop: {r}")
+    }
+}
+
+/// How many of the files the run left actually parse as a PE, which is what the
+/// sentence about them claims.
+fn recovered_that_reparse(facts: &UnpackFacts) -> usize {
+    facts
+        .recovered
+        .iter()
+        .filter(|(p, _, _)| std::fs::read(p).ok().and_then(|b| crate::pe_info::parse(b).ok()).is_some())
+        .count()
+}
+
 fn run_is_unfinished(stop: &str) -> bool {
     stop.contains("coverage limit")
         || stop.contains("step limit")
@@ -1110,6 +1145,7 @@ fn recovered_without_oep(
     output: Option<&str>,
     report: &crate::emu::EmuReport,
     p: Option<&crate::pe_info::Parsed>,
+    max_steps: u64,
     extra: &[(u64, Vec<u8>)],
     facts: &mut UnpackFacts,
 ) -> Result<String> {
@@ -1160,12 +1196,18 @@ fn recovered_without_oep(
         let mem_path = format!("{out_path}.mem");
         std::fs::write(&mem_path, live)?;
         out.push_str(&format!(
-            "\nwrote {mem_path} ({} bytes) - live memory at {va:#x} when the run stopped, for diffing, never executed",
-            live.len()
+            "\nwrote {mem_path} ({} bytes) - the live memory the emulator held at {va:#x} at the end of the run, read at step {} (the last step it counted), for diffing, never executed",
+            live.len(),
+            report.steps
         ));
     }
-    if !report.stop_reason.is_empty() {
-        out.push_str(&format!("\nthe run stopped after {} steps: {}", report.steps, report.stop_reason));
+    let budget = if max_steps > 0 { format!(" of the {max_steps} it was given") } else { String::new() };
+    if ended_without_a_stop(&report.stop_reason) {
+        out.push_str(&format!("\nthe run used {} steps{budget} and finished: {}", report.steps, report.stop_reason.trim()));
+    } else if !report.stop_reason.is_empty() {
+        out.push_str(&format!("\nthe run stopped after {} steps{budget}: {}", report.steps, report.stop_reason));
+    } else {
+        out.push_str(&format!("\nthe run used {} steps{budget} and recorded no stop reason", report.steps));
     }
     if let Some(line) = stuck_loop_line(report) {
         out.push_str(&line);
@@ -1278,10 +1320,11 @@ fn emulate_inner_layer(path: &str, max_steps: u64) -> Option<String> {
     LAYER_DEPTH.with(|d| d.set(d.get() - 1));
     Some(match res {
         Ok(text) => format!(
-            "inner layer {path} still looks packed, so it was emulated in turn: {} steps, stop: {}, {} image(s) recovered from it (structurally valid and re-parsed, never run)\n{}",
+            "inner layer {path} still looks packed, so it was emulated in turn: {} steps, {}, {} image(s) recovered from it, {} of which re-parse as a PE (never run)\n{}",
             inner_facts.steps,
-            inner_facts.stop_reason,
+            run_outcome(&inner_facts.stop_reason),
             inner_facts.recovered.len(),
+            recovered_that_reparse(&inner_facts),
             text.lines().next().unwrap_or("")
         ),
         Err(e) => format!("inner layer {path} still looks packed; emulating it recovered nothing: {e}"),
@@ -1329,11 +1372,6 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
     match &facts.rebuilt {
         Some((re_path, size, entry_rva, parses)) => {
             std::fs::copy(re_path, out).map_err(|e| format!("could not write {out}: {e}"))?;
-            drop(re_path);
-            drop(&facts.output_path);
-            for (p, _, _) in &facts.recovered {
-                drop(p);
-            }
             let mut o = format!("unpacked: {out}\nrebuilt PE: {size} bytes, entry RVA {entry_rva:#x}, headers parse: {}", if *parses { "yes" } else { "no" });
             if let Some((m, f)) = facts.imports {
                 o.push_str(&format!("\nimports rebuilt: {f} function(s) in {m} module(s)"));
@@ -1342,7 +1380,7 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                 "\nrecovered OEP: {}",
                 facts.oep_va.map(|v| format!("{v:#x}")).unwrap_or_else(|| "not confirmed".into())
             ));
-            o.push_str(&format!("\nemulator: {} steps, stop: {}", facts.steps, facts.stop_reason));
+            o.push_str(&format!("\nemulator: {} steps, {}", facts.steps, run_outcome(&facts.stop_reason)));
             o.push_str(&format!("\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"));
             if let Some(note) = managed(out) {
                 o.push_str(&format!("\n{note}"));
@@ -1357,14 +1395,21 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                 && std::fs::metadata(&facts.output_path).map(|m| m.len() > 0).unwrap_or(false);
             if dump_ok {
                 std::fs::copy(&facts.output_path, out).map_err(|e| format!("could not write {out}: {e}"))?;
-                drop(&facts.output_path);
-                for (p, _, _) in &facts.recovered {
-                    drop(p);
-                }
                 let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+                let reparsed = std::fs::read(out).ok().and_then(|b| crate::pe_info::parse(b).ok()).is_some();
+                let standing = if reparsed {
+                    "It re-parsed as a PE here, and it was never run."
+                } else {
+                    "It did not re-parse as a PE, so nothing here says its headers are sound; it is the bytes the run left, never run."
+                };
+                let when = if ended_without_a_stop(&facts.stop_reason) {
+                    format!("the image the run left when it finished, at step {}", facts.steps)
+                } else {
+                    format!("the image the run left when it stopped, at step {}", facts.steps)
+                };
                 let mut o = format!(
-                    "unpacked: {out}\nthe stub did not hand over to a rebuilt PE, so this file is the memory image at the point the run stopped ({size} bytes), not a rebuilt PE. It is structurally valid and re-parsed, never run.\nemulator: {} steps, stop: {}",
-                    facts.steps, facts.stop_reason
+                    "unpacked: {out}\nthe stub did not hand over to a rebuilt PE, so this file is {when} ({size} bytes), not a rebuilt PE. {standing}\nemulator: {} steps, {}",
+                    facts.steps, run_outcome(&facts.stop_reason)
                 );
                 if let Some(note) = managed(out) {
                     o.push_str(&format!("\n{note}"));
@@ -1374,17 +1419,13 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                 }
                 return Ok(o);
             }
-            drop(&facts.output_path);
-            for (p, _, _) in &facts.recovered {
-                drop(p);
-            }
             let why = match res {
                 Ok(text) => text.lines().last().unwrap_or("nothing was recovered").to_string(),
                 Err(e) => e.to_string(),
             };
             Err(format!(
-                "nothing was recovered, so no file was written.\n{why}\nemulator: {} steps, stop: {}",
-                facts.steps, facts.stop_reason
+                "nothing was recovered, so no file was written.\n{why}\nemulator: {} steps, {}",
+                facts.steps, run_outcome(&facts.stop_reason)
             ))
         }
     }
@@ -1582,7 +1623,7 @@ pub fn unpack_emu_facts(
                 header_note.as_ref().map(|n| format!("note: {n}; {}\n", header_suffix(report.steps))).unwrap_or_default(), report.steps, report.unsupported.first().cloned().unwrap_or_else(|| "n/a".into()), report.stop_reason);
             bail!("{head}{journal}");
         }
-        let mut early = recovered_without_oep(path, output, &report, Some(&p), &extra, facts)?;
+        let mut early = recovered_without_oep(path, output, &report, Some(&p), max_steps, &extra, facts)?;
         early.push_str(&journal);
         return Ok(early);
     };
@@ -3679,7 +3720,7 @@ mod injector_tests {
         let dir = std::env::temp_dir().join("don-opened-target-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.exe");
-        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, None, &extra, &mut facts).unwrap();
+        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, None, 0, &extra, &mut facts).unwrap();
         assert!(out.contains("injection target"), "{out}");
         assert!(out.contains("pid 2104"), "{out}");
         assert!(out.contains("kernel-level tracing"), "{out}");
@@ -3717,7 +3758,7 @@ mod no_oep_tests {
         let dir = std::env::temp_dir().join("don-no-oep-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.exe");
-        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, None, &extra, &mut facts).unwrap();
+        let out = recovered_without_oep(path.to_str().unwrap(), None, &report, None, 0, &extra, &mut facts).unwrap();
         assert!(out.contains("no OEP in the sample's own image"), "{out}");
         assert!(out.contains("injection shape"), "{out}");
         assert!(out.contains("WriteProcessMemory"), "{out}");
@@ -3864,6 +3905,18 @@ mod recovery_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reason_that_is_not_a_stop_is_not_printed_as_one() {
+        assert_eq!(run_outcome(""), "outcome: not recorded");
+        let done = run_outcome("finished");
+        assert!(done.contains("the run finished"), "{done}");
+        assert!(!done.starts_with("stop:"), "{done}");
+        assert_eq!(
+            run_outcome("step limit reached (2000 instructions)"),
+            "stop: step limit reached (2000 instructions)"
+        );
+    }
+
     #[test]
     fn a_section_with_no_name_in_the_file_is_named_by_its_index_and_rva() {
         let l = sec_label("", 3, Some(0x3a000));
