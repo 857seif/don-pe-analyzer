@@ -6265,6 +6265,20 @@ fn tab_search(ui: &mut egui::Ui, a: &Analysis, q: &mut String, cat: &mut usize, 
 
 
 /// view for script / text files: two separate verdicts (text scan and bundled rules) and every finding
+/// What the panel did, in the words of the branch that produced the report. A triaged
+/// file was not text-scanned, so the script panel's label would describe work nobody did.
+fn scan_label(from_triage: bool) -> &'static str {
+    if from_triage { "triage" } else { "static scan" }
+}
+
+fn scan_note(from_triage: bool) -> &'static str {
+    if from_triage {
+        "triage: the file is only read, never run. A clean result does not prove the file is safe."
+    } else {
+        "static text scan: the file is only read, never run. A clean result does not prove it is safe."
+    }
+}
+
 fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptReport, m: &[rules::RuleMatch], from_triage: bool, cov: &str) {
     let col = |w: u32| if w >= 60 { BAD } else if w >= 30 { WARN } else { GOOD };
     let (rw, rl) = rules::verdict(m);
@@ -6272,7 +6286,7 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
         ui.horizontal(|ui| {
             wrap_mono(ui, &trunc(path, 70), 12.0, muted());
             pill_outlined(ui, &format!("rules: {rl}  {rw}/100"), col(rw));
-            pill_outlined(ui, &format!("static scan  {}/100", rep.score), col(rep.score));
+            pill_outlined(ui, &format!("{}  {}/100", scan_label(from_triage), rep.score), col(rep.score));
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -6281,7 +6295,7 @@ fn tab_script(ui: &mut egui::Ui, path: &str, rep: &crate::script_scan::ScriptRep
             if !from_triage {
                 ui.label(RichText::new(format!("decode layers scanned: {} (scripts: URL-escape, base64 up to 3 deep; Java: constant pools parsed, nested jars up to 2 deep)", rep.layers)).size(12.0).color(muted()));
             }
-            ui.label(RichText::new("static text scan: the file is only read, never run. A clean result does not prove it is safe.").size(12.0).italics().color(muted()));
+            ui.label(RichText::new(scan_note(from_triage)).size(12.0).italics().color(muted()));
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -6654,5 +6668,39 @@ mod coverage_tests {
         let (line, _, _) = line_for(b);
         assert!(line.contains(&format!("{} byte(s) of text", b.len())), "{line}");
         assert!(line.contains("43 pattern(s)"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod triage_header_tests {
+    use super::*;
+
+    // A triaged binary was never text-scanned. The panel used to carry the script
+    // panel's label and note over it, which described work nobody did.
+    #[test]
+    fn a_triaged_file_is_not_described_as_text_scanned() {
+        assert_eq!(scan_label(true), "triage");
+        let note = scan_note(true);
+        assert!(note.starts_with("triage: "), "{note}");
+        assert!(!note.contains("static text scan"), "{note}");
+        assert!(note.contains("never run"), "{note}");
+        assert!(note.contains("does not prove"), "{note}");
+    }
+
+    // The script branch keeps the words it earned.
+    #[test]
+    fn a_scanned_script_keeps_its_own_words() {
+        assert_eq!(scan_label(false), "static scan");
+        let note = scan_note(false);
+        assert!(note.starts_with("static text scan: "), "{note}");
+        assert!(note.contains("never run"), "{note}");
+        assert!(note.contains("does not prove"), "{note}");
+    }
+
+    // The two branches must not say the same thing, or the gate has no effect.
+    #[test]
+    fn the_two_branches_read_differently() {
+        assert_ne!(scan_label(true), scan_label(false));
+        assert_ne!(scan_note(true), scan_note(false));
     }
 }
