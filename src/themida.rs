@@ -435,7 +435,7 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         .iter()
         .enumerate()
         .filter(|(_, s)| s.is_reserved())
-        .map(|(i, s)| section_label(img, i))
+        .map(|(i, _)| section_label(img, i))
         .collect();
     let boot = boot_shape(bytes, img);
     let decompressor_entry = boot.map(|b| b.starts_with_pop()).unwrap_or(false);
