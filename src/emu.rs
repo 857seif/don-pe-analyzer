@@ -1988,14 +1988,14 @@ impl Emu {
             return;
         }
         match self.trace_at {
-            Some(at) => eprintln!("[emu trace] the last {} execution(s) of {at:#x}:", self.ring.len()),
-            None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}):", self.ring.len().min(40), self.cpu.rip),
+            Some(at) => eprintln!("[emu trace] the last {} execution(s) of {at:#x} (each register line is the state before its instruction):", self.ring.len()),
+            None => eprintln!("[emu trace] last {} addresses before the stop ({:#x}) (each register line is the state before its instruction):", self.ring.len().min(40), self.cpu.rip),
         }
         let show = self.ring.len();
         for (a, r, f, t) in self.ring.iter().rev().take(show).collect::<Vec<_>>().into_iter().rev() {
             eprintln!("  {a:#x}  {t}");
             eprintln!(
-                "  {a:#x}  {} cf={} zf={} sf={} of={} pf={} df={}",
+                "  {a:#x}  before: {} cf={} zf={} sf={} of={} pf={} df={}",
                 regs_line(r),
                 f & 1, (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 4) & 1, (f >> 5) & 1
             );
@@ -2008,7 +2008,7 @@ impl Emu {
         }
         let r = &self.cpu.regs;
         eprintln!(
-            "[emu trace] registers: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+            "[emu trace] registers at the stop, after the last line above: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
             r[RAX], r[RBX], r[RCX], r[RDX], r[RSI], r[RDI], r[RBP], r[RSP]
         );
     }
