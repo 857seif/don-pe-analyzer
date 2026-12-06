@@ -1,0 +1,5 @@
+# Hand counts for archive-labelled.zip, taken from unzip -l and from which member was
+# written with a password. One line per number the archive report prints.
+entries_total=3
+entries_scanned=3
+entries_triaged=2

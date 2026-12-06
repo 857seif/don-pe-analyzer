@@ -1,0 +1,4 @@
+# Hand counts for java-benign.jar, taken from the zip directory listing: two entries,
+# one of which is a .class file.
+entries=2
+classes=1
