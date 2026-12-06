@@ -15,11 +15,16 @@ elf
 Both scanners are covered by tests that pin the printed line to the scanner's own table
 length or parsed field. What they lack is an independent hand count of the population.
 
-office and script
-  The printed numbers are the size of the VBA and script pattern tables and the bytes read.
-  The matches themselves are printed one per line and never as a number, so there is no
-  printed population to hand-count against; adding one would be a change to the report, not
-  a fixture.
+office
+  The line now prints how many of the VBA patterns appear in the recovered source, which is a
+  population, but checking that number by hand means decompressing word/vbaProject.bin with an
+  MS-OVBA implementation independent of Don's, and there is none on this box. The number is
+  pinned by a test on the line builder, not by a hand count of a document.
+
+script
+  The printed numbers are the size of the script pattern table and the bytes read. The matches
+  are printed one per line and never as a number, so there is no printed population to
+  hand-count against; adding one would be a change to the report, not a fixture.
 
 crypto
   The printed numbers are the signature and import-rule table sizes, the bytes read and the

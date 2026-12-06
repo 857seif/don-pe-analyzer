@@ -68,3 +68,12 @@ fn the_python_report_prints_the_hand_counted_byte_counts() {
     assert!(don::python_scan::report(&pyc, false).contains(&format!("{} byte(s) read", c["bytes_pyc"])));
     assert!(don::python_scan::report(&pyi, false).contains(&format!("{} byte(s) of the archive", c["bytes_pyi"])));
 }
+
+#[test]
+fn the_python_report_lists_the_code_units_an_independent_parser_counts() {
+    let c = hand_counts("python-labelled");
+    let pyc = std::fs::read("tests/fixtures/py-sample.pyc").expect("fixture");
+    let t = don::python_scan::report(&pyc, false);
+    let defs = t.lines().filter(|l| l.starts_with("def ")).count();
+    assert_eq!(defs, c["code_units"], "{t}");
+}
