@@ -1618,7 +1618,7 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
             out.push_str(&format!("{pad}switch ({index}) {{  // jump table @ {:#x}: {} cases, {}\n", jt.table_va, jt.entries, jt.kind));
             for (i, t) in jt.targets.iter().enumerate() {
                 if let Some(lines) = bodies.get(i).and_then(|b| b.as_ref()) {
-                    out.push_str(&format!("{pad}    case {i}:\n"));
+                    out.push_str(&format!("{pad}    case {i}:  // 0x{t:x}\n"));
                     for l in lines {
                         out.push_str(&format!("{pad}        {l}\n"));
                     }
@@ -1632,7 +1632,7 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
             }
             if let Some(df) = default {
                 if let Some(lines) = default_body {
-                    out.push_str(&format!("{pad}    default:\n"));
+                    out.push_str(&format!("{pad}    default:  // 0x{df:x}\n"));
                     for l in lines {
                         out.push_str(&format!("{pad}        {l}\n"));
                     }

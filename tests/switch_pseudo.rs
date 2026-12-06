@@ -62,6 +62,9 @@ fn jump_table_is_recognized_and_shown_in_pseudo_c() {
     let c = pseudo::render(&d, f);
     assert!(c.contains("jump table @ 0x140002000: 4 cases"), "{c}");
     assert!(c.contains("case 3:"), "{c}");
+    // an inlined case body is printed without its label, so the line has to carry the
+    // address it came from: otherwise the reader cannot find it in the disassembly view
+    assert!(c.contains("case 3:  // 0x140001013"), "{c}");
     assert!(c.contains("return rax;"), "{c}");
     assert!(!c.contains("goto loc_140001013"), "{c}");
 }
