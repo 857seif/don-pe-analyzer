@@ -1145,18 +1145,23 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
             return (lines, false, None, true);
         }
     }
-    if !failed.is_empty() {
-        lines.push(format!(
-            "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry. That is what this run showed, not a missing result",
-            rva0(t.to),
-            failed.join(", ")
-        ));
-    } else {
-        lines.push(format!(
-            "entry: none certified. The latest transfer into written bytes is at {}, and condition f, the one that tells an entry from a dispatcher round trip, was not measured ({}), so nothing about it is claimed either way. A check that was not measured cannot certify an entry. That is what this run showed, not a missing result",
-            rva0(t.to),
-            if missing.is_empty() { "no counts kept".to_string() } else { format!("{} not measured", missing.join(", ")) }
-        ));
+    // The certified branch above has already named the entry. These two refusals are for a
+    // handover that did not certify, and printing one of them under a certification would
+    // contradict it: a run that certified would also read "none certified".
+    if !h.certified {
+        if !failed.is_empty() {
+            lines.push(format!(
+                "entry: none certified. The latest transfer into written bytes is at {}, and condition(s) {} did not pass, so it is not named as the entry. That is what this run showed, not a missing result",
+                rva0(t.to),
+                failed.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "entry: none certified. The latest transfer into written bytes is at {}, and condition f, the one that tells an entry from a dispatcher round trip, was not measured ({}), so nothing about it is claimed either way. A check that was not measured cannot certify an entry. That is what this run showed, not a missing result",
+                rva0(t.to),
+                if missing.is_empty() { "no counts kept".to_string() } else { format!("{} not measured", missing.join(", ")) }
+            ));
+        }
     }
     (lines, h.certified, if h.certified { entry } else { None }, false)
 }
@@ -2487,4 +2492,29 @@ mod tests {
         assert!(text.contains("the run certified no entry, so it neither confirms nor contradicts"), "{text}");
         assert!(text.contains("not a missing result"), "{text}");
     }
+
+    #[test]
+    fn a_certified_handover_does_not_also_say_none_certified() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_1006, 1, Some(104), Some(104)),
+            ]),
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        let text = j.text();
+        assert!(text.contains("entry: RVA 0xa1000 is certified by behaviour"), "{text}");
+        assert_eq!(j.entry_rva, Some(0xa1000), "{text}");
+        assert!(
+            !text.contains("entry: none certified"),
+            "a certified handover must not also say none certified: {text}"
+        );
+    }
+
 }
