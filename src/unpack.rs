@@ -1194,6 +1194,12 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
             let _ = std::fs::remove_file(f);
         }
     };
+    // The file the user is handed, read back: a managed payload needs the CLR,
+    // which the emulator does not model, so the run's stop gets its reason here
+    // as well as in the text report.
+    let managed = |f: &str| -> Option<String> {
+        std::fs::read(f).ok().and_then(|b| crate::pe_info::parse(b).ok()).and_then(|p| crate::dynunpack::managed_note(&p))
+    };
     match &facts.rebuilt {
         Some((re_path, size, entry_rva, parses)) => {
             std::fs::copy(re_path, out).map_err(|e| format!("could not write {out}: {e}"))?;
@@ -1212,6 +1218,9 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
             ));
             o.push_str(&format!("\nemulator: {} steps, stop: {}", facts.steps, facts.stop_reason));
             o.push_str(&format!("\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"));
+            if let Some(note) = managed(out) {
+                o.push_str(&format!("\n{note}"));
+            }
             Ok(o)
         }
         None => {
@@ -1224,10 +1233,14 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                     drop(p);
                 }
                 let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-                return Ok(format!(
+                let mut o = format!(
                     "unpacked: {out}\nthe stub did not hand over to a rebuilt PE, so this file is the memory image at the point the run stopped ({size} bytes), not a rebuilt PE. It is structurally valid and re-parsed, never run.\nemulator: {} steps, stop: {}",
                     facts.steps, facts.stop_reason
-                ));
+                );
+                if let Some(note) = managed(out) {
+                    o.push_str(&format!("\n{note}"));
+                }
+                return Ok(o);
             }
             drop(&facts.output_path);
             for (p, _, _) in &facts.recovered {
