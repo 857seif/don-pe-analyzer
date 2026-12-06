@@ -194,6 +194,10 @@ fn find_markers(names: &[String]) -> Vec<(&'static str, &'static str, String)> {
     out
 }
 
+pub fn coverage(b: &[u8]) -> String {
+    format!("{} permission rule(s), {} API rule(s) and {} marker(s) matched against {} byte(s) of the archive", PERMS.len(), APIS.len(), APK_MARKERS.len(), b.len())
+}
+
 pub fn scan(bytes: &[u8]) -> ScriptReport {
     let mut f: Vec<Finding> = vec![];
     let mut mani: Option<Manifest> = None; let mut dexes: Vec<Dex> = vec![]; let mut kind = String::from("Android DEX");

@@ -1425,13 +1425,13 @@ fn main() -> Result<()> {
     }
     if don::apk_scan::is_apk(&bytes) || don::apk_scan::is_dex(&bytes) {
         let r = don::apk_scan::scan(&bytes);
-        if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::script_scan::print_human(&r); }
+        if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::script_scan::print_human(&r, &don::apk_scan::coverage(&bytes)); }
         return Ok(());
     }
     if don::office_scan::is_office(&bytes) {
         let r = don::office_scan::scan(&bytes);
         if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else {
-            don::script_scan::print_human_with(&r, &don::office_scan::mitre(&r));
+            don::script_scan::print_human_with(&r, &don::office_scan::mitre(&r), &don::office_scan::coverage(&bytes));
         }
         return Ok(());
     }
@@ -1442,7 +1442,7 @@ fn main() -> Result<()> {
     }
     if don::script_scan::looks_like_script(&bytes) && pe_info::parse(bytes.clone()).is_err() {
         let r = don::script_scan::scan(&bytes);
-        if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::script_scan::print_human(&r); }
+        if cli.json { println!("{}", serde_json::to_string_pretty(&r)?); } else { don::script_scan::print_human(&r, &don::script_scan::coverage(bytes.len())); }
         return Ok(());
     }
     if cli.cmd.is_none() && pe_info::parse(bytes.clone()).is_err() {

@@ -71,6 +71,23 @@ pub fn find_vba_source(b: &[u8]) -> String {
 
 fn f(sev: &str, kind: &str, value: String, note: &str) -> Finding { Finding { kind: kind.into(), severity: sev.into(), layer: 0, value, note: note.into() } }
 
+const VBA_PATTERNS: &[(&str, &str, &str, &str)] = &[
+            ("autoopen", "high", "auto-run macro", "runs when the document opens"), ("document_open", "high", "auto-run macro", "runs when the document opens"),
+            ("workbook_open", "high", "auto-run macro", "runs when the workbook opens"), ("auto_open", "high", "auto-run macro", "runs when the workbook opens"),
+            ("autoexec", "high", "auto-run macro", "runs at Word start"), ("document_close", "warn", "auto-run macro", "runs when the document closes"),
+            ("shell(", "warn", "VBA Shell", "starts a program"), ("wscript.shell", "warn", "WScript.Shell", "runs commands / writes registry"),
+            ("createobject", "info", "CreateObject", "creates COM objects"), ("powershell", "high", "PowerShell in macro", "macro launches PowerShell"),
+            ("cmd.exe", "warn", "cmd.exe in macro", "macro launches the command shell"), ("urldownloadtofile", "high", "URLDownloadToFile", "downloads a file"),
+            ("msxml2.xmlhttp", "warn", "XMLHTTP", "HTTP request from macro"), ("adodb.stream", "warn", "ADODB.Stream", "writes downloaded bytes to disk"),
+            ("environ(", "info", "Environ", "reads environment (temp/appdata paths)"), ("callbyname", "warn", "CallByName", "calls chosen at runtime (obfuscation)"),
+            ("virtualalloc", "high", "VirtualAlloc", "shellcode loader shape in VBA"), ("createthread", "high", "CreateThread", "shellcode loader shape in VBA"),
+            ("rtlmovememory", "high", "RtlMoveMemory", "shellcode loader shape in VBA"), ("mshta", "warn", "mshta", "runs HTA code"),
+];
+
+pub fn coverage(b: &[u8]) -> String {
+    format!("{} VBA pattern(s) matched against the recovered source, {} byte(s) of the document searched", VBA_PATTERNS.len(), b.len())
+}
+
 pub fn scan(b: &[u8]) -> ScriptReport {
     let mut findings: Vec<Finding> = Vec::new();
     let mut vba_blobs: Vec<(String, Vec<u8>)> = Vec::new();
@@ -150,18 +167,7 @@ pub fn scan(b: &[u8]) -> ScriptReport {
         let src = find_vba_source(blob);
         if src.is_empty() { findings.push(f("info", "VBA source not recovered", name.clone(), "stream may be fragmented, encrypted or stomped: source could not be read statically")); continue; }
         let low = src.to_ascii_lowercase();
-        for (pat, sev, kind, note) in [
-            ("autoopen", "high", "auto-run macro", "runs when the document opens"), ("document_open", "high", "auto-run macro", "runs when the document opens"),
-            ("workbook_open", "high", "auto-run macro", "runs when the workbook opens"), ("auto_open", "high", "auto-run macro", "runs when the workbook opens"),
-            ("autoexec", "high", "auto-run macro", "runs at Word start"), ("document_close", "warn", "auto-run macro", "runs when the document closes"),
-            ("shell(", "warn", "VBA Shell", "starts a program"), ("wscript.shell", "warn", "WScript.Shell", "runs commands / writes registry"),
-            ("createobject", "info", "CreateObject", "creates COM objects"), ("powershell", "high", "PowerShell in macro", "macro launches PowerShell"),
-            ("cmd.exe", "warn", "cmd.exe in macro", "macro launches the command shell"), ("urldownloadtofile", "high", "URLDownloadToFile", "downloads a file"),
-            ("msxml2.xmlhttp", "warn", "XMLHTTP", "HTTP request from macro"), ("adodb.stream", "warn", "ADODB.Stream", "writes downloaded bytes to disk"),
-            ("environ(", "info", "Environ", "reads environment (temp/appdata paths)"), ("callbyname", "warn", "CallByName", "calls chosen at runtime (obfuscation)"),
-            ("virtualalloc", "high", "VirtualAlloc", "shellcode loader shape in VBA"), ("createthread", "high", "CreateThread", "shellcode loader shape in VBA"),
-            ("rtlmovememory", "high", "RtlMoveMemory", "shellcode loader shape in VBA"), ("mshta", "warn", "mshta", "runs HTA code"),
-        ] {
+        for &(pat, sev, kind, note) in VBA_PATTERNS {
             if low.contains(pat) && !findings.iter().any(|x| x.kind == kind && x.value == pat) { findings.push(f(sev, kind, pat.into(), note)); }
         }
         let chr = low.matches("chr(").count() + low.matches("chrw(").count();
