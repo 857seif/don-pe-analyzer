@@ -1209,6 +1209,7 @@ pub struct Emu {
     sec_ranges: Vec<(String, u64, u64)>,
     sec_code: Vec<bool>,
     no_entry: Vec<(u64, u64)>,
+    entry_in_image_only: bool,
     sec_steps: Vec<u64>,
     sec_first: Vec<Option<u64>>,
     exec_rips: HashSet<u64>,
@@ -1338,6 +1339,15 @@ impl Emu {
 
     pub fn with_no_entry_ranges(mut self, ranges: Vec<(u64, u64)>) -> Self {
         self.no_entry = ranges;
+        self
+    }
+
+    /// Restrict entry candidates to the image's own sections. Off by default: a
+    /// payload written into memory the stub allocated is a real entry on the
+    /// samples that do that, so only a caller that has a reason to exclude them
+    /// turns this on.
+    pub fn with_entry_in_image_only(mut self, on: bool) -> Self {
+        self.entry_in_image_only = on;
         self
     }
 
@@ -1609,6 +1619,7 @@ impl Emu {
                 .collect(),
             sec_code: p.sections.iter().map(|s| s.executable).collect(),
             no_entry: Vec::new(),
+            entry_in_image_only: false,
             sec_steps: vec![0; p.sections.len()],
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
@@ -2594,7 +2605,7 @@ impl Emu {
             let outside = match self.entry_span {
                 Some((lo, hi)) => !(rip >= lo && rip < hi),
                 None => true,
-            } && !self.seh_handlers.contains(&rip) && !self.in_handler && self.rip_in_image(rip);
+            } && !self.seh_handlers.contains(&rip) && !self.in_handler && (!self.entry_in_image_only || self.rip_in_image(rip));
             if outside {
                 let first = self.oep_va.is_none();
                 self.oep_precise = true;
@@ -2626,7 +2637,7 @@ impl Emu {
                 let outside = match self.entry_span {
                     Some((lo, hi)) => !(rip >= lo && rip < hi),
                     None => true,
-                } && !self.seh_handlers.contains(&rip) && !self.in_handler && self.rip_in_image(rip);
+                } && !self.seh_handlers.contains(&rip) && !self.in_handler && (!self.entry_in_image_only || self.rip_in_image(rip));
                 if outside {
                     self.oep_va = Some(rip);
                 } else {
@@ -6727,6 +6738,7 @@ mod tests {
             heap_next: HEAP_BASE,
             next_handle: 0x1000,
             no_entry: Vec::new(),
+            entry_in_image_only: false,
             tls_slots: HashMap::new(),
             fls_slots: HashMap::new(),
             next_tls_index: 0,

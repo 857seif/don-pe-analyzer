@@ -1378,7 +1378,8 @@ pub fn unpack_emu_facts(
         .with_watch_reg(watch_reg_index())
         .with_asm(emu_asm_spec())
         .with_debug(emu_trace_step(), emu_dump_spec())
-        .with_no_entry_ranges(pecompact_stub_range(&p.bytes, base, &p.sections));
+        .with_no_entry_ranges(pecompact_stub_range(&p.bytes, base, &p.sections))
+        .with_entry_in_image_only(crate::pecompact::analyse(&p.bytes).is_ok());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
     let Some(dump) = dump else {
         if extra.is_empty() {
@@ -3937,6 +3938,14 @@ mod facts_tests {
 
 #[cfg(test)]
 mod emu32_tests {
+    #[test]
+    fn the_exclusion_does_not_act_on_a_file_that_is_not_the_packer_it_is_for() {
+        let bytes = std::fs::read("tests/fixtures/crypt-alloccall.exe").expect("fixture");
+        let p = crate::pe_info::parse(bytes.clone()).expect("fixture parses");
+        assert!(crate::pecompact::analyse(&bytes).is_err(), "the fixture is not PECompact");
+        assert!(pecompact_stub_range(&bytes, p.headers.image_base, &p.sections).is_empty(), "so nothing is excluded");
+    }
+
     #[test]
     fn the_gates_do_not_judge_an_entry_the_run_never_found() {
         assert!(!entry_is_judgeable(None, false));
