@@ -32,8 +32,13 @@ deobf
   entry-point scan, so a hand count means reading the disassembly by hand.
 
 dotnet and dotnet_il
-  Both need a compiled managed assembly, which is deferred until one falls out of work we
-  already trust. Until then their counts are exercised on the line builders only.
+  Covered by dotnet-labelled.exe, a 1536-byte managed assembly that
+  tests/fixtures/mk_dotnet_labelled.py writes byte by byte with no compiler: one Module row,
+  one TypeDef, one MethodDef, one user string, three identifier names and a method body of
+  four IL instructions in eight bytes. The counts come from the generator, not from the
+  report. What it does not cover is an assembly a compiler produced, so the shapes real
+  compilers emit (MemberRef and call tokens, nested types, resources, obfuscated names) are
+  still exercised only on the line builders.
 
 python candidate count
   The byte counts are hand-checkable (file size) and are covered by tests/labelled_counts.rs.
