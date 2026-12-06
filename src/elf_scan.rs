@@ -281,6 +281,13 @@ pub fn scan(b: &[u8]) -> Result<ElfReport, String> {
 
 fn yn(v: bool) -> &'static str { if v { "yes" } else { "no" } }
 
+pub fn findings_line(r: &ElfReport) -> String {
+    format!(
+        "findings : none across {} section(s), {} imported and {} exported symbol(s) read; the hardening flags above are the whole of what was judged",
+        r.sections.len(), r.imported.len(), r.exported.len()
+    )
+}
+
 pub fn report(b: &[u8]) -> String {
     match scan(b) {
         Ok(r) => {
@@ -314,9 +321,34 @@ pub fn report(b: &[u8]) -> String {
             }
             o.push_str(&format!("imported symbols ({}): {}\n", r.imported.len(), r.imported.iter().take(30).cloned().collect::<Vec<_>>().join(", ")));
             o.push_str(&format!("exported symbols ({}): {}\n", r.exported.len(), r.exported.iter().take(30).cloned().collect::<Vec<_>>().join(", ")));
+            if r.findings.is_empty() { o.push_str(&findings_line(&r)); o.push('\n'); }
             for (sev, f) in &r.findings { o.push_str(&format!("[{sev}] {f}\n")); }
             o
         }
-        Err(e) => format!("ELF analysis: {e}"),
+        Err(e) => format!("ELF analysis: {e} ({} byte(s) read, ELF signature {})\n", b.len(), if is_elf(b) { "present" } else { "missing" }),
+    }
+}
+
+#[cfg(test)]
+mod findings_line_tests {
+    use super::*;
+
+    fn report_with(sections: usize, imported: usize, exported: usize) -> ElfReport {
+        ElfReport {
+            class: "ELF64".into(), elf_type: "EXEC".into(), machine: "x86-64".into(), osabi: "System V".into(), entry: 0,
+            interpreter: None, needed: vec![], rpath: None, runpath: None, soname: None,
+            imported: vec!["read".to_string()].into_iter().cycle().take(imported).collect(),
+            exported: vec!["main".to_string()].into_iter().cycle().take(exported).collect(),
+            stripped: false, entry_section: None,
+            sections: vec![("text".to_string(), 0u64, 0u64, 0.0f64)].into_iter().cycle().take(sections).collect(),
+            findings: vec![], pie: true, nx: Some(true), relro: true, bind_now: true, canary: true, fortified: 0,
+            rwx_segments: 0, wxe_sections: vec![], has_sections: true, overlay: 0, build_id: None, runtime: None, libc: None, risky_imports: vec![],
+        }
+    }
+
+    #[test]
+    fn a_quiet_elf_names_the_populations_it_judged() {
+        let l = findings_line(&report_with(4, 7, 2));
+        assert_eq!(l, "findings : none across 4 section(s), 7 imported and 2 exported symbol(s) read; the hardening flags above are the whole of what was judged");
     }
 }
