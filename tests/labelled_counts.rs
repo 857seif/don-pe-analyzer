@@ -87,3 +87,18 @@ fn the_script_report_counts_the_patterns_a_reader_can_find_by_grep() {
     assert!(line.starts_with(&format!("{} of ", c["patterns"])), "{line}");
     assert!(line.ends_with(&format!("{} byte(s) of text", b.len())), "{line}");
 }
+
+#[test]
+fn the_dotnet_report_prints_the_hand_counted_population() {
+    let c = hand_counts("dotnet-labelled");
+    let b = std::fs::read("tests/fixtures/dotnet-labelled.exe").expect("fixture");
+    let p = don::pe_info::parse(b).expect("parses as a PE");
+    let i = don::dotnet::info(&p).expect("carries a CLR header and a metadata root");
+    assert_eq!(i.types_total, c["types_total"]);
+    assert_eq!(i.methods_total, c["methods_total"]);
+    assert_eq!(i.identifiers_total, c["identifiers_total"]);
+    assert_eq!(i.user_strings_total, c["user_strings_total"]);
+    let il = don::dotnet_il::render(&p, true);
+    assert_eq!(il.matches("IL_00").count(), c["il_instructions"], "{il}");
+    assert!(il.contains("8 bytes IL"), "{il}");
+}

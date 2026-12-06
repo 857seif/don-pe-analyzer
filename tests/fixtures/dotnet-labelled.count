@@ -1,0 +1,12 @@
+# Hand count for dotnet-labelled.exe, taken from the generator that writes the file
+# (tests/fixtures/mk_dotnet_labelled.py) rather than from the report:
+#   the #~ stream sets the valid mask for Module, TypeDef and MethodDef, one row each
+#   the #Strings heap holds "Labelled", "Thing" and "Run", three names of two characters or
+#   more, which is the count the report prints
+#   the #US heap holds one literal, "hi"
+#   the method body at RVA 0x1300 is ldstr, pop, nop, ret: four instructions in eight bytes
+types_total=1
+methods_total=1
+identifiers_total=3
+user_strings_total=1
+il_instructions=4
