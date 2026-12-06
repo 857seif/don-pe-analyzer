@@ -816,10 +816,17 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
             ),
         )
     } else {
+        let why = match run.watched.as_ref() {
+            None => "the run kept no execution counts at all".to_string(),
+            Some(v) => format!(
+                "the run kept counts for {} address(es) and the target is not one of them",
+                v.len()
+            ),
+        };
         (
             None,
             format!(
-                "the run kept no execution counts for the target's bytes, so whether control comes back to it was not measured; a check that was not measured cannot certify an entry, and {}",
+                "{why}, so whether control comes back to it was not measured; a check that was not measured cannot certify an entry, and {}",
                 if returns_measured {
                     format!("the transfer log is measured and {returns_back}")
                 } else {
@@ -1021,6 +1028,13 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
             compact(x)
         ));
     }
+    let f_failed = all.iter().filter(|x| x.checks.iter().any(|c| c.name.starts_with("f,") && c.pass == Some(false))).count();
+    let f_passed = all.iter().filter(|x| x.checks.iter().any(|c| c.name.starts_with("f,") && c.pass == Some(true))).count();
+    lines.push(format!(
+        "f, the check that tells an entry from a dispatcher round trip, failed on {f_failed} of {} transfer(s) into written bytes, passed on {f_passed} and could not be measured on {}: a transfer that fails f is one the run came back to",
+        all.len(),
+        all.len() - f_failed - f_passed
+    ));
     lines.push(if h.certified {
         "the transfer below is the first one that passed every deciding check".to_string()
     } else {
@@ -2110,6 +2124,50 @@ mod tests {
     }
 
     const VM_ENTRY: [u8; 12] = [0x9c, 0x48, 0xb8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+
+    #[test]
+    fn the_f_summary_counts_what_the_list_shows() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![
+                tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES),
+                tr(200, 0x1_4058_2200, 0x1_400A_2000, true, &FN_BYTES),
+                tr(300, 0x1_4058_2300, 0x1_400A_3000, true, &FN_BYTES),
+            ],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_2000, 5, Some(200), Some(400)),
+            ]),
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(
+            text.contains("failed on 1 of 3 transfer(s) into written bytes, passed on 1 and could not be measured on 1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn f_says_whether_the_run_kept_any_counts_at_all() {
+        // "no counts kept" and "counts kept, this target missing from them" are
+        // different facts about the run, and the line has to say which one it is
+        let img = handoff_image();
+        let base = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &FN_BYTES)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            api_steps: vec![150],
+            ..Default::default()
+        };
+        let none = journal(&img, &vec![0u8; 0x400], &base).text();
+        assert!(none.contains("the run kept no execution counts at all"), "{none}");
+        let other = RunFacts { watched: Some(vec![(0x1_400A_9000, 1, Some(9), Some(9))]), ..base };
+        let text = journal(&img, &vec![0u8; 0x400], &other).text();
+        assert!(text.contains("the run kept counts for 1 address(es) and the target is not one of them"), "{text}");
+    }
 
     #[test]
     fn a_virtualized_entry_is_its_own_outcome_not_a_refusal() {
