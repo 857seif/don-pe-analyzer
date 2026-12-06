@@ -205,7 +205,7 @@ pub fn scan(bytes: &[u8]) -> ScriptReport {
 
 pub fn coverage(bytes: usize, r: &ScriptReport) -> String {
     let hits = r.findings.iter().filter(|f| PATTERNS.iter().any(|(pat, _, _, _)| f.value.eq_ignore_ascii_case(pat))).count();
-    format!("{hits} of {} pattern(s) appear in the text (each is listed above), {} byte(s) of text", PATTERNS.len(), bytes)
+    format!("{hits} of {} pattern(s) appear in the text, {} byte(s) of text", PATTERNS.len(), bytes)
 }
 
 pub fn print_human(r: &ScriptReport, coverage: &str) { print!("{}", report_text(r, &mitre(r), coverage)); }
@@ -222,7 +222,7 @@ pub fn report_text(r: &ScriptReport, m: &[(String, String)], coverage: &str) -> 
         return s;
     }
     for f in &r.findings { s.push_str(&format!("  [{} / layer {}] {}: {}  - {}\n", f.severity, f.layer, f.kind, f.value, f.note)); }
-    s.push_str(&format!("covered: {coverage}\n"));
+    s.push_str(&format!("covered: {coverage} (each hit is listed above)\n"));
     if !m.is_empty() { s.push_str("MITRE ATT&CK (capability, not proof):\n"); for (i, n) in m { s.push_str(&format!("  {i}  {n}\n")); } }
     s
 }
@@ -257,7 +257,7 @@ mod coverage_tests {
     fn an_empty_script_scan_says_what_was_matched_against_what() {
         let r = ScriptReport { file_kind: "text".into(), layers: 1, score: 0, findings: vec![] };
         let t = report_text(&r, &[], &coverage(4096, &r));
-        let line = format!("no script indicators found: 0 of {} pattern(s) appear in the text (each is listed above), 4096 byte(s) of text", PATTERNS.len());
+        let line = format!("no script indicators found: 0 of {} pattern(s) appear in the text, 4096 byte(s) of text", PATTERNS.len());
         assert!(t.contains(&line), "{t}");
     }
 
@@ -268,7 +268,7 @@ mod coverage_tests {
         ] };
         let t = report_text(&r, &[], &coverage(1000, &r));
         let hit = t.find("WScript.Shell").expect("the hit is listed");
-        let cov = t.find(&format!("covered: 1 of {} pattern(s) appear in the text (each is listed above), 1000 byte(s) of text", PATTERNS.len())).expect("the coverage line is printed");
+        let cov = t.find(&format!("covered: 1 of {} pattern(s) appear in the text, 1000 byte(s) of text (each hit is listed above)", PATTERNS.len())).expect("the coverage line is printed");
         assert!(cov > hit, "coverage line comes after the hits: {t}");
     }
 }
