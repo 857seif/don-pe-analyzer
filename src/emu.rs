@@ -158,6 +158,22 @@ pub fn prot_to_win(p: u8) -> u64 {
     }
 }
 
+/// Sign-extend the low `size` bytes of `v` to a wide integer, so a product can
+/// be compared against the width the destination actually holds.
+fn sign_extend_to_i128(v: u64, size: usize) -> i128 {
+    let bits = 8 * size as u32;
+    if bits >= 64 {
+        return v as i64 as i128;
+    }
+    let m = (1u64 << bits) - 1;
+    let v = v & m;
+    if (v >> (bits - 1)) & 1 == 1 {
+        v as i128 - (1i128 << bits)
+    } else {
+        v as i128
+    }
+}
+
 const STACK_BASE: u64 = 0x10_0000;
 const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
@@ -3508,20 +3524,24 @@ impl Emu {
             }
             Mnemonic::Imul => {
                 let count = ins.op_count();
-                if count == 3 {
-                    let a = self.op_value(ins, 1)? as i64;
-                    let b = self.op_value(ins, 2)? as i64;
-                    let (r, ov) = a.overflowing_mul(b);
-                    self.cpu.cf = ov;
-                    self.cpu.of = ov;
-                    self.set_op(ins, 0, r as u64)?;
-                } else if count == 2 {
-                    let a = self.op_value(ins, 0)? as i64;
-                    let b = self.op_value(ins, 1)? as i64;
-                    let (r, ov) = a.overflowing_mul(b);
-                    self.cpu.cf = ov;
-                    self.cpu.of = ov;
-                    self.set_op(ins, 0, r as u64)?;
+                if count == 3 || count == 2 {
+                    // The product is formed at the operand width, so CF and OF
+                    // say whether it fits the destination, not whether it fits
+                    // 64 bits: 0x40000000 * 4 overflows 32 bits and sets both.
+                    let (ia, ib) = if count == 3 { (1, 2) } else { (0, 1) };
+                    let size = self.op_size(ins, 0);
+                    let a = sign_extend_to_i128(self.op_value(ins, ia)?, size);
+                    let b = sign_extend_to_i128(self.op_value(ins, ib)?, size);
+                    let p = a * b;
+                    self.set_op(ins, 0, p as u64)?;
+                    let fits = match size {
+                        8 => p >= i64::MIN as i128 && p <= i64::MAX as i128,
+                        4 => p >= i32::MIN as i128 && p <= i32::MAX as i128,
+                        2 => p >= i16::MIN as i128 && p <= i16::MAX as i128,
+                        _ => p >= i8::MIN as i128 && p <= i8::MAX as i128,
+                    };
+                    self.cpu.cf = !fits;
+                    self.cpu.of = !fits;
                 } else {
                     let size = self.op_size(ins, 0);
                     let v = self.op_value(ins, 0)?;
@@ -8761,6 +8781,29 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn a_two_operand_imul_sets_the_flags_at_the_destination_width() {
+        // imul eax, ecx - 0x40000000 * 4 fits in 64 bits and overflows 32
+        let mut e = blob_emu32(&[0x0F, 0xAF, 0xC1]);
+        e.cpu.regs[RAX] = 0x4000_0000;
+        e.cpu.regs[RCX] = 4;
+        e.step();
+        assert_eq!(e.cpu.regs[RAX] & 0xFFFF_FFFF, 0, "the low half is the product");
+        assert!(e.cpu.cf && e.cpu.of, "a product that does not fit 32 bits sets CF and OF");
+        // imul ax, cx - 0x1000 * 0x10 = 0x10000, one bit too wide
+        let mut e = blob_emu32(&[0x66, 0x0F, 0xAF, 0xC1]);
+        e.cpu.regs[RAX] = 0x1000;
+        e.cpu.regs[RCX] = 0x10;
+        e.step();
+        assert!(e.cpu.cf && e.cpu.of, "16-bit overflow sets CF and OF");
+        // imul eax, ecx - a product that fits
+        let mut e = blob_emu32(&[0x0F, 0xAF, 0xC1]);
+        e.cpu.regs[RAX] = 3;
+        e.cpu.regs[RCX] = 4;
+        e.step();
+        assert!(!e.cpu.cf && !e.cpu.of, "a product that fits clears CF and OF");
     }
 
     #[test]
