@@ -154,14 +154,18 @@ pub fn classify_stop(run: &RunFacts) -> StopClass {
     if s.contains("clean exit") || s.contains("exitprocess (code 0)") || s.contains("exit()") {
         return StopClass::CleanExit;
     }
-    if s.contains("coverage limit") || s.contains("unsupported instruction") {
-        return StopClass::Unsupported;
-    }
     if !run.seh.is_empty() || s.contains("exception chain is exhausted") {
         return StopClass::ExceptionChain;
     }
-    if run.stop_slot.is_some() {
+    // A transfer to an address nobody mapped is the run leaving the image, which is
+    // a different fact from an instruction the interpreter cannot decode. The
+    // emulator reports both through the same coverage-limit sentence, so the
+    // unmapped transfer is matched first and keeps its own class.
+    if run.stop_slot.is_some() || s.contains("unmapped memory") || s.contains("left the image") {
         return StopClass::LeftImage;
+    }
+    if s.contains("coverage limit") || s.contains("unsupported instruction") {
+        return StopClass::Unsupported;
     }
     if s.contains("step limit") || s.contains("step budget") {
         return StopClass::StepLimit;
@@ -276,7 +280,12 @@ pub fn fills(img: &Image, run: &RunFacts) -> Vec<Fill> {
 pub struct Candidate {
     pub rva: u64,
     pub section: String,
-    pub fill_bytes: u64,
+    /// Distinct bytes the run wrote into the candidate's whole section, as this
+    /// run measured them. None when the run recorded no fill for that section:
+    /// a placeholder zero would read as a measurement nobody took.
+    pub section_fill: Option<u64>,
+    /// The step at which the run first entered that section, when the step log
+    /// recorded one.
     pub entered_at_step: Option<u64>,
     pub inside_protector_section: bool,
     pub source: &'static str,
@@ -285,28 +294,41 @@ pub struct Candidate {
 /// The address a run offers as the boundary between stub and program, and the
 /// facts that keep it a candidate.
 pub fn boundary(img: &Image, run: &RunFacts) -> Option<Candidate> {
+    // Every candidate reports the section's own numbers, measured from this run's
+    // write log and step log. Nothing here is a placeholder: a candidate with no
+    // count says so rather than printing a zero nobody measured.
+    let fill = fills(img, run);
+    let section_facts = |label: &str| -> (Option<u64>, Option<u64>) {
+        let written = fill.iter().find(|f| f.section == label).map(|f| f.distinct_bytes);
+        let first = run.sec_exec.iter().find(|(n, _, _)| n == label).and_then(|(_, _, first)| *first);
+        (written, first)
+    };
     if let Some(va) = run.oep_own_section {
         let rva = va.checked_sub(img.base)?;
         let (_, sec) = img.section_of(rva)?;
+        let label = img.label_of(rva).unwrap_or_default();
+        let (section_fill, entered_at_step) = section_facts(&label);
         return Some(Candidate {
             rva,
-            section: img.label_of(rva).unwrap_or_default(),
-            fill_bytes: 0,
-            entered_at_step: None,
+            section: label,
+            section_fill,
+            entered_at_step,
             inside_protector_section: is_protector_name(&sec.name),
-            source: "the only code the run wrote and then executed sits in the stub's own section",
+            source: "the first byte the run wrote and then executed, inside the stub's own section",
         });
     }
     if let Some(va) = run.handoff_return {
         let rva = va.checked_sub(img.base)?;
         if let Some((_, sec)) = img.section_of(rva) {
+            let label = img.label_of(rva).unwrap_or_default();
+            let (section_fill, entered_at_step) = section_facts(&label);
             return Some(Candidate {
                 rva,
-                section: img.label_of(rva).unwrap_or_default(),
-                fill_bytes: 0,
-                entered_at_step: None,
+                section: label,
+                section_fill,
+                entered_at_step,
                 inside_protector_section: is_protector_name(&sec.name),
-                source: "the stub handed control back into the image",
+                source: "the first address the run executed after the write-then-execute handoff: the byte it wrote and then executed is the entry candidate the unpacker names, and this is where control arrived from it",
             });
         }
     }
@@ -323,11 +345,11 @@ pub fn boundary(img: &Image, run: &RunFacts) -> Option<Candidate> {
             continue;
         }
         let Some(first) = *first else { continue };
-        let fill_bytes = fill.iter().find(|f| f.section == label).map(|f| f.distinct_bytes).unwrap_or(0);
+        let fill_bytes = fill.iter().find(|f| f.section == label).map(|f| f.distinct_bytes);
         let c = Candidate {
             rva: sec.rva,
             section: label,
-            fill_bytes,
+            section_fill: fill_bytes,
             entered_at_step: Some(first),
             inside_protector_section: is_protector_name(&sec.name),
             source: "the first section outside the stub's own that the run entered, named by its start rather than the address it entered at",
@@ -506,19 +528,25 @@ pub fn journal(img: &Image, bytes: &[u8], run: &RunFacts) -> Journal {
         lines.push(format!("the last fault was raised at rip {rip:#x}"));
     }
     if let Some(c) = &candidate {
-        lines.push(format!(
-            "candidate: RVA {:#x} in {} ({} bytes written there by the run, first entered at step {}); {}",
-            c.rva,
-            c.section,
-            c.fill_bytes,
-            c.entered_at_step.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into()),
-            c.source
-        ));
-        if c.fill_bytes < 0x1000 {
-            lines.push(format!(
-                "the candidate's section holds {} byte(s) the run wrote, below the 0x1000-byte fill threshold the generic unpacker path uses before it calls a range decoded: this names where control went, not evidence of a decoded section",
-                c.fill_bytes
-            ));
+        let written = match c.section_fill {
+            Some(n) if run.log_dropped() => {
+                format!("{n} byte(s) of that section, a floor because the write log dropped entries")
+            }
+            Some(n) => format!("{n} byte(s) of that section"),
+            None => "no byte count for that section".to_string(),
+        };
+        let entered = match c.entered_at_step {
+            Some(s) => format!("first entered it at step {s}"),
+            None => "the run recorded no step at which it first entered that section".to_string(),
+        };
+        lines.push(format!("candidate: RVA {:#x} in {}; the run wrote {}; {}", c.rva, c.section, written, entered));
+        lines.push(format!("what that address is: {}", c.source));
+        if let Some(n) = c.section_fill {
+            if n < 0x1000 {
+                lines.push(format!(
+                    "the candidate's section holds {n} byte(s) the run wrote, below the 0x1000-byte fill threshold the generic unpacker path uses before it calls a range decoded: this names where control went, not evidence of a decoded section"
+                ));
+            }
         }
     } else {
         lines.push("candidate: none - no section outside the stub's own was entered by this run".to_string());
@@ -777,5 +805,113 @@ mod tests {
         assert_eq!(classify_stop(&run), StopClass::ExceptionChain);
         let limit = RunFacts { stop_reason: "step limit reached (20000000 instructions)".into(), ..Default::default() };
         assert_eq!(classify_stop(&limit), StopClass::StepLimit);
+    }
+
+    #[test]
+    fn a_ret_to_unmapped_zero_is_execution_leaving_the_image() {
+        // the measured 3.x x64 stop: a context restore ends in a ret whose slot
+        // held 0. The emulator reports it through the coverage-limit sentence,
+        // but the fact is that execution left the image, not an opcode the
+        // interpreter cannot decode.
+        let run = RunFacts {
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            ..Default::default()
+        };
+        assert_eq!(classify_stop(&run), StopClass::LeftImage);
+        let undecodable = RunFacts { stop_reason: "unsupported instruction at 0x401000".into(), ..Default::default() };
+        assert_eq!(classify_stop(&undecodable), StopClass::Unsupported);
+    }
+
+    fn handoff_image() -> Image {
+        Image {
+            base: 0x1_4000_0000,
+            entry_rva: 0x582058,
+            size_of_image: 0x8ae000,
+            sections: vec![
+                SectionView {
+                    name: ".boot".into(),
+                    rva: 0x582000,
+                    virtual_size: 0x32bc00,
+                    raw_size: 0x32bc00,
+                    raw_offset: 0x400,
+                    executable: true,
+                },
+                SectionView {
+                    name: ".themida".into(),
+                    rva: 0xa000,
+                    virtual_size: 0x578000,
+                    raw_size: 0,
+                    raw_offset: 0,
+                    executable: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_handoff_candidate_reports_the_sections_fill_and_entry_step() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 78_469_312,
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            sec_exec: vec![(".boot".into(), 57_486_005, Some(0)), (".themida".into(), 20_983_296, Some(57_486_005))],
+            handoff_return: Some(0x1_401B_A209),
+            write_log: vec![(0x1_401E_E000, 0x1_401B_A208, 0, 4)],
+            writes: 2,
+            ..Default::default()
+        };
+        let c = boundary(&img, &run).expect("candidate");
+        assert_eq!(c.rva, 0x1ba209);
+        assert_eq!(c.section, ".themida");
+        assert_eq!(c.section_fill, Some(4), "the fill is measured from the write log");
+        assert_eq!(c.entered_at_step, Some(57_486_005), "the step comes from the step log, not a None");
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(!text.contains("0 bytes written there"), "{text}");
+        assert!(text.contains("first entered it at step 57486005"), "{text}");
+        assert!(text.contains("a floor because the write log dropped entries"), "{text}");
+        assert!(text.contains("what that address is:"), "{text}");
+    }
+
+    #[test]
+    fn a_handoff_candidate_with_no_recorded_step_says_so() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 1_000,
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            handoff_return: Some(0x1_401B_A209),
+            ..Default::default()
+        };
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("the run wrote 0 byte(s) of that section"), "{text}");
+        assert!(text.contains("recorded no step at which it first entered that section"), "{text}");
+        assert!(!text.contains("0 bytes written there"), "{text}");
+        assert!(!text.contains("step unknown"), "{text}");
+    }
+
+    #[test]
+    fn a_candidate_in_a_section_with_no_count_says_there_is_no_count() {
+        // a section the run never wrote and cannot execute has no fill entry, so
+        // there is no number to print and the line must say that rather than 0
+        let mut img = handoff_image();
+        img.sections.push(SectionView {
+            name: ".rsrc".into(),
+            rva: 0x582000 + 0x32bc00,
+            virtual_size: 0x1000,
+            raw_size: 0x200,
+            raw_offset: 0x800,
+            executable: false,
+        });
+        let target = 0x1_4000_0000 + 0x582000 + 0x32bc00 + 0x10;
+        let run = RunFacts {
+            steps: 10,
+            stop_reason: "jumped to unmapped memory 0x0 (coverage limit: indirect/dynamic target)".into(),
+            handoff_return: Some(target),
+            ..Default::default()
+        };
+        let c = boundary(&img, &run).expect("candidate");
+        assert_eq!(c.section, ".rsrc");
+        assert_eq!(c.section_fill, None, "no fill entry means no count, not zero");
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("no byte count for that section"), "{text}");
     }
 }
