@@ -2656,6 +2656,12 @@ impl Emu {
             Mnemonic::Push => {
                 let v = self.op_value(ins, 0)?;
                 let w = self.word();
+                if let OpKind::Register = ins.op_kind(0) {
+                    if let Some((i, _, _)) = reg_part(ins.op_register(0)) {
+                        self.mem.last_read.set(self.reg_src[i]);
+                        self.mem.last_read_rip.set(Some(self.reg_rip[i]).filter(|r| *r != 0));
+                    }
+                }
                 self.cpu.regs[RSP] -= w as u64;
                 self.mem.write_int(self.cpu.regs[RSP], v, w)?;
             }
