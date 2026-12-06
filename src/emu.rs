@@ -1161,10 +1161,13 @@ pub struct Emu {
     ring: Vec<(u64, [u64; 16], u8, String)>,
     shape: crate::packer_tail::Window,
     watch_reg: Option<usize>,
-    call_stack: Vec<(u64, u64)>,
-    call_leaks: Vec<(u64, u64, u64)>,
+    call_stack: Vec<(u64, u64, u64)>,
+    call_leaks: Vec<String>,
     calls_tracked: u64,
     rets_compared: u64,
+    returns_matched: u64,
+    cleanups_above: u64,
+    returns_elsewhere: u64,
     watch_stop: Option<u64>,
     reg_src: [Option<u64>; 16],
     reg_rip: [u64; 16],
@@ -1546,6 +1549,9 @@ impl Emu {
             call_leaks: Vec::new(),
             calls_tracked: 0,
             rets_compared: 0,
+            returns_matched: 0,
+            cleanups_above: 0,
+            returns_elsewhere: 0,
             watch_stop: None,
             reg_src: [None; 16],
             reg_rip: [0; 16],
@@ -1937,21 +1943,16 @@ impl Emu {
         self.print_trace();
         let oep_va = self.oep_va;
         let mut r = std::mem::take(&mut self.report);
-        r.stack_leaks = self
-            .call_leaks
-            .iter()
-            .map(|(site, entry, here)| {
-                let diff = *here as i64 - *entry as i64;
-                format!(
-                    "the call at {site:#x} returned with esp {here:#x} where it entered with {entry:#x} - {diff} byte(s) off, so the callee did not leave the stack the way its caller built it"
-                )
-            })
-            .collect();
+        r.stack_leaks = self.call_leaks.clone();
         r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
         r.stack_audit = format!(
-            "{} call(s) tracked and {} return(s) compared against the esp their call left, {} call(s) still open at the stop, and the audit restarts at every exception dispatch because a dispatch rewrites the stack",
+            "{} call(s) tracked and {} return(s) compared: {} returned to the address their call pushed, {} of those arrived with esp above entry (a callee that removes its own arguments), {} popped a value that is not mapped code, {} returned into mapped code by a different door (a call shape the audit does not track, such as a pushed return address followed by a jmp), and {} call(s) were still open at the stop - the audit restarts at every exception dispatch because a dispatch rewrites the stack",
             self.calls_tracked,
             self.rets_compared,
+            self.returns_matched,
+            self.cleanups_above,
+            self.rets_compared.saturating_sub(self.returns_matched).saturating_sub(self.returns_elsewhere),
+            self.returns_elsewhere,
             self.call_stack.len()
         );
         r.api_stubs.sort_by_key(|(va, _, _)| *va);
@@ -3292,7 +3293,7 @@ impl Emu {
                 let w = self.word();
                 if !self.apis.contains_key(&t) && self.call_stack.len() < 512 {
                     let entry = (self.cpu.regs[RSP] - w as u64) & 0xFFFF_FFFF;
-                    self.call_stack.push((ins.ip(), entry));
+                    self.call_stack.push((ins.ip(), entry, next));
                     self.calls_tracked += 1;
                 }
                 self.cpu.regs[RSP] -= w as u64;
@@ -3302,11 +3303,29 @@ impl Emu {
             }
             Mnemonic::Ret => {
                 let w = self.word();
-                if let Some((site, entry)) = self.call_stack.pop() {
-                    let here = self.cpu.regs[RSP] & 0xFFFF_FFFF;
+                let here = self.cpu.regs[RSP] & 0xFFFF_FFFF;
+                if let Some((site, entry, expected)) = self.call_stack.pop() {
                     self.rets_compared += 1;
-                    if here != entry && self.call_leaks.len() < 32 {
-                        self.call_leaks.push((site, entry, here));
+                    let v = self.mem.read_int(here, w)?;
+                    if v == expected {
+                        self.returns_matched += 1;
+                        if here > entry {
+                            self.cleanups_above += 1;
+                        } else if here < entry && self.call_leaks.len() < 32 {
+                            self.call_leaks.push(format!(
+                                "the call at {site:#x} returned to the right address but with esp {here:#x}, below the {entry:#x} its call left - the callee took {} byte(s) the caller owns",
+                                entry as i64 - here as i64
+                            ));
+                        }
+                    } else if !self.mem.is_mapped(v) {
+                        if self.call_leaks.len() < 32 {
+                            self.call_leaks.push(format!(
+                                "the ret at {:#x} popped {v:#x}, which is not mapped code - control left through a value that is data, not an address (the call at {site:#x} had pushed {expected:#x}, esp {here:#x} against entry {entry:#x})",
+                                ins.ip()
+                            ));
+                        }
+                    } else {
+                        self.returns_elsewhere += 1;
                     }
                 }
                 let v = self.mem.read_int(self.cpu.regs[RSP], w)?;
@@ -4365,19 +4384,19 @@ impl Emu {
             frames.retain(|(_, h)| *h != SEH_BASE_HANDLER);
             if frames.is_empty() {
                 let audit = format!(
-                    "stack audit at the stop: {} call(s) tracked, {} return(s) compared against the esp their call left, {} call(s) still open - the audit restarts at every exception dispatch, because a dispatch rewrites the stack",
+                    "stack audit at the stop: {} call(s) tracked, {} return(s) compared, {} to the address their call pushed ({} above entry, a callee that removed its own arguments), {} popped a value that is not mapped code, {} returned into mapped code by a different door, {} call(s) still open - the audit restarts at every exception dispatch, because a dispatch rewrites the stack",
                     self.calls_tracked,
                     self.rets_compared,
+                    self.returns_matched,
+                    self.cleanups_above,
+                    self.rets_compared.saturating_sub(self.returns_matched).saturating_sub(self.returns_elsewhere),
+                    self.returns_elsewhere,
                     self.call_stack.len()
                 );
                 self.report.seh.push(audit);
-                let leaks: Vec<(u64, u64, u64)> = self.call_leaks.clone();
-                for (site, entry, here) in leaks.iter() {
-                    let line = format!(
-                        "the call at {site:#x} returned with esp {here:#x} where it entered with {entry:#x} - {} byte(s) off",
-                        *here as i64 - *entry as i64
-                    );
-                    self.report.seh.push(line);
+                let leaks: Vec<String> = self.call_leaks.clone();
+                for line in leaks.iter() {
+                    self.report.seh.push(line.clone());
                 }
                 self.stop = Some(format!(
                     "the program's own exception chain is exhausted: the fault at {fault:#x} reached the thread's top-level frame, which ends the thread - the run stops here"
@@ -6613,6 +6632,9 @@ mod tests {
             call_leaks: Vec::new(),
             calls_tracked: 0,
             rets_compared: 0,
+            returns_matched: 0,
+            cleanups_above: 0,
+            returns_elsewhere: 0,
             watch_stop: None,
             reg_src: [None; 16],
             reg_rip: [0; 16],
