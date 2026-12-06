@@ -1083,6 +1083,9 @@ pub struct EmuReport {
     pub stop_stack_write_capped: bool,
     /// the write log hit its cap, so it cannot support a "never written" claim
     pub write_log_capped: bool,
+    /// how many 32-bit exception dispatches the emulator actually performed,
+    /// which is not the same as whether the seh report has lines in it
+    pub seh_dispatches: u64,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -1579,7 +1582,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false,
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0,
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2068,6 +2071,7 @@ impl Emu {
             .find(|(va, _, _)| sp >= *va && sp < va + w)
             .copied();
         r.stop_stack_write_capped = self.mem.stack_writes_capped;
+        r.seh_dispatches = self.seh_used as u64;
         r.write_log_capped = self.mem.write_log.len() >= 200_000;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
@@ -2645,7 +2649,20 @@ impl Emu {
                 && slot != 0
                 && self.mem.is_mapped(slot)
                 && matches!(self.mem.read_int(slot, self.word() as usize), Ok(0));
-            self.stop = Some(if held_zero {
+            // A return whose address came off the stack is a stack fact, not an
+            // instruction the interpreter cannot model: say what the slot held
+            // and do not call it a coverage limit.
+            let ret_target = if class == "stack return" {
+                let sp = self.cpu.regs[RSP];
+                let w = self.word() as u64;
+                let at = sp.wrapping_sub(w);
+                Some((at, self.mem.read_int(at, w as usize).unwrap_or(0)))
+            } else {
+                None
+            };
+            self.stop = Some(if let Some((at, value)) = ret_target {
+                format!("left the image on a return whose target came from the stack: the return address at {at:#x} was {value:#x}, so the run stopped at {rip:#x}")
+            } else if held_zero {
                 format!("jumped to unmapped memory {rip:#x}: the target was read as zero from the slot at {slot:#x}")
             } else {
                 format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)")
@@ -7181,7 +7198,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false,
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0,
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
