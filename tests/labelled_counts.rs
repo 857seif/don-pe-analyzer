@@ -39,3 +39,21 @@ fn the_carve_report_prints_the_hand_counted_population() {
     let single = std::fs::read("tests/fixtures/t64.exe").expect("fixture");
     assert!(don::carve::carve(&single).is_empty(), "one copy must yield nothing, or the hand count is wrong");
 }
+
+#[test]
+fn the_strings_report_prints_the_hand_counted_population() {
+    let c = hand_counts("strings-labelled");
+    let b = std::fs::read("tests/fixtures/strings-labelled.txt").expect("fixture");
+    let found = don::strings::extract(&b, 6);
+    assert_eq!(found.len(), c["strings_min6"], "{}", don::strings::summary_line(found.len(), 6, b.len()));
+}
+
+#[test]
+fn the_netscan_report_prints_the_hand_counted_population() {
+    let c = hand_counts("netscan-labelled");
+    let b = std::fs::read("tests/fixtures/netscan-labelled.exe").expect("fixture");
+    let p = don::pe_info::parse(b.clone()).expect("parses as a PE");
+    let found = don::strings::extract(&b, 5);
+    let s = don::netscan::endpoints(&p, &found);
+    assert_eq!(s.endpoints.len(), c["endpoints"], "{}", don::netscan::report_text(&s, 60));
+}

@@ -1,0 +1,8 @@
+# Hand count for strings-labelled.txt, one line per run as cat -A shows it:
+#   abcdef      six characters, exactly the minimum, counted
+#   abcde       five, one byte under the minimum, not counted
+#   ghijkl      six, counted
+#   mnopqr      six, the second half of the pair split by a single 0x01, counted
+#   utf16run    seven characters stored as UTF-16LE, counted
+# So four runs are counted at the default minimum of six.
+strings_min6=4
