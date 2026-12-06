@@ -1,0 +1,4 @@
+# Hand count for the two python fixtures: the byte counts the report prints are the file
+# sizes, which wc -c gives without running the scanner.
+bytes_pyc=368
+bytes_pyi=513
