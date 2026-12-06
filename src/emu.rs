@@ -4209,7 +4209,7 @@ impl Emu {
         let rsp = self.cpu.regs[RSP];
         let record = SEH_SCRATCH;
         let context = SEH_SCRATCH + 0x100;
-        let mut sp = context + 0xCC + 0x20;
+        let mut sp = (rsp.saturating_sub(0x40)) & !0xF;
         self.mem.map(record & !0xFFF, 0x400);
         let _ = self.mem.write_int(record, 0xC000_0005, 4);
         let _ = self.mem.write_int(record + 4, 0, 4);
