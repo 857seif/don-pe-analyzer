@@ -2587,7 +2587,7 @@ impl Emu {
                 return;
             }
             self.report.stop_slot = Some((from, self.ea_log.borrow().back().map(|(_, ea)| *ea).unwrap_or(0)));
-            self.report.seh.push(self.fault_origin(rip, rip));
+            self.report.seh.push(self.fault_origin(from, rip));
             self.stop = Some(format!("jumped to unmapped memory {rip:#x} (coverage limit: indirect/dynamic target)"));
             return;
         }
@@ -4052,15 +4052,29 @@ impl Emu {
                         let base = ins.memory_base();
                         let index = ins.memory_index();
                         let disp = ins.memory_displacement64();
+                        let scale = ins.memory_index_scale();
                         let mut parts: Vec<String> = Vec::new();
+                        let mut ea = disp;
                         if base != Register::None {
-                            parts.push(format!("{base:?}={:#x}", self.cpu.read_reg(base).unwrap_or(0)));
+                            let v = self.cpu.read_reg(base).unwrap_or(0);
+                            ea = ea.wrapping_add(v);
+                            parts.push(format!("{base:?}={v:#x}"));
                         }
                         if index != Register::None {
-                            parts.push(format!("{index:?}={:#x}", self.cpu.read_reg(index).unwrap_or(0)));
+                            let v = self.cpu.read_reg(index).unwrap_or(0);
+                            ea = ea.wrapping_add(v.wrapping_mul(scale as u64));
+                            parts.push(format!("{index:?}={v:#x} scale={scale}"));
                         }
                         parts.push(format!("disp={disp:#x}"));
-                        operand = format!(", addressing it through [{}]", parts.join(" "));
+                        if self.bits == 32 {
+                            ea &= 0xFFFF_FFFF;
+                        }
+                        let size = ins.memory_size().size().max(1);
+                        let held = match self.mem.read_int(ea, size) {
+                            Ok(v) => format!(", ea {ea:#x} held {v:#x}"),
+                            Err(_) => format!(", ea {ea:#x} is not mapped"),
+                        };
+                        operand = format!(", addressing it through [{}]{held}", parts.join(" "));
                         break;
                     }
                 }
