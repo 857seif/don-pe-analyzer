@@ -506,6 +506,11 @@ pub struct BuildReport {
     pub written: usize,
 }
 
+pub fn shared() -> Option<&'static Catalogue> {
+    static LOADED: std::sync::OnceLock<Option<Catalogue>> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| Catalogue::load().ok()).as_ref()
+}
+
 pub fn read_api_bindings(text: &str) -> Vec<RawModule> {
     let mut out: BTreeMap<String, RawModule> = BTreeMap::new();
     for line in text.lines() {

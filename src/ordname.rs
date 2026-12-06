@@ -12,6 +12,25 @@ pub fn label(dll: &str, ordinal: u16) -> String {
     if let Some(name) = crate::ordinals::resolve(dll, ordinal) {
         return format!("ordinal {ordinal} of {dll} ({name}, ordinal table)");
     }
+    if let Some(c) = crate::exportcat::shared() {
+        if let crate::exportcat::Lookup::Miss(m) = c.by_ordinal(dll, 0, ordinal as u32) {
+            match m.why {
+                crate::exportcat::Why::MetadataOnly => {
+                    return format!(
+                        "ordinal {ordinal} of {dll}, no name known: the catalogue carries {} names for that module and no ordinal table, so a name list cannot answer an ordinal",
+                        m.carried
+                    )
+                }
+                crate::exportcat::Why::NoSuchOrdinal => {
+                    return format!(
+                        "ordinal {ordinal} of {dll}, no name known: the ordinal table for {dll} lists {} ordinals and this is not one of them",
+                        m.carried
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
     format!("ordinal {ordinal} of {dll}, no name known: Don carries no ordinal table for {dll}")
 }
 
