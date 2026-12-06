@@ -45,6 +45,12 @@ pub struct Outcome {
     pub managed: Option<String>,
     /// The readable copy and its report, when one was written.
     pub readable: Option<Readable>,
+    /// control transfers the run recorded, capped by the emulator's own log
+    pub transfers: Vec<crate::emu::Transfer>,
+    /// how many transfers that log dropped from the middle
+    pub transfers_dropped: u64,
+    /// write-then-execute events; None when the run kept no counts at all
+    pub wx_events: Option<Vec<(u64, u64, u64)>>,
 }
 
 fn plain(s: &str) -> String {
@@ -310,6 +316,9 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
             stages: Vec::new(),
             managed: None,
             readable: None,
+            transfers: facts.transfers.clone(),
+            transfers_dropped: facts.transfers_dropped,
+            wx_events: facts.wx_events.clone(),
         };
         return Ok(finish(path, o));
     }
@@ -441,6 +450,9 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         stages,
         managed,
         readable,
+        transfers: facts.transfers.clone(),
+        transfers_dropped: facts.transfers_dropped,
+        wx_events: facts.wx_events.clone(),
     };
     Ok(finish(path, o))
 }
@@ -509,6 +521,10 @@ pub fn to_json(o: &Outcome) -> serde_json::Value {
         "stage_list_available": false,
         "stage_files": o.stages.iter().map(|(p, n, ok)| json!({"path": p, "bytes": n, "re_parses": ok})).collect::<Vec<_>>(),
         "emulator_notes": o.notes,
+        "transfers": o.transfers,
+        "transfers_dropped": o.transfers_dropped,
+        "wx_events": o.wx_events,
+        "emulator_report": "don FILE emulate --json",
         "managed_payload": o.managed.is_some(),
         "managed_note": o.managed,
         "readable": o.readable.as_ref().map(|r| json!({"copy": r.copy, "report": r.report, "bytes": r.bytes, "sections": r.sections})),
@@ -632,6 +648,9 @@ mod tests {
             stop_reason: "sample called ExitProcess (code 1)".into(),
             entry_rva: Some(0x1baf9),
             entry_section: Some(".MPRESS1".into()),
+            transfers: Vec::new(),
+            transfers_dropped: 0,
+            wx_events: None,
             failed: Vec::new(),
             passed: Vec::new(),
             files: Vec::new(),

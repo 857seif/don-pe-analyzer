@@ -131,6 +131,12 @@ pub struct UnpackFacts {
     /// (path, size, where it came from)
     pub recovered: Vec<(String, usize, String)>,
     pub inner_layers: Vec<String>,
+    /// control transfers the emulator recorded, capped by its own 512-record log
+    pub transfers: Vec<crate::emu::Transfer>,
+    /// how many transfers that log dropped from the middle
+    pub transfers_dropped: u64,
+    /// write-then-execute events; None when the run kept no counts at all
+    pub wx_events: Option<Vec<(u64, u64, u64)>>,
 }
 
 
@@ -1174,7 +1180,13 @@ fn recovered_without_oep(
     facts.output_path = out_path.clone();
     facts.output_bytes = bytes.len();
     facts.steps = report.steps;
+    facts.transfers = report.transfers.clone();
+    facts.transfers_dropped = report.transfers_dropped;
+    facts.wx_events = report.wx_events.clone();
     facts.stop_reason = report.stop_reason.clone();
+    facts.transfers = report.transfers.clone();
+    facts.transfers_dropped = report.transfers_dropped;
+    facts.wx_events = report.wx_events.clone();
     facts.oep_va = None;
     facts.oep_rva = None;
     facts.oep_shape = "the decrypted data was never executed inside the sample".into();
@@ -1669,6 +1681,9 @@ pub fn unpack_emu_facts(
     facts.output_path = out_path.clone();
     facts.output_bytes = dump.len();
     facts.steps = report.steps;
+    facts.transfers = report.transfers.clone();
+    facts.transfers_dropped = report.transfers_dropped;
+    facts.wx_events = report.wx_events.clone();
     facts.stop_reason = report.stop_reason.clone();
     facts.oep_va = oep;
     facts.oep_rva = oep.and_then(|v| v.checked_sub(base));
