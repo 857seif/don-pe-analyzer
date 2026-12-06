@@ -4286,6 +4286,35 @@ impl Emu {
         }
     }
 
+    fn seh4_role(&self, va: u64) -> &'static str {
+        if va == 0 {
+            return "null";
+        }
+        let d = |off: u64| self.mem.read_int(va.wrapping_add(off), 4).unwrap_or(u64::MAX);
+        let first = d(0);
+        if first == 0x10007 {
+            return "context (first dword is the CONTEXT_i386 flags value 0x10007)";
+        }
+        if first != u64::MAX && (first as u32) >= 0xC000_0000 && (first as u32) != 0xFFFF_FFFF {
+            return "exception record (first dword is an error-severity status)";
+        }
+        let second = d(4);
+        if second != u64::MAX && self.mem.prot_of(second) & P_EXEC != 0 && self.mem.read(second, 1).is_ok() {
+            return "registration (second dword is executable code)";
+        }
+        if first != u64::MAX {
+            let level = d(0x10) as u32 as i32;
+            let handler = d(0x18);
+            if (level == 0 || level == -1) && self.mem.prot_of(handler) & P_EXEC != 0 && self.mem.read(handler, 1).is_ok() {
+                return "scope table (four-dword header, then triples ending in a code address)";
+            }
+        }
+        if self.mem.prot_of(va) & P_EXEC != 0 && self.mem.read(va, 1).is_ok() {
+            return "code address";
+        }
+        "unknown (matches none of the four shapes)"
+    }
+
     fn finish_seh(&mut self) {
         self.in_handler = false;
         let ctx = self.seh_context;
@@ -5426,10 +5455,17 @@ impl Emu {
                     }
                 }
                 let cookie = if cookie_ptr == 0 { 0 } else { self.mem.read_int(cookie_ptr, 4).unwrap_or(0) };
+                let roles: Vec<String> = (0..6usize)
+                    .map(|i| {
+                        let va = self.arg(i);
+                        format!("arg{i}={va:#x} {}", self.seh4_role(va))
+                    })
+                    .collect();
                 self.report.chains.push(format!(
                     "SEH4: _except_handler4_common(cookie@{cookie_ptr:#x}={cookie:#x}, filter={filter:#x}, record={rec:#x}, registration={reg:#x}, scope={scope:#x}) {}",
                     words.join(" ")
                 ));
+                self.report.chains.push(format!("SEH4 args by shape: {}", roles.join("; ")));
                 self.log_api(
                     dll,
                     n,
