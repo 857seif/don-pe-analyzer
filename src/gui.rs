@@ -2904,6 +2904,90 @@ fn run_cli_view(file: &str, cmd: &str, args: &[String]) -> Result<String, String
     Ok(text)
 }
 
+/// Shorten a note at a clause boundary so a shortened note always ends on a
+/// whole thought: it drops the trailing clauses rather than slicing through a
+/// value, and it never cuts inside a bracket. A note that fits is printed whole.
+fn clause_note(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut depth = 0i32;
+    let mut last_within: Option<usize> = None;
+    let mut first_after: Option<usize> = None;
+    for (i, ch) in s.char_indices() {
+        let end = if ch == '(' {
+            depth += 1;
+            continue;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth > 0 {
+                continue;
+            }
+            i + 1
+        } else if (ch == ',' || ch == ';') && depth <= 0 {
+            i
+        } else {
+            continue;
+        };
+        let n = s[..end].chars().count();
+        if n <= max {
+            last_within = Some(end);
+        } else if first_after.is_none() {
+            first_after = Some(end);
+        }
+    }
+    let trim = |i: usize| s[..i].trim_end_matches([',', ';']).trim_end().to_string();
+    // the boundary nearest the limit wins, so a long clause is preferred over a
+    // short one that happens to sit just under it
+    let within = last_within.map(|i| (s[..i].chars().count(), i));
+    let after = first_after
+        .map(|i| (s[..i].chars().count(), i))
+        .filter(|(n, _)| *n <= max * 2);
+    match (within, after) {
+        (_, Some((_, i))) => return trim(i),
+        (Some((_, i)), None) => return trim(i),
+        (None, None) => {}
+    }
+    let head: String = s.chars().take(max).collect();
+    match head.rfind(' ') {
+        Some(i) if i > 20 => format!("{} ...", head[..i].trim_end()),
+        _ => format!("{head} ..."),
+    }
+}
+
+/// One sentence at the top of the Unpack panel saying what was and was not
+/// recovered. The engines decide what happened; this only states it before the
+/// detail lines, so a reader who never scrolls still learns whether the file
+/// they are looking at was unpacked, and why not when it was not.
+fn unpack_verdict(text: &str) -> (&'static str, Color32, String) {
+    let static_note = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("static recovery produced no file: ")
+                .or_else(|| l.strip_prefix("static recovery recovered nothing: "))
+        })
+        .map(|s| s.trim().to_string());
+    let rebuilt = text.lines().any(|l| l.starts_with("rebuilt PE:") || l.contains("statically unpacked"));
+    let memory_only = text.contains("the stub did not hand over to a rebuilt PE");
+    let wrote = text.lines().any(|l| l.starts_with("unpacked: "));
+    let note = static_note
+        .map(|s| format!(" The static pass recovered nothing first: {}", clause_note(&s, 150)))
+        .unwrap_or_default();
+    if rebuilt {
+        ("UNPACKED", GOOD, format!("A rebuilt PE was written next to the original.{note}"))
+    } else if wrote && memory_only {
+        (
+            "MEMORY IMAGE ONLY",
+            WARN,
+            format!("No rebuilt PE. What was written is the memory image at the point the run stopped, not the original program.{note}"),
+        )
+    } else if wrote {
+        ("UNPACKED", GOOD, format!("A file was written next to the original.{note}"))
+    } else {
+        ("NOT UNPACKED", BAD, format!("No image was written.{note}"))
+    }
+}
+
 fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>, unpack_pending: &mut Option<mpsc::Receiver<Result<String, String>>>, unpack_out: &mut Option<Result<String, String>>) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.columns(2, |cols| {
@@ -2934,6 +3018,20 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
             });
             ui.add_space(8.0);
             if let Some(res) = &*unpack_out {
+                let text = match res { Ok(m) => m.as_str(), Err(e) => e.as_str() };
+                let (word, col, sentence) = unpack_verdict(text);
+                egui::Frame::default()
+                    .fill(col.gamma_multiply(0.07))
+                    .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.45)))
+                    .corner_radius(6u8)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            chip(ui, word, col);
+                            ui.label(RichText::new(sentence).color(fg()).size(12.5));
+                        });
+                    });
+                ui.add_space(6.0);
                 match res {
                     Ok(m) => {
                         for (i, line) in m.lines().enumerate() {
@@ -6447,5 +6545,42 @@ fn draw_pane(ui: &mut egui::Ui, d: &diff::Diff, side: usize) {
         for x in d.section_detail.iter().take(30) {
             wrap_mono(ui, &format!("  {x}"), 11.5, WARN);
         }
+    }
+}
+
+#[cfg(test)]
+mod clause_note_tests {
+    use super::clause_note;
+
+    /// The real note the Unpack panel shows for a PECompact file, the one that
+    /// used to end at "stage-2 stub at +0x..." in the panel.
+    const PECOMPACT: &str = r#"/tmp/samples/pecompact_cmd.exe: PECompact stage 1 decoded, payload NOT recovered (0x16dc bytes of aPLib from the handler's stream, stage-2 stub at +0x9e0 inside that blob, stage-2 header 0xe0 bytes, 5 import descriptor(s) declared including the terminator). the payload's import descriptor table is not in the file: it sits at RVA 0x227d0, past the raw data of its section, and is written at run time by generated code running out of a separate allocation (emulator write log: byte-at-a-time stores into the image from code that does not exist on disk). No image was produced, so this file is not unpacked; `unpack --emu` runs the stub in Don's own CPU interpreter"#;
+
+    #[test]
+    fn a_long_note_ends_on_a_whole_clause_not_inside_a_value() {
+        let out = clause_note(PECOMPACT, 150);
+        assert!(out.len() < PECOMPACT.len(), "{out}");
+        assert!(out.ends_with(')'), "ends mid-thought: {out}");
+        let last = out.rsplit(' ').next().unwrap_or("");
+        assert!(!last.starts_with("+0x") && !last.starts_with("0x"), "ends inside a value: {out}");
+    }
+
+    #[test]
+    fn a_note_that_fits_is_printed_whole() {
+        let s = "PECompact stage 1 decoded, payload NOT recovered";
+        assert_eq!(clause_note(s, 150), s);
+    }
+
+    #[test]
+    fn a_bracket_is_never_cut_through() {
+        let s = "alpha (beta, gamma, delta), epsilon, zeta";
+        assert_eq!(clause_note(s, 20), "alpha (beta, gamma, delta)");
+    }
+
+    #[test]
+    fn a_note_with_no_clause_boundary_falls_back_to_the_last_whole_word() {
+        let s = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
+        let out = clause_note(s, 25);
+        assert_eq!(out, "aaaaaaaaaa bbbbbbbbbb ...");
     }
 }
