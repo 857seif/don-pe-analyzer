@@ -1926,7 +1926,19 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     // a stack slot is declared with the width it is used at, so a cast that only
     // repeats the declaration adds noise: `*(u32*)var_8` reads better as `var_8`.
     // Uses at a different width keep their cast, and `&var_8` is untouched.
-    let mut text = tidy_gotos(&out);
+    let (mut text, fell_through, unreferenced) = tidy_gotos(&out);
+    if fell_through > 0 || unreferenced > 0 {
+        let mut parts: Vec<String> = Vec::new();
+        if fell_through > 0 {
+            parts.push(format!("{fell_through} goto{} that fell into the next line", if fell_through == 1 { "" } else { "s" }));
+        }
+        if unreferenced > 0 {
+            parts.push(format!("{unreferenced} label{} nothing jumps to", if unreferenced == 1 { "" } else { "s" }));
+        }
+        if let Some(at) = text.rfind("}\n") {
+            text.insert_str(at, &format!("    // cleaned: {}\n", parts.join(", ")));
+        }
+    }
     for (name, ty) in &slot_ty {
         text = text.replace(&format!("*({ty}*){name}"), name);
         text = text.replace(&format!("*({ty}*)({name})"), name);
@@ -2140,30 +2152,27 @@ fn shows_value(args: &str, rhs: &str) -> bool {
 }
 
 /// Remove `goto L;` when `L:` is the very next line (pure fall-through), then drop labels nothing jumps to.
-fn tidy_gotos(text: &str) -> String {
+/// Drop a `goto` that lands on the very next label, and drop labels nothing jumps to. Both
+/// are edits to text that has already been written, so the counts come back with the text and
+/// the caller states them: a reader can then tell that the dispatch it is looking at is one
+/// line shorter than what the instructions said.
+fn tidy_gotos(text: &str) -> (String, usize, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let mut keep: Vec<bool> = vec![true; lines.len()];
+    let mut fell_through = 0usize;
     for i in 0..lines.len() {
         let t = lines[i].trim();
         if let Some(l) = t.strip_prefix("goto ").and_then(|x| x.strip_suffix(';')) {
             if let Some(next) = lines.get(i + 1) {
                 if next.trim().strip_suffix(':') == Some(l) {
                     keep[i] = false;
-                }
-            }
-        }
-    }
-    let mut used: BTreeSet<String> = BTreeSet::new();
-    for (i, l) in lines.iter().enumerate() {
-        if keep[i] {
-            for w in words(l) {
-                if w.starts_with("loc_") {
-                    used.insert(w.to_string());
+                    fell_through += 1;
                 }
             }
         }
     }
     let mut out = String::new();
+    let mut unreferenced = 0usize;
     for (i, l) in lines.iter().enumerate() {
         if !keep[i] {
             continue;
@@ -2174,6 +2183,7 @@ fn tidy_gotos(text: &str) -> String {
                 // label line itself matches `used` only if referenced elsewhere
                 let referenced = lines.iter().enumerate().any(|(j, x)| j != i && keep[j] && words(x).any(|w| w == lab));
                 if !referenced {
+                    unreferenced += 1;
                     continue;
                 }
             }
@@ -2181,8 +2191,7 @@ fn tidy_gotos(text: &str) -> String {
         out.push_str(l);
         out.push('\n');
     }
-    let _ = used;
-    out
+    (out, fell_through, unreferenced)
 }
 
 // ---------------------------------------------------------------- API parameter annotation
@@ -2522,5 +2531,32 @@ mod arg_setup_tests {
         let (kept, dropped, unproven) = run(&["rcx = var_8;", "sub_1(rcx);"]);
         assert!(dropped.is_empty() && unproven.is_empty());
         assert_eq!(kept, vec!["rcx = var_8;".to_string(), "sub_1(rcx);".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod tidy_gotos_tests {
+    use super::*;
+
+    #[test]
+    fn a_goto_into_the_next_line_goes_and_is_counted() {
+        let (out, gotos, labels) = tidy_gotos("    goto loc_401010;\n    loc_401010:\n    rax = 1;\n");
+        assert_eq!(out, "    rax = 1;\n");
+        assert_eq!((gotos, labels), (1, 1), "the goto went, and so did the label it made pointless");
+    }
+
+    #[test]
+    fn a_label_nothing_jumps_to_goes_and_is_counted() {
+        let (out, gotos, labels) = tidy_gotos("    loc_401010:\n    rax = 1;\n");
+        assert_eq!(out, "    rax = 1;\n");
+        assert_eq!((gotos, labels), (0, 1));
+    }
+
+    #[test]
+    fn a_label_something_jumps_to_stays_uncounted() {
+        let text = "    goto loc_401010;\n    rax = 1;\n    loc_401010:\n    rax = 2;\n";
+        let (out, gotos, labels) = tidy_gotos(text);
+        assert_eq!(out, text);
+        assert_eq!((gotos, labels), (0, 0));
     }
 }
