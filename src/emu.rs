@@ -747,6 +747,17 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("GetTempPathA", 2),
     ("GetTempPathW", 2),
     ("GetModuleFileNameW", 3),
+    ("GetEnvironmentVariableA", 3),
+    ("GetEnvironmentVariableW", 3),
+    ("SetEnvironmentVariableA", 2),
+    ("SetEnvironmentVariableW", 2),
+    ("GetFullPathNameA", 4),
+    ("GetFullPathNameW", 4),
+    ("GetUserDefaultLCID", 0),
+    ("GetConsoleTitleA", 2),
+    ("GetConsoleTitleW", 2),
+    ("GetCurrentDirectoryA", 2),
+    ("GetCurrentDirectoryW", 2),
     ("CreateToolhelp32Snapshot", 2),
     ("Process32First", 2),
     ("Process32Next", 2),
@@ -7758,5 +7769,26 @@ mod tests {
     fn fake_env_expansion() {
         let e = blob_emu(&[0xC3]);
         assert_eq!(e.expand_env("%APPDATA%\\x"), "C:\\Users\\Sandbox\\AppData\\Roaming\\x");
+    }
+}
+
+#[cfg(test)]
+mod declared_arity_tests {
+    use super::*;
+
+    #[test]
+    fn a_declared_count_is_pinned_to_its_prototype() {
+        for (dll, name, args) in [
+            ("kernel32.dll", "GetEnvironmentVariableW", 3),
+            ("kernel32.dll", "GetCurrentDirectoryW", 2),
+            ("kernel32.dll", "SetEnvironmentVariableW", 2),
+            ("kernel32.dll", "GetModuleFileNameW", 3),
+            ("advapi32.dll", "RegQueryValueExW", 6),
+            ("kernel32.dll", "GetFullPathNameW", 4),
+            ("kernel32.dll", "GetUserDefaultLCID", 0),
+            ("kernel32.dll", "GetConsoleTitleW", 2),
+        ] {
+            assert_eq!(declared_args(dll, name), Some(args), "{name}");
+        }
     }
 }
