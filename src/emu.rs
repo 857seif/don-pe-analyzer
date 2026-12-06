@@ -204,6 +204,10 @@ pub struct Memory {
     /// highest address stored to inside the thread stack, with the step and the
     /// rip that wrote it
     pub stack_write_high: Option<(u64, u64, u64)>,
+    /// recent writes inside the thread stack: address, step, rip
+    pub stack_writes: Vec<(u64, u64, u64)>,
+    /// the stack write ring dropped entries
+    pub stack_writes_capped: bool,
 }
 
 impl Default for Memory {
@@ -211,7 +215,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
     }
 }
 
@@ -325,6 +329,11 @@ impl Memory {
             let top = va + data.len() as u64 - 1;
             if self.stack_write_high.is_none_or(|(a, _, _)| top > a) {
                 self.stack_write_high = Some((top, self.cur_step, self.cur_rip));
+            }
+            if self.stack_writes.len() < 8192 {
+                self.stack_writes.push((va, self.cur_step, self.cur_rip));
+            } else {
+                self.stack_writes_capped = true;
             }
         }
         if self.cur_rip != 0 && self.write_log.len() < 200_000 {
@@ -1067,6 +1076,13 @@ pub struct EmuReport {
     /// the instruction that produced an unmapped transfer target, its text, and
     /// where the target came from: a register, a memory slot, or the stack
     pub stop_transfer: Option<(u64, String, String)>,
+    /// the last write that covered the slot at rsp: address, step, rip
+    pub stop_stack_write: Option<(u64, u64, u64)>,
+    /// the stack write ring dropped entries, so an absent write is not proof
+    /// that the slot was never written
+    pub stop_stack_write_capped: bool,
+    /// the write log hit its cap, so it cannot support a "never written" claim
+    pub write_log_capped: bool,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -1563,7 +1579,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None,
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false,
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2043,6 +2059,16 @@ impl Emu {
         let sp = self.cpu.regs[RSP];
         r.stop_stack = Some((sp, self.mem.read_int(sp, self.word() as usize).unwrap_or(0)));
         r.stack_write_high = self.mem.stack_write_high;
+        let w = self.word() as u64;
+        r.stop_stack_write = self
+            .mem
+            .stack_writes
+            .iter()
+            .rev()
+            .find(|(va, _, _)| sp >= *va && sp < va + w)
+            .copied();
+        r.stop_stack_write_capped = self.mem.stack_writes_capped;
+        r.write_log_capped = self.mem.write_log.len() >= 200_000;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
@@ -7154,7 +7180,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None,
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false,
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
