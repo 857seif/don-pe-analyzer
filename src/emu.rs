@@ -28,6 +28,26 @@ use std::collections::{HashMap, HashSet};
 /// the self pointer at +0x18. Writing the 64-bit offsets into a 32-bit TEB left
 /// fs:[4] and fs:[0x18] at zero and put the stack base where the limit belongs,
 /// which reads to a stub as a thread with no stack and no TEB.
+/// The thread frame the loader builds before the entry point runs.
+///
+/// A real thread starts with a return address already on its stack, so code
+/// that saves and restores the whole register file - packers do exactly that
+/// around their VM - reads a real value back instead of a zero. The frame is
+/// modeled from what the loader does, not recovered from the sample, and the
+/// address in it is the emulator's stand-in for BaseThreadInitThunk, not an
+/// address read out of the image.
+fn install_thread_frame(mem: &mut Memory, bits: u8) -> Result<u64, String> {
+    let w: u64 = if bits == 32 { 4 } else { 8 };
+    let top = (STACK_TOP - 0x100) & !0xF;
+    let sp = top - w;
+    if bits == 32 {
+        mem.write_at_load(sp, &(LOADER_RETURN as u32).to_le_bytes())?;
+    } else {
+        mem.write_at_load(sp, &LOADER_RETURN.to_le_bytes())?;
+    }
+    Ok(sp)
+}
+
 fn build_teb(mem: &mut Memory, bits: u8) -> Result<(), String> {
     let wide = bits != 32;
     let (base_at, limit_at, peb_at) = if wide { (0x08, 0x10, 0x60) } else { (0x04, 0x08, 0x30) };
@@ -116,6 +136,11 @@ const HEAP_BASE: u64 = 0x500_0000;
 const TEB_VA: u64 = 0x7F00_0000;
 const PEB_VA: u64 = 0x7F01_0000;
 const EXIT_SENTINEL: u64 = 0xDEAD_0000;
+
+/// The return address the modeled loader frame holds. It sits in the same page
+/// as EXIT_SENTINEL, but reaching it means something different: the entry point
+/// returned to the loader instead of exiting.
+const LOADER_RETURN: u64 = 0xDEAD_0010;
 const SEH_RETURN: u64 = 0xDEAD_1000;
 const INITTERM_RETURN: u64 = 0xDEAD_2000;
 const VEH_RETURN: u64 = 0xDEAD_3000;
@@ -1086,6 +1111,8 @@ pub struct EmuReport {
     /// how many 32-bit exception dispatches the emulator actually performed,
     /// which is not the same as whether the seh report has lines in it
     pub seh_dispatches: u64,
+    /// the run returned to the loader's return address instead of exiting
+    pub returned_to_loader: bool,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
     pub handoff_return: Option<u64>,
@@ -1505,6 +1532,7 @@ impl Emu {
         } else {
             mem.write_at_load(TEB_VA, &SEH_BASE_FRAME.to_le_bytes())?;
         }
+        let thread_sp = install_thread_frame(&mut mem, p.headers.bits as u8)?;
         mem.map(EXIT_SENTINEL, PAGE * 4);
         mem.map(CALL_GUEST_RETURN, PAGE);
         mem.map(SEH_SCRATCH, PAGE * 2);
@@ -1582,7 +1610,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0,
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false,
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -1703,6 +1731,11 @@ impl Emu {
             initterm_queue: Vec::new(),
             initterm_ret: 0,
         };
+        emu.cpu.regs[RSP] = thread_sp;
+        emu.cpu.regs[RBP] = 0;
+        emu.report.seh.push(format!(
+            "thread frame: modeled, not recovered from the sample - esp starts at {thread_sp:#x} with {LOADER_RETURN:#x} on the stack as the stand-in for the loader's return address, ebp is 0, and the slots above esp are left as a fresh stack leaves them"
+        ));
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
         for imp in p.imports.iter().chain(p.delay_imports.iter()) {
@@ -2530,6 +2563,22 @@ impl Emu {
         }
         if rip == CALL_GUEST_RETURN {
             self.finish_guest_call();
+            return;
+        }
+        if rip == LOADER_RETURN {
+            // The loader put this address on the stack before the entry point
+            // ran. Reaching it means the entry point returned instead of
+            // exiting: on Windows that returns to BaseThreadInitThunk, and a
+            // stub that unwinds off the stack has not run the program. It is
+            // not a clean finish and must not be reported as one.
+            let from = self.recent.iter().rev().nth(1).map(|r| r.0).unwrap_or(0);
+            self.report.returned_to_loader = true;
+            self.report.seh.push(format!(
+                "the run reached the loader's return address {LOADER_RETURN:#x} from {from:#x}: the entry point returned to the loader instead of exiting, so the run did not finish"
+            ));
+            self.stop = Some(format!(
+                "returned to the loader from {from:#x}: the entry point returned instead of exiting, so the run did not reach a clean finish"
+            ));
             return;
         }
         if rip == EXIT_SENTINEL || rip == entry_return(self.bits != 32) {
@@ -7198,7 +7247,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0,
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false,
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -8476,6 +8525,31 @@ mod tests {
         e.dispatch_api("kernel32.dll", "FillConsoleOutputAttribute");
         assert_eq!(e.cpu.regs[RAX], 1);
         assert_eq!(e.mem.read_int(0x1000, 4).unwrap(), 2000);
+    }
+
+    #[test]
+    fn the_thread_starts_with_a_return_address_on_its_stack() {
+        let mut mem = Memory::default();
+        mem.map(STACK_BASE, STACK_SIZE);
+        let sp = install_thread_frame(&mut mem, 32).unwrap();
+        assert!(is_stack_region(sp));
+        assert_eq!(mem.read_int(sp, 4).unwrap(), LOADER_RETURN);
+        assert!(sp < STACK_TOP - 0x40);
+        let sp64 = install_thread_frame(&mut mem, 64).unwrap();
+        assert_eq!(mem.read_int(sp64, 8).unwrap(), LOADER_RETURN);
+        assert_ne!(sp, sp64);
+    }
+
+    #[test]
+    fn returning_to_the_loader_is_not_a_clean_finish() {
+        let mut e = blob_emu32(&[0xC3]);
+        let sp = install_thread_frame(&mut e.mem, 32).unwrap();
+        e.cpu.regs[RSP] = sp;
+        let r = e.run();
+        assert!(r.returned_to_loader, "{}", r.stop_reason);
+        assert!(r.stop_reason.contains("returned to the loader"), "{}", r.stop_reason);
+        assert!(!r.stop_reason.contains("clean exit"), "{}", r.stop_reason);
+        assert!(!r.stop_reason.starts_with("returned from entry point"), "{}", r.stop_reason);
     }
 
     #[test]
