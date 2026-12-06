@@ -172,6 +172,12 @@ pub struct Memory {
     last_read_rip: std::cell::Cell<Option<u64>>,
     /// recent writes with their provenance: (step, rip, address, value, source)
     prov: std::collections::VecDeque<(u64, u64, u64, u64, u64, Option<u64>)>,
+    /// how many writes the provenance ring keeps. A Themida-length copy chain
+    /// spans far more writes than the default holds, so the depth is a knob.
+    prov_cap: usize,
+    /// writes the ring dropped because it was full. A chain that stops early is
+    /// only honest when this says whether the history was lost.
+    prov_wraps: u64,
 }
 
 impl Default for Memory {
@@ -179,7 +185,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new() }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0 }
     }
 }
 
@@ -280,8 +286,9 @@ impl Memory {
             let src = self.last_read.get().unwrap_or(0);
             let src_rip = self.last_read_rip.get();
             self.prov.push_back((self.cur_step, self.cur_rip, va, pv, src, src_rip));
-            if self.prov.len() > 8192 {
+            while self.prov.len() > self.prov_cap {
                 self.prov.pop_front();
+                self.prov_wraps += 1;
             }
         }
         if let Some(w) = self.watch {
@@ -887,6 +894,10 @@ pub struct EmuReport {
     pub reg_watch: Vec<(u64, u64, u64, u64)>,
     pub prov_chain: Vec<(u64, u64, u64, u64, u64, Option<u64>)>,
     pub prov_origin: Option<u64>,
+    /// the ring dropped writes, so a chain that stops may have lost its history
+    pub prov_truncated: bool,
+    /// how many writes the provenance ring dropped over the run
+    pub prov_dropped: u64,
     pub probe_hits: Vec<(u64, u64, u64)>,
     pub watch_count: u64,
     pub stop_reason: String,
@@ -1175,6 +1186,14 @@ impl Emu {
         self
     }
 
+    /// How many writes the provenance ring keeps. The default holds a short
+    /// copy chain; a packer that shuffles a value through thousands of stack
+    /// slots needs more, and the report says when the ring dropped history.
+    pub fn with_prov_cap(mut self, n: usize) -> Self {
+        self.mem.prov_cap = n.max(16);
+        self
+    }
+
     pub fn with_trace_at(mut self, trace_at: Option<u64>) -> Self {
         self.trace_at = trace_at;
         self
@@ -1298,6 +1317,8 @@ impl Emu {
                 reg_watch: Vec::new(),
                 prov_chain: Vec::new(),
                 prov_origin: None,
+                prov_truncated: false,
+                prov_dropped: 0,
                 probe_hits: Vec::new(),
                 watch_count: 0,
                 stop_reason: String::new(),
@@ -1771,6 +1792,8 @@ impl Emu {
         let (chain, origin) = self.mem.chase();
         r.prov_chain = chain;
         r.prov_origin = origin;
+        r.prov_dropped = self.mem.prov_wraps;
+        r.prov_truncated = origin.is_none() && self.mem.prov_wraps > 0;
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
@@ -2021,6 +2044,8 @@ impl Emu {
         let (chain, origin) = self.mem.chase();
         r.prov_chain = chain;
         r.prov_origin = origin;
+        r.prov_dropped = self.mem.prov_wraps;
+        r.prov_truncated = origin.is_none() && self.mem.prov_wraps > 0;
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
@@ -5418,6 +5443,35 @@ pub fn print_human(r: &EmuReport) {
 // which greps this file for any host-side fs/net/process/registry facility.
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_provenance_ring_keeps_the_depth_it_is_given() {
+        let mut m = Memory::default();
+        m.map(0x1000, 0x1000);
+        m.cur_rip = 0x401000;
+        m.watch = Some(0x1000);
+        m.prov_cap = 4;
+        for i in 0..10u64 {
+            m.write(0x1000, &(i as u32).to_le_bytes()).unwrap();
+        }
+        assert_eq!(m.prov.len(), 4, "the ring keeps exactly the depth it was given");
+        assert_eq!(m.prov_wraps, 6, "and counts every write it dropped");
+        assert_eq!(m.prov.back().map(|e| e.3), Some(9), "the newest write survives");
+    }
+
+    #[test]
+    fn a_short_chain_never_reports_lost_history() {
+        let mut m = Memory::default();
+        m.map(0x1000, 0x1000);
+        m.cur_rip = 0x401000;
+        m.watch = Some(0x1000);
+        for i in 0..100u64 {
+            m.write(0x1000, &(i as u32).to_le_bytes()).unwrap();
+        }
+        assert_eq!(m.prov.len(), 100);
+        assert_eq!(m.prov_wraps, 0, "a chain under the default depth loses nothing");
+    }
+
     use super::*;
 
     /// `adc` must add the carry flag, including the wrap case that a bit-stream
@@ -5730,7 +5784,9 @@ mod tests {
                 watch_count: 0,
                 reg_watch: Vec::new(),
                 prov_chain: Vec::new(),
-                prov_origin: None,
+                                prov_origin: None,
+                prov_truncated: false,
+                prov_dropped: 0,
                 watchdog: Vec::new(), watchdog_dropped: 0,
                 stop_reason: String::new(), steps: 0, api_calls: vec![], files: vec![],
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],

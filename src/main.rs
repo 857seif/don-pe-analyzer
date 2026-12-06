@@ -374,6 +374,11 @@ enum Cmd {
         /// report every change of one register, with the step and the rip
         #[arg(long, value_name = "NAME")]
         watch_reg: Option<String>,
+        /// how many writes the provenance ring keeps while watching an address
+        /// (default 8192). Raise it when a copy chain is longer than the ring:
+        /// the report says when the ring dropped history.
+        #[arg(long, value_name = "N")]
+        prov_depth: Option<usize>,
     },
     /// Try to decode an unknown payload automatically: compression (zlib, gzip,
     /// raw deflate, LZMA), base64/hex, single-byte and repeating-key XOR (including
@@ -440,6 +445,12 @@ fn print_watch(r: &emu::EmuReport, want: u64) {
         }
         if let Some(rip) = r.prov_origin {
             println!("  the value was produced by the instruction at {rip:#x}");
+        } else if r.prov_truncated {
+            println!(
+                "  the chain stops here because the ring dropped {} earlier write(s), not because the value had no producer: rerun with --prov-depth {}",
+                r.prov_dropped,
+                r.prov_dropped.saturating_add(r.prov_chain.len() as u64).max(65536)
+            );
         }
     }
     if !r.watch_reads.is_empty() {
@@ -2142,7 +2153,7 @@ fn main() -> Result<()> {
                 Err(e) => { println!("{e}"); std::process::exit(1); }
             }
         }
-        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump, watch_addr, watch_reg } => {
+        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump, watch_addr, watch_reg, prov_depth } => {
             let at = match trace_at.as_deref() {
                 Some(spec) => Some(parse_addr(spec).ok_or_else(|| anyhow::anyhow!("--trace-at needs a hex address, got {spec}"))?),
                 None => None,
@@ -2181,6 +2192,9 @@ fn main() -> Result<()> {
             }
             if watch_reg.is_some() {
                 e = e.with_watch_reg(watch_reg);
+            }
+            if let Some(n) = prov_depth {
+                e = e.with_prov_cap(n);
             }
             let r = e.run();
             if cli.json {
