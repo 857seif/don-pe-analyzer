@@ -1464,8 +1464,16 @@ pub struct EmuReport {
     /// every import the image declares, in table order, each with the slot it
     /// occupies and the stub address the run put there
     pub imports: Vec<ImportSlot>,
-    /// code the stub wrote and ran inside its own section: not an entry point
+    /// code the stub wrote and ran inside its own section: not an entry point.
+    /// Set by its own check, at the first precise write-then-execute target in
+    /// the entry's section or one entered as an exception handler. Not derived
+    /// from `handoff_return`, and the two can differ: see that field.
     pub oep_own_section: Option<u64>,
+    /// the first byte the program wrote and the run executed inside the image
+    /// after the oep step: where the stub's handoff came back to. An independent
+    /// check from `oep_own_section` - this one does not care which section the
+    /// address is in - so a written handoff elsewhere in the image sets this and
+    /// not that, and the two agreeing on a sample is that sample's shape
     pub handoff_return: Option<u64>,
     pub img_trace: Vec<u64>,
     /// multi-API behavior chains detected after the run (injection, hollowing, persistence)
@@ -1475,8 +1483,14 @@ pub struct EmuReport {
     pub vector_skipped: u64,
     pub syscalls: Vec<String>,
     pub trace_capped: bool,
-    /// every fake API stub: (stub VA, dll, function). The unpack rebuild uses
-    /// this to turn the stubs the payload actually calls into real imports.
+    /// every fake API stub the run created, one entry per name it asked for:
+    /// (stub VA, dll, function). This is not the import table. `imports` is what
+    /// the image declares, and a protected sample resolves hundreds of names
+    /// through its own loader behind a handful of table entries, so the two
+    /// counts answer different questions and can differ by two orders of
+    /// magnitude (the PECompact cmd sample: 4 imports, 984 distinct names). The
+    /// unpack rebuild uses this to turn the stubs the payload actually calls into
+    /// real imports.
     pub api_stubs: Vec<(u64, String, String)>,
     /// true when the run entered the entry point's own section again after the
     /// OEP was hit in a different section: the stub called the recovered code
