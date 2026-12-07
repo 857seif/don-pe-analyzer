@@ -1725,6 +1725,19 @@ pub fn unpack_emu_facts(
         .with_no_entry_ranges(pecompact_stub_range(&p.bytes, base, &p.sections))
         .with_entry_in_image_only(crate::pecompact::analyse(&p.bytes).is_ok());
     let (report, dump, oep, extra) = e.run_and_dump(&spans);
+    // The run's own facts go onto the struct before any branch below can return
+    // an error. The panel, the CLI header and the JSON all read these fields, so
+    // a path that bails without filling them prints a default struct beside an
+    // error string that carries the real numbers: one message, two answers.
+    facts.file = path.to_string();
+    facts.steps = report.steps;
+    facts.stop_reason = report.stop_reason.clone();
+    facts.stop_class = report.stop_class;
+    facts.exit_code = report.exit_code;
+    facts.transfers = report.transfers.clone();
+    facts.transfers_dropped = report.transfers_dropped;
+    facts.wx_events = report.wx_events.clone();
+    facts.wx_dropped = report.wx_dropped;
     let journal = themida_journal(&p, &report, oep);
     let Some(dump) = dump else {
         if extra.is_empty() {
@@ -1745,17 +1758,8 @@ pub fn unpack_emu_facts(
         std::fs::write(format!("{out_path}.mem"), live)?;
         let _ = va;
     }
-    facts.file = path.to_string();
     facts.output_path = out_path.clone();
     facts.output_bytes = dump.len();
-    facts.steps = report.steps;
-    facts.transfers = report.transfers.clone();
-    facts.transfers_dropped = report.transfers_dropped;
-    facts.wx_events = report.wx_events.clone();
-    facts.wx_dropped = report.wx_dropped;
-    facts.stop_reason = report.stop_reason.clone();
-    facts.stop_class = report.stop_class;
-    facts.exit_code = report.exit_code;
     facts.oep_va = oep;
     facts.oep_rva = oep.and_then(|v| v.checked_sub(base));
     let mut out = String::new();
@@ -4119,6 +4123,36 @@ mod tests {
         assert!(worded.starts_with("stop: "), "a reason worded like a clean exit does not make the run finished: {worded}");
         let classless = run_outcome(None, None, "clean exit via the sentinel return address");
         assert!(classless.starts_with("stop: ") && classless.contains("counts as unfinished"), "{classless}");
+    }
+
+    /// A run that stops on a direct syscall did run: the fields the panel, the
+    /// CLI header and the JSON read carry its step count and its stop, not a
+    /// default struct. Before this, the numbers appeared only inside the error
+    /// string, so one report said "0 instructions" in the header and "in 2
+    /// steps" in the FAILED line under it.
+    #[test]
+    fn a_run_that_stops_on_a_direct_syscall_reports_its_facts() {
+        let mut facts = UnpackFacts::default();
+        let err = unpack_emu_facts("tests/fixtures/syscall-stub.exe", None, 200_000, &mut facts)
+            .expect_err("the stub stops on a syscall, so no image is recovered")
+            .to_string();
+        assert!(facts.steps > 0, "the run stepped, so the facts must say how far: {err}");
+        assert_eq!(facts.stop_class, Some(crate::emu::StopClass::UnsupportedInstruction));
+        assert!(facts.stop_reason.contains("direct syscall"), "{}", facts.stop_reason);
+        assert_eq!(facts.file, "tests/fixtures/syscall-stub.exe");
+        // The error sentence and the struct have to agree on the same number.
+        assert!(
+            err.contains(&format!("in {} steps", facts.steps)),
+            "the error text and the facts disagree about how far the run got: {err}"
+        );
+        // The run kept its list and the list was empty: a measured zero, which is
+        // not the same as a run that recorded nothing.
+        assert!(facts.wx_events.is_some(), "the emulator kept a list, so the count is measured, not missing");
+        // And the line the panel prints is built from those fields.
+        let line = format!("emulator: {} steps, {}", facts.steps, run_outcome(facts.stop_class, facts.exit_code, &facts.stop_reason));
+        assert!(line.contains(&format!("emulator: {} steps", facts.steps)), "{line}");
+        assert!(!line.contains("outcome: not recorded"), "a run that stopped on a syscall is not an unrecorded run: {line}");
+        assert!(line.contains("direct syscall"), "{line}");
     }
 
     #[test]
