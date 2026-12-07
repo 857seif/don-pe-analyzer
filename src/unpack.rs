@@ -119,6 +119,11 @@ pub struct UnpackFacts {
     pub output_bytes: usize,
     pub steps: u64,
     pub stop_reason: String,
+    /// the emulator's stop class and exit code, set where the stop is set: the
+    /// facts that say whether the run finished, so no sentence infers it from
+    /// the reason
+    pub stop_class: Option<crate::emu::StopClass>,
+    pub exit_code: Option<u32>,
     pub oep_va: Option<u64>,
     pub oep_rva: Option<u64>,
     pub oep_shape: String,
@@ -903,23 +908,31 @@ fn handover_line(p: &crate::pe_info::Parsed, bytes: &[u8]) -> Option<String> {
     ))
 }
 
-/// True when the reason says the run ended without being stopped: the emulator
-/// defaults the field to the word "finished" on a normal end.
-fn ended_without_a_stop(reason: &str) -> bool {
-    let r = reason.trim();
-    r.eq_ignore_ascii_case("finished") || crate::dynunpack::finished_cleanly(r)
-}
-
 /// The run's ending as a phrase that stays true whether or not anything stopped
-/// it, and that never prints an empty field.
-fn run_outcome(reason: &str) -> String {
+/// it, and that never prints an empty field. The class decides the branch and
+/// the exit code is read from its field; the reason is only quoted, never read
+/// for meaning.
+fn run_outcome(class: Option<crate::emu::StopClass>, code: Option<u32>, reason: &str) -> String {
     let r = reason.trim();
-    if r.is_empty() {
-        "outcome: not recorded".to_string()
-    } else if ended_without_a_stop(r) {
-        format!("outcome: the run finished ({r}), so nothing stopped it")
-    } else {
-        format!("stop: {r}")
+    match class {
+        Some(crate::emu::StopClass::CleanExit) => {
+            if r.is_empty() {
+                "outcome: the run finished".to_string()
+            } else {
+                format!("outcome: the run finished ({r}), so nothing stopped it")
+            }
+        }
+        Some(c) => {
+            let code = code.map(|c| format!(", exit code {c}")).unwrap_or_default();
+            let basis = format!("stop class: {}{code}", c.label());
+            if r.is_empty() {
+                format!("stop: no reason text was recorded; {basis}")
+            } else {
+                format!("stop: {r} ({basis})")
+            }
+        }
+        None if r.is_empty() => "outcome: not recorded".to_string(),
+        None => format!("stop: {r} (no stop class was recorded, and a run with no class counts as unfinished)"),
     }
 }
 
@@ -935,6 +948,10 @@ fn recovered_that_reparse(facts: &UnpackFacts) -> usize {
 
 fn run_is_unfinished(class: Option<crate::emu::StopClass>) -> bool {
     !matches!(class, Some(crate::emu::StopClass::CleanExit))
+}
+
+fn run_finished(class: Option<crate::emu::StopClass>) -> bool {
+    !run_is_unfinished(class)
 }
 
 fn unfinished_basis(class: Option<crate::emu::StopClass>) -> String {
@@ -1184,6 +1201,8 @@ fn recovered_without_oep(
     facts.transfers_dropped = report.transfers_dropped;
     facts.wx_events = report.wx_events.clone();
     facts.stop_reason = report.stop_reason.clone();
+    facts.stop_class = report.stop_class;
+    facts.exit_code = report.exit_code;
     facts.transfers = report.transfers.clone();
     facts.transfers_dropped = report.transfers_dropped;
     facts.wx_events = report.wx_events.clone();
@@ -1217,7 +1236,7 @@ fn recovered_without_oep(
         ));
     }
     let budget = if max_steps > 0 { format!(" of the {max_steps} it was given") } else { String::new() };
-    if ended_without_a_stop(&report.stop_reason) {
+    if run_finished(report.stop_class) {
         out.push_str(&format!("\nthe run used {} steps{budget} and finished: {}", report.steps, report.stop_reason.trim()));
     } else if !report.stop_reason.is_empty() {
         out.push_str(&format!("\nthe run stopped after {} steps{budget}: {}", report.steps, report.stop_reason));
@@ -1337,7 +1356,7 @@ fn emulate_inner_layer(path: &str, max_steps: u64) -> Option<String> {
         Ok(text) => format!(
             "inner layer {path} still looks packed, so it was emulated in turn: {} steps, {}, {} image(s) recovered from it, {} of which re-parse as a PE (never run)\n{}",
             inner_facts.steps,
-            run_outcome(&inner_facts.stop_reason),
+            run_outcome(inner_facts.stop_class, inner_facts.exit_code, &inner_facts.stop_reason),
             inner_facts.recovered.len(),
             recovered_that_reparse(&inner_facts),
             text.lines().next().unwrap_or("")
@@ -1395,7 +1414,7 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                 "\nrecovered OEP: {}",
                 facts.oep_va.map(|v| format!("{v:#x}")).unwrap_or_else(|| "not confirmed".into())
             ));
-            o.push_str(&format!("\nemulator: {} steps, {}", facts.steps, run_outcome(&facts.stop_reason)));
+            o.push_str(&format!("\nemulator: {} steps, {}", facts.steps, run_outcome(facts.stop_class, facts.exit_code, &facts.stop_reason)));
             o.push_str(&format!("\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"));
             if let Some(note) = managed(out) {
                 o.push_str(&format!("\n{note}"));
@@ -1417,14 +1436,14 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                 } else {
                     "It did not re-parse as a PE, so nothing here says its headers are sound; it is the bytes the run left, never run."
                 };
-                let when = if ended_without_a_stop(&facts.stop_reason) {
+                let when = if run_finished(facts.stop_class) {
                     format!("the image the run left when it finished, at step {}", facts.steps)
                 } else {
                     format!("the image the run left when it stopped, at step {}", facts.steps)
                 };
                 let mut o = format!(
                     "unpacked: {out}\nthe stub did not hand over to a rebuilt PE, so this file is {when} ({size} bytes), not a rebuilt PE. {standing}\nemulator: {} steps, {}",
-                    facts.steps, run_outcome(&facts.stop_reason)
+                    facts.steps, run_outcome(facts.stop_class, facts.exit_code, &facts.stop_reason)
                 );
                 if let Some(note) = managed(out) {
                     o.push_str(&format!("\n{note}"));
@@ -1440,7 +1459,7 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
             };
             Err(format!(
                 "nothing was recovered, so no file was written.\n{why}\nemulator: {} steps, {}",
-                facts.steps, run_outcome(&facts.stop_reason)
+                facts.steps, run_outcome(facts.stop_class, facts.exit_code, &facts.stop_reason)
             ))
         }
     }
@@ -1685,6 +1704,8 @@ pub fn unpack_emu_facts(
     facts.transfers_dropped = report.transfers_dropped;
     facts.wx_events = report.wx_events.clone();
     facts.stop_reason = report.stop_reason.clone();
+    facts.stop_class = report.stop_class;
+    facts.exit_code = report.exit_code;
     facts.oep_va = oep;
     facts.oep_rva = oep.and_then(|v| v.checked_sub(base));
     let mut out = String::new();
@@ -3951,15 +3972,19 @@ mod recovery_tests {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_reason_that_is_not_a_stop_is_not_printed_as_one() {
-        assert_eq!(run_outcome(""), "outcome: not recorded");
-        let done = run_outcome("finished");
-        assert!(done.contains("the run finished"), "{done}");
-        assert!(!done.starts_with("stop:"), "{done}");
-        assert_eq!(
-            run_outcome("step limit reached (2000 instructions)"),
-            "stop: step limit reached (2000 instructions)"
-        );
+    fn the_stop_class_decides_the_wording_not_the_reason() {
+        use crate::emu::StopClass as C;
+        assert_eq!(run_outcome(None, None, ""), "outcome: not recorded");
+        assert_eq!(run_outcome(Some(C::CleanExit), Some(0), ""), "outcome: the run finished");
+        let done = run_outcome(Some(C::CleanExit), Some(0), "finished");
+        assert!(done.contains("the run finished") && !done.starts_with("stop:"), "{done}");
+        let exited = run_outcome(Some(C::ExitedNonZero), Some(1), "sample called ExitProcess (code 1)");
+        assert!(exited.starts_with("stop: "), "{exited}");
+        assert!(exited.contains("exit code 1"), "the code comes from the field: {exited}");
+        let worded = run_outcome(Some(C::ExitedNonZero), Some(1), "returned from entry point (clean exit)");
+        assert!(worded.starts_with("stop: "), "a reason worded like a clean exit does not make the run finished: {worded}");
+        let classless = run_outcome(None, None, "clean exit via the sentinel return address");
+        assert!(classless.starts_with("stop: ") && classless.contains("counts as unfinished"), "{classless}");
     }
 
     #[test]
@@ -4081,7 +4106,7 @@ mod tests {
     fn only_a_clean_exit_class_is_a_finished_run() {
         use crate::emu::StopClass as C;
         assert!(!run_is_unfinished(Some(C::CleanExit)));
-        for c in [C::ReturnedToLoader, C::StepLimit, C::CoverageLimit, C::UnsupportedInstruction, C::HandlerChainExhausted, C::StuckInstruction, C::FastFail, C::WaitingForInput, C::StackError, C::UserStop, C::WatchStop] {
+        for c in [C::ExitedNonZero, C::ReturnedToLoader, C::StepLimit, C::CoverageLimit, C::UnsupportedInstruction, C::HandlerChainExhausted, C::StuckInstruction, C::FastFail, C::WaitingForInput, C::StackError, C::UserStop, C::WatchStop] {
             assert!(run_is_unfinished(Some(c)), "{c:?}");
         }
         assert!(run_is_unfinished(None), "no recorded class defaults to unfinished");
