@@ -314,7 +314,7 @@ When nothing comes out, Don says so in plain words and the encrypted verdict sta
 
 The verdict is the part to read before the bytes. `RECOVERED` needs a clean finish, an entry point outside protector and data sections, and an entry section in which at least `TUNED_MIN_CHANGED_PERCENT` (10) percent and `TUNED_MIN_CHANGED_BYTES` (64) bytes differ from the packed file. Those two numbers came from the samples tested so far: stubs that only patch a section changed under 1 percent of it (PECompact cmd, 0.07 percent), while sections that really received decoded code changed 72 percent (Themida, partial run) and 95 percent (MPRESS `.MPRESS1`). They are tuned against these samples, not derived from a theory, so a sample outside that range can fall on the wrong side of the line. The entry tracker uses `TUNED_FILL_BYTES` (0x1000 distinct bytes written into an executable range), `TUNED_QUIET_STEPS` (100,000 steps without a write to that range) and `TUNED_BLOCK_BYTES` (64 KB grouping of writes outside the image). Those are guesses picked for the samples at hand. A tracker candidate means the protector filled a range and control entered it after it went quiet. That is never an unpack by itself, and the verdict rules above still decide what a file may be called.
 
-`--json` prints the run as data: `verdict`, `steps`, `stop_reason`, `entry_rva`, `entry_section`, the verdict's own `passed` and `failed` rules, `files` (path and bytes for each file written), `write_then_execute_events`, `stage_files` (path, bytes, and whether each one re-parses) with `stage_list_available` saying whether that list is complete, `emulator_notes`, `managed_payload` and `managed_note`, and `readable` (the copy written for a reader: its path, bytes, section count and report). The human report string is not repeated in the JSON; every field is the data that report was built from.
+`--json` prints the run as data: `verdict`, `steps`, `stop_reason`, `entry_rva`, `entry_section`, the verdict's own `passed` and `failed` rules, `files` (path and bytes for each file written), `write_then_execute_events` (a count of addresses where an instruction the run wrote was executed, or null when the run kept no such log) with `write_then_execute_dropped`, `stage_files` (path, bytes, and whether each one re-parses) with `stage_list_available` saying whether that list is complete, `emulator_notes`, `managed_payload` and `managed_note`, and `readable` (the copy written for a reader: its path, bytes, section count and report). The human report string is repeated as the last field, `report`, and it is the same text the terminal prints.
 
 If a stub stops somewhere unexpected, `DON_EMU_TRACE=1 don FILE unpack --emu` prints the last 40 executed addresses with the register state at each one, which is usually enough to see which pointer went wrong and which instruction produced it. Add `DON_EMU_TRACE_FROM=0x140022760` (an address, hex) to capture the first 256 steps from that address instead of the trailing ring, which is what you want when the interesting part is early in a long run.
 
@@ -2139,7 +2139,11 @@ Example:
 
 ```text
 $ don t64-upx.exe unpack
-t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38640 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltr
+the rebuilt image re-parses as a PE. t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38667 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltrick filter 0x49 undone (1832 calls). Restored 6/6 sections, entry RVA 0x427c, 2 DLL import(s) rebuilt, 164 relocation(s) rebuilt, 10 resource blob(s) rebuilt. The rebuilt PE is structurally valid (imports/relocs restored); Don still never executes it
+the decode is all-or-nothing - a block that decodes short is an error, not a partial image
+
+families recognised in this file (detection is not a claim that the payload was recovered):
+  UPX          packer     section UPX0             statically extracted
 ```
 
 #### `carve`
@@ -5423,22 +5427,52 @@ diec: not found (set its path in the GUI Settings tab, set DON_DIEC, or install 
 ### B: `don t64-upx.exe unpack`
 
 ```text
-t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38640 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltr
+the rebuilt image re-parses as a PE. t64-upx.exe.unpacked: UPX 13 (NRV2B/LE32) unpacked natively: 38667 -> 133271 bytes, compressed-data checksum OK, decompressed checksum OK, calltrick filter 0x49 undone (1832 calls). Restored 6/6 sections, entry RVA 0x427c, 2 DLL import(s) rebuilt, 164 relocation(s) rebuilt, 10 resource blob(s) rebuilt. The rebuilt PE is structurally valid (imports/relocs restored); Don still never executes it
+the decode is all-or-nothing - a block that decodes short is an error, not a partial image
+
+families recognised in this file (detection is not a claim that the payload was recovered):
+  UPX          packer     section UPX0             statically extracted
 ```
 
 ### B: `don crypt-iatcall.exe unpack --emu`
 
 ```text
-unpacked -> crypt-iatcall.exe.unpacked.bin (12800 bytes, OEP candidate 0x140002000, RVA 0x2000, 985 steps: returned from entry point (clean exit))
-OEP heuristic: section hop: entry point was in .text, execution continued in .data
-  write-then-execute events: 2
-rebuilt crypt-iatcall.exe.rebuilt.exe from the memory image (6144 bytes, entry set to RVA 0x2000): the headers parse - structurally valid and re-parsed, never run
-imports rebuilt in the new image: 4 function(s) in 2 module(s) - every stub the unpacked code actually called now points at a real import entry
-re-analysis of the rebuilt image (static, nothing executed):
+verdict: NOT RECOVERED for crypt-iatcall.exe
+run: 985 instructions in Don's own emulator, stopped because: returned from entry point (clean exit)
+write-then-execute: 17 address(es) where an instruction the run wrote was executed, one entry each in wx_events; this count does not say which stage is the real entry
+entry candidate: RVA 0x2000 in section .data (a candidate, not a finding)
+  ok: rule 1: the run finished cleanly (returned from entry point (clean exit))
+  ok: rule 3: 137 of 512 bytes of the entry section .data differ from the packed file
+  FAILED: rule 2: the entry point (RVA 0x2000) is in .data, a resource, relocation or data section, which cannot hold the program's entry
+what this is: no original code was recovered. Any file listed below is the stub's memory, kept as evidence.
+file: crypt-iatcall.exe.memimage.bin (12800 bytes)
+file: crypt-iatcall.exe.memimage.exe (6144 bytes)
+emulator notes (facts the run established; they do not change the verdict above):
+  crypt-iatcall.exe.memimage.bin (12800 bytes, OEP candidate 0x140002000, RVA 0x2000, 985 steps: returned from entry point (clean exit))
+  OEP heuristic: section hop: entry point was in .text, execution continued in .data
+  write-then-execute: 17 address(es) where an instruction the run wrote was executed
+  where the run spent its 985 steps: .text 964 step(s) (98%) from step 0, .data 17 step(s) (1%) from step 964 - 33 distinct instruction(s) executed
+  never executed: .idata
+  sections the stub wrote into in the image (149 byte(s) in 2 section(s)): .data 137 of 512 byte(s), .idata 12 of 512 byte(s) - counted from the image after the run against the packed file, not from the run's write log, so this is every byte that differs and not a floor: it is the larger of the two when the write log dropped entries, and the journal's per-section count is the floor
+  32-bit exception dispatch, emulated: the handler ran in the interpreter, not in a real Windows dispatcher
+  thread frame: modeled, not recovered from the sample - esp starts at 0x1ffef8 with 0xdead0010 on the stack as the stand-in for the loader's return address, ebp is 0, and the slots above esp are left as a fresh stack leaves them
+  the last API calls before the stop, newest first: kernel32.dll!GetProcAddress(module 0x7feff2000000, "InternetOpenA" stack=[0x7feff1001200,0x0,0x0,0x0,0x0,0x0,0x0,0x0] read=2 cleanup=0 esp_entry=0x1ffef8) -> 0x7ff000001a10 (fake stub); kernel32.dll!LoadLibraryA("wininet.dll" stack=[0x7feff1001200,0x0,0x0,0x0,0x0,0x0,0x0,0x0] read=1 cleanup=0 esp_entry=0x1ffef8) -> handle 0x7feff2000000 (fake); kernel32.dll!VirtualAlloc(addr 0x0, size 0x1000, prot 0x40 stack=[0x7feff1001200,0x0,0x0,0x0,0x0,0x0,0x0,0x0] read=4 cleanup=0 esp_entry=0x1ffef8) -> 0x5000000
+  rebuilt crypt-iatcall.exe.rebuilt.exe from the memory image (6144 bytes, entry set to RVA 0x2000): the headers parse - structurally valid and re-parsed, never run
+  families recognised in this file: none of the loaded signature rules matched
+  acceptance gates on the rebuilt image (0 of 7 failing; each is a finite comparison, not proof the payload runs):
+  pass executable bytes: 123 non-zero byte(s) in executable sections
+  pass entry RVA: 0x2000 inside an image of 0x5000 byte(s)
+  pass entry mapping: entry sits in .data, whose bytes differ from the packed file, so the run wrote over it
+  pass imports: 4 function(s) in 2 module(s) written into a new import directory
+  pass loader-ready IAT: every slot the stub resolved points at a real import entry
+  pass import descriptors: 2 descriptor(s), one per module
+  pass machine type: x86-64 (AMD64)
+  imports rebuilt in the new image: 4 function(s) in 2 module(s) - every API the stub resolved now points at a real import entry
+  re-analysis of the rebuilt image (static, nothing executed):
   static decode of the recovered bytes: nothing further to decode
   rules on the recovered bytes: 1 match(es): dynamic_api_resolution
   capa on the recovered bytes: 3 of 620 rule(s) matched: check for trap flag exception, encrypt data using DES, encrypt data using RC6
-re-analysis of what the stub produced (static, nothing executed):
+  re-analysis of what the stub produced (static, nothing executed):
   static decode of the recovered bytes: nothing further to decode
   rules on the recovered bytes: no match
   capa on the recovered bytes: 3 of 620 rule(s) matched: check for trap flag exception, encrypt data using DES, encrypt data using RC6

@@ -51,6 +51,8 @@ pub struct Outcome {
     pub transfers_dropped: u64,
     /// write-then-execute events; None when the run kept no counts at all
     pub wx_events: Option<Vec<(u64, u64, u64)>>,
+    /// how many write-then-execute addresses the emulator dropped past its cap
+    pub wx_dropped: u64,
 }
 
 pub fn finished_cleanly(class: Option<crate::emu::StopClass>) -> bool {
@@ -315,6 +317,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
             transfers: facts.transfers.clone(),
             transfers_dropped: facts.transfers_dropped,
             wx_events: facts.wx_events.clone(),
+            wx_dropped: facts.wx_dropped,
         };
         return Ok(finish(path, o));
     }
@@ -449,6 +452,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         transfers: facts.transfers.clone(),
         transfers_dropped: facts.transfers_dropped,
         wx_events: facts.wx_events.clone(),
+            wx_dropped: facts.wx_dropped,
     };
     Ok(finish(path, o))
 }
@@ -464,10 +468,20 @@ fn finish(path: &str, mut o: Outcome) -> Outcome {
         t.push_str(&format!("readable copy: {} ({} byte(s), {} section(s)) - read it statically, it was never run\n", r.copy, r.bytes, r.sections));
         t.push_str(&format!("readable report: {} - what the copy is and is not, then the facts about it\n", r.report));
     }
-    t.push_str(&format!(
-        "write-then-execute events: {} (the per-stage list is not available from the emulator yet, so this does not say which stage is the real entry)\n",
-        o.stage_events
-    ));
+    // The count is of addresses at which an instruction the run wrote was executed, one
+    // entry each in the emulator's own list. The list is capped and says how many it
+    // dropped; when the run kept no list, say that instead of printing a zero.
+    t.push_str(&match (&o.wx_events, o.wx_dropped) {
+        (Some(v), 0) => format!(
+            "write-then-execute: {} address(es) where an instruction the run wrote was executed, one entry each in wx_events; this count does not say which stage is the real entry\n",
+            v.len()
+        ),
+        (Some(v), d) => format!(
+            "write-then-execute: {} address(es) where an instruction the run wrote was executed, and {d} more past the cap, one entry each in wx_events; this count does not say which stage is the real entry\n",
+            v.len()
+        ),
+        (None, _) => "write-then-execute: not recorded in this run, so nothing is claimed about which stage is the real entry\n".to_string(),
+    });
     match (&o.entry_rva, &o.entry_section) {
         (Some(r), Some(s)) => t.push_str(&format!("entry candidate: RVA {r:#x} in section {s} (a candidate, not a finding)\n")),
         (Some(r), None) => t.push_str(&format!("entry candidate: RVA {r:#x}, outside every section\n")),
@@ -513,7 +527,8 @@ pub fn to_json(o: &Outcome) -> serde_json::Value {
         "passed": o.passed,
         "failed": o.failed,
         "files": o.files.iter().map(|(p, n)| json!({"path": p, "bytes": n})).collect::<Vec<_>>(),
-        "write_then_execute_events": o.stage_events,
+        "write_then_execute_events": o.wx_events.as_ref().map(|v| v.len()),
+        "write_then_execute_dropped": o.wx_dropped,
         "stage_list_available": false,
         "stage_files": o.stages.iter().map(|(p, n, ok)| json!({"path": p, "bytes": n, "re_parses": ok})).collect::<Vec<_>>(),
         "emulator_notes": o.notes,
@@ -524,6 +539,9 @@ pub fn to_json(o: &Outcome) -> serde_json::Value {
         "managed_payload": o.managed.is_some(),
         "managed_note": o.managed,
         "readable": o.readable.as_ref().map(|r| json!({"copy": r.copy, "report": r.report, "bytes": r.bytes, "sections": r.sections})),
+        // the same text the human path prints, as the last field, so a reader who pipes
+        // the JSON to a file still has the readable account beside the numbers
+        "report": o.text,
     })
 }
 
@@ -641,6 +659,7 @@ mod tests {
         for n in &o.notes {
             assert!(o.text.contains(n.as_str()), "a note is missing from the printed text: {n}");
         }
+        assert_eq!(j["report"].as_str(), Some(o.text.as_str()), "the JSON report is not the text the human path prints");
         let joined = json_notes.join("\n");
         for s in [o.text.as_str(), joined.as_str()] {
             assert!(!s.contains("detected, not decoded"), "the scrubber's word reached the reader: {s}");
@@ -745,6 +764,7 @@ mod tests {
             transfers: Vec::new(),
             transfers_dropped: 0,
             wx_events: None,
+            wx_dropped: 0,
             failed: Vec::new(),
             passed: Vec::new(),
             files: Vec::new(),
