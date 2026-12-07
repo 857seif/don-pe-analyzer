@@ -9440,6 +9440,25 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_note_and_the_report_count_the_same_addresses() {
+        // blob_emu32 has no sections, so every address this runs is outside all
+        // of them: the field used to count only in-section addresses and read 0
+        // while the sentence beside it said 2.
+        let mut e = blob_emu32(&[0x90, 0x90, 0xC3]);
+        e.max_steps = 2;
+        let (r, _, _, _) = e.run_and_dump(&[]);
+        let note = r.stop_reason.clone();
+        let said: usize = note
+            .split(" distinct instruction addresses over ")
+            .next()
+            .and_then(|head| head.rsplit(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("the stop reason states the count: {note}"));
+        assert_eq!(said, r.distinct_exec, "the sentence and the field must be the same count: {note}");
+        assert_eq!(said, 2, "two instructions ran, so the count is two: {note}");
+    }
+
+    #[test]
     fn the_execution_ring_keeps_the_newest_steps_and_counts_the_rest() {
         let mut e = blob_emu32(&[0x90, 0x90, 0xC3]);
         e.trace = true;
