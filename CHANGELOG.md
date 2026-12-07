@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0 - 2026-12-07
+
+The release the window, the emulator's report and the unpack path were waiting for.
+
+- Emulator report: the run now records the image data it reads outside its own code, and the report names those data references, counts them past the cap rather than dropping them silently, and says what each field covers and where it stops. Write-then-execute events are counted where they are recorded. The newest writes, executions and steps are kept in rings, with the number dropped printed next to what was kept, so a capped log is never mistaken for a short one. Each import records the slot it was bound into, and the first entry is printed as a step rather than an address.
+- Emulator JSON: the step ring is exported only when it is asked for, so a plain report does not carry a megabyte nobody read.
+- Unpack: finished and unfinished are decided by the run's stop class and exit code, not by words in the stop reason, so a process that left on its own terms with a non-zero code counts as unfinished. The native UPX path leads with whether its dump parses.
+- Unpack handover: the flag that says a file was handed over as a rebuilt PE now comes from an actual parse of the file, not from a non-empty file existing, and the window reads that fact instead of matching a line of text. A run that wrote a file is no longer reported as nothing written, and a sentence naming an earlier run's file is no longer reported as this run's result. The middle state reads MEMORY IMAGE ONLY and its sentence states only what was measured.
+- Window: every checkbox draws a visible box, in all three states - at rest, hovered and pressed - including the eight that had no outline at all.
+- Window: an ELF file opens its own view carrying the ELF module's report, with the module's coverage sentence as the header line when the scan found nothing, printed once. It is a standalone view, not a new tab: the tab rail still exists only for a parsed PE.
+- Window: the strings page hides runs that do not read as words, keeps the true total in the header, and offers show-all for the runs it hid.
+- Report: the report is filled in one place for both exporters, so the Markdown and the JSON cannot drift apart.
+- Documentation: what `api_stubs` keys on, and that the OEP fields can differ between a static and an emulated recovery.
+
 ## 2026-12-05
 
 - Unpacking: a rebuilt image now says how much of its import table the run actually resolved - how many IAT slots point at a stub the interpreter resolved and across how many modules - and every slot that sits inside the stub range but matches no resolved import is listed by address and RVA as unattributed rather than given a guessed name.

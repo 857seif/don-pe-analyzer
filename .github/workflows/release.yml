@@ -1,0 +1,68 @@
+name: release
+
+# Builds the release binaries when a version tag is pushed, and attaches one zip
+# per platform to that tag's release. Nothing runs on a branch push: a matrix
+# build on every commit is noise nobody asked for.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+          - os: ubuntu-latest
+            target: linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # The window stack (eframe) needs GTK 3 and the X11/Wayland development
+      # headers; wgpu needs EGL and Vulkan at build time. Named here rather than
+      # discovered on the first tag.
+      - name: System libraries the window and GPU stack need
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
+
+      - name: Build
+        run: cargo build --release --bin don --bin don-gui
+
+      - name: Package
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist
+          for f in don don-gui; do
+            if [ -f "target/release/$f" ]; then cp "target/release/$f" dist/; fi
+            if [ -f "target/release/$f.exe" ]; then cp "target/release/$f.exe" dist/; fi
+          done
+          cp README.md CHANGELOG.md NOTICE LICENSE dist/
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "../don-${{ matrix.target }}.zip" ./* > /dev/null
+          else
+            zip -r "../don-${{ matrix.target }}.zip" .
+          fi
+
+      - name: Attach the zip to the release for this tag
+        uses: softprops/action-gh-release@v2
+        with:
+          files: don-${{ matrix.target }}.zip

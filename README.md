@@ -114,6 +114,8 @@ Practical advice that goes with the tool:
 
 The bottom bar always shows the file path, size and architecture on the left, and the words *static analysis only: the file is never executed* on the right.
 
+![The Overview page of a signed 64-bit test program: file size, architecture and compiler on the top row, the PE header, the verdict card with its reasons, and the hashes card](docs/screenshots/overview.png)
+
 ### 3.2 Terminal
 
 The pattern is always the same:
@@ -176,7 +178,7 @@ It runs the generators in `tests/fixtures/` and packs the UPX fixtures with `DON
 
 ## 4. Video guide
 
-There are 13 videos. Each section of this document that a video covers has a marked slot where that video belongs. Narration is in English, and every video uses harmless test files that were built for teaching.
+Thirteen videos are planned. When one is published it is placed in the section it covers, and until then this document says nothing about it. Narration is in English, and every video uses harmless test files that were built for teaching.
 
 The shooting script for all 13 - which sample to open, what to click, what to say, and how long each beat runs - is in [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md). Page copy for the project page is in [`docs/LANDING.md`](docs/LANDING.md).
 
@@ -197,12 +199,6 @@ The shooting script for all 13 - which sample to open, what to click, what to sa
 | 13 | Compiled languages: C/C++, Go, Rust and Linux ELF | C/C++, Go, Rust, Linux ELF | 18 |
 
 
-<!-- VIDEO-PLACEHOLDER-01 -->
-> ### 🎬 VIDEO 1 of 13: Complete tour of Don
->
-> `[ PLACEHOLDER: VIDEO 01 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 1.*
 
 ## 5. The Summary tab
 
@@ -232,12 +228,6 @@ Below the cards:
 In the top bar, the **rules** badge shows the detection-rule verdict and score (`rules: low 10/100`), and the **API capability** badge shows how much risky-API capability was found (`ELEVATED 23/100`). For non-PE files the bar shows a **static scan** score instead.
 
 
-<!-- VIDEO-PLACEHOLDER-02 -->
-> ### 🎬 VIDEO 2 of 13: Summary and Structure tabs
->
-> `[ PLACEHOLDER: VIDEO 02 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 2.*
 
 
 ### 5.2 Anomalies
@@ -335,12 +325,6 @@ The unpack block on the Packers tab is always there, including when no packer si
 
 How Don decides that an entry is virtualized, and what the journal refuses to claim, is section 6.5c.
 
-<!-- VIDEO-PLACEHOLDER-03 -->
-> ### 🎬 VIDEO 3 of 13: Packers and unpacking
->
-> `[ PLACEHOLDER: VIDEO 03 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 3.*
 
 
 ### 6.5b Reading a payload that is encrypted or compressed (`decode`)
@@ -401,12 +385,6 @@ The Code tab is for reading the program itself. Tabs: **Functions, Pseudo-C, Int
 Disassembly (the actual machine instructions) is available from the command line with `disasm`, from the entry point or from any function name or address (`--func`).
 
 
-<!-- VIDEO-PLACEHOLDER-04 -->
-> ### 🎬 VIDEO 4 of 13: The Code tab
->
-> `[ PLACEHOLDER: VIDEO 04 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 4.*
 
 
 ## 8. The Data tab
@@ -414,8 +392,12 @@ Disassembly (the actual machine instructions) is available from the command line
 The Data tab is about what the file contains. Tabs: **Search all, Strings, Network IOCs, Rules, Capa, Diff**.
 
 - **Strings** lists the text found in the file, as ASCII and UTF-16, with offset, section and encoding. **Classified strings** groups them by kind: file paths, registry keys, mutex names, addresses, wallets, base64-looking blobs and more. Type in the **filter** box and the list narrows at once.
+
+![The Strings page: each string with its offset and section, and the filter box above the list](docs/screenshots/strings.png)
 - **Network IOCs** collects links, IP addresses, domains and e-mail addresses written in the file, including data placed after the last section. Entries are grouped (social / gaming services, other URLs, network imports, IPv4 addresses, domains, e-mails). It tells you who the file *could* talk to, not who it did. Hard-coded links that look like a service webhook are listed as hard-coded URLs with a warning; you recognize the shape yourself.
 - **Rules** runs the built-in detection rules (a YARA-style engine) and shows the verdict, the rule names with weights (`+55 weight`), a short description of each, and the matched string ids. You can also choose your own `.yar` or `.rules` file.
+
+![The Rules page: the verdict line with its weight, and each matched rule with its weight and what it means](docs/screenshots/rules.png)
 - **Capa** runs the bundled Mandiant capa rule set (620 rules) over the file and lists what matched: the rule name, its namespace and scope, the description, and the MBC behaviours it maps to. The summary line says how many matched out of how many loaded and how many were skipped, a filter box narrows the list, and a folder button runs a different rule set. Static only: capa rules here are matched against parsed facts (sections, imports, strings, entry-point behaviour), and no code from the file runs.
 - **Diff** compares two files. Choose the second file with the button; Don shows what changed in sections, imports, exports, indicators, toolchain and verdict (for example `normal (0) -> likely packed (16)` when comparing a program with its UPX-packed copy).
 - **Search all** looks across the whole report at once, so you can find a word wherever it appears.
@@ -425,12 +407,6 @@ Press **Ctrl+K** at any time to jump to any tab by name.
 The `carve` command (and the Embedded payloads card) finds a whole PE file hidden in an overlay, with its position, size and hash. ZIP archives with hidden file names are read in memory only, and a text file that actually holds PowerShell is flagged.
 
 
-<!-- VIDEO-PLACEHOLDER-05 -->
-> ### 🎬 VIDEO 5 of 13: The Data tab
->
-> `[ PLACEHOLDER: VIDEO 05 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 5.*
 
 
 ## 9. The Runtime tab
@@ -485,12 +461,6 @@ Live lists the network connections of processes already running on **your own** 
 Memory reads regions of a running process that you choose. It may need special permissions, and the videos show the layout only.
 
 
-<!-- VIDEO-PLACEHOLDER-07 -->
-> ### 🎬 VIDEO 7 of 13: Runtime, Settings and VirusTotal
->
-> `[ PLACEHOLDER: VIDEO 07 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 7.*
 
 
 ## 10. Settings and VirusTotal
@@ -741,12 +711,6 @@ If you ran a file in your own isolated VM, export results from tools such as Pro
 Terminal equivalent: `don FILE vm-correlate` (needs a folder or artifacts folder)
 
 
-<!-- VIDEO-PLACEHOLDER-06 -->
-> ### 🎬 VIDEO 6 of 13: The 13 Views
->
-> `[ PLACEHOLDER: VIDEO 06 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 6.*
 
 ## 12. Triage, exports and shortcuts
 
@@ -775,12 +739,6 @@ Pattern: `don FILE COMMAND [OPTIONS]`. A folder can be given instead of a file f
 Each command below shows its description, its own options and a real example from the harmless test files (long output is cut). The complete, verbatim help of every command is in Appendix A.
 
 
-<!-- VIDEO-PLACEHOLDER-08 -->
-> ### 🎬 VIDEO 8 of 13: Command line, part 1: looking inside a file
->
-> `[ PLACEHOLDER: VIDEO 08 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 8.*
 
 ### 14.1 Looking inside a PE file
 
@@ -2934,12 +2892,6 @@ None of these run unless you set them up, and none of them run the file on your 
 | `live` / Live tab | Nothing | Nothing. Lists connections of processes on your own computer | Rows hidden for privacy |
 
 
-<!-- VIDEO-PLACEHOLDER-09 -->
-> ### 🎬 VIDEO 9 of 13: Command line, part 2: folders, exports, reports, integrations
->
-> `[ PLACEHOLDER: VIDEO 09 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 9.*
 
 ## 16. Worked example: a ransomware-like look-alike
 
@@ -2957,12 +2909,6 @@ What Don shows for it:
 Real ransomware is more complex, and Don does not claim to catch everything. In a few seconds it gives a clear, explainable picture of what a file is *built to do*, with evidence.
 
 
-<!-- VIDEO-PLACEHOLDER-10 -->
-> ### 🎬 VIDEO 10 of 13: Analyzing a ransomware-like look-alike (harmless test file)
->
-> `[ PLACEHOLDER: VIDEO 10 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 10.*
 
 ## 17. Other file types
 
@@ -2983,20 +2929,8 @@ Don decides the type from the content and says when the name disagrees (for exam
 | .NET | Metadata overview and CIL listing commands exist (`dotnet`, `il`). No .NET sample was available for the demo videos, so these are described but not demonstrated | `dotnet`, `il` |
 
 
-<!-- VIDEO-PLACEHOLDER-11 -->
-> ### 🎬 VIDEO 11 of 13: JAR files, archives, Android and Office documents
->
-> `[ PLACEHOLDER: VIDEO 11 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 11.*
 
 
-<!-- VIDEO-PLACEHOLDER-12 -->
-> ### 🎬 VIDEO 12 of 13: Other file types: scripts, installers, drivers, libraries, Python, Electron, Linux
->
-> `[ PLACEHOLDER: VIDEO 12 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 12.*
 
 ## 18. Which programming languages can Don analyze?
 
@@ -3015,12 +2949,6 @@ Don reads **finished programs**, not source code. What matters is the kind of fi
 The rule is simple: Windows programs get the full analysis whatever the language, Go and UPX-packed files are recognized, and Linux files get the ELF report.
 
 
-<!-- VIDEO-PLACEHOLDER-13 -->
-> ### 🎬 VIDEO 13 of 13: Compiled languages: C/C++, Go, Rust and Linux ELF
->
-> `[ PLACEHOLDER: VIDEO 13 GOES HERE ]`
->
-> *This slot is reserved for the English walkthrough video number 13.*
 
 ## 19. Concepts, glossary and FAQ
 
@@ -3073,7 +3001,7 @@ The rule is simple: Windows programs get the full analysis whatever the language
 
 - Pseudo-C, Java and Python pseudo source are approximate and not the original code.
 - The emulator covers part of the code and stops on unsupported instructions.
-- Commercial protectors are detected, not unpacked.
+- Commercial protectors are detected, not unpacked. What the work on a virtualized entry does give you is a decrypted image and an entry stated as virtualized, never a runnable file; section 6.5c says what it claims and what it refuses to claim.
 - Dynamic (CAPE), VM hand-off and VM correlate need your own infrastructure and were not tested against a real server or machine.
 - Rust or Linux-style C++ programs built for Windows were not tested.
 - Real malware can defeat static analysis. Use Don first, then an isolated environment for anything deeper.
@@ -6071,3 +5999,7 @@ The report's first line always names the path that produced the image, "rebuilt 
 Limits. This handles the layout above and nothing else. The output is a memory image: the original program's sections are back, the VM sections stay, the import directory is whatever the file had, and Don does not repair it. The image is structurally valid and re-parsed, never run.
 
 The technique was ported from a script the user supplied for this feature.
+
+## Licence
+
+Don's source is under the GNU General Public License, version 2 or later. The full text is in [`LICENSE`](LICENSE).
