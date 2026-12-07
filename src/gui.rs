@@ -1614,12 +1614,14 @@ impl eframe::App for App {
                                     .add_filter("JSON report", &["json"])
                                     .save_file()
                                 {
+                                    let rule_sec = report::scan_bundled(&a.parsed.bytes);
                                     let d = report::ReportData {
                                         path: &a.file, p: &a.parsed, hashes: &a.hashes, verdict: &a.verdict,
                                         compiler: &a.detections, packers: &a.packers, net_imports: &a.net_imports,
                                         iocs: &a.iocs, endpoints: &a.endpoints, mitre: &a.mitre, score: &a.score,
                                         api_hits_checked: a.api_hits.len(), strings_examined: a.strings_all.len(), strings_floor: 5,
                                         stack_strings: &a.stack_strings, stack_functions: a.stack_functions, previews: &a.previews, api_sites: &a.api_sites,
+                                        rules: Some(&rule_sec),
                                     };
                                     let is_md = out.extension().map(|e| e == "md").unwrap_or(false);
                                     let dynr = match &self.dyn_out { Some(Ok(x)) if config::load().mode() != "static" => Some(x.clone()), _ => None };

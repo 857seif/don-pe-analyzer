@@ -2062,12 +2062,17 @@ fn main() -> Result<()> {
             } else { None };
             let ep = netscan::endpoints(&p, &s);
             let (stack, stack_functions) = stackstr::scan_counted(&p);
+            // The yara-x pass over the bundled rule files, carried into the
+            // report as its own section: a different engine and rule set from
+            // the verdict's own score, so the two are never added together.
+            let rule_sec = report::scan_bundled(&p.bytes);
             let d = report::ReportData {
                 path: &cli.file, p: &p, hashes: &h, verdict: &v, compiler: &dets,
                 packers: &pk, net_imports: &ni, iocs: &io, endpoints: &ep, mitre: &m, score: &sc,
                 stack_strings: &stack, stack_functions, previews: &deobf::preview(&p, &keyscan::scan(&p)),
                 api_hits_checked: hits.len(), strings_examined: s.len(), strings_floor: 5,
                 api_sites: &api_sites,
+                rules: Some(&rule_sec),
             };
             let mut wrote = false;
             if let Some(path) = html {
