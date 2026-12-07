@@ -153,6 +153,8 @@ pub struct UnpackFacts {
     pub transfers_dropped: u64,
     /// write-then-execute events; None when the run kept no counts at all
     pub wx_events: Option<Vec<(u64, u64, u64)>>,
+    /// how many write-then-execute addresses the emulator dropped past its cap
+    pub wx_dropped: u64,
 }
 
 
@@ -1217,12 +1219,14 @@ fn recovered_without_oep(
     facts.transfers = report.transfers.clone();
     facts.transfers_dropped = report.transfers_dropped;
     facts.wx_events = report.wx_events.clone();
+    facts.wx_dropped = report.wx_dropped;
     facts.stop_reason = report.stop_reason.clone();
     facts.stop_class = report.stop_class;
     facts.exit_code = report.exit_code;
     facts.transfers = report.transfers.clone();
     facts.transfers_dropped = report.transfers_dropped;
     facts.wx_events = report.wx_events.clone();
+    facts.wx_dropped = report.wx_dropped;
     facts.oep_va = None;
     facts.oep_rva = None;
     facts.oep_shape = "the decrypted data was never executed inside the sample".into();
@@ -1748,6 +1752,7 @@ pub fn unpack_emu_facts(
     facts.transfers = report.transfers.clone();
     facts.transfers_dropped = report.transfers_dropped;
     facts.wx_events = report.wx_events.clone();
+    facts.wx_dropped = report.wx_dropped;
     facts.stop_reason = report.stop_reason.clone();
     facts.stop_class = report.stop_class;
     facts.exit_code = report.exit_code;
@@ -1863,7 +1868,17 @@ pub fn unpack_emu_facts(
                 live.len()
             ));
         }
-        out.push_str(&format!("\n  write-then-execute events: {}", report.unpack_events.len()));
+        // The count is of addresses at which an instruction the run wrote was executed,
+        // one entry each, and the emulator's log for them is capped: say both, and say
+        // nothing at all when the run kept no such log.
+        out.push_str(&match (&report.wx_events, report.wx_dropped) {
+            (Some(v), 0) => format!("\n  write-then-execute: {} address(es) where an instruction the run wrote was executed", v.len()),
+            (Some(v), d) => format!(
+                "\n  write-then-execute: {} address(es) where an instruction the run wrote was executed (and {d} more address(es) past the cap)",
+                v.len()
+            ),
+            (None, _) => "\n  write-then-execute: not recorded in this run, so no count is claimed".to_string(),
+        });
         if let Some(line) = &handover {
             out.push_str(&format!("\n{line}"));
         }
