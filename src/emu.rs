@@ -2655,7 +2655,9 @@ impl Emu {
         if let Some((name, steps, first)) = top {
             if steps > 0 {
                 let label = if name.is_empty() { "(unnamed section)".to_string() } else { name.clone() };
-                let entered = match first { Some(f) if f > 0 => format!(", first entered at {f:#x}"), _ => String::new() };
+                // f is a step number, not an address: printing it in hex dressed
+                // it up as one ("first entered at 0x6" was step 6).
+                let entered = match first { Some(f) if f > 0 => format!(", first entered at step {f}"), _ => String::new() };
                 s.push_str(&format!("; most of the steps in {label}: {steps} steps{entered}"));
             }
         }
