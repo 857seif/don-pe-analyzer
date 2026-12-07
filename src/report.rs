@@ -440,6 +440,25 @@ pub fn markdown(d: &ReportData) -> String {
     for sig in &d.verdict.reasons {
         s.push_str(&format!("- {sig}\n"));
     }
+    s.push_str("\n## verdict audit\n\n");
+    if d.verdict.audit.is_empty() {
+        s.push_str("no check put a point on the packing score\n");
+    } else {
+        s.push_str("| points | check | measurement |\n|---|---|---|\n");
+        for c in &d.verdict.audit {
+            s.push_str(&format!("| +{} | {} | {} |\n", c.points, c.check.label(), c.measurement));
+        }
+    }
+    s.push_str("\n### not measured\n\n");
+    let skipped: Vec<&crate::verdict::NotMeasured> =
+        d.verdict.not_measured.iter().chain(d.verdict.threat.not_measured.iter()).collect();
+    if skipped.is_empty() {
+        s.push_str("every check in the packing and threat paths ran\n");
+    } else {
+        for n in skipped {
+            s.push_str(&format!("- {} - {}\n", n.check.label(), n.reason));
+        }
+    }
     s.push_str("\n## sections\n\n| name | VA | raw size | entropy | flags |\n|---|---|---|---|---|\n");
     for sec in &p.sections {
         s.push_str(&format!("| {} | {:#x} | {:#x} | {:.2} | {} |\n", sec.name, sec.virtual_address, sec.raw_size, sec.entropy, sec.flags));
@@ -560,7 +579,17 @@ pub fn json(d: &ReportData) -> String {
         "imphash": d.hashes.imphash,
         "machine": p.headers.machine.to_string(),
         "bits": p.headers.bits,
-        "verdict": { "level": d.verdict.level.to_string(), "score": d.verdict.score, "reasons": d.verdict.reasons },
+        "verdict": {
+            "level": d.verdict.level.to_string(),
+            "score": d.verdict.score,
+            "reasons": d.verdict.reasons,
+            "audit": d.verdict.audit.iter().map(|c| serde_json::json!({
+                "check": c.check, "points": c.points, "measurement": c.measurement, "reason": c.reason
+            })).collect::<Vec<_>>(),
+            "not_measured": d.verdict.not_measured.iter().map(|n| serde_json::json!({
+                "check": n.check, "reason": n.reason
+            })).collect::<Vec<_>>()
+        },
         "threat": {
             "level": d.verdict.threat.level,
             "score": d.verdict.threat.score,
@@ -569,7 +598,10 @@ pub fn json(d: &ReportData) -> String {
             "reasons": d.verdict.threat.reasons,
             "benign_offsets": d.verdict.threat.benign_signals,
             "caveats": d.verdict.threat.caveats,
-            "techniques": threat_techniques(&d.verdict.threat).iter().map(|(id, name, detail)| serde_json::json!({"id": id, "name": name, "evidence": detail})).collect::<Vec<_>>()
+            "techniques": threat_techniques(&d.verdict.threat).iter().map(|(id, name, detail)| serde_json::json!({"id": id, "name": name, "evidence": detail})).collect::<Vec<_>>(),
+            "not_measured": d.verdict.threat.not_measured.iter().map(|n| serde_json::json!({
+                "check": n.check, "reason": n.reason
+            })).collect::<Vec<_>>()
         },
         "capability": { "score": d.score.score, "level": d.score.level.to_string() },
         "sections": p.sections.iter().map(|s| serde_json::json!({

@@ -2,6 +2,101 @@
 use crate::pe_info::Parsed;
 use serde::Serialize;
 
+/// The check a packing contribution came from. A closed vocabulary on purpose: a
+/// typo is a compile error instead of a new undocumented id in someone's JSON.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckId {
+    PackerSection,
+    SectionEntropy,
+    SectionLayout,
+    SectionWritableExecutable,
+    SectionName,
+    EntryOutsideSections,
+    EntryNonExecutable,
+    EntryLastSection,
+    ImportsRuntimeResolved,
+    NoImports,
+    FewImports,
+    TlsCallbacks,
+    OverlayEntropy,
+    FileEntropy,
+    EncryptedPayload,
+    EncryptedPayloadImports,
+    NamedDetection,
+    SectionTable,
+    Rules,
+    ImportShape,
+    StringContent,
+}
+
+impl CheckId {
+    /// The words a reader sees for this check. Kept beside the id so the id and
+    /// the sentence can never drift apart.
+    pub fn label(self) -> &'static str {
+        match self {
+            CheckId::PackerSection => "packer section name",
+            CheckId::SectionEntropy => "section entropy",
+            CheckId::SectionLayout => "section layout",
+            CheckId::SectionWritableExecutable => "writable+executable section",
+            CheckId::SectionName => "section name",
+            CheckId::EntryOutsideSections => "entry point placement",
+            CheckId::EntryNonExecutable => "entry point placement",
+            CheckId::EntryLastSection => "entry point placement",
+            CheckId::ImportsRuntimeResolved => "import shape",
+            CheckId::NoImports => "import shape",
+            CheckId::FewImports => "import shape",
+            CheckId::TlsCallbacks => "TLS callbacks",
+            CheckId::OverlayEntropy => "overlay",
+            CheckId::FileEntropy => "file entropy",
+            CheckId::EncryptedPayload => "encrypted payload",
+            CheckId::EncryptedPayloadImports => "encrypted payload",
+            CheckId::NamedDetection => "named detection",
+            CheckId::SectionTable => "section table",
+            CheckId::Rules => "signature rules",
+            CheckId::ImportShape => "import shape",
+            CheckId::StringContent => "string content",
+        }
+    }
+}
+
+/// One line of the packing verdict: which check produced it, what it measured,
+/// what it was worth, and the sentence that already appears in `reasons`. Built
+/// in one place with that sentence so the two cannot disagree.
+#[derive(Serialize, Debug, Clone)]
+pub struct Contribution {
+    pub check: CheckId,
+    pub measurement: String,
+    pub points: u32,
+    pub reason: String,
+}
+
+/// A check the run did not measure at all, as opposed to one that measured zero.
+#[derive(Serialize, Debug, Clone)]
+pub struct NotMeasured {
+    pub check: CheckId,
+    pub reason: String,
+}
+
+/// Accumulates the packing score, its reasons and its audit trail in one object,
+/// so every point on the score has exactly one entry in the audit list.
+#[derive(Default)]
+struct Ledger {
+    score: u32,
+    reasons: Vec<String>,
+    audit: Vec<Contribution>,
+    not_measured: Vec<NotMeasured>,
+}
+
+impl Ledger {
+    fn add(&mut self, check: CheckId, n: u32, measurement: String) {
+        self.score += n;
+        let reason = format!("+{n}: {}: {measurement}", check.label());
+        self.audit.push(Contribution { check, measurement, points: n, reason: reason.clone() });
+        self.reasons.push(reason);
+    }
+}
+
 #[derive(Serialize, Debug)]
 pub struct Verdict {
     pub level: &'static str, // "normal" | "suspicious" | "likely packed" | "encrypted / not statically resolvable"
@@ -12,6 +107,12 @@ pub struct Verdict {
     /// read as quiet.
     pub opaque: bool,
     pub threat: Threat,
+    /// Every check that put points on the packing score, with the measurement it
+    /// saw and the weight it carried, in the order the score was built.
+    pub audit: Vec<Contribution>,
+    /// Checks this run did not measure at all. A check that measured zero belongs
+    /// in `audit`, not here.
+    pub not_measured: Vec<NotMeasured>,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
@@ -28,6 +129,9 @@ pub struct Threat {
     /// Why the verdict landed on its band, in the words of the signals that
     /// moved it, biggest mover first.
     pub band_reason: Vec<String>,
+    /// Checks this run did not measure at all, so the reader can see what the
+    /// assessment did not consider.
+    pub not_measured: Vec<NotMeasured>,
 }
 
 const CAT_WEIGHT: &[(&str, u32)] = &[
@@ -610,7 +714,34 @@ pub fn assess(p: &Parsed, behaviors: &[crate::behavior::Behavior], strings: &[cr
     techniques.dedup();
     let reasons: Vec<String> = signals.iter().map(reason_line).collect();
     let band_reason = band_reason_lines(&signals, raw_level, score, corroborated, &clean_checks);
-    Threat { level, score, confidence, reasons, benign_signals, caveats, behaviours: behaviors.len(), signals, techniques, band_reason }
+    // What this assessment did not look at. A check that ran and found nothing is
+    // a measurement of zero and belongs in the signals, not here.
+    let mut not_measured: Vec<NotMeasured> = Vec::new();
+    if !rules_ran {
+        not_measured.push(NotMeasured {
+            check: CheckId::Rules,
+            reason: "no rule set was bundled, so no signature rule was evaluated".into(),
+        });
+    }
+    if p.import_dir != 0 && p.imports.is_empty() {
+        not_measured.push(NotMeasured {
+            check: CheckId::ImportShape,
+            reason: format!("the import directory at RVA {:#x} yielded no entry, so import-shape checks were not run", p.import_dir),
+        });
+    }
+    if strings.len() < 20 {
+        not_measured.push(NotMeasured {
+            check: CheckId::StringContent,
+            reason: format!("only {} usable string(s) were extracted, so the string-derived checks were not run", strings.len()),
+        });
+    }
+    if p.sections.is_empty() {
+        not_measured.push(NotMeasured {
+            check: CheckId::SectionTable,
+            reason: "the file has no section table, so the section-shape checks were not run".into(),
+        });
+    }
+    Threat { level, score, confidence, reasons, benign_signals, caveats, behaviours: behaviors.len(), signals, techniques, band_reason, not_measured }
 }
 
 const PACKER_SECTIONS: &[(&str, &str)] = &[
@@ -644,45 +775,46 @@ pub fn analyze(p: &Parsed) -> Verdict {
 /// that also prints behaviours (triage) takes both from one call instead of running
 /// the whole behaviour pass, string extraction included, a second time.
 pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Behavior>) {
-    let mut score = 0u32;
-    let mut reasons = Vec::new();
-    let mut add = |n: u32, r: String| {
-        score += n;
-        reasons.push(format!("+{n}: {r}"));
-    };
+    let mut led = Ledger::default();
     for s in &p.sections {
         let lname = s.name.to_ascii_lowercase();
         // Compressed DWARF (.zdebug_*, .debug_*) is expected to look random. Scoring its entropy
         // as packing evidence flagged every Go binary built with debug info as "likely packed".
         let compressed_debug = lname.starts_with(".zdebug") || lname.starts_with(".debug");
         if let Some((_, packer)) = PACKER_SECTIONS.iter().find(|(n, _)| *n == lname) {
-            add(3, format!("section '{}' is typical of {packer}", s.name));
+            led.add(CheckId::PackerSection, 3, format!("section '{}' is typical of {packer}", s.name));
+        }
+        if s.raw_size == 0 {
+            led.not_measured.push(NotMeasured {
+                check: CheckId::SectionEntropy,
+                reason: format!("section '{}' has no data on disk, so its entropy was never computed", s.name),
+            });
         }
         if !compressed_debug && s.entropy > 7.2 && s.raw_size > 512 {
-            add(2, format!("section '{}' has very high entropy {:.2} (compressed/encrypted data)", s.name, s.entropy));
+            led.add(CheckId::SectionEntropy, 2, format!("section '{}' has very high entropy {:.2} (compressed/encrypted data)", s.name, s.entropy));
         } else if !compressed_debug && s.entropy > 6.8 && s.executable && s.raw_size > 512 {
-            add(1, format!("code section '{}' has high entropy {:.2}", s.name, s.entropy));
+            led.add(CheckId::SectionEntropy, 1, format!("code section '{}' has high entropy {:.2}", s.name, s.entropy));
         }
         if s.raw_size == 0 && s.virtual_size > 0x1000 {
-            add(2, format!("section '{}' is empty on disk but {} bytes in memory (unpacks at runtime)", s.name, s.virtual_size));
+            led.add(CheckId::SectionLayout, 2, format!("section '{}' is empty on disk but {} bytes in memory (unpacks at runtime)", s.name, s.virtual_size));
         } else if s.raw_size > 0 && s.virtual_size > s.raw_size.saturating_mul(10) && s.virtual_size > 0x10000 {
-            add(1, format!("section '{}' virtual size is >10x its raw size", s.name));
+            led.add(CheckId::SectionLayout, 1, format!("section '{}' virtual size is >10x its raw size", s.name));
         }
         if s.writable && s.executable {
-            add(2, format!("section '{}' is writable AND executable", s.name));
+            led.add(CheckId::SectionWritableExecutable, 2, format!("section '{}' is writable AND executable", s.name));
         }
         if s.name.is_empty() || !s.name.chars().all(|c| c.is_ascii_graphic()) {
-            add(1, "a section has an empty or non-printable name".into());
+            led.add(CheckId::SectionName, 1, "a section has an empty or non-printable name".into());
         }
     }
     match p.section_of_rva(p.headers.entry_rva) {
-        None => add(3, format!("entry point RVA 0x{:x} is outside every section", p.headers.entry_rva)),
+        None => led.add(CheckId::EntryOutsideSections, 3, format!("entry point RVA 0x{:x} is outside every section", p.headers.entry_rva)),
         Some(s) => {
             if !s.executable {
-                add(2, format!("entry point is in non-executable section '{}'", s.name));
+                led.add(CheckId::EntryNonExecutable, 2, format!("entry point is in non-executable section '{}'", s.name));
             }
             if p.sections.len() > 1 && p.sections.last().map(|l| l.name == s.name).unwrap_or(false) && p.sections.len() > 2 {
-                add(1, format!("entry point is in the LAST section '{}' (common for packers)", s.name));
+                led.add(CheckId::EntryLastSection, 1, format!("entry point is in the LAST section '{}' (common for packers)", s.name));
             }
         }
     }
@@ -690,24 +822,24 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
     let loader = p.imports.iter().any(|i| i.name == "LoadLibraryA" || i.name == "LoadLibraryW")
         && p.imports.iter().any(|i| i.name == "GetProcAddress");
     if n <= 10 && loader {
-        add(2, format!("only {n} imports and they include LoadLibrary+GetProcAddress (imports resolved at runtime)"));
+        led.add(CheckId::ImportsRuntimeResolved, 2, format!("only {n} imports and they include LoadLibrary+GetProcAddress (imports resolved at runtime)"));
     } else if n == 0 && !p.headers.is_dll {
-        add(2, "no imports at all".into());
+        led.add(CheckId::NoImports, 2, "no imports at all".into());
     } else if n <= 10 {
-        add(1, format!("very few imports ({n})"));
+        led.add(CheckId::FewImports, 1, format!("very few imports ({n})"));
     }
     if let Some(tls) = &p.tls {
         if !tls.callbacks.is_empty() {
-            add(1, format!("{} TLS callback(s): code runs BEFORE the entry point (packers/injectors use this)", tls.callbacks.len()));
+            led.add(CheckId::TlsCallbacks, 1, format!("{} TLS callback(s): code runs BEFORE the entry point (packers/injectors use this)", tls.callbacks.len()));
         }
     }
     if let Some(o) = &p.overlay {
         if o.size > 0x8000 && o.entropy > 7.0 {
-            add(1, format!("high-entropy overlay appended after the sections ({} bytes, entropy {:.2}) - hidden payload?", o.size, o.entropy));
+            led.add(CheckId::OverlayEntropy, 1, format!("high-entropy overlay appended after the sections ({} bytes, entropy {:.2}) - hidden payload?", o.size, o.entropy));
         }
     }
     if p.headers.file_entropy > 7.4 {
-        add(1, format!("whole-file entropy is {:.2}", p.headers.file_entropy));
+        led.add(CheckId::FileEntropy, 1, format!("whole-file entropy is {:.2}", p.headers.file_entropy));
     }
     // --- encrypted / custom crypter -------------------------------------
     // A file whose payload is one big high-entropy blob, with almost no imports
@@ -733,23 +865,19 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
             .map(|s| format!("'{}' {:.2}", s.name, s.entropy))
             .collect::<Vec<_>>()
             .join(", ");
-        add(
-            10,
-            format!(
+        led.add(CheckId::EncryptedPayload, 10, format!(
                 "encrypted payload: {} section(s) at entropy >= 7.2 covering {:.0}% of the file's bytes ({where_})",
                 hot.len(),
                 hot_share * 100.0
             ),
         );
-        add(
-            2,
-            format!(
+        led.add(CheckId::EncryptedPayloadImports, 2, format!(
                 "only {} import(s) and {} section(s): the real code stays encrypted until the stub decrypts it",
                 n,
                 p.sections.len()
             ),
         );
-        reasons.push(
+        led.reasons.push(
             "NOT STATICALLY RESOLVABLE: this is an encrypted or custom-crypted sample. Don does not unpack unknown crypters, so everything listed here is what the outer stub exposes - the payload itself is ciphertext. Direct syscalls and user-mode injection into a real system process are also beyond this tool's emulator, which only interprets a subset of instructions against fake files, registry and network. The honest verdict is: encrypted, statically opaque, needs a sandbox or kernel-level tracing."
                 .into(),
         );
@@ -760,14 +888,13 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
         .map(|h| format!("{} ({})", h.name, h.kind))
         .collect();
     if !named_high.is_empty() {
-        score += 5;
-        reasons.push(format!("+5: named detection: {}", named_high.join(", ")));
+        led.add(CheckId::NamedDetection, 5, format!("named detection: {}", named_high.join(", ")));
     }
     let level = if opaque {
         "encrypted / not statically resolvable"
-    } else if score >= 5 {
+    } else if led.score >= 5 {
         "likely packed"
-    } else if score >= 2 {
+    } else if led.score >= 2 {
         "suspicious"
     } else {
         "normal"
@@ -779,7 +906,7 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
         .map(|f| crate::strings::Found { offset: f.offset, encoding: f.encoding, text: f.text.clone() })
         .collect();
     let behaviours = crate::behavior::scan_parsed_found(p, &s4);
-    let threat = assess(p, &behaviours, &found, opaque, score);
+    let threat = assess(p, &behaviours, &found, opaque, led.score);
     let mut head = Vec::new();
     head.push(format!(
         "malicious / benign: {} ({} / 100, {} confidence, {} behaviour signal(s) weighted, {} benign offset(s))",
@@ -793,8 +920,8 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
     head.extend(threat.reasons.iter().cloned());
     head.extend(threat.benign_signals.iter().cloned());
     head.extend(threat.caveats.iter().map(|c| format!("note: {c}")));
-    head.extend(reasons);
-    (Verdict { level, score, reasons: head, opaque, threat }, behaviours)
+    head.extend(led.reasons.drain(..));
+    (Verdict { level, score: led.score, reasons: head, opaque, threat, audit: led.audit, not_measured: led.not_measured }, behaviours)
 }
 
 /// Fold dynamic evidence into the verdict: a CAPE run on the user's own server
@@ -891,6 +1018,8 @@ mod opaque_tests {
             reasons: vec![],
             opaque: true,
             threat: Threat::default(),
+            audit: vec![],
+            not_measured: vec![],
         };
         add_dynamic_reasons(&mut v, None, None);
         assert_eq!(v.level, "encrypted / not statically resolvable");
@@ -903,7 +1032,7 @@ mod dyn_tests {
 
     #[test]
     fn dynamic_reasons_lift_level_but_never_to_top_alone() {
-        let mut v = Verdict { level: "normal", score: 0, reasons: vec![], opaque: false, threat: Threat::default() };
+        let mut v = Verdict { level: "normal", score: 0, reasons: vec![], opaque: false, threat: Threat::default(), audit: vec![], not_measured: vec![] };
         let cape = crate::cape_client::DynamicSummary {
             score: Some(9.0),
             signatures: vec![crate::cape_client::Sig { name: "steals passwords".into(), description: String::new(), severity: 3 }],
@@ -917,7 +1046,7 @@ mod dyn_tests {
         assert_eq!(v.level, "suspicious", "dynamic-only evidence must not reach the top band: {}", v.level);
         assert!(v.reasons.iter().all(|r| r.starts_with("dynamic")), "every added reason names its source: {:?}", v.reasons);
         // when static signals already agree, the top band stays reachable
-        let mut v2 = Verdict { level: "likely packed", score: 5, reasons: vec!["static: packed".into()], opaque: false, threat: Threat::default() };
+        let mut v2 = Verdict { level: "likely packed", score: 5, reasons: vec!["static: packed".into()], opaque: false, threat: Threat::default(), audit: vec![], not_measured: vec![] };
         add_dynamic_reasons(&mut v2, Some(&cape), None);
         assert_eq!(v2.level, "likely packed");
         assert!(v2.score > 5);
@@ -925,7 +1054,7 @@ mod dyn_tests {
 
     #[test]
     fn vm_correlation_adds_confirmation_reasons() {
-        let mut v = Verdict { level: "normal", score: 1, reasons: vec![], opaque: false, threat: Threat::default() };
+        let mut v = Verdict { level: "normal", score: 1, reasons: vec![], opaque: false, threat: Threat::default(), audit: vec![], not_measured: vec![] };
         let c = crate::vmcorr::Correlation {
             confirmed: vec!["a".into(), "b".into(), "c".into()],
             dynamic_only: vec!["only-at-runtime".into()],
