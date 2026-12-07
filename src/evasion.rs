@@ -198,14 +198,22 @@ pub struct ScanInput<'a> {
 }
 
 pub fn scan(p: &Parsed) -> Vec<Behavior> {
-    let names: Vec<String> = p.imports.iter().chain(p.delay_imports.iter()).map(|i| i.name.clone()).collect();
     let found = crate::strings::extract(&p.bytes, 4);
+    scan_with(p, &found)
+}
+
+/// Same as `scan`, reusing strings the caller already extracted at a minimum length
+/// of 4 or less, so the file is not walked for strings twice. The needle tables here
+/// contain 3- and 4-character entries ("vss", ".bak"), so a coarser list would drop
+/// findings: only a list at this length or finer gives the same result.
+pub fn scan_with(p: &Parsed, found: &[crate::strings::Found]) -> Vec<Behavior> {
+    let names: Vec<String> = p.imports.iter().chain(p.delay_imports.iter()).map(|i| i.name.clone()).collect();
     let ranges = exec_ranges(p);
     let crypto_present = crate::crypto::scan(p).iter().any(|h| h.kind == "constant" || h.kind == "import");
     scan_parts(&ScanInput {
         bytes: &p.bytes,
         ranges: &ranges,
-        strings: &found,
+        strings: found,
         import_names: &names,
         plain_imports: p.imports.len(),
         dotnet: p.headers.is_dotnet,

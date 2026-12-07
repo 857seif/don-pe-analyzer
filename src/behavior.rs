@@ -542,6 +542,28 @@ pub fn scan_parsed(p: &Parsed, strings: &[String]) -> Vec<Behavior> {
     v
 }
 
+/// Same as `scan_parsed`, reusing strings the caller already extracted at a minimum
+/// length of 4, so the file is not walked for strings a second time inside
+/// evasion::scan. The detectors in this module only look at strings of 5 characters
+/// or more, so the caller's coarser list is filtered to exactly the set scan_parsed
+/// would have seen; evasion keeps the 4-character strings its own tables need.
+pub fn scan_parsed_found(p: &Parsed, found: &[crate::strings::Found]) -> Vec<Behavior> {
+    let names: Vec<String> = p
+        .imports
+        .iter()
+        .chain(p.delay_imports.iter())
+        .map(|i| i.name.clone())
+        .collect();
+    let lower: Vec<String> = found
+        .iter()
+        .filter(|f| f.text.len() >= 5)
+        .map(|f| f.text.to_lowercase())
+        .collect();
+    let mut v = scan(&names, &lower, count_marker_opcodes(p));
+    v.extend(crate::evasion::scan_with(p, found));
+    v
+}
+
 /// Every behaviour category a detector can emit, so technique coverage and the
 /// scoring table can be checked without running a file.
 pub fn categories() -> Vec<&'static str> {
