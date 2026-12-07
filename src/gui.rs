@@ -158,6 +158,19 @@ fn fit_px(ui: &egui::Ui, text: &str, size: f32) -> String {
     fit_px_at(ui, text, size, limit)
 }
 
+/// cut a monospace table cell to the width of its own column. In a fixed-width
+/// column every glyph is the same width, so the column's character count is the
+/// exact budget, and a long value ends in an ellipsis inside its column instead
+/// of running into the next one.
+fn fit_col(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
 /// same cut against a budget the caller measured itself: a row that already
 /// drew a label has less room than the card does
 fn fit_px_at(ui: &egui::Ui, text: &str, size: f32, limit: f32) -> String {
@@ -2593,7 +2606,7 @@ fn tab_sections(ui: &mut egui::Ui, a: &Analysis) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         card(ui, |ui| {
         heading(ui, "Sections");
-        table_header(ui, &["name            vaddr       vsize       raw_off     raw_size    flag entropy"]);
+        table_header(ui, &["name                vaddr       vsize       raw_off     raw_size    flag entropy"]);
         for s in &a.parsed.sections {
             let compressed_debug = s.name.starts_with(".zdebug") || s.name.starts_with(".debug");
             let normal_row = Color32::from_rgb(0xc9, 0xd4, 0xe3);
@@ -2602,8 +2615,8 @@ fn tab_sections(ui: &mut egui::Ui, a: &Analysis) {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{:<16}{:#011x} {:#011x} {:#011x} {:#011x} {:<4} {:.3}",
-                        s.name, s.virtual_address, s.virtual_size, s.raw_offset, s.raw_size, s.flags, s.entropy
+                        "{:<20}{:#011x} {:#011x} {:#011x} {:#011x} {:<4} {:.3}",
+                        fit_col(&s.name, 20), s.virtual_address, s.virtual_size, s.raw_offset, s.raw_size, s.flags, s.entropy
                     ))
                     .monospace()
                     .color(col),
@@ -2697,7 +2710,7 @@ fn tab_resources(ui: &mut egui::Ui, a: &Analysis) {
         slot!(cols, |ui| {
         heading(ui, "Resource tree");
         for r in &a.parsed.resources {
-            ui.label(RichText::new(format!("{:<12} id {:<6} lang {:<5} {:>8} bytes", r.type_name, r.id, r.lang, r.size)).monospace().size(12.5));
+            ui.label(RichText::new(format!("{:<12} id {:<6} lang {:<5} {:>8} bytes", fit_col(&r.type_name, 12), r.id, r.lang, r.size)).monospace().size(12.5));
         }
         if let Some(vi) = &a.parsed.version_info {
             heading(ui, "Version info");
@@ -2839,7 +2852,7 @@ fn tab_compiler(ui: &mut egui::Ui, a: &Analysis) {
         if !a.parsed.rich.is_empty() {
             heading(ui, "Rich header (MSVC tool usage)");
             for r in &a.parsed.rich {
-                ui.label(RichText::new(format!("{:<32} build {:<7} x{}", r.tool, r.build, r.count)).monospace().size(12.0));
+                ui.label(RichText::new(format!("{:<32} build {:<7} x{}", fit_col(&r.tool, 32), r.build, r.count)).monospace().size(12.0));
             }
         }
         });
@@ -3825,7 +3838,7 @@ fn tab_strings(ui: &mut egui::Ui, a: &Analysis, filter: &mut String) {
                             .find(|sec| s.offset >= sec.raw_offset as usize && s.offset < (sec.raw_offset + sec.raw_size) as usize)
                             .map(|sec| sec.name.clone())
                             .unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(format!("{:#08x} {:<9} {:<6} {}", s.offset, sec, s.encoding, trunc(&s.text, 200))).monospace().size(12.0));
+                        ui.label(RichText::new(format!("{:#08x} {:<9} {:<6} {}", s.offset, fit_col(&sec, 9), s.encoding, trunc(&s.text, 200))).monospace().size(12.0));
                     }
                 });
             });
@@ -4540,7 +4553,7 @@ impl App {
                         card(ui, |ui| {
                             card_title(ui, "grid", "Memory activity", Some(r.mem_events.len()));
                             for e in r.mem_events.iter().take(80) {
-                                ui.label(RichText::new(format!("{:<14} {:#012x} {:>8} bytes  {}", e.op, e.addr, e.size, e.detail)).monospace().size(11.5));
+                                ui.label(RichText::new(format!("{:<14} {:#012x} {:>8} bytes  {}", fit_col(&e.op, 14), e.addr, e.size, e.detail)).monospace().size(11.5));
                             }
                             if r.mem_events.len() > 80 {
                                 ui.label(RichText::new(format!("\u{2026} {} more", r.mem_events.len() - 80)).color(muted()));
@@ -4552,7 +4565,7 @@ impl App {
                             card_title(ui, "down", "Fake filesystem activity", Some(r.files.len()));
                             for f in &r.files {
                                 let bait = f.detail.contains("BAIT") || f.detail.contains("STEALER");
-                                wrap_mono(ui, &format!("{:<12} {} {}", f.op, f.path, f.detail), 11.5, if bait { BAD } else { fg() });
+                                wrap_mono(ui, &format!("{:<12} {} {}", fit_col(&f.op, 12), f.path, f.detail), 11.5, if bait { BAD } else { fg() });
                             }
                         });
                     }
@@ -4561,7 +4574,7 @@ impl App {
                             card_title(ui, "gear", "Fake registry activity", Some(r.registry.len()));
                             for e in &r.registry {
                                 let run = e.key.contains("CurrentVersion\\Run");
-                                wrap_mono(ui, &format!("{:<18} {} {}", e.op, e.key, e.detail), 11.5, if run { WARN } else { fg() });
+                                wrap_mono(ui, &format!("{:<18} {} {}", fit_col(&e.op, 18), e.key, e.detail), 11.5, if run { WARN } else { fg() });
                             }
                         });
                     }
@@ -4569,7 +4582,7 @@ impl App {
                         card(ui, |ui| {
                             card_title(ui, "nodes", "Network attempts (fake - nothing left the machine)", Some(r.network.len()));
                             for e in &r.network {
-                                wrap_mono(ui, &format!("{:<14} {} {}", e.op, e.target, e.detail), 11.5, ACCENT);
+                                wrap_mono(ui, &format!("{:<14} {} {}", fit_col(&e.op, 14), e.target, e.detail), 11.5, ACCENT);
                             }
                         });
                     }
@@ -5413,7 +5426,7 @@ impl App {
                         boxed_checkbox(ui, &mut self.vt_all_vendors, "show all vendors");
                         if self.vt_all_vendors {
                             for v in r.vendors.iter().filter(|v| v.category != "malicious" && v.category != "suspicious") {
-                                wrap_mono(ui, &format!("{:<22} {:<12} {}", v.engine, v.category, v.result), 11.0, muted());
+                                wrap_mono(ui, &format!("{:<22} {:<12} {}", fit_col(&v.engine, 22), fit_col(&v.category, 12), v.result), 11.0, muted());
                             }
                         }
                     });
