@@ -1,5 +1,6 @@
 //! File hashes: MD5, SHA-256 (own implementations, no dependencies), imphash,
-//! and per-section hashes for change detection between related samples.
+//! per-section hashes for change detection between related samples, and the
+//! Authenticode image hash a signature actually covers.
 use crate::pe_info::{Import, Section};
 use serde::Serialize;
 
@@ -7,8 +8,28 @@ use serde::Serialize;
 pub struct Hashes {
     pub md5: String,
     pub sha256: String,
+    pub authentihash: Option<Authentihash>,
+    /// why no Authenticode hash could be computed, so a missing number is never silent
+    pub authentihash_skipped: Option<String>,
     pub imphash: Option<String>,
     pub sections: Vec<SectionHash>,
+}
+
+/// The Authenticode image hash: SHA-256 over every byte of the file except the checksum
+/// field, the certificate-table entry and the certificate table, which are skipped rather
+/// than zeroed because a signer hashes the file it was handed and only those three ranges
+/// change when the signature is written.
+#[derive(Serialize, Debug, Clone)]
+pub struct Authentihash {
+    pub sha256: String,
+    /// headers hashed, from offset 0 to SizeOfHeaders
+    pub header_bytes: usize,
+    pub sections_hashed: usize,
+    /// extra data after the sections that is still hashed: the overlay up to the certificate table
+    pub extra_bytes: usize,
+    /// the Attribute Certificate Table, excluded from the hash
+    pub certificate_table_bytes: usize,
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -22,9 +43,12 @@ pub struct SectionHash {
 }
 
 pub fn compute(bytes: &[u8], imports: &[Import], sections: &[Section]) -> Hashes {
+    let auth = authentihash(bytes, sections);
     Hashes {
         md5: hex(&md5(bytes)),
         sha256: hex(&sha256(bytes)),
+        authentihash: auth.clone().ok(),
+        authentihash_skipped: auth.err(),
         imphash: imphash(imports).map(|s| hex(&md5(s.as_bytes()))),
         sections: sections.iter().map(|s| {
             // raw_offset + raw_size are u32 fields: a hand-made header can give a
@@ -44,6 +68,88 @@ pub fn compute(bytes: &[u8], imports: &[Import], sections: &[Section]) -> Hashes
             }
         }).collect(),
     }
+}
+
+fn u16_at(b: &[u8], off: usize) -> Option<u16> {
+    b.get(off..off + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn u32_at(b: &[u8], off: usize) -> Option<u32> {
+    b.get(off..off + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// The hash an Authenticode signature covers: every byte of the file except three ranges,
+/// which are skipped rather than replaced with zeros. The three are the optional header's
+/// CheckSum field (4 bytes at e_lfanew + 24 + 64), the whole certificate-table entry in the
+/// data directories (8 bytes, IMAGE_DATA_DIRECTORY[SECURITY] = VirtualAddress and Size, at
+/// e_lfanew + 24 + 96 + 32 for PE32 or e_lfanew + 24 + 112 + 32 for PE32+), and the
+/// Attribute Certificate Table those two fields point at. Everything else is hashed,
+/// including header padding, section data and any overlay before the certificate table,
+/// because a signer hashes the file it was handed and only those three ranges change when
+/// the signature is written. Offsets are the ones in the PE/COFF specification, 5.7.
+pub fn authentihash(bytes: &[u8], sections: &[Section]) -> Result<Authentihash, String> {
+    let lfanew = u32_at(bytes, 0x3C).ok_or("the file is shorter than a DOS header, so there is no e_lfanew")? as usize;
+    if bytes.get(lfanew..lfanew + 4) != Some(&b"PE\0\0"[..]) {
+        return Err(format!("no PE signature at {lfanew:#x}"));
+    }
+    let opt = lfanew + 24;
+    let magic = u16_at(bytes, opt).ok_or("the optional header starts past the end of the file")?;
+    let dirs = match magic {
+        0x10b => opt + 96,
+        0x20b => opt + 112,
+        other => return Err(format!("optional header magic {other:#06x} is neither PE32 nor PE32+")),
+    };
+    let checksum_off = opt + 64;
+    let security_off = dirs + 4 * 8;
+    let size_of_headers = u32_at(bytes, opt + 60).ok_or("SizeOfHeaders is past the end of the file")? as usize;
+    if size_of_headers < security_off + 8 {
+        return Err(format!(
+            "SizeOfHeaders {size_of_headers:#x} does not reach the certificate-table entry at {security_off:#x}, so the header cannot be hashed as the format describes"
+        ));
+    }
+    if size_of_headers > bytes.len() {
+        return Err(format!("SizeOfHeaders {size_of_headers:#x} runs past the end of a {} byte file", bytes.len()));
+    }
+    let cert_off = u32_at(bytes, security_off).unwrap_or(0) as usize;
+    let cert_size = u32_at(bytes, security_off + 4).unwrap_or(0) as usize;
+    let cert_end = cert_off.saturating_add(cert_size);
+    let cert_inside = cert_size > 0 && cert_off >= security_off + 8 && cert_end <= bytes.len();
+
+    let mut skip: Vec<(usize, usize)> = vec![(checksum_off, checksum_off + 4), (security_off, security_off + 8)];
+    if cert_inside {
+        skip.push((cert_off, cert_end));
+    }
+    skip.sort();
+
+    let mut buf: Vec<u8> = Vec::with_capacity(bytes.len().saturating_sub(12 + if cert_inside { cert_size } else { 0 }));
+    let mut pos = 0usize;
+    for (from, to) in skip {
+        if from > pos {
+            buf.extend_from_slice(&bytes[pos..from]);
+        }
+        pos = pos.max(to);
+    }
+    if pos < bytes.len() {
+        buf.extend_from_slice(&bytes[pos..]);
+    }
+
+    let mut note = None;
+    if cert_size == 0 {
+        note = Some("no Attribute Certificate Table is declared, so every byte of the file is covered".to_string());
+    } else if !cert_inside {
+        note = Some(format!(
+            "the certificate-table entry points at {cert_off:#x} for {cert_size} bytes, which is not a range inside this file, so nothing was skipped for it"
+        ));
+    }
+    let raw_sum: usize = sections.iter().filter(|s| s.raw_size > 0).map(|s| s.raw_size as usize).sum();
+    Ok(Authentihash {
+        sha256: hex(&sha256(&buf)),
+        header_bytes: size_of_headers,
+        sections_hashed: sections.iter().filter(|s| s.raw_size > 0).count(),
+        extra_bytes: bytes.len().saturating_sub(cert_end).saturating_add(cert_off.saturating_sub(size_of_headers).saturating_sub(raw_sum)),
+        certificate_table_bytes: cert_size,
+        note,
+    })
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -246,5 +352,90 @@ mod tests {
         ];
         assert_eq!(imphash(&imps).unwrap(), "kernel32.createfilew,ws2_32.ord3");
         assert!(imphash(&[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod authentihash_tests {
+    use super::*;
+    use crate::pe_info;
+
+    fn fixture(name: &str) -> Option<(Vec<u8>, Vec<Section>)> {
+        let path = format!("{}/tests/fixtures/{}", env!("CARGO_MANIFEST_DIR"), name);
+        let bytes = std::fs::read(path).ok()?;
+        let p = pe_info::parse(bytes.clone()).ok()?;
+        Some((bytes, p.sections))
+    }
+
+    fn fields(bytes: &[u8]) -> (usize, usize) {
+        let lfanew = u32_at(bytes, 0x3C).unwrap() as usize;
+        let opt = lfanew + 24;
+        let magic = u16_at(bytes, opt).unwrap();
+        let dirs = if magic == 0x20b { opt + 112 } else { opt + 96 };
+        (opt + 64, dirs + 32)
+    }
+
+    #[test]
+    fn a_signed_fixture_matches_the_value_an_independent_implementation_reports() {
+        let Some((bytes, sections)) = fixture("t64-signed-real.exe") else { return };
+        let a = authentihash(&bytes, &sections).unwrap();
+        assert_eq!(a.sha256, "a8a853fb3edad9644a94b5a2c1ebdb904bfbc1ff8bab3fa182911a3e4ace9035", "{a:?}");
+        assert_eq!(a.certificate_table_bytes, 1780);
+        assert_eq!(authentihash(&bytes, &sections).unwrap().sha256, a.sha256, "the same bytes give the same hash");
+    }
+
+    #[test]
+    fn a_byte_inside_a_section_changes_the_hash() {
+        let Some((bytes, sections)) = fixture("mpress-real.exe") else { return };
+        let before = authentihash(&bytes, &sections).unwrap().sha256;
+        let mut changed = bytes.clone();
+        let s = sections.iter().find(|s| s.raw_size > 0 && (s.raw_offset as usize) < changed.len()).unwrap();
+        changed[s.raw_offset as usize] ^= 0xFF;
+        let after = authentihash(&changed, &sections).unwrap().sha256;
+        assert_ne!(before, after, "a byte inside a hashed section must move the hash");
+    }
+
+    #[test]
+    fn the_checksum_field_and_the_certificate_table_entry_are_skipped() {
+        let Some((bytes, sections)) = fixture("t64-signed-real.exe") else { return };
+        let before = authentihash(&bytes, &sections).unwrap().sha256;
+        let (checksum_off, security_off) = fields(&bytes);
+        let mut changed = bytes.clone();
+        changed[checksum_off] ^= 0xFF;
+        changed[checksum_off + 1] ^= 0xFF;
+        assert_eq!(before, authentihash(&changed, &sections).unwrap().sha256, "the checksum field is not hashed");
+        assert_ne!(u32_at(&bytes, security_off).unwrap(), 0, "this fixture declares a certificate table");
+    }
+
+    #[test]
+    fn the_certificate_table_is_skipped_but_the_overlay_before_it_is_hashed() {
+        let Some((bytes, sections)) = fixture("mpress-real.exe") else { return };
+        let a = authentihash(&bytes, &sections).unwrap();
+        assert!(a.extra_bytes > 0, "this fixture carries an overlay: {a:?}");
+        let mut changed = bytes.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 0xFF;
+        assert_ne!(a.sha256, authentihash(&changed, &sections).unwrap().sha256, "a byte in the overlay is covered");
+        let Some((signed, ssec)) = fixture("t64-signed-real.exe") else { return };
+        let b = authentihash(&signed, &ssec).unwrap();
+        let mut changed = signed.clone();
+        let start = b.certificate_table_bytes;
+        let at = changed.len() - start;
+        changed[at] ^= 0xFF;
+        assert_eq!(b.sha256, authentihash(&changed, &ssec).unwrap().sha256, "a byte in the certificate table is not covered");
+    }
+
+    #[test]
+    fn a_file_whose_headers_cannot_hold_the_certificate_entry_is_refused_not_guessed() {
+        let mut bytes = vec![0u8; 0x40];
+        bytes[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        bytes.extend_from_slice(b"PE\0\0");
+        bytes.extend_from_slice(&[0u8; 20]);
+        let mut opt = vec![0u8; 96];
+        opt[0..2].copy_from_slice(&0x10bu16.to_le_bytes());
+        opt[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes.extend_from_slice(&opt);
+        let err = authentihash(&bytes, &[]).unwrap_err();
+        assert!(err.contains("does not reach the certificate-table entry"), "{err}");
     }
 }
