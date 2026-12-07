@@ -178,6 +178,84 @@ It runs the generators in `tests/fixtures/` and packs the UPX fixtures with `DON
 
 ## 4. Screenshots
 
+Every page below is a live capture of Don on a real sample. Click any image to open it full size.
+
+### Summary
+
+![Don summary page showing the verdict, score and file facts](docs/screenshots/summary-overview.png)
+
+![Summary behaviour section listing process, registry and network activity](docs/screenshots/summary-behavior.png)
+
+![Summary MITRE ATT&CK table with technique IDs and names](docs/screenshots/summary-mitre-attack.png)
+
+![Summary anomalies list showing what the sample does differently from a normal binary](docs/screenshots/summary-anomalies.png)
+
+### Structure
+
+![Structure profile with PE header fields, subsystem, entry point and section count](docs/screenshots/structure-profile.png)
+
+![Structure sections table with permissions, entropy and raw sizes](docs/screenshots/structure-sections.png)
+
+![Structure imports page listing imported DLLs and their functions](docs/screenshots/structure-imports.png)
+
+![Structure resources page listing resource types, languages and sizes](docs/screenshots/structure-resources.png)
+
+![Structure compiler page showing compiler and linker evidence](docs/screenshots/structure-compiler.png)
+
+![Structure advanced page with TLS callbacks, exception data and debug directory entries](docs/screenshots/structure-advanced.png)
+
+### Code
+
+![Code functions list with recovered functions, sizes and call counts](docs/screenshots/code-functions.png)
+
+![Code pseudo-C view of a recovered function](docs/screenshots/code-pseudo-c.png)
+
+![Code interesting APIs list with the APIs that matter for analysis](docs/screenshots/code-interesting-apis.png)
+
+![Code crypto page listing detected crypto constants and algorithms](docs/screenshots/code-crypto.png)
+
+![Code hex view of the raw bytes with the ASCII column](docs/screenshots/code-hex.png)
+
+![Code reverse engineering page with decompiled output](docs/screenshots/code-reverse-engineering.png)
+
+### Data
+
+![Data strings page with a filterable list of extracted strings](docs/screenshots/data-strings.png)
+
+![Data network IOCs page listing extracted URLs, hosts and IP addresses](docs/screenshots/data-network-iocs.png)
+
+![Data rules page showing the signature rules that fired with their evidence](docs/screenshots/data-rules.png)
+
+### Packers
+
+![Packers page showing the MPRESS unpack verdict with recovered imports](docs/screenshots/packers-mpress-verdict.png)
+
+![Packers page showing a successfully unpacked MPRESS sample](docs/screenshots/packers-mpress-unpacked.png)
+
+![Packers page showing a VMProtect sample detected and reported as not unpacked](docs/screenshots/packers-vmprotect-detected.png)
+
+### Views
+
+![Views command views page listing the built-in analysis views](docs/screenshots/views-command-views.png)
+
+![Views graph page with the call graph node and edge table](docs/screenshots/views-graph.png)
+
+![Views call graph page listing callers and callees](docs/screenshots/views-callgraph.png)
+
+![Views cross references page listing every reference to a selected address](docs/screenshots/views-xrefs.png)
+
+### VirusTotal
+
+![VirusTotal page showing the hash lookup, 9 of 54 engines flagging the sample, file details and vendor verdicts](docs/screenshots/virustotal-lookup.png)
+
+### Runtime
+
+![Runtime VM handoff page showing the handoff plan for the selected sample](docs/screenshots/runtime-vm-handoff.png)
+
+### CLI
+
+![CLI command list showing the available Don commands and flags](docs/screenshots/cli-commands.png)
+
 ## 5. The Summary tab
 
 The Summary tab is the first screen of a report. Everything you need for a first look is on one page. It has four smaller tabs: **Overview, Anomalies, Behavior, MITRE ATT&CK**.
