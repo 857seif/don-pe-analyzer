@@ -138,13 +138,44 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
         .corner_radius(6u8)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).size(11.5).strong());
+            // a chip is a label, not a paragraph: a narrow row must move it to
+            // the next line, never break its words into one letter per line
+            ui.add(egui::Label::new(RichText::new(text).color(color).size(11.5).strong()).wrap_mode(egui::TextWrapMode::Extend));
         });
 }
 
 /// content width of the card currently being built (see card_styled)
 fn card_width(ui: &egui::Ui) -> f32 {
     ui.data(|d| d.get_temp::<f32>(egui::Id::new("don_card_w"))).unwrap_or_else(|| ui.available_width())
+}
+
+/// cut a line to the width the card actually gives it, measured in pixels and
+/// with the ellipsis counted inside the budget. A fixed character count is the
+/// wrong unit: it holds at one font size, dpi and theme and strands a tail of a
+/// few characters on the next line at every other one.
+fn fit_px(ui: &egui::Ui, text: &str, size: f32) -> String {
+    let limit = (ui.available_width().min(card_width(ui)) - 6.0).max(40.0);
+    fit_px_at(ui, text, size, limit)
+}
+
+/// same cut against a budget the caller measured itself: a row that already
+/// drew a label has less room than the card does
+fn fit_px_at(ui: &egui::Ui, text: &str, size: f32, limit: f32) -> String {
+    let limit = limit.max(40.0);
+    if mono_w(ui, text, size) <= limit {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('\u{2026}');
+        if mono_w(ui, &cand, size) <= limit { lo = mid } else { hi = mid - 1 }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('\u{2026}');
+    out
 }
 
 /// mono line that breaks anywhere: long hex dumps, signatures and rules stay
@@ -2287,8 +2318,11 @@ fn tab_overview(ui: &mut egui::Ui, a: &Analysis) {
                         kv2(&mut c[r], "Subsystem", &h.subsystem);
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{:<24}", "Characteristics")).size(11.0).color(muted()));
-                        wrap_mono(ui, &trunc(&format!("({})", h.characteristics.join(" | ")), 44), 11.0, fg());
+                        let lab = format!("{:<24}", "Characteristics");
+                        let lw = prop_w(ui, &lab, 11.0);
+                        ui.label(RichText::new(lab).size(11.0).color(muted()));
+                        let rem = (card_width(ui) - lw - 8.0).max(40.0);
+                        wrap_mono(ui, &fit_px_at(ui, &format!("({})", h.characteristics.join(" | ")), 11.0, rem), 11.0, fg());
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{:<24}", "Dll Characteristics")).size(11.0).color(muted()));
@@ -2319,45 +2353,68 @@ fn overview_right_column(ui: &mut egui::Ui, a: &Analysis) {
                         // long levels ("ENCRYPTED / NOT STATICALLY RESOLVABLE") used to
                         // run under the next column: shrink to fit, wrap as a fallback
                         let head_sz = if txt.chars().count() > 26 { 12.5 } else if txt.chars().count() > 18 { 14.5 } else { 17.0 };
-                        ui.horizontal(|ui| {
+                        {
+                            // a score is not a paragraph: it never wraps, and it sits on
+                            // its own line under the level, so a long level can neither
+                            // run into it nor squeeze it into the last few pixels
+                            let score = format!("{}/100", a.verdict.score);
+                            let g = ui.fonts(|f| f.layout_no_wrap(score, egui::FontId::monospace(16.0), col));
+                            let gw = g.size().x;
+                            let row_w = card_width(ui);
                             let mut job = egui::text::LayoutJob::default();
                             job.append(&txt, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(head_sz), color: col, ..Default::default() });
-                            job.wrap = egui::text::TextWrapping {
-                                max_width: (ui.available_width() - 74.0).max(60.0),
-                                break_anywhere: false,
-                                ..Default::default()
-                            };
+                            job.wrap = egui::text::TextWrapping { max_width: (row_w - 6.0).max(60.0), break_anywhere: false, ..Default::default() };
                             ui.label(job);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_space(20.0);
-                                wrap_mono(ui, &format!("{}/100", a.verdict.score), 16.0, col);
+                            ui.horizontal(|ui| {
+                                ui.add_space((row_w - gw - 6.0).max(0.0));
+                                let (rect, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+                                ui.painter().galley(rect.min, g, col);
                             });
-                        });
+                        }
                         ui.horizontal(|ui| {
                             if a.parsed.headers.is_dotnet { chip(ui, ".NET", ACCENT); }
                             if a.parsed.certs.is_empty() { chip(ui, "unsigned", muted()); } else { chip(ui, "cert table*", WARN); }
                         });
                         for r in a.verdict.reasons.iter().take(3) {
-                            wrap_mono(ui, &trunc(r, 46), 11.0, muted());
+                            wrap_mono(ui, &fit_px(ui, r, 11.0), 11.0, muted());
                         }
                         {
                             // the threat assessment: one band, how sure, and the
                             // offsets that pulled the score down
                             let t = &a.verdict.threat;
                             ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
+                            {
                                 let tc = verdict_color(t.level);
-                                chip(ui, &format!("threat: {} {}/100", t.level, t.score), tc);
-                                chip(ui, &format!("{} confidence", t.confidence), muted());
+                                let mut items: Vec<(String, Color32)> = vec![
+                                    (format!("threat: {} {}/100", t.level, t.score), tc),
+                                    (format!("{} confidence", t.confidence), muted()),
+                                ];
                                 if t.behaviours > 0 {
-                                    chip(ui, &format!("{} behaviour(s)", t.behaviours), ACCENT2);
+                                    items.push((format!("{} behaviour(s)", t.behaviours), ACCENT2));
                                 }
-                            });
+                                // a chip is one piece: measure it and start a new row rather
+                                // than let the row cut the last one at the card edge
+                                let row_w = (card_width(ui) - 4.0).max(60.0);
+                                let mut row: Vec<(String, Color32)> = Vec::new();
+                                let mut used = 0.0_f32;
+                                for it in items {
+                                    let w = prop_w(ui, &it.0, 11.5) + 22.0;
+                                    if !row.is_empty() && used + w > row_w {
+                                        ui.horizontal(|ui| { for (t, c) in row.drain(..) { chip(ui, &t, c); ui.add_space(2.0); } });
+                                        used = 0.0;
+                                    }
+                                    used += w;
+                                    row.push(it);
+                                }
+                                if !row.is_empty() {
+                                    ui.horizontal(|ui| { for (t, c) in row.drain(..) { chip(ui, &t, c); ui.add_space(2.0); } });
+                                }
+                            }
                             for b in t.benign_signals.iter().take(2) {
-                                wrap_mono(ui, &trunc(b, 46), 11.0, GOOD);
+                                wrap_mono(ui, &fit_px(ui, b, 11.0), 11.0, GOOD);
                             }
                             for c in t.caveats.iter().take(2) {
-                                wrap_mono(ui, &trunc(c, 46), 11.0, WARN);
+                                wrap_mono(ui, &fit_px(ui, c, 11.0), 11.0, WARN);
                             }
                         }
                     });
