@@ -637,6 +637,13 @@ pub fn is_opaque_full(hot_share: f64, entry_hot: bool, data_hot_big: bool, impor
 }
 
 pub fn analyze(p: &Parsed) -> Verdict {
+    analyze_with_behaviours(p).0
+}
+
+/// The verdict together with the behaviour findings it was scored from, so a caller
+/// that also prints behaviours (triage) takes both from one call instead of running
+/// the whole behaviour pass, string extraction included, a second time.
+pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Behavior>) {
     let mut score = 0u32;
     let mut reasons = Vec::new();
     let mut add = |n: u32, r: String| {
@@ -765,9 +772,13 @@ pub fn analyze(p: &Parsed) -> Verdict {
     } else {
         "normal"
     };
-    let found = crate::strings::extract(&p.bytes, 5);
-    let plain: Vec<String> = found.iter().map(|f| f.text.clone()).collect();
-    let behaviours = crate::behavior::scan_parsed(p, &plain);
+    let s4 = crate::strings::extract(&p.bytes, 4);
+    let found: Vec<crate::strings::Found> = s4
+        .iter()
+        .filter(|f| f.text.len() >= 5)
+        .map(|f| crate::strings::Found { offset: f.offset, encoding: f.encoding, text: f.text.clone() })
+        .collect();
+    let behaviours = crate::behavior::scan_parsed_found(p, &s4);
     let threat = assess(p, &behaviours, &found, opaque, score);
     let mut head = Vec::new();
     head.push(format!(
@@ -783,7 +794,7 @@ pub fn analyze(p: &Parsed) -> Verdict {
     head.extend(threat.benign_signals.iter().cloned());
     head.extend(threat.caveats.iter().map(|c| format!("note: {c}")));
     head.extend(reasons);
-    Verdict { level, score, reasons: head, opaque, threat }
+    (Verdict { level, score, reasons: head, opaque, threat }, behaviours)
 }
 
 /// Fold dynamic evidence into the verdict: a CAPE run on the user's own server

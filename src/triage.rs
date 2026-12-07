@@ -209,9 +209,8 @@ fn triage_core(bytes: &[u8]) -> String {
     };
     let s = strings::extract(&p.bytes, 5);
     let strs: Vec<String> = s.iter().map(|f| f.text.clone()).collect();
-    let v = verdict::analyze(&p);
+    let (v, bs) = verdict::analyze_with_behaviours(&p);
     let pk = packers::detect(&p);
-    let bs = behavior::scan_parsed(&p, &strs);
     let dets = compiler::detect(&p, &s);
     let m = rules::match_default(&p.bytes, Some(&p));
     let (w, label) = rules::verdict(&m);
