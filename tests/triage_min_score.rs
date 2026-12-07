@@ -30,10 +30,10 @@ fn run_bounded(args: &[&str], limit: Duration) -> String {
                 let text = std::fs::read_to_string(&out_path).unwrap_or_default();
                 let _ = std::fs::remove_file(&out_path);
                 println!(
-                    "don {:?}: {:.2}s (limit {:.0}s = {BASELINE_SECS}s baseline x3)",
+                    "don {:?}: {:.2}s (limit {:.0}s)",
                     args,
                     took.as_secs_f64(),
-                    LIMIT.as_secs_f64()
+                    limit.as_secs_f64()
                 );
                 assert!(status.success(), "don {:?} exited with {status}", args);
                 return text;
@@ -44,7 +44,7 @@ fn run_bounded(args: &[&str], limit: Duration) -> String {
                     let _ = child.wait();
                     let _ = std::fs::remove_file(&out_path);
                     panic!(
-                        "don {:?} did not finish within {limit:?} ({BASELINE_SECS}s baseline x3, {:.2}s elapsed): treat this as a hang, not as a slow test",
+                        "don {:?} did not finish within {limit:?} ({:.2}s elapsed): treat this as a hang, not as a slow test",
                         args,
                         start.elapsed().as_secs_f64()
                     );
@@ -110,4 +110,58 @@ fn whole_folder_triage_finishes_inside_the_deadline() {
     let t = run_bounded(&["tests/fixtures", "triage", "--csv"], LIMIT);
     let rows = t.lines().skip(1).count();
     assert!(rows > 50, "the folder triage produced only {rows} rows");
+}
+
+/// A 20 MB PE built at run time: the last section of a small sample is extended over 20 MB
+/// of padding, so the file is a real parseable PE and not a small file with a big declared
+/// size. Written here rather than committed, and removed by the test.
+fn padded_20mb_pe(tag: &str) -> PathBuf {
+    const TARGET: usize = 20 * 1024 * 1024;
+    let mut d = std::fs::read("tests/fixtures/t64.exe").unwrap();
+    assert!(d.len() < TARGET, "the sample is already {TARGET} bytes");
+    let e = u32::from_le_bytes([d[0x3c], d[0x3d], d[0x3e], d[0x3f]]) as usize;
+    assert_eq!(&d[e..e + 4], b"PE\0\0", "sample is not a PE");
+    let nsec = u16::from_le_bytes([d[e + 6], d[e + 7]]) as usize;
+    let optsz = u16::from_le_bytes([d[e + 20], d[e + 21]]) as usize;
+    let opt = e + 24;
+    let secalign = u32::from_le_bytes([d[opt + 32], d[opt + 33], d[opt + 34], d[opt + 35]]) as usize;
+    let last = opt + optsz + (nsec - 1) * 40;
+    let raw_size = u32::from_le_bytes([d[last + 16], d[last + 17], d[last + 18], d[last + 19]]) as usize;
+    let pad = TARGET - d.len();
+    let new_raw = (raw_size + pad) as u32;
+    d[last + 16..last + 20].copy_from_slice(&new_raw.to_le_bytes());
+    let img_off = opt + 56;
+    let img = u32::from_le_bytes([d[img_off], d[img_off + 1], d[img_off + 2], d[img_off + 3]]) as usize;
+    let grown = img + (pad + secalign - 1) / secalign * secalign;
+    d[img_off..img_off + 4].copy_from_slice(&(grown as u32).to_le_bytes());
+    d.resize(TARGET, 0);
+    let p = std::env::temp_dir().join(format!("don_big_{tag}_{}.exe", std::process::id()));
+    std::fs::write(&p, &d).unwrap();
+    p
+}
+
+/// The fixture set jumps from 171 KB to 2.4 MB, so nothing else in the suite would notice a
+/// slowdown that only shows on large files. This one is generated at run time and put behind
+/// the same deadline guard, with a stored baseline measured on the development machine (52 s
+/// for a 20 MB file at this commit, which already includes the ~20 s that autodecode spends on
+/// anything it cannot decode). Three times that is the limit; it is a stored number, not a
+/// multiple of the run in progress, so a real regression fails here.
+const BIG_BASELINE_SECS: u64 = 52;
+
+#[test]
+fn a_twenty_megabyte_pe_finishes_inside_the_deadline() {
+    let f = padded_20mb_pe("big");
+    let path = f.to_str().unwrap().to_string();
+    let len = std::fs::metadata(&f).unwrap().len();
+    assert_eq!(len, 20 * 1024 * 1024, "the generator wrote {len} bytes, not 20 MB");
+    // The size alone proves nothing: a 108 KB image with 20 MB appended after it would pass.
+    // The padding has to be inside the last section, which is what the parser must report and
+    // what "no overlay" confirms.
+    let sec = run(&[&path, "sections"]);
+    assert!(sec.contains(".reloc"), "the padded section is missing from the parse: {sec}");
+    let ov = run(&[&path, "overlay"]);
+    assert!(ov.contains("No overlay"), "the padding landed outside the last section: {ov}");
+    let t = run_bounded(&[&path, "triage"], Duration::from_secs(BIG_BASELINE_SECS * 3));
+    assert!(t.contains("file type"), "no triage output for the 20 MB file: {t}");
+    let _ = std::fs::remove_file(&f);
 }
