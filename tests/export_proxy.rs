@@ -42,7 +42,7 @@ fn report_data<'a>(
     io: &'a strings::Iocs, m: &'a [mitre::MitreHit], sc: &'a mitre::CapabilityScore,
     ss: &'a [stackstr::StackString], pv: &'a [deobf::DecodePreview], ep: &'a netscan::EndpointScan, sf: usize, ah: usize, se: usize,
 ) -> report::ReportData<'a> {
-    report::ReportData { path, p, hashes: h, verdict: v, compiler: dets, packers: pk, net_imports: ni, iocs: io, endpoints: ep, mitre: m, score: sc, stack_strings: ss, stack_functions: sf, api_hits_checked: ah, strings_examined: se, strings_floor: 5, previews: pv, api_sites: &[] }
+    report::ReportData { path, p, hashes: h, verdict: v, compiler: dets, packers: pk, net_imports: ni, iocs: io, endpoints: ep, mitre: m, score: sc, stack_strings: ss, stack_functions: sf, api_hits_checked: ah, strings_examined: se, strings_floor: 5, previews: pv, api_sites: &[], rules: None }
 }
 
 #[test]
