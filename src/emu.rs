@@ -1432,9 +1432,11 @@ pub struct EmuReport {
     /// steps executed inside each section, and the step at which the section was
     /// first entered: where the run actually spent its budget
     pub sec_exec: Vec<(String, u64, Option<u64>)>,
-    /// distinct instruction addresses the run executed inside the image,
-    /// counted before any eviction, so this is the run's coverage and not the
-    /// size of the retained window
+    /// distinct instruction addresses the run executed anywhere - image
+    /// sections and the buffers the stub allocated for itself - counted before
+    /// any eviction, so this is the run's coverage and not the size of the
+    /// retained window. It is the same count the human summary prints, so the
+    /// two never disagree; the per-section split is in sec_exec.
     pub distinct_exec: usize,
     /// the stack pointer range the run used, as (lowest, highest)
     pub esp_range: Option<(u64, u64)>,
@@ -2493,7 +2495,7 @@ impl Emu {
                 .map(|(va, (hits, first, last))| Watch { va: *va, hits: *hits, first_step: *first, last_step: *last })
                 .collect(),
         );
-        r.distinct_exec = self.exec_rips_seen as usize;
+        r.distinct_exec = self.exec_counts_seen as usize;
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
         }
@@ -2824,7 +2826,7 @@ impl Emu {
                 .map(|(va, (hits, first, last))| Watch { va: *va, hits: *hits, first_step: *first, last_step: *last })
                 .collect(),
         );
-        r.distinct_exec = self.exec_rips_seen as usize;
+        r.distinct_exec = self.exec_counts_seen as usize;
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
         }
