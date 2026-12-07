@@ -99,6 +99,10 @@ const WX_CAP: usize = 4096;
 /// post-mortem reads. The distinct counts themselves are taken before any
 /// eviction, so a full window never passes for the run's coverage.
 const EXEC_CAP: usize = 4_000_000;
+/// How many writes the report keeps. The newest are kept, because a post-mortem
+/// asks what the run was doing when it stopped; how many fell out is counted in
+/// write_log_dropped, so a full ring never passes for the run's writes.
+const WRITE_LOG_CAP: usize = 200_000;
 
 /// The fake pointer cookie, one per process width.
 ///
@@ -278,7 +282,9 @@ pub struct Memory {
     /// pages mapped after load, with the instruction that mapped them
     map_log: Vec<(u64, u64)>,
     /// writes after load: (rip, address, first eight bytes as a value)
-    write_log: Vec<(u64, u64, u64, u64)>,
+    write_log: std::collections::VecDeque<(u64, u64, u64, u64)>,
+    /// writes that fell out of the ring
+    write_log_dropped: u64,
     watch: Option<u64>,
     watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     watch_count: u64,
@@ -322,7 +328,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: Vec::new(), watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), img_lo: 0, img_hi: 0, exec_pages: HashSet::new(), data_refs: std::cell::RefCell::new(Vec::new()), data_refs_seen: std::cell::RefCell::new(HashSet::new()), data_refs_dropped: std::cell::Cell::new(0), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: std::collections::VecDeque::new(), write_log_dropped: 0, watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), img_lo: 0, img_hi: 0, exec_pages: HashSet::new(), data_refs: std::cell::RefCell::new(Vec::new()), data_refs_seen: std::cell::RefCell::new(HashSet::new()), data_refs_dropped: std::cell::Cell::new(0), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
     }
 }
 
@@ -467,12 +473,16 @@ impl Memory {
         for i in 0..data.len() as u64 {
             self.mark_written(va + i);
         }
-        if self.cur_rip != 0 && self.write_log.len() < 200_000 {
+        if self.cur_rip != 0 {
             let mut v = 0u64;
             for (i, b) in data.iter().take(8).enumerate() {
                 v |= (*b as u64) << (8 * i);
             }
-            self.write_log.push((self.cur_rip, va, v, data.len() as u64));
+            if self.write_log.len() >= WRITE_LOG_CAP {
+                self.write_log.pop_front();
+                self.write_log_dropped += 1;
+            }
+            self.write_log.push_back((self.cur_rip, va, v, data.len() as u64));
         }
         if self.watch.is_some() {
             let mut pv = 0u64;
@@ -1331,8 +1341,11 @@ pub struct EmuReport {
     /// the stack write ring dropped entries, so an absent write is not proof
     /// that the slot was never written
     pub stop_stack_write_capped: bool,
-    /// the write log hit its cap, so it cannot support a "never written" claim
+    /// the write ring dropped entries, so an absent write in write_log is not
+    /// proof that the address was never written
     pub write_log_capped: bool,
+    /// how many writes fell out of the ring; 0 when write_log is the whole run
+    pub write_log_dropped: u64,
     /// how many 32-bit exception dispatches the emulator actually performed,
     /// which is not the same as whether the seh report has lines in it
     pub seh_dispatches: u64,
@@ -1429,7 +1442,9 @@ pub struct EmuReport {
     pub map_events: Vec<(u64, u64)>,
     /// the last effective addresses of memory operands: (rip, address)
     pub ea_log: Vec<(u64, u64)>,
-    /// writes after load: (rip, address, value, byte count)
+    /// the newest writes after load: (rip, address, value, byte count), oldest
+    /// first, at most 200,000 of them; write_log_dropped counts the ones that
+    /// fell out
     pub write_log: Vec<(u64, u64, u64, u64)>,
     /// every executed step with its pre and post machine state, for the independent audit
     pub step_states: Vec<crate::audit::Step>,
@@ -1929,7 +1944,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2470,12 +2485,13 @@ impl Emu {
             .copied();
         r.stop_stack_write_capped = self.mem.stack_writes_capped;
         r.seh_dispatches = self.seh_used as u64;
-        r.write_log_capped = self.mem.write_log.len() >= 200_000;
+        r.write_log_capped = self.mem.write_log_dropped > 0;
+        r.write_log_dropped = self.mem.write_log_dropped;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
-        r.write_log = self.mem.write_log.clone();
+        r.write_log = self.mem.write_log.iter().copied().collect();
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
@@ -2787,7 +2803,9 @@ impl Emu {
         r.recent = self.recent.iter().copied().collect();
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
-        r.write_log = self.mem.write_log.clone();
+        r.write_log_capped = self.mem.write_log_dropped > 0;
+        r.write_log_dropped = self.mem.write_log_dropped;
+        r.write_log = self.mem.write_log.iter().copied().collect();
         r.watch_hits = self.mem.watch_hits.clone();
         r.watch_count = self.mem.watch_count;
         r.watch_reads = self.watch_reads.borrow().clone();
@@ -7927,7 +7945,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -9375,12 +9393,23 @@ mod tests {
     }
 
     #[test]
-    fn a_full_write_log_says_it_is_capped() {
+    fn a_full_write_log_keeps_the_newest_and_counts_what_it_dropped() {
         let mut e = blob_emu32(&[0xC3]);
-        e.mem.write_log = vec![(0x401000, 0x1000, 1, 4); 200_000];
+        e.mem.write_log = std::collections::VecDeque::from(vec![(0x401000u64, 0x1000u64, 1u64, 4u64); WRITE_LOG_CAP]);
         let (r, _, _, _) = e.run_and_dump(&[]);
-        assert_eq!(r.write_log.len(), 200_000);
-        assert!(r.write_log_capped, "a log at its cap must say so");
+        assert_eq!(r.write_log.len(), WRITE_LOG_CAP, "the ring stays at its cap");
+        assert!(!r.write_log_capped, "a ring that dropped nothing is not capped");
+        assert_eq!(r.write_log_dropped, 0);
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.write_log = std::collections::VecDeque::from(vec![(0x401000u64, 0x1000u64, 1u64, 4u64); WRITE_LOG_CAP]);
+        e.mem.write_log.pop_front();
+        e.mem.write_log.push_back((0x401000, 0x2000, 2, 4));
+        e.mem.write_log_dropped += 1;
+        let (r, _, _, _) = e.run_and_dump(&[]);
+        assert_eq!(r.write_log_dropped, 1, "one write past the cap is counted");
+        assert!(r.write_log_capped, "a ring that dropped a write must say so");
+        assert_eq!(r.write_log.last().map(|w| w.1), Some(0x2000), "the newest write is kept");
+        assert_eq!(r.write_log.first().map(|w| w.1), Some(0x1000), "the oldest of the kept writes is second");
     }
 
     #[test]
