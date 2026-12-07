@@ -40,9 +40,9 @@ impl CheckId {
             CheckId::SectionLayout => "section layout",
             CheckId::SectionWritableExecutable => "writable+executable section",
             CheckId::SectionName => "section name",
-            CheckId::EntryOutsideSections => "entry point placement",
-            CheckId::EntryNonExecutable => "entry point placement",
-            CheckId::EntryLastSection => "entry point placement",
+            CheckId::EntryOutsideSections => "entry point",
+            CheckId::EntryNonExecutable => "entry point",
+            CheckId::EntryLastSection => "entry point",
             CheckId::ImportsRuntimeResolved => "import shape",
             CheckId::NoImports => "import shape",
             CheckId::FewImports => "import shape",
@@ -782,7 +782,7 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
         // as packing evidence flagged every Go binary built with debug info as "likely packed".
         let compressed_debug = lname.starts_with(".zdebug") || lname.starts_with(".debug");
         if let Some((_, packer)) = PACKER_SECTIONS.iter().find(|(n, _)| *n == lname) {
-            led.add(CheckId::PackerSection, 3, format!("section '{}' is typical of {packer}", s.name));
+            led.add(CheckId::PackerSection, 3, format!("'{}', created by {packer}", s.name));
         }
         if s.raw_size == 0 {
             led.not_measured.push(NotMeasured {
@@ -791,30 +791,30 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
             });
         }
         if !compressed_debug && s.entropy > 7.2 && s.raw_size > 512 {
-            led.add(CheckId::SectionEntropy, 2, format!("section '{}' has very high entropy {:.2} (compressed/encrypted data)", s.name, s.entropy));
+            led.add(CheckId::SectionEntropy, 2, format!("'{}' is {:.2}, which is compressed or encrypted data", s.name, s.entropy));
         } else if !compressed_debug && s.entropy > 6.8 && s.executable && s.raw_size > 512 {
-            led.add(CheckId::SectionEntropy, 1, format!("code section '{}' has high entropy {:.2}", s.name, s.entropy));
+            led.add(CheckId::SectionEntropy, 1, format!("'{}' is {:.2} in executable code, which suggests compressed code", s.name, s.entropy));
         }
         if s.raw_size == 0 && s.virtual_size > 0x1000 {
-            led.add(CheckId::SectionLayout, 2, format!("section '{}' is empty on disk but {} bytes in memory (unpacks at runtime)", s.name, s.virtual_size));
+            led.add(CheckId::SectionLayout, 2, format!("'{}' has no data on disk but {} bytes in memory, so it is built at run time", s.name, s.virtual_size));
         } else if s.raw_size > 0 && s.virtual_size > s.raw_size.saturating_mul(10) && s.virtual_size > 0x10000 {
-            led.add(CheckId::SectionLayout, 1, format!("section '{}' virtual size is >10x its raw size", s.name));
+            led.add(CheckId::SectionLayout, 1, format!("'{}' is more than 10x larger in memory than on disk", s.name));
         }
         if s.writable && s.executable {
-            led.add(CheckId::SectionWritableExecutable, 2, format!("section '{}' is writable AND executable", s.name));
+            led.add(CheckId::SectionWritableExecutable, 2, format!("'{}' is both", s.name));
         }
         if s.name.is_empty() || !s.name.chars().all(|c| c.is_ascii_graphic()) {
-            led.add(CheckId::SectionName, 1, "a section has an empty or non-printable name".into());
+            led.add(CheckId::SectionName, 1, "one is empty or not printable".into());
         }
     }
     match p.section_of_rva(p.headers.entry_rva) {
-        None => led.add(CheckId::EntryOutsideSections, 3, format!("entry point RVA 0x{:x} is outside every section", p.headers.entry_rva)),
+        None => led.add(CheckId::EntryOutsideSections, 3, format!("RVA {:#x} is outside every section", p.headers.entry_rva)),
         Some(s) => {
             if !s.executable {
-                led.add(CheckId::EntryNonExecutable, 2, format!("entry point is in non-executable section '{}'", s.name));
+                led.add(CheckId::EntryNonExecutable, 2, format!("sits in the non-executable section '{}'", s.name));
             }
             if p.sections.len() > 1 && p.sections.last().map(|l| l.name == s.name).unwrap_or(false) && p.sections.len() > 2 {
-                led.add(CheckId::EntryLastSection, 1, format!("entry point is in the LAST section '{}' (common for packers)", s.name));
+                led.add(CheckId::EntryLastSection, 1, format!("sits in the last section '{}', which packers favour", s.name));
             }
         }
     }
@@ -822,24 +822,24 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
     let loader = p.imports.iter().any(|i| i.name == "LoadLibraryA" || i.name == "LoadLibraryW")
         && p.imports.iter().any(|i| i.name == "GetProcAddress");
     if n <= 10 && loader {
-        led.add(CheckId::ImportsRuntimeResolved, 2, format!("only {n} imports and they include LoadLibrary+GetProcAddress (imports resolved at runtime)"));
+        led.add(CheckId::ImportsRuntimeResolved, 2, format!("only {n} imports, and they include LoadLibrary+GetProcAddress, so imports are resolved at run time"));
     } else if n == 0 && !p.headers.is_dll {
-        led.add(CheckId::NoImports, 2, "no imports at all".into());
+        led.add(CheckId::NoImports, 2, "none at all".into());
     } else if n <= 10 {
-        led.add(CheckId::FewImports, 1, format!("very few imports ({n})"));
+        led.add(CheckId::FewImports, 1, format!("only {n}"));
     }
     if let Some(tls) = &p.tls {
         if !tls.callbacks.is_empty() {
-            led.add(CheckId::TlsCallbacks, 1, format!("{} TLS callback(s): code runs BEFORE the entry point (packers/injectors use this)", tls.callbacks.len()));
+            led.add(CheckId::TlsCallbacks, 1, format!("{} callback(s): code runs before the entry point", tls.callbacks.len()));
         }
     }
     if let Some(o) = &p.overlay {
         if o.size > 0x8000 && o.entropy > 7.0 {
-            led.add(CheckId::OverlayEntropy, 1, format!("high-entropy overlay appended after the sections ({} bytes, entropy {:.2}) - hidden payload?", o.size, o.entropy));
+            led.add(CheckId::OverlayEntropy, 1, format!("{} bytes at entropy {:.2} appended after the sections - hidden payload?", o.size, o.entropy));
         }
     }
     if p.headers.file_entropy > 7.4 {
-        led.add(CheckId::FileEntropy, 1, format!("whole-file entropy is {:.2}", p.headers.file_entropy));
+        led.add(CheckId::FileEntropy, 1, format!("{:.2} over the whole file", p.headers.file_entropy));
     }
     // --- encrypted / custom crypter -------------------------------------
     // A file whose payload is one big high-entropy blob, with almost no imports
@@ -866,13 +866,13 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
             .collect::<Vec<_>>()
             .join(", ");
         led.add(CheckId::EncryptedPayload, 10, format!(
-                "encrypted payload: {} section(s) at entropy >= 7.2 covering {:.0}% of the file's bytes ({where_})",
+                "{} section(s) at entropy >= 7.2 covering {:.0}% of the file's bytes ({where_})",
                 hot.len(),
                 hot_share * 100.0
             ),
         );
         led.add(CheckId::EncryptedPayloadImports, 2, format!(
-                "only {} import(s) and {} section(s): the real code stays encrypted until the stub decrypts it",
+                "only {} import(s) and {} section(s), so the real code stays encrypted until the stub decrypts it",
                 n,
                 p.sections.len()
             ),
@@ -888,7 +888,7 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
         .map(|h| format!("{} ({})", h.name, h.kind))
         .collect();
     if !named_high.is_empty() {
-        led.add(CheckId::NamedDetection, 5, format!("named detection: {}", named_high.join(", ")));
+        led.add(CheckId::NamedDetection, 5, format!("{}", named_high.join(", ")));
     }
     let level = if opaque {
         "encrypted / not statically resolvable"
