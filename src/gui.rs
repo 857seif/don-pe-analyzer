@@ -802,8 +802,8 @@ struct App {
     view_args: String,
     view_out: Option<Result<String, String>>,
     view_pending: Option<mpsc::Receiver<Result<String, String>>>,
-    unpack_out: Option<Result<String, String>>,
-    unpack_pending: Option<mpsc::Receiver<Result<String, String>>>,
+    unpack_out: Option<Result<crate::unpack::UnpackOutput, String>>,
+    unpack_pending: Option<mpsc::Receiver<Result<crate::unpack::UnpackOutput, String>>>,
     emu_note: Option<String>,
     ai_provider: String,
     ai_model: String,
@@ -2990,7 +2990,7 @@ fn clause_note(s: &str, max: usize) -> String {
 /// recovered. The engines decide what happened; this only states it before the
 /// detail lines, so a reader who never scrolls still learns whether the file
 /// they are looking at was unpacked, and why not when it was not.
-fn unpack_verdict(text: &str) -> (&'static str, Color32, String) {
+fn unpack_verdict(text: &str, files: &[(String, usize)], rebuilt_pe: bool) -> (&'static str, Color32, String) {
     let static_note = text
         .lines()
         .find_map(|l| {
@@ -2998,28 +2998,23 @@ fn unpack_verdict(text: &str) -> (&'static str, Color32, String) {
                 .or_else(|| l.strip_prefix("static recovery recovered nothing: "))
         })
         .map(|s| s.trim().to_string());
-    let rebuilt = text.lines().any(|l| l.starts_with("rebuilt PE:") || l.contains("statically unpacked"));
-    let memory_only = text.contains("the stub did not hand over to a rebuilt PE");
-    let wrote = text.lines().any(|l| l.starts_with("unpacked: "));
     let note = static_note
         .map(|s| format!(" The static pass recovered nothing first: {}", clause_note(&s, 150)))
         .unwrap_or_default();
-    if rebuilt {
+    if files.is_empty() {
+        ("NOT UNPACKED", BAD, format!("No image was written.{note}"))
+    } else if rebuilt_pe {
         ("UNPACKED", GOOD, format!("A rebuilt PE was written next to the original.{note}"))
-    } else if wrote && memory_only {
+    } else {
         (
             "MEMORY IMAGE ONLY",
             WARN,
-            format!("No rebuilt PE. What was written is the memory image at the point the run stopped, not the original program.{note}"),
+            format!("No rebuilt PE. A file was written next to the original, but it is not a rebuilt PE.{note}"),
         )
-    } else if wrote {
-        ("UNPACKED", GOOD, format!("A file was written next to the original.{note}"))
-    } else {
-        ("NOT UNPACKED", BAD, format!("No image was written.{note}"))
     }
 }
 
-fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>, unpack_pending: &mut Option<mpsc::Receiver<Result<String, String>>>, unpack_out: &mut Option<Result<String, String>>) {
+fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>, unpack_pending: &mut Option<mpsc::Receiver<Result<crate::unpack::UnpackOutput, String>>>, unpack_out: &mut Option<Result<crate::unpack::UnpackOutput, String>>) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.columns(2, |cols| {
         slot!(cols, |ui| {
@@ -3031,14 +3026,14 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                 if ui.add_enabled(!busy, egui::Button::new(RichText::new("Unpack").size(15.0).strong())).on_hover_text("unpack the loaded file and write <name>_unpacked next to it").clicked() {
                     let file = a.file.clone();
                     let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_for_gui(&file)); });
+                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_for_gui_output(&file)); });
                     *unpack_pending = Some(rx);
                     *unpack_out = None;
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Unpack with the emulator only")).on_hover_text("skip the static engines and go straight to the interpreted sandbox").clicked() {
                     let file = a.file.clone();
                     let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_emu_for_gui(&file)); });
+                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_emu_for_gui_output(&file)); });
                     *unpack_pending = Some(rx);
                     *unpack_out = None;
                 }
@@ -3049,8 +3044,11 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
             });
             ui.add_space(8.0);
             if let Some(res) = &*unpack_out {
-                let text = match res { Ok(m) => m.as_str(), Err(e) => e.as_str() };
-                let (word, col, sentence) = unpack_verdict(text);
+                let (text, files, rebuilt_pe) = match res {
+                    Ok(o) => (o.text.as_str(), o.files.as_slice(), o.rebuilt_pe),
+                    Err(e) => (e.as_str(), &[] as &[(String, usize)], false),
+                };
+                let (word, col, sentence) = unpack_verdict(text, files, rebuilt_pe);
                 egui::Frame::default()
                     .fill(col.gamma_multiply(0.07))
                     .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.45)))
@@ -3065,7 +3063,7 @@ fn tab_packers(ui: &mut egui::Ui, a: &Analysis, export_msg: &mut Option<String>,
                 ui.add_space(6.0);
                 match res {
                     Ok(m) => {
-                        for (i, line) in m.lines().enumerate() {
+                        for (i, line) in m.text.lines().enumerate() {
                             wrap_mono(ui, &line, 12.0, if i == 0 { GOOD } else { fg() });
                         }
                     }
@@ -4378,7 +4376,7 @@ impl App {
                 if let Some(a) = &self.analysis {
                     let file = a.file.clone();
                     let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_for_gui(&file)); });
+                    std::thread::spawn(move || { let _ = tx.send(crate::unpack::unpack_for_gui_output(&file)); });
                     self.unpack_pending = Some(rx);
                     self.unpack_out = None;
                 }
@@ -4398,7 +4396,7 @@ impl App {
             ui.label(RichText::new(n.as_str()).size(11.5).color(WARN));
         }
         if let Some(Ok(m)) = &self.unpack_out {
-            for (i, line) in m.lines().enumerate() {
+            for (i, line) in m.text.lines().enumerate() {
                 wrap_mono(ui, &line, 12.0, if i == 0 { GOOD } else { fg() });
             }
         }
@@ -6868,6 +6866,31 @@ mod panel_coverage_tests {
         assert!(head.is_none());
         assert_eq!(text, crate::elf_scan::report(b"MZ not an elf at all").trim_end());
         assert!(!text.is_empty());
+    }
+
+    #[test]
+    fn the_unpack_badge_reads_the_files_written_not_the_sentence() {
+        let files = vec![("/tmp/a_unpacked.exe".to_string(), 4096usize)];
+        let text = "emulator: 900 steps, stopped on an unsupported instruction";
+        let (word, _, sentence) = unpack_verdict(text, &files, true);
+        assert_eq!(word, "UNPACKED");
+        assert!(sentence.contains("rebuilt PE"), "{sentence}");
+    }
+
+    #[test]
+    fn a_sentence_naming_a_file_from_an_earlier_run_does_not_set_the_badge() {
+        let text = "unpacked: /tmp/old_run_unpacked.exe\nnothing was recovered, so no file was written.";
+        let (word, _, sentence) = unpack_verdict(text, &[], false);
+        assert_eq!(word, "NOT UNPACKED");
+        assert!(sentence.contains("No image was written"), "{sentence}");
+    }
+
+    #[test]
+    fn a_memory_image_is_not_a_rebuilt_pe_whatever_the_text_says() {
+        let files = vec![("/tmp/a_unpacked.exe".to_string(), 512usize)];
+        let text = "unpacked: /tmp/a_unpacked.exe\nrebuilt PE: 512 bytes, entry RVA 0x1000, headers parse: yes";
+        let (word, _, _) = unpack_verdict(text, &files, false);
+        assert_eq!(word, "MEMORY IMAGE ONLY");
     }
 
     #[test]
