@@ -110,6 +110,17 @@ fn looks_upx(p: &Parsed, bytes: &[u8]) -> bool {
 /// 64-bit samples only
 /// (the interpreter models x86-64). Commercial VM-based protectors will not
 /// reach a clean OEP within the step budget - that is reported, not hidden.
+/// What an unpack wrote, for a caller that shows it rather than reads it: the
+/// text, the files written next to the original with the size each was written
+/// at, and whether the image was handed over as a rebuilt PE. That last is a
+/// fact the file list cannot carry, since a memory image is a file without being
+/// a rebuilt PE. Same shape as casereport::facts.
+pub struct UnpackOutput {
+    pub text: String,
+    pub files: Vec<(String, usize)>,
+    pub rebuilt_pe: bool,
+}
+
 /// Structured form of one emulator-assisted unpack run, so `--json` can print
 /// the same facts the human report states in words.
 #[derive(Debug, Default)]
@@ -1376,7 +1387,7 @@ pub fn unpacked_name(path: &str) -> String {
     }
 }
 
-fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>) -> std::result::Result<String, String> {
+fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>) -> std::result::Result<UnpackOutput, String> {
     let drop = |f: &str| {
         if !f.is_empty() {
             let _ = std::fs::remove_file(f);
@@ -1419,10 +1430,15 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
             if let Some(note) = managed(out) {
                 o.push_str(&format!("\n{note}"));
             }
+            let mut files = vec![(out.to_string(), *size)];
             if let Some(r) = readable(out) {
                 o.push_str(&readable_lines(&r));
+                files.push((r.copy.clone(), r.bytes));
+                if let Ok(m) = std::fs::metadata(&r.report) {
+                    files.push((r.report.clone(), m.len() as usize));
+                }
             }
-            Ok(o)
+            Ok(UnpackOutput { text: o, files, rebuilt_pe: true })
         }
         None => {
             let dump_ok = !facts.output_path.is_empty()
@@ -1448,10 +1464,15 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                 if let Some(note) = managed(out) {
                     o.push_str(&format!("\n{note}"));
                 }
+                let mut files = vec![(out.to_string(), size as usize)];
                 if let Some(r) = readable(out) {
                     o.push_str(&readable_lines(&r));
+                    files.push((r.copy.clone(), r.bytes));
+                    if let Ok(m) = std::fs::metadata(&r.report) {
+                        files.push((r.report.clone(), m.len() as usize));
+                    }
                 }
-                return Ok(o);
+                return Ok(UnpackOutput { text: o, files, rebuilt_pe: false });
             }
             let why = match res {
                 Ok(text) => text.lines().last().unwrap_or("nothing was recovered").to_string(),
@@ -1466,6 +1487,12 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
 }
 
 pub fn unpack_emu_for_gui(path: &str) -> std::result::Result<String, String> {
+    unpack_emu_for_gui_output(path).map(|o| o.text)
+}
+
+/// The same run, returning the files it wrote beside the text: a window reads
+/// the file list instead of parsing the sentence that names them.
+pub fn unpack_emu_for_gui_output(path: &str) -> std::result::Result<UnpackOutput, String> {
     let out = unpacked_name(path);
     let mut facts = UnpackFacts::default();
     let res = unpack_emu_facts(path, None, 20_000_000, &mut facts);
@@ -1473,14 +1500,23 @@ pub fn unpack_emu_for_gui(path: &str) -> std::result::Result<String, String> {
 }
 
 pub fn unpack_for_gui(path: &str) -> std::result::Result<String, String> {
+    unpack_for_gui_output(path).map(|o| o.text)
+}
+
+pub fn unpack_for_gui_output(path: &str) -> std::result::Result<UnpackOutput, String> {
     let out = unpacked_name(path);
     let mut first = String::new();
     match unpack(path, Some(&out)) {
         Ok(m) => {
             if std::fs::metadata(&out).map(|x| x.len() > 0).unwrap_or(false) {
-                return Ok(format!(
-                    "unpacked: {out}\nstatic recovery: {m}\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"
-                ));
+                let size = std::fs::metadata(&out).map(|x| x.len() as usize).unwrap_or(0);
+                return Ok(UnpackOutput {
+                    text: format!(
+                        "unpacked: {out}\nstatic recovery: {m}\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"
+                    ),
+                    files: vec![(out, size)],
+                    rebuilt_pe: true,
+                });
             }
             first = format!("static recovery produced no file: {m}\n");
         }
@@ -1489,7 +1525,7 @@ pub fn unpack_for_gui(path: &str) -> std::result::Result<String, String> {
     let mut facts = UnpackFacts::default();
     let res = unpack_emu_facts(path, None, 20_000_000, &mut facts);
     match keep_rebuilt(path, &out, &facts, &res) {
-        Ok(o) => Ok(format!("{first}{o}")),
+        Ok(o) => Ok(UnpackOutput { text: format!("{first}{}", o.text), files: o.files, rebuilt_pe: o.rebuilt_pe }),
         Err(e) => Err(format!("{first}{e}")),
     }
 }
@@ -3713,6 +3749,47 @@ mod injector_tests {
     }
 
     #[test]
+    #[test]
+    fn the_files_an_unpack_returns_are_the_files_its_text_names() {
+        let dir = std::env::temp_dir().join("don-unpack-files-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("sample.exe");
+        let body = b"MZ a synthetic rebuilt image, never run";
+        std::fs::write(&src, body).unwrap();
+        let out = dir.join("sample_unpacked.exe");
+        let _ = std::fs::remove_file(&out);
+        let mut facts = UnpackFacts::default();
+        facts.rebuilt = Some((src.to_string_lossy().into_owned(), body.len(), 0x1000, true));
+        facts.steps = 12;
+        facts.stop_class = Some(crate::emu::StopClass::CleanExit);
+        facts.stop_reason = "sample called ExitProcess (code 0)".into();
+        let r = keep_rebuilt(src.to_str().unwrap(), out.to_str().unwrap(), &facts, &Ok(String::new())).expect("a rebuilt PE is handed over");
+        assert!(r.rebuilt_pe, "a rebuilt PE is the handover: {}", r.text);
+        assert!(r.text.starts_with(&format!("unpacked: {}", out.display())), "{}", r.text);
+        assert_eq!(r.files[0], (out.to_string_lossy().into_owned(), body.len()), "the first file is the one the unpacked line names");
+        for (f, n) in &r.files {
+            assert!(r.text.contains(f.as_str()), "the text names every file returned; {f} ({n} bytes) is not in {}", r.text);
+        }
+
+        let dump = dir.join("sample.bin");
+        std::fs::write(&dump, [0u8; 8]).unwrap();
+        let out2 = dir.join("sample_unpacked2.exe");
+        let _ = std::fs::remove_file(&out2);
+        let mut facts = UnpackFacts::default();
+        facts.output_path = dump.to_string_lossy().into_owned();
+        facts.steps = 40;
+        facts.stop_class = Some(crate::emu::StopClass::StackError);
+        facts.stop_reason = "the stack did not hold what the code expected".into();
+        let r = keep_rebuilt(src.to_str().unwrap(), out2.to_str().unwrap(), &facts, &Err(anyhow::anyhow!("no entry point"))).expect("a memory image is still a file");
+        assert!(!r.rebuilt_pe, "a memory image is not a rebuilt PE: {}", r.text);
+        assert!(r.text.starts_with(&format!("unpacked: {}", out2.display())), "{}", r.text);
+        assert_eq!(r.files[0].0, out2.to_string_lossy(), "the first file is the one the unpacked line names");
+        assert!(r.text.contains("the stub did not hand over to a rebuilt PE"), "the sentence the window reads keeps its form: {}", r.text);
+        for (f, _) in &r.files {
+            assert!(r.text.contains(f.as_str()), "the text names every file returned; {f} is not in {}", r.text);
+        }
+    }
+
     #[test]
     fn gui_unpack_names_the_output_and_writes_nothing_when_it_fails() {
         assert_eq!(unpacked_name("/tmp/a/petite.exe"), "/tmp/a/petite_unpacked.exe");
