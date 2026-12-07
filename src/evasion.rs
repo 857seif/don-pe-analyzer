@@ -16,21 +16,52 @@ fn matches_at(d: &[u8], i: usize, pat: &[Option<u8>]) -> bool {
     i + pat.len() <= d.len() && pat.iter().enumerate().all(|(k, b)| b.map(|x| x == d[i + k]).unwrap_or(true))
 }
 
-/// (count, first offset) of a wildcard pattern across the given byte ranges of `bytes`.
-pub fn count_pattern(bytes: &[u8], ranges: &[(usize, usize)], pattern: &str) -> (usize, usize) {
-    let pat = parse_pat(pattern);
-    let first = pat[0];
-    let (mut n, mut at) = (0usize, 0usize);
+/// (count, first offset) of each pattern across the given byte ranges of `bytes`,
+/// found in one pass over the ranges instead of one pass per pattern. A pattern is
+/// checked at an offset only when its first fixed byte matches there, so a byte that
+/// starts no pattern costs one table lookup. A pattern that begins with a wildcard is
+/// checked at every offset.
+fn count_patterns(bytes: &[u8], ranges: &[(usize, usize)], patterns: &[&str]) -> Vec<(usize, usize)> {
+    let pats: Vec<Vec<Option<u8>>> = patterns.iter().map(|p| parse_pat(p)).collect();
+    let mut first: [Vec<u16>; 256] = std::array::from_fn(|_| Vec::new());
+    let mut always: Vec<u16> = Vec::new();
+    for (i, pat) in pats.iter().enumerate() {
+        match pat.first() {
+            Some(Some(b)) => first[*b as usize].push(i as u16),
+            _ => always.push(i as u16),
+        }
+    }
+    let starts: [bool; 256] = std::array::from_fn(|i| !first[i].is_empty());
+    let mut out = vec![(0usize, 0usize); pats.len()];
     for &(s, e) in ranges {
         let e = e.min(bytes.len());
         if s >= e { continue; }
         let d = &bytes[s..e];
         for i in 0..d.len() {
-            if let Some(f) = first { if d[i] != f { continue; } }
-            if matches_at(d, i, &pat) { if n == 0 { at = s + i; } n += 1; }
+            if starts[d[i] as usize] {
+                for &pi in &first[d[i] as usize] {
+                    let pi = pi as usize;
+                    if matches_at(d, i, &pats[pi]) {
+                        if out[pi].0 == 0 { out[pi].1 = s + i; }
+                        out[pi].0 += 1;
+                    }
+                }
+            }
+            for &pi in &always {
+                let pi = pi as usize;
+                if matches_at(d, i, &pats[pi]) {
+                    if out[pi].0 == 0 { out[pi].1 = s + i; }
+                    out[pi].0 += 1;
+                }
+            }
         }
     }
-    (n, at)
+    out
+}
+
+/// (count, first offset) of a wildcard pattern across the given byte ranges of `bytes`.
+pub fn count_pattern(bytes: &[u8], ranges: &[(usize, usize)], pattern: &str) -> (usize, usize) {
+    count_patterns(bytes, ranges, &[pattern])[0]
 }
 
 struct Op { name: &'static str, category: &'static str, pats: &'static [&'static str], min: usize, mitre: &'static str, conf: &'static str, why: &'static str }
@@ -187,26 +218,52 @@ pub fn scan_parts(i: &ScanInput) -> Vec<Behavior> {
     let bytes = i.bytes;
     let rng = i.ranges;
     let all = [(0usize, bytes.len())];
-    // opcode patterns
+    // opcode patterns: every pattern of every enabled op, plus the PEB shapes, in one pass
+    let mut want: Vec<&Op> = Vec::new();
     for op in OPS {
         if op.why.is_empty() || i.dotnet { continue; }
-        let mut total = 0; let mut first = 0; let mut ev = Vec::new();
-        for pat in op.pats {
-            let (n, at) = count_pattern(bytes, rng, pat);
-            if n > 0 { if total == 0 { first = at; } total += n; if ev.len() < 3 { ev.push(format!("{pat} x{n}")); } }
+        want.push(op);
+    }
+    let peb_pats = [
+        "64 A1 30 00 00 00 8B ?? 0C",
+        "64 8B ?? 30 8B ?? 0C",
+        "64 8B ?? 30 00 00 00 8B ?? 0C",
+        "65 48 8B 04 25 60 00 00 00 48 8B ?? 18",
+        "65 48 8B ?? 25 60 00 00 00 48 8B ?? 18",
+    ];
+    let mut pats: Vec<&str> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
+    for (oi, op) in want.iter().enumerate() {
+        for p in op.pats { pats.push(p); owner.push(oi); }
+    }
+    let peb_base = pats.len();
+    pats.extend_from_slice(&peb_pats);
+    let res = count_patterns(bytes, rng, &pats);
+    let mut per_op: Vec<(usize, usize, Vec<String>)> = vec![(0, 0, Vec::new()); want.len()];
+    for (k, &oi) in owner.iter().enumerate() {
+        let (n, at) = res[k];
+        if n > 0 {
+            let (total, first, ev) = &mut per_op[oi];
+            if *total == 0 { *first = at; }
+            *total += n;
+            if ev.len() < 3 { ev.push(format!("{} x{n}", pats[k])); }
         }
+    }
+    for (oi, op) in want.iter().enumerate() {
+        let (total, first, mut ev) = std::mem::take(&mut per_op[oi]);
         if total >= op.min && total > 0 {
             ev.insert(0, format!("first at file offset {first:#x}"));
             out.push(b(op.category, op.name, ev, op.mitre, op.why, op.conf));
         }
     }
     // FNV: both constants anywhere
-    let fnv1 = count_pattern(bytes, &all, "C5 9D 1C 81").0 > 0;
-    let fnv2 = count_pattern(bytes, &all, "93 01 00 01").0 > 0;
+    let fnv = count_patterns(bytes, &all, &["C5 9D 1C 81", "93 01 00 01"]);
+    let fnv1 = fnv[0].0 > 0;
+    let fnv2 = fnv[1].0 > 0;
     if fnv1 && fnv2 { out.push(b("api hashing", "FNV-1a constants (string / API hashing)", vec!["0x811C9DC5".into(), "0x01000193".into()], "T1027.007", "FNV offset basis and prime: often used to hash API or string names; also common in ordinary hash tables", "low")); }
     // PEB walk (module list)
-    let peb_x86 = count_pattern(bytes, rng, "64 A1 30 00 00 00 8B ?? 0C").0 + count_pattern(bytes, rng, "64 8B ?? 30 8B ?? 0C").0 + count_pattern(bytes, rng, "64 8B ?? 30 00 00 00 8B ?? 0C").0;
-    let peb_x64 = count_pattern(bytes, rng, "65 48 8B 04 25 60 00 00 00 48 8B ?? 18").0 + count_pattern(bytes, rng, "65 48 8B ?? 25 60 00 00 00 48 8B ?? 18").0;
+    let peb_x86 = res[peb_base].0 + res[peb_base + 1].0 + res[peb_base + 2].0;
+    let peb_x64 = res[peb_base + 3].0 + res[peb_base + 4].0;
     if peb_x86 + peb_x64 > 0 {
         out.push(b("api hashing", "PEB loader-list walk", vec![format!("{} site(s)", peb_x86 + peb_x64)], "T1027.007", "reads the PEB module list directly to find kernel32/ntdll without imports: classic shellcode and hash-resolver front end", "high"));
     }
