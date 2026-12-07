@@ -883,8 +883,30 @@ fn check_one(img: &Image, run: &RunFacts, t: &Transfer) -> Handover {
     };
     checks.push(Check { name: "f, the run does not come back to the transfer target", pass: f_pass, detail: f_detail, decides: true });
     // g decides: program code reaches the world outside itself, a dispatcher does not.
-    let data_after: Vec<&(u64, u64, Vec<u8>)> = run.data_refs.as_ref().map(|v| v.iter().filter(|(s, _, _)| *s > t.step).collect()).unwrap_or_default();
-    let (g_pass, g_detail) = if api_after > 0 || !data_after.is_empty() {
+    // A read set that all became code is the decoder's own bytes, so a read after the
+    // transfer is not the program reading data: the evidence g would rest on is void,
+    // and a check whose evidence is void cannot certify anything. The same equality the
+    // virtualized-entry branch uses decides it, and an API call after the transfer is
+    // evidence g can still stand on.
+    let read_total = run.data_refs.as_ref().map(|v| v.len() as u64 + run.data_refs_dropped);
+    let reads_all_became_code = read_total.is_some()
+        && run.data_refs_became_code > 0
+        && read_total == Some(run.data_refs_became_code);
+    let data_after: Vec<&(u64, u64, Vec<u8>)> = if reads_all_became_code {
+        Vec::new()
+    } else {
+        run.data_refs.as_ref().map(|v| v.iter().filter(|(s, _, _)| *s > t.step).collect()).unwrap_or_default()
+    };
+    let (g_pass, g_detail) = if reads_all_became_code && api_after == 0 {
+        (
+            Some(false),
+            format!(
+                "no API call after step {}, and every image address the run read ({}) was executed afterwards, so those reads are the decoder's own bytes and not the program reading data",
+                t.step,
+                read_total.unwrap_or(0)
+            ),
+        )
+    } else if api_after > 0 || !data_after.is_empty() {
         let first = data_after.first().map(|(s, va, b)| {
             format!(
                 ", and it read image data at {} at step {}{}",
@@ -2325,6 +2347,46 @@ mod tests {
         let j = journal(&img, &vec![0u8; 0x400], &run);
         assert!(!j.virtualized, "the code read image data, so it is not an interpreter that never does");
         assert!(!j.text().contains("The protector virtualizes the entry"));
+    }
+
+    #[test]
+    fn a_read_set_that_all_became_code_certifies_no_entry() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_1006, 1, Some(101), Some(101)),
+            ]),
+            data_refs: Some(vec![(400, 0x1_400A_4000, b"encoded".to_vec())]),
+            data_refs_became_code: 1,
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(!h.certified, "the only reads became code, so g cannot certify on them: {h:?}");
+        let text = journal(&img, &vec![0u8; 0x400], &run).text();
+        assert!(text.contains("none certified"), "{text}");
+        assert!(text.contains("the decoder's own bytes and not the program reading data"), "{text}");
+    }
+
+    #[test]
+    fn a_read_set_that_stayed_data_still_certifies() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &TRAMP)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            watched: Some(vec![
+                (0x1_400A_1000, 1, Some(100), Some(100)),
+                (0x1_400A_1006, 1, Some(101), Some(101)),
+            ]),
+            data_refs: Some(vec![(400, 0x1_400A_4000, b"license".to_vec())]),
+            ..Default::default()
+        };
+        let h = handover(&img, &run).expect("handover");
+        assert!(h.certified, "a table that stayed data is what g is for: {h:?}");
     }
 
     #[test]
