@@ -89,6 +89,10 @@ const PAGE: u64 = 0x1000;
 /// 256 addresses were not enough: the PECompact cmd sample filled all 256 before
 /// its first 20 million steps, so the cap was hiding the rest of the run.
 const DATA_REFS_CAP: usize = 4096;
+/// How many distinct addresses a run records as write-then-execute events. Per
+/// address, because the first execution at an address is the hand-off moment; a
+/// decryption loop would otherwise fill the list with repeats of one address.
+const WX_CAP: usize = 4096;
 
 /// The fake pointer cookie, one per process width.
 ///
@@ -1336,8 +1340,21 @@ pub struct EmuReport {
     /// how many transfers the cap dropped from the middle
     pub transfers_dropped: u64,
     /// write-then-execute events as (step, address, length); None when the run
-    /// kept no counts, Some(empty) when it kept them and none happened
+    /// kept no counts, Some(empty) when it kept them and none happened.
+    ///
+    /// One event per distinct address: the step is the first execution of an
+    /// instruction whose first byte the run had written, the address is where it
+    /// ran, and the length is that instruction's length, so a reader knows how
+    /// much of the written bytes ran. Repeats of an address add nothing - the
+    /// hand-off happens once - and a decryption loop would otherwise fill the
+    /// list with the same address. The list keeps the first 4,096 distinct
+    /// addresses and `wx_dropped` counts the rest, because the earliest hand-off
+    /// is the one a reader is looking for and a capped list must not read as a
+    /// complete one.
     pub wx_events: Option<Vec<(u64, u64, u64)>>,
+    /// distinct addresses that fell past the wx_events cap; 0 when the list is
+    /// the whole set
+    pub wx_dropped: u64,
     /// the first bytes at each address a reader needs after the run, snapshotted
     /// while memory still exists
     pub code_at: Vec<(u64, Vec<u8>)>,
@@ -1466,6 +1483,13 @@ pub struct Emu {
     transfers_tail: std::collections::VecDeque<Transfer>,
     /// how many recorded transfers the cap dropped from the middle
     transfers_dropped: u64,
+    /// addresses at which the run has already executed a byte it wrote, so a
+    /// loop over written code records the hand-off once
+    wx_seen: HashSet<u64>,
+    /// write-then-execute events as (step, address, instruction length)
+    wx_events: Vec<(u64, u64, u64)>,
+    /// distinct addresses that fell past WX_CAP
+    wx_dropped: u64,
     /// addresses a reader asked to be counted: every recorded transfer target
     /// and the bytes after it
     watch_set: HashSet<u64>,
@@ -1868,7 +1892,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -1895,6 +1919,9 @@ impl Emu {
             transfers_head: Vec::new(),
             transfers_tail: std::collections::VecDeque::new(),
             transfers_dropped: 0,
+            wx_seen: HashSet::new(),
+            wx_events: Vec::new(),
+            wx_dropped: 0,
             watch_set: HashSet::new(),
             watch_counts: HashMap::new(),
             last_exec_page: u64::MAX,
@@ -2359,6 +2386,8 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.wx_events = Some(self.wx_events.clone());
+        r.wx_dropped = self.wx_dropped;
         r.data_refs_dropped = self.mem.data_refs_dropped.get();
         r.data_refs = Some(
             self.mem
@@ -2675,6 +2704,8 @@ impl Emu {
         r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
         r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
         r.transfers_dropped = self.transfers_dropped;
+        r.wx_events = Some(self.wx_events.clone());
+        r.wx_dropped = self.wx_dropped;
         r.data_refs_dropped = self.mem.data_refs_dropped.get();
         r.data_refs = Some(
             self.mem
@@ -3254,6 +3285,13 @@ impl Emu {
             self.report.stop_class = Some(StopClass::UnsupportedInstruction);
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
             return;
+        }
+        if self.mem.was_written(rip) && self.wx_seen.insert(rip) {
+            if self.wx_events.len() < WX_CAP {
+                self.wx_events.push((self.steps, rip, ins.len() as u64));
+            } else {
+                self.wx_dropped += 1;
+            }
         }
         let (kind, mut imm) = crate::packer_tail::classify(&ins);
         if kind == crate::packer_tail::PUSH_MEM {
@@ -7791,7 +7829,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -7815,6 +7853,9 @@ mod tests {
             transfers_head: Vec::new(),
             transfers_tail: std::collections::VecDeque::new(),
             transfers_dropped: 0,
+            wx_seen: HashSet::new(),
+            wx_events: Vec::new(),
+            wx_dropped: 0,
             watch_set: HashSet::new(),
             watch_counts: HashMap::new(),
             last_exec_page: u64::MAX,
@@ -9143,6 +9184,22 @@ mod tests {
         let _ = e.mem.read(0x0040_0000, 1).unwrap();
         let _ = e.mem.read(0x0040_0000 + DATA_REFS_CAP as u64, 1).unwrap();
         assert_eq!(e.mem.data_refs_dropped.get(), over as u64, "a repeat read of a dropped address is not counted again");
+    }
+
+    #[test]
+    fn running_a_byte_the_run_wrote_is_one_write_then_execute_event() {
+        let mut e = blob_emu32(&[0x90, 0xC3]);
+        e.mem.mark_written(0x0040_1000);
+        e.step();
+        assert_eq!(e.wx_events.len(), 1, "executing a byte the run wrote is recorded");
+        assert_eq!(e.wx_events[0].1, 0x0040_1000);
+        assert_eq!(e.wx_events[0].2, 1, "the length is the instruction that ran, not a padded word");
+        e.cpu.rip = 0x0040_1000;
+        e.step();
+        assert_eq!(e.wx_events.len(), 1, "a second execution of the same address adds nothing");
+        e.cpu.rip = 0x0040_1001;
+        e.step();
+        assert_eq!(e.wx_events.len(), 1, "a byte the run did not write is not a write-then-execute event");
     }
 
     #[test]
