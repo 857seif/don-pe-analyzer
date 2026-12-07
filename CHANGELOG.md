@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1 - 2026-12-07
+
+- The fixed-width tables keep long names inside their own column.
+
 ## 2.0.0 - 2026-12-07
 
 The release the window, the emulator's report and the unpack path were waiting for.

@@ -58,6 +58,8 @@ jobs:
           cd dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a -tzip "../don-${{ matrix.target }}.zip" ./* > /dev/null
+            # The name the posts already link to: one exe at the top level, as v1.0 shipped it.
+            7z a -tzip "../don.zip" ./don.exe > /dev/null
           else
             zip -r "../don-${{ matrix.target }}.zip" .
           fi
@@ -66,4 +68,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: don-${{ matrix.target }}.zip
-          draft: true
+
+      - name: Attach don.zip on Windows, for the links already in posts
+        if: runner.os == 'Windows'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: don.zip
