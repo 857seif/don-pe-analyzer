@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Don — static file analysis with the evidence attached</title>
+<meta name="description" content="Don is a static analyzer for Windows programs and many other file types. It never runs the file, and every verdict shows the evidence behind it.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230D0F14'/%3E%3Ctext x='16' y='22' font-family='system-ui' font-size='16' font-weight='700' fill='%2309D4D5' text-anchor='middle'%3ED%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="#top">
+      <span class="brand-mark">D</span>
+      <span class="brand-name">Don</span>
+      <span class="brand-ver">2.0</span>
+    </a>
+    <nav class="nav">
+      <a href="demo.html" data-i18n="nav.demo">Live demo</a>
+      <a href="#features" data-i18n="nav.features">Features</a>
+      <a href="#screens" data-i18n="nav.screens">Screens</a>
+      <a href="#safety" data-i18n="nav.safety">Safety</a>
+      <a href="#cli" data-i18n="nav.cli">CLI</a>
+      <a href="#download" data-i18n="nav.download">Download</a>
+    </nav>
+    <details class="mnav">
+      <summary aria-label="Menu"><span class="mnav-bars"></span></summary>
+      <div class="mnav-panel">
+        <a href="demo.html" data-i18n="nav.demo">Live demo</a>
+        <a href="#features" data-i18n="nav.features">Features</a>
+        <a href="#screens" data-i18n="nav.screens">Screens</a>
+        <a href="#safety" data-i18n="nav.safety">Safety</a>
+        <a href="#cli" data-i18n="nav.cli">CLI</a>
+        <a href="#download" data-i18n="nav.download">Download</a>
+      </div>
+    </details>
+    <div class="header-actions">
+      <div class="lang" role="group" aria-label="Language">
+        <button type="button" class="lang-btn is-active" data-set-lang="en">EN</button>
+        <button type="button" class="lang-btn" data-set-lang="ru">RU</button>
+      </div>
+      <a class="btn btn-ghost" href="https://github.com/857seif/don-pe-analyzer" target="_blank" rel="noopener">
+        <span data-i18n="nav.star">Star on GitHub</span>
+      </a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="hero-glow"></div>
+    <div class="wrap hero-inner">
+      <div class="hero-copy">
+        <p class="eyebrow" data-i18n="hero.eyebrow">Static analysis for Windows programs and 9 other file types</p>
+        <h1 data-i18n="hero.title">Know what a file is before you run it.</h1>
+        <p class="lede" data-i18n="hero.lede">Don reads the bytes and tells you what the file is, how it is built, what it could do, and why it reached that verdict. It never executes the sample. Every score is a named rule with the evidence printed next to it.</p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="https://github.com/857seif/don-pe-analyzer/releases/latest/download/don.zip">
+            <span data-i18n="hero.download">Download don.zip</span>
+          </a>
+          <a class="btn btn-demo" href="demo.html" data-i18n="hero.demo">Try it in the browser</a>
+          <a class="btn btn-outline" href="https://github.com/857seif/don-pe-analyzer" target="_blank" rel="noopener" data-i18n="hero.repo">View the source</a>
+        </div>
+        <p class="hero-note" data-i18n="hero.note">GPL-2.0 or later. Windows and Linux builds. No account, no telemetry, no cloud.</p>
+      </div>
+      <div class="hero-shot">
+        <div class="window">
+          <div class="window-bar"><span></span><span></span><span></span><em data-i18n="hero.win">summary — overview</em></div>
+          <img src="img/summary-overview.png" width="1920" height="1080" alt="Don summary tab" fetchpriority="high">
+        </div>
+      </div>
+    </div>
+    <div class="wrap stats">
+      <div class="stat"><b>72</b><span data-i18n="stat.cmds">command line commands</span></div>
+      <div class="stat"><b>32</b><span data-i18n="stat.tabs">analysis tabs</span></div>
+      <div class="stat"><b>13</b><span data-i18n="stat.views">focused views</span></div>
+      <div class="stat"><b>0</b><span data-i18n="stat.runs">samples executed</span></div>
+    </div>
+  </section>
+
+  <section class="section" id="principles">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker" data-i18n="principles.kicker">The three ideas behind everything</p>
+        <h2 data-i18n="principles.title">Static, honest, explainable</h2>
+      </div>
+      <div class="cards three">
+        <article class="card">
+          <div class="card-icon">01</div>
+          <h3 data-i18n="principles.a.title">Static means no execution</h3>
+          <p data-i18n="principles.a.body">Don parses bytes. It decodes headers, tables, strings, code and embedded data. It never starts the program, never loads it into a process, and never opens a document in its application.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">02</div>
+          <h3 data-i18n="principles.b.title">Capability is not proof</h3>
+          <p data-i18n="principles.b.body">A finding such as a debugger check or a process injection import means the file contains the means to do something. It does not mean the file did it, and Don says so in its own output.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">03</div>
+          <h3 data-i18n="principles.c.title">Every verdict is explainable</h3>
+          <p data-i18n="principles.c.body">Scores come from named rules and named findings. The why command and the Triage panel list the reasons, so a false alarm can be judged by a person instead of trusted or ignored.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="features">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker" data-i18n="features.kicker">What is inside</p>
+        <h2 data-i18n="features.title">Every tab answers a different question</h2>
+        <p class="section-sub" data-i18n="features.sub">The app is organised the way triage actually happens: first the verdict, then the structure, then the code, then the data, then what a runtime would do.</p>
+      </div>
+
+      <div class="feature">
+        <div class="feature-text">
+          <p class="feature-tag" data-i18n="f.summary.tag">Summary</p>
+          <h3 data-i18n="f.summary.title">The verdict, with its reasons</h3>
+          <ul>
+            <li data-i18n="f.summary.1">File cards for size, architecture, compiler and entropy, then the full PE header.</li>
+            <li data-i18n="f.summary.2">A rules score and an API capability score, each traceable to the rule that produced it.</li>
+            <li data-i18n="f.summary.3">Interesting strings and APIs, hashes including imphash and ssdeep, top MITRE ATT&amp;CK techniques, network indicators.</li>
+            <li data-i18n="f.summary.4">Anomalies and behaviour findings that never invent a sentence the modules did not produce.</li>
+          </ul>
+        </div>
+        <div class="feature-shot"><div class="window"><img src="img/summary-mitre-attack.png" width="1920" height="1080" alt="MITRE ATT&amp;CK tab" loading="lazy"></div></div>
+      </div>
+
+      <div class="feature reverse">
+        <div class="feature-text">
+          <p class="feature-tag" data-i18n="f.structure.tag">Structure</p>
+          <h3 data-i18n="f.structure.title">How the file is built, down to the bytes</h3>
+          <ul>
+            <li data-i18n="f.structure.1">Sections with entropy and flags, imports grouped by module, resources, TLS callbacks, relocations, certificates.</li>
+            <li data-i18n="f.structure.2">A compiler and linker verdict built from evidence rather than a guess.</li>
+            <li data-i18n="f.structure.3">Packer and protector detection for about 32 families, with the stub section analysis and decode-key candidates shown beside the name.</li>
+            <li data-i18n="f.structure.4">Unpacking for UPX and MPRESS, and an emulator-assisted path that rebuilds a PE from the image a stub produced.</li>
+          </ul>
+        </div>
+        <div class="feature-shot"><div class="window"><img src="img/packers-mpress-verdict.png" width="1920" height="1080" alt="Packers tab" loading="lazy"></div></div>
+      </div>
+
+      <div class="feature">
+        <div class="feature-text">
+          <p class="feature-tag" data-i18n="f.code.tag">Code</p>
+          <h3 data-i18n="f.code.title">Disassembly a person can read</h3>
+          <ul>
+            <li data-i18n="f.code.1">Function recovery by recursive descent, with addresses, sizes and the APIs each function touches.</li>
+            <li data-i18n="f.code.2">Pseudo-C with structure recovery: if, while, stack variables and call arguments.</li>
+            <li data-i18n="f.code.3">Interesting APIs grouped by capability: injection, anti-debug, crypto, persistence.</li>
+            <li data-i18n="f.code.4">Crypto and encoding identification from constant tables, base64 and crypto API imports, plus a hex view with the ASCII column.</li>
+          </ul>
+        </div>
+        <div class="feature-shot"><div class="window"><img src="img/code-pseudo-c.png" width="1920" height="1080" alt="Pseudo-C tab" loading="lazy"></div></div>
+      </div>
+
+      <div class="feature reverse">
+        <div class="feature-text">
+          <p class="feature-tag" data-i18n="f.data.tag">Data</p>
+          <h3 data-i18n="f.data.title">Strings, indicators and rules that fired</h3>
+          <ul>
+            <li data-i18n="f.data.1">Strings with the section each one came from, and a single search box across every page.</li>
+            <li data-i18n="f.data.2">Network indicators: URLs, hosts and addresses found in imports and strings.</li>
+            <li data-i18n="f.data.3">Bundled signature rules with the evidence under each match, and a known-good list for false positives.</li>
+            <li data-i18n="f.data.4">A diff page for comparing two files, and YARA generation from the file's own strings.</li>
+          </ul>
+        </div>
+        <div class="feature-shot"><div class="window"><img src="img/data-rules.png" width="1920" height="1080" alt="Rules tab" loading="lazy"></div></div>
+      </div>
+
+      <div class="feature">
+        <div class="feature-text">
+          <p class="feature-tag" data-i18n="f.runtime.tag">Runtime</p>
+          <h3 data-i18n="f.runtime.title">What a stub does, without running it</h3>
+          <ul>
+            <li data-i18n="f.runtime.1">An instruction interpreter inside Don, with fake files, registry and network, that steps through a stub and reports every API call it made.</li>
+            <li data-i18n="f.runtime.2">Write-then-execute detection, the memory image the stub produced, and the reason the run stopped.</li>
+            <li data-i18n="f.runtime.3">Optional upload to your own CAPE server, only after you confirm it.</li>
+            <li data-i18n="f.runtime.4">A VM hand-off package with a checklist for an isolated machine that Don never touches.</li>
+          </ul>
+        </div>
+        <div class="feature-shot"><div class="window"><img src="img/packers-mpress-unpacked.png" width="1920" height="1080" alt="Unpack result" loading="lazy"></div></div>
+      </div>
+
+      <div class="feature reverse">
+        <div class="feature-text">
+          <p class="feature-tag" data-i18n="f.views.tag">Views</p>
+          <h3 data-i18n="f.views.title">Thirteen focused reports, one click each</h3>
+          <ul>
+            <li data-i18n="f.views.1">Control flow graph, whole-file call graph, switch tables, dead code, xrefs and cross-references in strings.</li>
+            <li data-i18n="f.views.2">Build timeline, similarity against another file, ransomware variant report, known-good check.</li>
+            <li data-i18n="f.views.3">Batch mode over a folder, and VM correlation.</li>
+            <li data-i18n="f.views.4">Each view runs the same engine as the command line, so the window and the terminal print identical output.</li>
+          </ul>
+        </div>
+        <div class="feature-shot"><div class="window"><img src="img/views-graph.png" width="1920" height="1080" alt="Graph view" loading="lazy"></div></div>
+      </div>
+    </div>
+  </section>
+
+
+  <section class="section" id="screens">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker" data-i18n="screens.kicker">The whole app</p>
+        <h2 data-i18n="screens.title">Every page, as it ships</h2>
+        <p class="section-sub" data-i18n="screens.sub">Captured from the release build on a real sample. No mockups, no retouching, nothing added to a frame.</p>
+      </div>
+      <div class="gallery">
+        <figure class="shot"><a href="img/summary-overview.png" target="_blank" rel="noopener"><img src="img/summary-overview.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.summary-overview">Summary — the verdict, PE header and hashes</figcaption></figure>
+        <figure class="shot"><a href="img/summary-behavior.png" target="_blank" rel="noopener"><img src="img/summary-behavior.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.summary-behavior">Summary — behaviour findings</figcaption></figure>
+        <figure class="shot"><a href="img/summary-mitre-attack.png" target="_blank" rel="noopener"><img src="img/summary-mitre-attack.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.summary-mitre-attack">Summary — MITRE ATT&amp;CK techniques</figcaption></figure>
+        <figure class="shot"><a href="img/summary-anomalies.png" target="_blank" rel="noopener"><img src="img/summary-anomalies.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.summary-anomalies">Summary — structural anomalies</figcaption></figure>
+        <figure class="shot"><a href="img/structure-profile.png" target="_blank" rel="noopener"><img src="img/structure-profile.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.structure-profile">Structure — the integrity checklist</figcaption></figure>
+        <figure class="shot"><a href="img/structure-sections.png" target="_blank" rel="noopener"><img src="img/structure-sections.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.structure-sections">Structure — sections and entropy</figcaption></figure>
+        <figure class="shot"><a href="img/structure-imports.png" target="_blank" rel="noopener"><img src="img/structure-imports.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.structure-imports">Structure — imports by module</figcaption></figure>
+        <figure class="shot"><a href="img/structure-resources.png" target="_blank" rel="noopener"><img src="img/structure-resources.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.structure-resources">Structure — resources</figcaption></figure>
+        <figure class="shot"><a href="img/structure-compiler.png" target="_blank" rel="noopener"><img src="img/structure-compiler.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.structure-compiler">Structure — compiler and linker evidence</figcaption></figure>
+        <figure class="shot"><a href="img/structure-advanced.png" target="_blank" rel="noopener"><img src="img/structure-advanced.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.structure-advanced">Structure — advanced checks</figcaption></figure>
+        <figure class="shot"><a href="img/packers-mpress-verdict.png" target="_blank" rel="noopener"><img src="img/packers-mpress-verdict.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.packers-mpress-verdict">Packers — MPRESS named at high confidence</figcaption></figure>
+        <figure class="shot"><a href="img/packers-mpress-unpacked.png" target="_blank" rel="noopener"><img src="img/packers-mpress-unpacked.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.packers-mpress-unpacked">Packers — the rebuilt PE after unpacking</figcaption></figure>
+        <figure class="shot"><a href="img/packers-vmprotect-detected.png" target="_blank" rel="noopener"><img src="img/packers-vmprotect-detected.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.packers-vmprotect-detected">Packers — a VMProtect sample, detected not claimed</figcaption></figure>
+        <figure class="shot"><a href="img/code-functions.png" target="_blank" rel="noopener"><img src="img/code-functions.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.code-functions">Code — function recovery</figcaption></figure>
+        <figure class="shot"><a href="img/code-pseudo-c.png" target="_blank" rel="noopener"><img src="img/code-pseudo-c.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.code-pseudo-c">Code — pseudo-C with structure recovery</figcaption></figure>
+        <figure class="shot"><a href="img/code-interesting-apis.png" target="_blank" rel="noopener"><img src="img/code-interesting-apis.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.code-interesting-apis">Code — APIs grouped by capability</figcaption></figure>
+        <figure class="shot"><a href="img/code-crypto.png" target="_blank" rel="noopener"><img src="img/code-crypto.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.code-crypto">Code — crypto and encoding</figcaption></figure>
+        <figure class="shot"><a href="img/code-hex.png" target="_blank" rel="noopener"><img src="img/code-hex.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.code-hex">Code — hex view</figcaption></figure>
+        <figure class="shot"><a href="img/code-reverse-engineering.png" target="_blank" rel="noopener"><img src="img/code-reverse-engineering.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.code-reverse-engineering">Code — what it takes to read the file</figcaption></figure>
+        <figure class="shot"><a href="img/data-strings.png" target="_blank" rel="noopener"><img src="img/data-strings.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.data-strings">Data — strings by section</figcaption></figure>
+        <figure class="shot"><a href="img/data-network-iocs.png" target="_blank" rel="noopener"><img src="img/data-network-iocs.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.data-network-iocs">Data — network indicators</figcaption></figure>
+        <figure class="shot"><a href="img/data-rules.png" target="_blank" rel="noopener"><img src="img/data-rules.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.data-rules">Data — signature rules that fired</figcaption></figure>
+        <figure class="shot"><a href="img/runtime-vm-handoff.png" target="_blank" rel="noopener"><img src="img/runtime-vm-handoff.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.runtime-vm-handoff">Runtime — VM hand-off package</figcaption></figure>
+        <figure class="shot"><a href="img/views-command-views.png" target="_blank" rel="noopener"><img src="img/views-command-views.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.views-command-views">Views — the thirteen reports</figcaption></figure>
+        <figure class="shot"><a href="img/views-graph.png" target="_blank" rel="noopener"><img src="img/views-graph.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.views-graph">Views — control flow graph</figcaption></figure>
+        <figure class="shot"><a href="img/views-callgraph.png" target="_blank" rel="noopener"><img src="img/views-callgraph.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.views-callgraph">Views — whole-file call graph</figcaption></figure>
+        <figure class="shot"><a href="img/views-xrefs.png" target="_blank" rel="noopener"><img src="img/views-xrefs.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.views-xrefs">Views — cross-references</figcaption></figure>
+        <figure class="shot"><a href="img/virustotal-lookup.png" target="_blank" rel="noopener"><img src="img/virustotal-lookup.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.virustotal-lookup">VirusTotal — hash lookup, nothing uploaded</figcaption></figure>
+        <figure class="shot"><a href="img/cli-commands.png" target="_blank" rel="noopener"><img src="img/cli-commands.png" width="1920" height="1080" alt="" loading="lazy"></a><figcaption data-i18n="cap.cli-commands">CLI — every command in one page</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="safety">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker" data-i18n="safety.kicker">Safety model</p>
+        <h2 data-i18n="safety.title">What Don does, and what it refuses to do</h2>
+      </div>
+      <div class="table-wrap">
+        <table class="safety-table">
+          <thead>
+            <tr>
+              <th data-i18n="safety.col1">Topic</th>
+              <th data-i18n="safety.col2">What Don does</th>
+              <th data-i18n="safety.col3">What Don never does</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-i18n="safety.r1a">Opening a file</td>
+              <td data-i18n="safety.r1b">Reads the bytes and parses them</td>
+              <td data-i18n="safety.r1c">Runs it, loads it as a library, or calls its code</td>
+            </tr>
+            <tr>
+              <td data-i18n="safety.r2a">Unpacking</td>
+              <td data-i18n="safety.r2b">Decodes open formats itself and writes a new file next to the original</td>
+              <td data-i18n="safety.r2c">Runs the unpacked program. The new file is only re-parsed</td>
+            </tr>
+            <tr>
+              <td data-i18n="safety.r3a">Emulation</td>
+              <td data-i18n="safety.r3b">Interprets instructions one at a time inside Don, with a fake environment</td>
+              <td data-i18n="safety.r3c">Executes the file as a real process on your CPU</td>
+            </tr>
+            <tr>
+              <td data-i18n="safety.r4a">Archives</td>
+              <td data-i18n="safety.r4b">Extracts entries in memory and scans them</td>
+              <td data-i18n="safety.r4c">Writes archive contents to disk unless you ask for an extract option</td>
+            </tr>
+            <tr>
+              <td data-i18n="safety.r5a">VirusTotal</td>
+              <td data-i18n="safety.r5b">Sends the SHA-256 hash for a lookup</td>
+              <td data-i18n="safety.r5c">Uploads the file unless you press the separate upload button</td>
+            </tr>
+            <tr>
+              <td data-i18n="safety.r6a">CAPE server</td>
+              <td data-i18n="safety.r6b">Uploads only to your own server, only after you confirm</td>
+              <td data-i18n="safety.r6c">Upload anywhere else, or run the file on your machine</td>
+            </tr>
+            <tr>
+              <td data-i18n="safety.r7a">API keys</td>
+              <td data-i18n="safety.r7b">Stores the keys you type in a local config file</td>
+              <td data-i18n="safety.r7c">Send them anywhere except the service they belong to, or print one in full</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="safety-note" data-i18n="safety.note">Analyze unknown files on a machine you can afford to lose, or inside an isolated virtual machine with networking off, and use static tools such as Don first.</p>
+    </div>
+  </section>
+
+  <section class="section" id="formats">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker" data-i18n="formats.kicker">Beyond PE</p>
+        <h2 data-i18n="formats.title">One tool, ten file types</h2>
+        <p class="section-sub" data-i18n="formats.sub">The type is decided from the content, not from the extension, and Don tells you when the name and the content disagree.</p>
+      </div>
+      <div class="chips">
+        <span class="chip" data-i18n="fmt.pe">Windows PE — exe, dll, sys</span>
+        <span class="chip" data-i18n="fmt.scripts">Scripts — VBS, JS, PowerShell, batch</span>
+        <span class="chip" data-i18n="fmt.java">Java — class and jar</span>
+        <span class="chip" data-i18n="fmt.py">Python — PyInstaller and pyc</span>
+        <span class="chip" data-i18n="fmt.electron">Electron — asar packages</span>
+        <span class="chip" data-i18n="fmt.elf">Linux ELF</span>
+        <span class="chip" data-i18n="fmt.apk">Android APK</span>
+        <span class="chip" data-i18n="fmt.office">Office documents</span>
+        <span class="chip" data-i18n="fmt.installers">Installers</span>
+        <span class="chip" data-i18n="fmt.zip">ZIP archives, scanned in memory</span>
+      </div>
+      <div class="cards three gap-top">
+        <article class="card">
+          <h3 data-i18n="packers.d.title">Decoded</h3>
+          <p data-i18n="packers.d.body">UPX including a scrambled header, and MPRESS 2.12 to 2.19 with the LZMAT stub. The image is rebuilt, imports are restored and the entry point is put back.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="packers.r.title">Repaired</h3>
+          <p data-i18n="packers.r.body">Entry point and imports recovered on stubs that end in a known transfer shape. The code is still packed, and Don says so rather than calling it unpacked.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="packers.n.title">Named</h3>
+          <p data-i18n="packers.n.body">About 32 families recognised from section names, body markers and entry stubs. A name with one signal is a lead, and the interface prints it as one.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="cli">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker" data-i18n="cli.kicker">Command line</p>
+        <h2 data-i18n="cli.title">The same engine, in a terminal</h2>
+        <p class="section-sub" data-i18n="cli.sub">Everything the window shows is a command you can script. The window runs the same code, so a view and the matching command print identical output.</p>
+      </div>
+      <div class="code-card">
+        <div class="window-bar"><span></span><span></span><span></span><em>don</em></div>
+        <pre><code>don sample.exe triage
+don sample.exe info
+don sample.exe packers
+don sample.exe unpack --emu
+don sample.exe functions --with-apis
+don sample.exe graph --dot
+don sample.exe case --out report/
+don folder/ triage --csv --recursive</code></pre>
+      </div>
+      <p class="cli-note" data-i18n="cli.note">72 commands cover triage, headers, sections, imports, resources, certificates, unpacking, emulation, IOC export, YARA generation, batch folders and case reports.</p>
+    </div>
+  </section>
+
+  <section class="section" id="download">
+    <div class="wrap">
+      <div class="cta-card">
+        <div class="cta-text">
+          <h2 data-i18n="dl.title">Take it for a run</h2>
+          <p data-i18n="dl.sub">Download the current release, point it at a file you already know, and read the reasons behind the verdict. If it earns a place in your toolkit, a star helps other analysts find it.</p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="https://github.com/857seif/don-pe-analyzer/releases/latest/download/don.zip" data-i18n="dl.zip">Download don.zip</a>
+            <a class="btn btn-outline" href="https://github.com/857seif/don-pe-analyzer/releases/latest" target="_blank" rel="noopener" data-i18n="dl.release">Release page</a>
+            <a class="btn btn-outline" href="https://github.com/857seif/don-pe-analyzer" target="_blank" rel="noopener" data-i18n="dl.repo">Repository</a>
+          </div>
+        </div>
+        <div class="cta-side">
+          <div class="star-box">
+            <p class="star-label" data-i18n="dl.star">If Don saved you an hour, say so with a star</p>
+            <a class="btn btn-star" href="https://github.com/857seif/don-pe-analyzer" target="_blank" rel="noopener">
+              <span class="star-glyph">★</span>
+              <span data-i18n="dl.starBtn">Star the repository</span>
+            </a>
+            <p class="star-note" data-i18n="dl.starNote">No account needed to read the code. No telemetry, no ads, no paid tier.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="demo">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker" data-i18n="demo.kicker">Live demo</p>
+        <h2 data-i18n="demo.title">Click through the app before you download</h2>
+        <p class="section-sub" data-i18n="demo.sub">A working replica of the window, built from two real analysis runs. Switch modules and tabs, open either file, read the same panels the program prints. Nothing runs in your browser and no sample is executed.</p>
+      </div>
+      <div class="feature">
+        <div class="feature-text">
+          <ul>
+            <li data-i18n="demo.1">Summary, Structure, Code, Data, Runtime, Views and VirusTotal, with the same tabs and panels.</li>
+            <li data-i18n="demo.2">Two files: a synthetic PE written to exercise every panel, and the VMProtect test sample with its real VirusTotal lookup.</li>
+            <li data-i18n="demo.3">The command line reference, every command with a copy button.</li>
+          </ul>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="demo.html" data-i18n="demo.cta">Open the live demo</a>
+          </div>
+        </div>
+        <div class="feature-shot">
+          <a class="preview" href="demo.html">
+            <span class="window"><img src="img/code-functions.png" width="1920" height="1080" alt="Don code tab" loading="lazy"></span>
+            <span class="preview-label" data-i18n="demo.hover">Open emulator</span>
+          </a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-inner">
+    <div class="foot-brand">
+      <span class="brand-mark">D</span>
+      <div>
+        <p class="foot-name">Don</p>
+        <p class="foot-tag" data-i18n="foot.tag">Static analysis with the evidence attached.</p>
+      </div>
+    </div>
+    <div class="foot-links">
+      <a href="https://github.com/857seif/don-pe-analyzer" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/857seif/don-pe-analyzer/releases/latest" target="_blank" rel="noopener" data-i18n="foot.release">Releases</a>
+      <a href="https://github.com/857seif/don-pe-analyzer/blob/main/LICENSE" target="_blank" rel="noopener">GPL-2.0</a>
+    </div>
+    <p class="foot-copy" data-i18n="foot.copy">GPL-2.0 or later. Built for analysts who want to see the working.</p>
+  </div>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
