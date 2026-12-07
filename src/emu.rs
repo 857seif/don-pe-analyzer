@@ -103,6 +103,10 @@ const EXEC_CAP: usize = 4_000_000;
 /// asks what the run was doing when it stopped; how many fell out is counted in
 /// write_log_dropped, so a full ring never passes for the run's writes.
 const WRITE_LOG_CAP: usize = 200_000;
+/// How many executed steps the report keeps as (step, rip). The newest are kept,
+/// because the question a ring answers is what the run was doing when it stopped;
+/// how many fell out is counted, so a full ring never passes for the whole run.
+const EXEC_RING_CAP: usize = 200_000;
 
 /// The fake pointer cookie, one per process width.
 ///
@@ -1442,6 +1446,13 @@ pub struct EmuReport {
     pub map_events: Vec<(u64, u64)>,
     /// the last effective addresses of memory operands: (rip, address)
     pub ea_log: Vec<(u64, u64)>,
+    /// the newest executed steps as (step, rip), oldest first, at most 200,000 of
+    /// them; exec_ring_dropped counts the ones that fell out, so a full ring never
+    /// passes for the whole run
+    pub exec_ring: Vec<(u64, u64)>,
+    /// how many steps fell out of the execution ring; 0 when the ring holds the
+    /// whole run
+    pub exec_ring_dropped: u64,
     /// the newest writes after load: (rip, address, value, byte count), oldest
     /// first, at most 200,000 of them; write_log_dropped counts the ones that
     /// fell out
@@ -1485,7 +1496,14 @@ struct GuestCall {
     dispatcher: u64,
 }
 
+
 pub struct Emu {
+    /// the newest executed steps as (step, rip), oldest first
+    exec_ring: std::collections::VecDeque<(u64, u64)>,
+    /// steps that fell out of the ring
+    exec_ring_dropped: u64,
+    /// how many steps the ring keeps; EXEC_RING_CAP in a run, small in a test
+    exec_ring_cap: usize,
     pub mem: Memory,
     pub cpu: Cpu,
     pub bits: u8,
@@ -1944,7 +1962,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: Vec::new(), exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2070,6 +2088,9 @@ impl Emu {
             in_handler: false,
             seh_step: 0,
             handler_faults: 0,
+            exec_ring: std::collections::VecDeque::new(),
+            exec_ring_dropped: 0,
+            exec_ring_cap: EXEC_RING_CAP,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             watch_reads: std::cell::RefCell::new(Vec::new()),
@@ -2489,6 +2510,8 @@ impl Emu {
         r.write_log_dropped = self.mem.write_log_dropped;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
+        r.exec_ring = self.exec_ring.iter().copied().collect();
+        r.exec_ring_dropped = self.exec_ring_dropped;
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.iter().copied().collect();
@@ -2801,6 +2824,8 @@ impl Emu {
         }
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
+        r.exec_ring = self.exec_ring.iter().copied().collect();
+        r.exec_ring_dropped = self.exec_ring_dropped;
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log_capped = self.mem.write_log_dropped > 0;
@@ -2964,6 +2989,11 @@ impl Emu {
         self.mem.last_read.set(None);
         self.mem.last_read_rip.set(None);
         let rip = self.cpu.rip;
+        if self.exec_ring.len() >= self.exec_ring_cap {
+            self.exec_ring.pop_front();
+            self.exec_ring_dropped += 1;
+        }
+        self.exec_ring.push_back((self.steps, rip));
         let page = rip / PAGE;
         if page != self.last_exec_page {
             self.mem.exec_pages.insert(page);
@@ -7945,7 +7975,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: Vec::new(), exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -8033,6 +8063,9 @@ mod tests {
             in_handler: false,
             seh_step: 0,
             handler_faults: 0,
+            exec_ring: std::collections::VecDeque::new(),
+            exec_ring_dropped: 0,
+            exec_ring_cap: EXEC_RING_CAP,
             recent: std::collections::VecDeque::new(),
             ea_log: std::cell::RefCell::new(std::collections::VecDeque::new()),
             watch_reads: std::cell::RefCell::new(Vec::new()),
@@ -9390,6 +9423,20 @@ mod tests {
         e.cpu.regs[RCX] = 4;
         e.step();
         assert!(!e.cpu.cf && !e.cpu.of, "a product that fits clears CF and OF");
+    }
+
+    #[test]
+    fn the_execution_ring_keeps_the_newest_steps_and_counts_the_rest() {
+        let mut e = blob_emu32(&[0x90, 0x90, 0xC3]);
+        e.exec_ring_cap = 2;
+        e.step();
+        e.step();
+        assert_eq!(e.exec_ring.len(), 2, "the ring holds the cap");
+        assert_eq!(e.exec_ring_dropped, 0, "nothing dropped yet");
+        e.step();
+        assert_eq!(e.exec_ring.len(), 2, "the ring stays at the cap");
+        assert_eq!(e.exec_ring_dropped, 1, "the oldest step is counted as dropped");
+        assert_eq!(e.exec_ring.back().map(|r| r.1), Some(0x0040_1002), "the newest step is kept");
     }
 
     #[test]
