@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.2 - 2026-12-07
+
+- The Linux build now runs on glibc 2.35 and newer.
+- --version reports the real version.
+
 ## 2.0.1 - 2026-12-07
 
 - The fixed-width tables keep long names inside their own column.

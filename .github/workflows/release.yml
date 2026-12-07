@@ -22,7 +22,7 @@ jobs:
         include:
           - os: windows-latest
             target: windows-x86_64
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: linux-x86_64
     steps:
       - uses: actions/checkout@v4

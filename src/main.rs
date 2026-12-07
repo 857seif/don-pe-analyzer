@@ -5,7 +5,7 @@ use don::{vmcorr, vmhandoff, authenticode, carve, anomaly, behavior, crypto, deo
 use serde_json::json;
 
 #[derive(Parser)]
-#[command(name = "don", version = "v1", about = "Static PE analyzer. Never executes the file.")]
+#[command(name = "don", version = env!("CARGO_PKG_VERSION"), about = "Static PE analyzer. Never executes the file.")]
 struct Cli {
     /// Path to the PE file (.exe / .dll / .sys)
     file: String,
