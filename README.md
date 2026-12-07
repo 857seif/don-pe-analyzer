@@ -178,11 +178,13 @@ It runs the generators in `tests/fixtures/` and packs the UPX fixtures with `DON
 
 ## 4. Video guide
 
-Thirteen videos are planned. When one is published it is placed in the section it covers, and until then this document says nothing about it. Narration is in English, and every video uses harmless test files that were built for teaching.
+Thirteen walkthrough videos are planned and none is published yet. The first, the complete tour, is being recorded now and will go into section 1 when it is ready. When a video is published it is placed in the section it covers. Narration is in English, and every video uses harmless test files that were built for teaching.
 
 The shooting script for all 13 - which sample to open, what to click, what to say, and how long each beat runs - is in [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md). Page copy for the project page is in [`docs/LANDING.md`](docs/LANDING.md).
 
-| # | Video | Covers | Section |
+What follows is the plan for the series, not a list of published videos.
+
+| # | Planned video | Covers | Section |
 |---|---|---|---|
 | 1 | Complete tour of Don | Quick tour of every area | 1 to 4 |
 | 2 | Summary and Structure tabs | Summary and Structure | 5, 6 |
@@ -446,7 +448,7 @@ What comes back is shown in the tab and in the HTML, Markdown and JSON exports:
 
 **The server address and token** live in the config file, which is written `0600` on unix, so other accounts on the machine cannot read the token.
 
-This feature needs your own server and was not tested against a real CAPE server, so the videos show only the setup screen. Uploads are plain `http` to your server, with no TLS, so keep it on a network you trust.
+This feature needs your own server and was not tested against a real CAPE server, so the walkthrough will show only the setup screen. Uploads are plain `http` to your server, with no TLS, so keep it on a network you trust.
 
 ### 9.3 VM hand-off
 
@@ -454,11 +456,11 @@ VM hand-off prepares a package (a checklist and a SHA-256 manifest) for an **iso
 
 ### 9.4 Live
 
-Live lists the network connections of processes already running on **your own** computer (process id, protocol, local and remote address, state). It does not run the file. In the videos the rows are hidden for privacy.
+Live lists the network connections of processes already running on **your own** computer (process id, protocol, local and remote address, state). It does not run the file. In the walkthrough the rows will be hidden for privacy.
 
 ### 9.5 Memory
 
-Memory reads regions of a running process that you choose. It may need special permissions, and the videos show the layout only.
+Memory reads regions of a running process that you choose. It may need special permissions, and the walkthrough will show the layout only.
 
 
 
@@ -2886,7 +2888,7 @@ Usage: `don <FILE> live [OPTIONS]`
 
 None of these run unless you set them up, and none of them run the file on your computer.
 
-| Feature | What it needs | What is sent | Status in the videos |
+| Feature | What it needs | What is sent | What the walkthrough will show |
 |---|---|---|---|
 | `vt` / VirusTotal tab | Your own VirusTotal API key | SHA-256 hash only. The file only with `--upload --yes` (or the separate GUI button) | Shown as setup screen |
 | `dynamic` / Dynamic tab | Your own CAPE server and token (`--server`, `--token` or `DON_CAPE_TOKEN`, or the config file) | The file, only to your server, only with `--yes`; `--task <id>` collects a report and sends nothing | Help screen only, not tested against a real server |
@@ -2930,7 +2932,7 @@ Don decides the type from the content and says when the name disagrees (for exam
 | Android APK | Permissions (for example reading and sending SMS), program calls that load extra code, embedded payloads, URLs | `triage` |
 | Office documents (`.docm`, `.rtf`) | Auto-run macros, macros that start PowerShell, remote template links, old Equation Editor objects. A static text scan: nothing is opened or run | `triage` |
 | NSIS / Inno installers | Recognized from text and structure; the installer name is shown by Compiler | `compiler`, `triage` |
-| .NET | Metadata overview and CIL listing commands exist (`dotnet`, `il`). No .NET sample was available for the demo videos, so these are described but not demonstrated | `dotnet`, `il` |
+| .NET | Metadata overview and CIL listing commands exist (`dotnet`, `il`). There is no .NET sample in the fixtures, so these are described but not demonstrated | `dotnet`, `il` |
 
 
 

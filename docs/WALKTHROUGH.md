@@ -1,4 +1,4 @@
-# Recording pack: the 13 walkthrough videos
+# Recording pack: the 13 planned walkthrough videos
 
 This file is the shooting script for the videos listed in README section 4. It is
 written so a recording session needs no decisions: what to open, what to click,
