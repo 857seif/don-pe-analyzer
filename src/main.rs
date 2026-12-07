@@ -1868,82 +1868,35 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            if false {
-                let mut facts = unpack::UnpackFacts::default();
-                match unpack::unpack_emu_facts(&cli.file, output.as_deref(), steps.unwrap_or(20_000_000), &mut facts) {
-                    Ok(text) => {
-                        if cli.json {
-                            println!("{}", serde_json::to_string_pretty(&json!({
-                                "file": facts.file,
-                                "output": {"path": facts.output_path, "bytes": facts.output_bytes},
-                                "steps": facts.steps,
-                                "stop_reason": facts.stop_reason,
-                                "oep": {
-                                    "va": facts.oep_va.map(|v| format!("{v:#x}")),
-                                    "rva": facts.oep_rva.map(|v| format!("{v:#x}")),
-                                    "shape": facts.oep_shape,
-                                },
-                                "write_then_execute_events": facts.write_then_execute_events,
-                                "rebuilt": facts.rebuilt.as_ref().map(|(p, sz, entry, parses)| json!({
-                                    "path": p, "bytes": sz, "entry_rva": format!("{entry:#x}"), "headers_parse": parses,
-                                })),
-                                "imports": facts.imports.map(|(m, f)| json!({"modules": m, "functions": f})),
-                                "imports_note": facts.imports_note,
-                                "recovered": facts.recovered.iter().map(|(p, sz, from)| json!({
-                                    "path": p, "bytes": sz, "from": from,
-                                })).collect::<Vec<_>>(),
-                                "inner_layers": facts.inner_layers,
-                                "report": text,
-                            }))?);
-                        } else {
-                            println!("unpacked -> {text}");
+            match unpack::unpack(&cli.file, output.as_deref()) {
+                Ok(p) => {
+                    let known = unpack::vmp_static_family(&p);
+                    if cli.json {
+                        let mut obj = unpack::static_unpack_json(&cli.file, output.as_deref())
+                            .unwrap_or_else(|| serde_json::json!({"report": p.clone()}));
+                        if let Some((name, reason)) = known {
+                            obj["family"] = serde_json::json!({"name": name, "reason": reason});
                         }
-                    }
-                    Err(e) => {
-                        let refused = unpack::is_refusal(&e.to_string());
-                        let why = format!("not extracted: {e}");
-                        if let Some(line) = unpack::families_line_with(&cli.file, Some(&why)) {
+                        println!("{}", serde_json::to_string_pretty(&obj)?);
+                    } else {
+                        println!("{p}");
+                        let outcome = unpack::unpack_outcome(&p);
+                        if let Some(line) = unpack::families_line_with_known(&cli.file, Some(outcome), known) {
                             println!("{line}");
-                        }
-                        if refused {
-                            println!("unpack: {e}");
-                        } else {
-                            eprintln!("unpack: {e}");
-                            std::process::exit(1);
                         }
                     }
                 }
-            } else {
-                match unpack::unpack(&cli.file, output.as_deref()) {
-                    Ok(p) => {
-                        let known = unpack::vmp_static_family(&p);
-                        if cli.json {
-                            let mut obj = unpack::static_unpack_json(&cli.file, output.as_deref())
-                                .unwrap_or_else(|| serde_json::json!({"report": p.clone()}));
-                            if let Some((name, reason)) = known {
-                                obj["family"] = serde_json::json!({"name": name, "reason": reason});
-                            }
-                            println!("{}", serde_json::to_string_pretty(&obj)?);
-                        } else {
-                            println!("{p}");
-                            let outcome = unpack::unpack_outcome(&p);
-                            if let Some(line) = unpack::families_line_with_known(&cli.file, Some(outcome), known) {
-                                println!("{line}");
-                            }
-                        }
+                Err(e) => {
+                    let refused = unpack::is_refusal(&e.to_string());
+                    let why = format!("not extracted: {e}");
+                    if let Some(line) = unpack::families_line_with(&cli.file, Some(&why)) {
+                        println!("{line}");
                     }
-                    Err(e) => {
-                        let refused = unpack::is_refusal(&e.to_string());
-                        let why = format!("not extracted: {e}");
-                        if let Some(line) = unpack::families_line_with(&cli.file, Some(&why)) {
-                            println!("{line}");
-                        }
-                        if refused {
-                            println!("unpack: {e}");
-                        } else {
-                            eprintln!("unpack: {e}");
-                            std::process::exit(1);
-                        }
+                    if refused {
+                        println!("unpack: {e}");
+                    } else {
+                        eprintln!("unpack: {e}");
+                        std::process::exit(1);
                     }
                 }
             }
