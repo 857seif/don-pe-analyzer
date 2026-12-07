@@ -57,8 +57,8 @@ fn plain(s: &str) -> String {
     s.replace("an unpacked", "a decoded").replace("unpacked", "decoded").replace("Unpacked", "Decoded")
 }
 
-pub fn finished_cleanly(stop: &str) -> bool {
-    stop.contains("clean exit") || stop.contains("(code 0)") || stop == "sample called exit()"
+pub fn finished_cleanly(class: Option<crate::emu::StopClass>) -> bool {
+    matches!(class, Some(crate::emu::StopClass::CleanExit))
 }
 
 /// The readable copy and the report next to it: a file a reader can open in
@@ -323,7 +323,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
         return Ok(finish(path, o));
     }
 
-    if finished_cleanly(&facts.stop_reason) {
+    if finished_cleanly(facts.stop_class) {
         passed.push(format!("rule 1: the run finished cleanly ({})", plain(&facts.stop_reason)));
     } else {
         failed.push(format!(
@@ -369,7 +369,7 @@ pub fn run(path: &str, output: Option<&str>, steps: u64) -> Result<Outcome> {
 
     let verdict_pre = if failed.is_empty() {
         Verdict::Recovered
-    } else if !finished_cleanly(&facts.stop_reason) && image.is_some() {
+    } else if !finished_cleanly(facts.stop_class) && image.is_some() {
         Verdict::PartialMemoryImage
     } else {
         Verdict::NotRecovered
@@ -537,11 +537,12 @@ mod tests {
 
     #[test]
     fn only_a_clean_stop_satisfies_rule_one() {
-        assert!(finished_cleanly("returned from entry point (clean exit)"));
-        assert!(finished_cleanly("sample called ExitProcess (code 0)"));
-        assert!(!finished_cleanly("sample called ExitProcess (code 4294967295)"));
-        assert!(!finished_cleanly("step limit reached (100 instructions)"));
-        assert!(!finished_cleanly("unsupported instruction - coverage limit: x"));
+        use crate::emu::StopClass as C;
+        assert!(finished_cleanly(Some(C::CleanExit)));
+        assert!(!finished_cleanly(None), "no recorded class is not a clean finish");
+        assert!(!finished_cleanly(Some(C::ExitedNonZero)));
+        assert!(!finished_cleanly(Some(C::StepLimit)));
+        assert!(!finished_cleanly(Some(C::HandlerChainExhausted)));
     }
 
     #[test]
