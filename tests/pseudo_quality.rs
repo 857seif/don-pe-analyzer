@@ -67,3 +67,68 @@ fn data_globals_get_names() {
     assert!(t.contains("g_u32_1400153e0 != 2"), "{t}");
     assert!(!t.contains("*(u32*)(0x1400153e0)"), "{t}");
 }
+
+/// A jump over a branch is the same block with the condition inverted. This pins both halves on
+/// the whole corpus file: the shape is recovered where it can be, and a jump that survives is one
+/// whose condition has no comparison to invert (or whose body a label interrupts), not one the
+/// pass missed.
+fn top_level_comparison(cond: &str) -> bool {
+    let b = cond.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            for op in ["==", "!=", "<=", ">=", "<", ">"] {
+                if cond[i..].starts_with(op) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[test]
+fn a_jump_over_a_branch_renders_as_the_inverted_block() {
+    let t = don(&[F, "pseudo", "--all"]);
+    let lines: Vec<&str> = t.lines().collect();
+    let structured = lines.iter().filter(|l| l.trim().starts_with("// structured:")).count();
+    assert!(structured >= 100, "only {structured} functions say what they structured");
+    let mut left = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        let indent = l.len() - l.trim_start().len();
+        let Some(rest) = l.trim().strip_prefix("if (") else { continue };
+        let Some(close) = rest.rfind(") goto ") else { continue };
+        let Some(target) = rest[close + 7..].strip_suffix(';') else { continue };
+        let cond = &rest[..close];
+        let mut j = i + 1;
+        let mut end = None;
+        while j < lines.len() {
+            let t = lines[j].trim();
+            let ind = lines[j].len() - lines[j].trim_start().len();
+            if ind < indent {
+                break;
+            }
+            if let Some(lab) = t.strip_suffix(':') {
+                if lab.starts_with("loc_") {
+                    if ind == indent && lab == target {
+                        end = Some(j);
+                    }
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if end.is_some() && j > i + 1 && top_level_comparison(cond) {
+            left += 1;
+            assert!(left < 3, "this shape is recoverable and was left as a goto: {l}");
+        }
+    }
+    assert_eq!(left, 0, "{left} recoverable jump(s) survived as gotos");
+}

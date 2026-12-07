@@ -1926,7 +1926,26 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
     // a stack slot is declared with the width it is used at, so a cast that only
     // repeats the declaration adds noise: `*(u32*)var_8` reads better as `var_8`.
     // Uses at a different width keep their cast, and `&var_8` is untouched.
-    let (mut text, fell_through, unreferenced) = tidy_gotos(&out);
+    // fall-through jumps are noise that hides the shape: a goto that lands on the next label
+    // splits the branch it sits in, so the tidy pass runs first and the recovered block is tidied
+    // again afterwards, which is what removes the label it leaves behind.
+    let mut out = out;
+    let mut fell_through = 0usize;
+    let mut unreferenced = 0usize;
+    let mut recovered = 0usize;
+    for _ in 0..4 {
+        let (t, f, u) = tidy_gotos(&out);
+        out = t;
+        fell_through += f;
+        unreferenced += u;
+        let (t, r) = recover_if_else(&out);
+        out = t;
+        recovered += r;
+        if r == 0 {
+            break;
+        }
+    }
+    let mut text = out;
     if fell_through > 0 || unreferenced > 0 {
         let mut parts: Vec<String> = Vec::new();
         if fell_through > 0 {
@@ -1937,6 +1956,14 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         }
         if let Some(at) = text.rfind("}\n") {
             text.insert_str(at, &format!("    // cleaned: {}\n", parts.join(", ")));
+        }
+    }
+    if recovered > 0 {
+        if let Some(at) = text.rfind("}\n") {
+            text.insert_str(
+                at,
+                &format!("    // structured: {recovered} if/else block{} whose condition was inverted\n", if recovered == 1 { "" } else { "s" }),
+            );
         }
     }
     for (name, ty) in &slot_ty {
@@ -2290,6 +2317,115 @@ fn shows_value(args: &str, rhs: &str) -> bool {
 /// are edits to text that has already been written, so the counts come back with the text and
 /// the caller states them: a reader can then tell that the dispatch it is looking at is one
 /// line shorter than what the instructions said.
+/// `if (cond) goto L;` -> (cond, L)
+fn cond_goto(t: &str) -> Option<(&str, &str)> {
+    let rest = t.strip_prefix("if (")?;
+    let close = rest.rfind(") goto ")?;
+    let target = rest[close + 7..].strip_suffix(';')?;
+    Some((&rest[..close], target))
+}
+
+/// The condition with its comparison flipped, when there is exactly one comparison to flip and
+/// it is not inside parentheses. Anything else is not inverted: the block stays a goto.
+fn invert_cond(cond: &str) -> Option<String> {
+    let b = cond.as_bytes();
+    let mut depth = 0i32;
+    let mut found: Option<(usize, &str, &str)> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b[i] == b')' {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        if depth == 0 {
+            let mut hit = None;
+            for (op, inv) in [("==", "!="), ("!=", "=="), ("<=", ">="), (">=", "<="), ("<", ">"), (">", "<")] {
+                if cond[i..].starts_with(op) {
+                    hit = Some((op, inv));
+                    break;
+                }
+            }
+            if let Some((op, inv)) = hit {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((i, op, inv));
+                i += op.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let (at, op, inv) = found?;
+    Some(format!("{}{}{}", &cond[..at], inv, &cond[at + op.len()..]))
+}
+
+/// A jump over a branch is a block with the condition inverted: when the condition holds the
+/// body is skipped, so the body runs when it does not. Only the shape where the target label
+/// comes next, with no other label between, is recovered. Everything else stays a goto.
+fn recover_if_else(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut targeted: BTreeSet<&str> = BTreeSet::new();
+    for l in &lines {
+        let t = l.trim();
+        if let Some(x) = t.strip_prefix("goto ").and_then(|x| x.strip_suffix(';')) {
+            targeted.insert(x);
+        } else if let Some((_, x)) = cond_goto(t) {
+            targeted.insert(x);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut recovered = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let indent = line.len() - line.trim_start().len();
+        if let Some((cond, target)) = cond_goto(line.trim()) {
+            let mut j = i + 1;
+            let mut end = None;
+            while j < lines.len() {
+                let t = lines[j].trim();
+                let ind = lines[j].len() - lines[j].trim_start().len();
+                if ind < indent {
+                    break;
+                }
+                if let Some(lab) = t.strip_suffix(':') {
+                    if lab.starts_with("loc_") && targeted.contains(lab) {
+                        if ind == indent && lab == target {
+                            end = Some(j);
+                        }
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let (Some(j), Some(inv)) = (end, invert_cond(cond)) {
+                if j > i + 1 {
+                    out.push(format!("{}if ({inv}) {{", " ".repeat(indent)));
+                    for b in &lines[i + 1..j] {
+                        out.push(format!("    {b}"));
+                    }
+                    out.push(format!("{}}}", " ".repeat(indent)));
+                    recovered += 1;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    (s, recovered)
+}
+
 fn tidy_gotos(text: &str) -> (String, usize, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let mut keep: Vec<bool> = vec![true; lines.len()];
