@@ -299,12 +299,14 @@ pub struct Memory {
     /// the image range, so a read outside it is not a data reference
     img_lo: u64,
     img_hi: u64,
-    /// pages the run executed, so a read inside them is code, not data
-    exec_pages: HashSet<u64>,
-    /// image data the run read outside the pages it executed
+    /// the bytes the run executed as instructions, one bitmap per page: a read
+    /// of a byte that never ran is data even when code shares its page, which a
+    /// per-page rule cannot say
+    exec_bits: HashMap<u64, Box<[u64; 64]>>,
+    /// image data the run read before it executed it
     data_refs: std::cell::RefCell<Vec<(u64, u64, Vec<u8>)>>,
-    /// every image address read outside executed pages, so an address past the
-    /// cap is counted once rather than once per read
+    /// every image address read before the run executed it, so an address past
+    /// the cap is counted once rather than once per read
     data_refs_seen: std::cell::RefCell<HashSet<u64>>,
     /// distinct addresses that fell past DATA_REFS_CAP
     data_refs_dropped: std::cell::Cell<u64>,
@@ -332,7 +334,7 @@ impl Default for Memory {
     /// access is a fault in the emulated program, which is what a real loader
     /// gives it. `soft()` gives the same memory with the check recorded only.
     fn default() -> Self {
-        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: std::collections::VecDeque::new(), write_log_dropped: 0, watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), img_lo: 0, img_hi: 0, exec_pages: HashSet::new(), data_refs: std::cell::RefCell::new(Vec::new()), data_refs_seen: std::cell::RefCell::new(HashSet::new()), data_refs_dropped: std::cell::Cell::new(0), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
+        Memory { pages: HashMap::new(), prot: HashMap::new(), enforce: true, perm_hits: 0, perm_sites: Vec::new(), dirty: HashSet::new(), written_bits: HashMap::new(), written: Vec::new(), writes: 0, writes_heap: 0, cur_rip: 0, map_log: Vec::new(), write_log: std::collections::VecDeque::new(), write_log_dropped: 0, watch: None, watch_hits: Vec::new(), watch_count: 0, cur_step: 0, last_read: std::cell::Cell::new(None), img_lo: 0, img_hi: 0, exec_bits: HashMap::new(), data_refs: std::cell::RefCell::new(Vec::new()), data_refs_seen: std::cell::RefCell::new(HashSet::new()), data_refs_dropped: std::cell::Cell::new(0), last_read_rip: std::cell::Cell::new(None), prov: std::collections::VecDeque::new(), prov_cap: 8192, prov_wraps: 0, mz_hits: Vec::new(), stack_write_high: None, stack_writes: Vec::new(), stack_writes_capped: false }
     }
 }
 
@@ -460,6 +462,35 @@ impl Memory {
             .get(&page)
             .map(|bits| bits[off / 64] & (1u64 << (off % 64)) != 0)
             .unwrap_or(false)
+    }
+
+    /// Mark the bytes of one decoded instruction as executed.
+    fn mark_exec(&mut self, va: u64, len: u64) {
+        let page = va / PAGE;
+        let off = (va % PAGE) as usize;
+        let bits = self.exec_bits.entry(page).or_insert_with(|| Box::new([0u64; 64]));
+        for i in 0..(len as usize).min(PAGE as usize - off) {
+            let o = off + i;
+            bits[o / 64] |= 1u64 << (o % 64);
+        }
+    }
+
+    /// Whether the run has executed this byte as part of an instruction.
+    pub fn was_executed(&self, va: u64) -> bool {
+        let page = va / PAGE;
+        let off = (va % PAGE) as usize;
+        self.exec_bits
+            .get(&page)
+            .map(|bits| bits[off / 64] & (1u64 << (off % 64)) != 0)
+            .unwrap_or(false)
+    }
+
+    /// How many addresses the run read as data and then executed. Counted over
+    /// every address it read, including the ones past the list cap, and once per
+    /// address: a decoder that reads its own encoded bytes and jumps into them
+    /// is one address, not one per read.
+    fn became_code(&self) -> u64 {
+        self.data_refs_seen.borrow().iter().filter(|va| self.was_executed(**va)).count() as u64
     }
 
     pub fn write(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
@@ -608,7 +639,15 @@ impl Memory {
         }
         out
     }
-    pub fn read(&self, va: u64, n: usize) -> Result<Vec<u8>, String> {
+    /// Read memory without recording it. Instruction fetch and the analysis
+    /// reads the emulator makes for the report come through here: the bytes at a
+    /// code address are code before the run has executed them, so a fetch is not
+    /// a data reference, and a report read must not invent one either.
+    pub fn fetch(&self, va: u64, n: usize) -> Result<Vec<u8>, String> {
+        self.raw(va, n)
+    }
+
+    fn raw(&self, va: u64, n: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(n);
         for i in 0..n as u64 {
             let a = va + i;
@@ -620,7 +659,16 @@ impl Memory {
             }
             out.push(pg[(a % PAGE) as usize]);
         }
-        if va >= self.img_lo && va < self.img_hi && !self.exec_pages.contains(&(va / PAGE)) {
+        Ok(out)
+    }
+
+    /// Read memory and record it as a data reference: an image address whose
+    /// byte the run had not executed when it read it. The byte, not the page: a
+    /// decoder's tables sit on the same page as its code, and a page rule calls
+    /// those tables code and loses them.
+    pub fn read(&self, va: u64, n: usize) -> Result<Vec<u8>, String> {
+        let out = self.raw(va, n)?;
+        if va >= self.img_lo && va < self.img_hi && !self.was_executed(va) {
             if self.data_refs_seen.borrow_mut().insert(va) {
                 let mut log = self.data_refs.borrow_mut();
                 if log.len() < DATA_REFS_CAP {
@@ -1246,8 +1294,8 @@ pub struct Watch {
     pub last_step: Option<u64>,
 }
 
-/// Image data the run read outside the code it executed: one entry per address,
-/// the first time the run touched it.
+/// Image data the run read before it executed it: one entry per address, the
+/// first time the run read it, with the step of that read.
 ///
 /// `bytes` is exactly what that instruction read, not a padded machine word. A
 /// four-byte read records four bytes; padding it to sixteen would report bytes
@@ -1403,11 +1451,16 @@ pub struct EmuReport {
     /// There is no cap of its own; its size grows with the number of accepted
     /// transfers.
     pub watched: Option<Vec<Watch>>,
-    /// image data the run read outside the pages it executed
+    /// image data the run read before it executed it
     pub data_refs: Option<Vec<DataRef>>,
     /// distinct addresses that fell past the data_refs cap; 0 when the list is
     /// the whole set
     pub data_refs_dropped: u64,
+    /// how many of those addresses the run executed after reading them, counted
+    /// over the dropped ones too and once per address. The entry keeps the step
+    /// of the read, because at that step the run did read it as data; this is
+    /// what stops a reader from taking the whole list for tables and strings
+    pub data_refs_became_code: u64,
     /// every import the image declares, in table order, each with the slot it
     /// occupies and the stub address the run put there
     pub imports: Vec<ImportSlot>,
@@ -1562,7 +1615,6 @@ pub struct Emu {
     watch_counts: HashMap<u64, (u64, Option<u64>, Option<u64>)>,
     /// the page the last executed instruction was in, so the executed-page set
     /// is only touched when execution moves
-    last_exec_page: u64,
     fake_fs: Vec<(String, Vec<u8>)>,
     fake_env: Vec<(String, String)>,
     stop: Option<String>,
@@ -1968,7 +2020,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, data_refs_became_code: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2000,7 +2052,6 @@ impl Emu {
             wx_dropped: 0,
             watch_set: HashSet::new(),
             watch_counts: HashMap::new(),
-            last_exec_page: u64::MAX,
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -2481,6 +2532,7 @@ impl Emu {
         r.wx_events = Some(self.wx_events.clone());
         r.wx_dropped = self.wx_dropped;
         r.data_refs_dropped = self.mem.data_refs_dropped.get();
+        r.data_refs_became_code = self.mem.became_code();
         r.data_refs = Some(
             self.mem
                 .data_refs
@@ -2814,6 +2866,7 @@ impl Emu {
         r.wx_events = Some(self.wx_events.clone());
         r.wx_dropped = self.wx_dropped;
         r.data_refs_dropped = self.mem.data_refs_dropped.get();
+        r.data_refs_became_code = self.mem.became_code();
         r.data_refs = Some(
             self.mem
                 .data_refs
@@ -2951,7 +3004,7 @@ impl Emu {
             to_written: self.mem.was_written(to),
             from_sec,
             to_sec,
-            to_bytes: self.mem.read(to, 16).unwrap_or_default(),
+            to_bytes: self.mem.fetch(to, 16).unwrap_or_default(),
         };
         if self.transfers_head.len() < 256 {
             self.transfers_head.push(rec);
@@ -3007,11 +3060,6 @@ impl Emu {
                 self.exec_ring_dropped += 1;
             }
             self.exec_ring.push_back((self.steps, rip));
-        }
-        let page = rip / PAGE;
-        if page != self.last_exec_page {
-            self.mem.exec_pages.insert(page);
-            self.last_exec_page = page;
         }
         if !self.watch_set.is_empty() && self.watch_set.contains(&rip) {
             let e = self.watch_counts.entry(rip).or_insert((0, Some(self.steps), None));
@@ -3425,7 +3473,7 @@ impl Emu {
                 }
             }
         }
-        let bytes = self.mem.read(rip, 16).unwrap_or_else(|_| vec![0; 16]);
+        let bytes = self.mem.fetch(rip, 16).unwrap_or_else(|_| vec![0; 16]);
         let mut dec = Decoder::with_ip(self.bits as u32, &bytes, rip, DecoderOptions::NONE);
         let ins = dec.decode();
         if ins.is_invalid() {
@@ -3433,6 +3481,7 @@ impl Emu {
             self.stop = Some(format!("undecodable bytes at {rip:#x} (may be data or an unpacked stub the subset cannot decode)"));
             return;
         }
+        self.mem.mark_exec(rip, ins.len() as u64);
         if self.mem.was_written(rip) && self.wx_seen.insert(rip) {
             if self.wx_events.len() < WX_CAP {
                 self.wx_events.push((self.steps, rip, ins.len() as u64));
@@ -4755,7 +4804,7 @@ impl Emu {
 
 impl Emu {
     fn insn_text(&self, at: u64) -> String {
-        let Ok(bytes) = self.mem.read(at, 16) else {
+        let Ok(bytes) = self.mem.fetch(at, 16) else {
             return "(unreadable)".into();
         };
         if bytes.is_empty() {
@@ -4775,7 +4824,7 @@ impl Emu {
         let mut operand_regs: Vec<(&'static str, u64)> = Vec::new();
         let mut slot: Option<u64> = None;
         let mut from_stack = false;
-        if let Ok(bytes) = self.mem.read(rip, 16) {
+        if let Ok(bytes) = self.mem.fetch(rip, 16) {
             if !bytes.is_empty() {
                 let mut dec = Decoder::with_ip(self.bits as u32, &bytes, rip, DecoderOptions::NONE);
                 let ins = dec.decode();
@@ -4860,7 +4909,7 @@ impl Emu {
         let mut out = Vec::new();
         let mut at = va;
         for _ in 0..n {
-            let bytes = match self.mem.read(at, 16) {
+            let bytes = match self.mem.fetch(at, 16) {
                 Ok(b) if !b.is_empty() => b,
                 _ => break,
             };
@@ -4879,7 +4928,7 @@ impl Emu {
 
 impl Emu {
     fn transfer_class(&self, at: u64) -> &'static str {
-        let Ok(bytes) = self.mem.read(at, 16) else {
+        let Ok(bytes) = self.mem.fetch(at, 16) else {
             return "unknown";
         };
         let mut dec = Decoder::with_ip(self.bits as u32, &bytes, at, DecoderOptions::NONE);
@@ -7989,7 +8038,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, data_refs_became_code: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -8018,7 +8067,6 @@ mod tests {
             wx_dropped: 0,
             watch_set: HashSet::new(),
             watch_counts: HashMap::new(),
-            last_exec_page: u64::MAX,
             handles: HashMap::new(),
             crt_vars: HashMap::new(),
             fake_fs: fake_bait(),
@@ -9317,7 +9365,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_read_outside_executed_pages_is_a_data_reference() {
+    fn an_image_read_the_run_never_executed_is_a_data_reference() {
         let mut e = blob_emu32(&[0xC3]);
         e.mem.img_lo = 0x0040_0000;
         e.mem.img_hi = 0x0041_0000;
@@ -9328,10 +9376,72 @@ mod tests {
         assert_eq!(e.mem.data_refs.borrow()[0].2, vec![1, 2, 3, 4]);
         let _ = e.mem.read(0x0040_0800, 4).unwrap();
         assert_eq!(e.mem.data_refs.borrow().len(), 1, "the same address is recorded once");
-        e.mem.exec_pages.insert(0x0040_0800 / PAGE);
-        let _ = e.mem.read(0x0040_0800, 4).unwrap();
-        let _ = e.mem.read(0x0040_0900, 4).unwrap();
-        assert_eq!(e.mem.data_refs.borrow().len(), 1, "a page the run executed is code, not data");
+        // the rule is the byte: this one ran, so it is code, while the byte next
+        // to it on the same page did not run and is still data
+        e.mem.write_at_load(0x0040_0A00, &[9, 9, 9, 9]).unwrap();
+        e.mem.mark_exec(0x0040_0A00, 1);
+        let _ = e.mem.read(0x0040_0A00, 4).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 1, "a byte the run executed is code, not data");
+        let _ = e.mem.read(0x0040_0A01, 1).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 2, "the byte beside it never ran, so it is data");
+    }
+
+    #[test]
+    fn a_read_on_a_page_the_run_executes_from_is_still_data() {
+        // mov eax, 1; ret -- then the run reads a table on the same page
+        let mut e = blob_emu32(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        e.mem.img_lo = 0x0040_0000;
+        e.mem.img_hi = 0x0041_0000;
+        e.mem.write_at_load(0x0040_1800, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        e.step();
+        e.step();
+        assert!(e.mem.was_executed(0x0040_1000), "the code ran");
+        let _ = e.mem.read(0x0040_1800, 4).unwrap();
+        let refs = e.mem.data_refs.borrow();
+        assert_eq!(refs.len(), 1, "the table is data even though code shares its page: {:?}", *refs);
+        assert_eq!(refs[0].1, 0x0040_1800);
+        assert_eq!(refs[0].2, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn the_instruction_fetch_is_not_a_data_reference() {
+        let mut e = blob_emu32(&[0x90, 0x90, 0xC3]);
+        e.mem.img_lo = 0x0040_0000;
+        e.mem.img_hi = 0x0041_0000;
+        e.step();
+        e.step();
+        e.step();
+        assert!(e.mem.data_refs.borrow().is_empty(), "nops read nothing: the 16 bytes the decoder fetched are code");
+    }
+
+    #[test]
+    fn the_bytes_after_a_short_instruction_are_data() {
+        let mut e = blob_emu32(&[0x90, 0x00, 0x00, 0x00, 0x00, 0xC3]);
+        e.mem.img_lo = 0x0040_0000;
+        e.mem.img_hi = 0x0041_0000;
+        e.step();
+        assert!(e.mem.was_executed(0x0040_1000), "the one-byte instruction ran");
+        assert!(!e.mem.was_executed(0x0040_1001), "the byte after it did not, so the fetch window is not the instruction");
+        let _ = e.mem.read(0x0040_1001, 1).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 1, "the byte after a one-byte instruction is data, not fetch padding");
+    }
+
+    #[test]
+    fn a_byte_read_as_data_and_then_executed_is_counted_once() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.mem.img_lo = 0x0040_0000;
+        e.mem.img_hi = 0x0041_0000;
+        e.mem.write_at_load(0x0040_2000, &[0xC3]).unwrap();
+        let _ = e.mem.read(0x0040_2000, 1).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 1, "the read is recorded");
+        assert_eq!(e.mem.data_refs.borrow()[0].0, 0, "the entry keeps the step of the read");
+        assert_eq!(e.mem.became_code(), 0, "nothing has executed it yet");
+        e.cpu.rip = 0x0040_2000;
+        e.step();
+        assert_eq!(e.mem.became_code(), 1, "the run executed a byte it had read as data");
+        let _ = e.mem.read(0x0040_2000, 1).unwrap();
+        assert_eq!(e.mem.data_refs.borrow().len(), 1, "no second entry: the address is already listed");
+        assert_eq!(e.mem.became_code(), 1, "counted once per address, not once per read");
     }
 
     #[test]
