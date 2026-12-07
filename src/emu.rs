@@ -93,6 +93,12 @@ const DATA_REFS_CAP: usize = 4096;
 /// address, because the first execution at an address is the hand-off moment; a
 /// decryption loop would otherwise fill the list with repeats of one address.
 const WX_CAP: usize = 4096;
+/// How many distinct addresses the run keeps execution counts for, and how many
+/// distinct section addresses it keeps in its coverage set. Past this the window
+/// drops the oldest address, so what remains is the end of the run - the part a
+/// post-mortem reads. The distinct counts themselves are taken before any
+/// eviction, so a full window never passes for the run's coverage.
+const EXEC_CAP: usize = 4_000_000;
 
 /// The fake pointer cookie, one per process width.
 ///
@@ -1391,7 +1397,9 @@ pub struct EmuReport {
     /// steps executed inside each section, and the step at which the section was
     /// first entered: where the run actually spent its budget
     pub sec_exec: Vec<(String, u64, Option<u64>)>,
-    /// distinct instruction addresses the run executed inside the image
+    /// distinct instruction addresses the run executed inside the image,
+    /// counted before any eviction, so this is the run's coverage and not the
+    /// size of the retained window
     pub distinct_exec: usize,
     /// the stack pointer range the run used, as (lowest, highest)
     pub esp_range: Option<(u64, u64)>,
@@ -1558,6 +1566,17 @@ pub struct Emu {
     sec_steps: Vec<u64>,
     sec_first: Vec<Option<u64>>,
     exec_rips: HashSet<u64>,
+    /// insertion order behind exec_rips, so a full set drops the oldest address
+    exec_order: std::collections::VecDeque<u64>,
+    /// every distinct section address the run executed, counted before eviction
+    exec_rips_seen: u64,
+    /// insertion order behind exec_counts, same reason
+    exec_count_order: std::collections::VecDeque<u64>,
+    /// every distinct address the run executed, counted before eviction
+    exec_counts_seen: u64,
+    /// how many distinct addresses the window keeps; EXEC_CAP in a real run, and
+    /// small in a test so eviction can be exercised without millions of steps
+    exec_cap: usize,
     /// how many times each address ran, for the report: distinct addresses alone
     /// cannot tell a stub walking its decrypt loop from one hopping between a
     /// few addresses. Capped like exec_rips so a long run cannot eat memory.
@@ -1981,6 +2000,11 @@ impl Emu {
             sec_steps: vec![0; p.sections.len()],
             sec_first: vec![None; p.sections.len()],
             exec_rips: HashSet::new(),
+            exec_order: std::collections::VecDeque::new(),
+            exec_rips_seen: 0,
+            exec_count_order: std::collections::VecDeque::new(),
+            exec_counts_seen: 0,
+            exec_cap: EXEC_CAP,
             exec_counts: HashMap::new(),
             cov_samples: Vec::new(),
             cov_every: COVERAGE_SAMPLE_STEPS,
@@ -2403,7 +2427,7 @@ impl Emu {
                 .map(|(va, (hits, first, last))| Watch { va: *va, hits: *hits, first_step: *first, last_step: *last })
                 .collect(),
         );
-        r.distinct_exec = self.exec_rips.len();
+        r.distinct_exec = self.exec_rips_seen as usize;
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
         }
@@ -2531,7 +2555,7 @@ impl Emu {
         }
         let mut s = String::new();
         if self.steps > 0 && !self.exec_counts.is_empty() {
-            let distinct = self.exec_counts.len();
+            let distinct = self.exec_counts_seen;
             let repeat = 100.0 * (1.0 - distinct as f64 / self.steps as f64);
             s.push_str(&format!(
                 "; {} distinct instruction addresses over {} steps, so {:.1}% of the steps were repeat visits",
@@ -2681,7 +2705,7 @@ impl Emu {
             }
             self.steps += 1;
             if self.steps % self.cov_every.max(1) == 0 {
-                self.cov_samples.push((self.steps, self.exec_counts.len()));
+                self.cov_samples.push((self.steps, self.exec_counts_seen as usize));
                 if self.cov_samples.len() > 16 {
                     self.cov_samples.remove(0);
                 }
@@ -2721,7 +2745,7 @@ impl Emu {
                 .map(|(va, (hits, first, last))| Watch { va: *va, hits: *hits, first_step: *first, last_step: *last })
                 .collect(),
         );
-        r.distinct_exec = self.exec_rips.len();
+        r.distinct_exec = self.exec_rips_seen as usize;
         if self.esp_lo != u64::MAX {
             r.esp_range = Some((self.esp_lo, self.esp_hi));
         }
@@ -2851,6 +2875,39 @@ impl Emu {
         }
     }
 
+    /// Count one execution of an address, keeping the newest `exec_cap` distinct
+    /// addresses and dropping the oldest. The distinct count is taken before any
+    /// eviction, so a full window never passes for the run's coverage.
+    fn note_exec_count(&mut self, rip: u64) {
+        if let Some(c) = self.exec_counts.get_mut(&rip) {
+            *c += 1;
+            return;
+        }
+        if self.exec_counts.len() >= self.exec_cap {
+            if let Some(old) = self.exec_count_order.pop_front() {
+                self.exec_counts.remove(&old);
+            }
+        }
+        self.exec_counts.insert(rip, 1);
+        self.exec_count_order.push_back(rip);
+        self.exec_counts_seen += 1;
+    }
+
+    /// The same for the section coverage set: newest kept, oldest dropped.
+    fn note_exec_rip(&mut self, rip: u64) {
+        if self.exec_rips.contains(&rip) {
+            return;
+        }
+        if self.exec_rips.len() >= self.exec_cap {
+            if let Some(old) = self.exec_order.pop_front() {
+                self.exec_rips.remove(&old);
+            }
+        }
+        self.exec_rips.insert(rip);
+        self.exec_order.push_back(rip);
+        self.exec_rips_seen += 1;
+    }
+
     fn step(&mut self) {
         self.mem.last_read.set(None);
         self.mem.last_read_rip.set(None);
@@ -2868,11 +2925,7 @@ impl Emu {
             }
             e.2 = Some(self.steps);
         }
-        if let Some(c) = self.exec_counts.get_mut(&rip) {
-            *c += 1;
-        } else if self.exec_counts.len() < 4_000_000 {
-            self.exec_counts.insert(rip, 1);
-        }
+        self.note_exec_count(rip);
         let mut cur_sec: Option<usize> = None;
         for i in 0..self.sec_ranges.len() {
             let (_, lo, hi) = &self.sec_ranges[i];
@@ -2881,9 +2934,7 @@ impl Emu {
                 if self.sec_first[i].is_none() {
                     self.sec_first[i] = Some(self.steps);
                 }
-                if self.exec_rips.len() < 4_000_000 {
-                    self.exec_rips.insert(rip);
-                }
+                self.note_exec_rip(rip);
                 cur_sec = Some(i);
                 break;
             }
@@ -7806,6 +7857,9 @@ mod tests {
             oep_window: 0,
             last_heap_write: 0,
             step_ceiling: 500_000,
+            exec_count_order: std::collections::VecDeque::new(),
+            exec_counts_seen: 0,
+            exec_cap: EXEC_CAP,
             exec_counts: HashMap::new(),
             cov_samples: Vec::new(),
             cov_every: COVERAGE_SAMPLE_STEPS,
@@ -7901,6 +7955,8 @@ mod tests {
             sec_steps: Vec::new(),
             sec_first: Vec::new(),
             exec_rips: HashSet::new(),
+            exec_order: std::collections::VecDeque::new(),
+            exec_rips_seen: 0,
             last_rip: 0,
             last_regs: [0; 8],
             spin_streak: 0,
@@ -9210,6 +9266,26 @@ mod tests {
         e.cpu.rip = 0x0040_1001;
         e.step();
         assert_eq!(e.wx_events.len(), 1, "a byte the run did not write is not a write-then-execute event");
+    }
+
+    #[test]
+    fn a_full_exec_window_drops_the_oldest_address_and_keeps_the_count() {
+        let mut e = blob_emu32(&[0xC3]);
+        e.exec_cap = 3;
+        for a in [0x1000u64, 0x2000, 0x3000, 0x4000] {
+            e.note_exec_count(a);
+            e.note_exec_rip(a);
+        }
+        assert_eq!(e.exec_counts.len(), 3, "the window keeps the cap");
+        assert!(!e.exec_counts.contains_key(&0x1000), "the oldest address is the one dropped");
+        assert!(e.exec_counts.contains_key(&0x4000), "the newest address is kept");
+        assert_eq!(e.exec_counts_seen, 4, "the distinct count is the run's coverage, not the window");
+        assert_eq!(e.exec_rips.len(), 3);
+        assert!(!e.exec_rips.contains(&0x1000));
+        assert_eq!(e.exec_rips_seen, 4);
+        e.note_exec_count(0x4000);
+        assert_eq!(e.exec_counts[&0x4000], 2, "a repeat of a kept address counts instead of evicting");
+        assert_eq!(e.exec_counts_seen, 4, "a repeat is not a new distinct address");
     }
 
     #[test]
