@@ -1258,7 +1258,13 @@ pub struct DataRef {
     pub bytes: Vec<u8>,
 }
 
-/// One import the image declares and whether the run bound it.
+/// One import the image declares and what the run put in its slot.
+///
+/// `iat_va` is the address of the slot in the loaded image. `bound_va` is the
+/// stub address the run hands out for that `dll!name`, written into the slot when
+/// the image loads; None when no stub was written there. `step` is None when the
+/// slot was filled at load, before the first instruction ran, and Some(n) when
+/// the run itself filled it at step n.
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct ImportSlot {
     pub dll: String,
@@ -1385,7 +1391,8 @@ pub struct EmuReport {
     /// distinct addresses that fell past the data_refs cap; 0 when the list is
     /// the whole set
     pub data_refs_dropped: u64,
-    /// every import the image declares, in table order
+    /// every import the image declares, in table order, each with the slot it
+    /// occupies and the stub address the run put there
     pub imports: Vec<ImportSlot>,
     /// code the stub wrote and ran inside its own section: not an entry point
     pub oep_own_section: Option<u64>,
@@ -2068,7 +2075,15 @@ impl Emu {
         for imp in p.imports.iter().chain(p.delay_imports.iter()) {
             let va = emu.stub_for(&imp.dll, &imp.name);
             let slot = if p.headers.bits == 32 { (va as u32).to_le_bytes().to_vec() } else { va.to_le_bytes().to_vec() };
-            emu.mem.write_at_load(base + imp.iat_rva, &slot)?;
+            let iat_va = base + imp.iat_rva;
+            emu.mem.write_at_load(iat_va, &slot)?;
+            emu.report.imports.push(ImportSlot {
+                dll: imp.dll.clone(),
+                name: imp.name.clone(),
+                iat_va,
+                bound_va: Some(va),
+                step: None,
+            });
         }
 
         // entry: push sentinel so a top-level ret exits cleanly
@@ -9305,6 +9320,23 @@ mod tests {
         e.note_exec_count(0x4000);
         assert_eq!(e.exec_counts[&0x4000], 2, "a repeat of a kept address counts instead of evicting");
         assert_eq!(e.exec_counts_seen, 4, "a repeat is not a new distinct address");
+    }
+
+    #[test]
+    fn every_declared_import_is_recorded_with_its_slot_and_stub() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).unwrap();
+        let p = crate::pe_info::parse(bytes).unwrap();
+        let declared = p.imports.len() + p.delay_imports.len();
+        assert!(declared > 0, "the fixture declares imports");
+        let e = Emu::load(&p, 1_000).unwrap();
+        assert_eq!(e.report.imports.len(), declared, "one record per declared import");
+        let first = &e.report.imports[0];
+        let stub = e.apis.iter().find(|(_, v)| **v == (first.dll.to_ascii_lowercase(), first.name.clone())).unwrap().0;
+        assert_eq!(first.bound_va, Some(*stub));
+        let wide = p.headers.bits == 64;
+        let in_slot = e.mem.read_int(first.iat_va, if wide { 8 } else { 4 }).unwrap();
+        assert_eq!(Some(in_slot), first.bound_va, "the slot holds the stub the record names");
+        assert_eq!(first.step, None, "filled at load, before the first instruction");
     }
 
     #[test]
