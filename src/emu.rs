@@ -2562,7 +2562,15 @@ impl Emu {
                 distinct, self.steps, repeat
             ));
             if let Some((addr, n)) = self.exec_counts.iter().max_by_key(|(_, n)| **n) {
-                s.push_str(&format!("; the busiest address {addr:#x} ran {n} times"));
+                // Say "still in the window" only when eviction happened, so an
+                // ordinary run reads as before and a run past the cap is not
+                // read as if the window were the whole run.
+                let evicted = self.exec_counts_seen as usize > self.exec_counts.len();
+                if evicted {
+                    s.push_str(&format!("; the busiest address still in the window {addr:#x} ran {n} times"));
+                } else {
+                    s.push_str(&format!("; the busiest address {addr:#x} ran {n} times"));
+                }
             }
         }
         let top = self
