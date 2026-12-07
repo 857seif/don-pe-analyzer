@@ -2448,65 +2448,13 @@ impl Emu {
     /// (mapped layout: virtual addresses, not file offsets). Returns
     /// (report, dump, oep_va). The dump is a memory snapshot for further
     /// static analysis, not a rebuilt PE: imports are not fixed.
-    pub fn run_and_dump(mut self, spans: &[(u64, u64)]) -> (EmuReport, Option<Vec<u8>>, Option<u64>, Vec<(u64, Vec<u8>)>) {
-        self.unpack_armed = true;
-        while self.stop.is_none() {
-            if let Some(c) = &self.cancel {
-                if c.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.report.stop_class = Some(StopClass::UserStop);
-                    self.stop = Some(format!("stopped by user after {} instructions", self.steps));
-                    break;
-                }
-            }
-            if self.steps >= self.max_steps {
-                let still_writing = self.mem.writes_heap > 0 && self.steps.saturating_sub(self.last_heap_write) < 2_000_000;
-                if still_writing && self.max_steps < self.step_ceiling {
-                    let before = self.max_steps;
-                    self.max_steps = (self.max_steps * 2).min(self.step_ceiling);
-                    self.report.unpack_events.push(format!(
-                        "step budget raised from {before} to {} while the stub was still writing memory (last write at step {}, {} writes so far)",
-                        self.max_steps, self.last_write_step, self.mem.writes
-                    ));
-                    continue;
-                }
-                self.report.stop_class = Some(StopClass::StepLimit);
-                self.stop = Some(format!("step limit reached ({} instructions)", self.max_steps));
-                break;
-            }
-            let watch = self.watch_reg.map(|i| (i, self.cpu.rip, self.cpu.regs[i]));
-            let cur_rip = self.cpu.rip;
-            self.step();
-            self.note_stack();
-            if self.mem.watch.is_some() {
-                for i in 0..16 {
-                    if self.cpu.regs[i] != self.prov_regs[i] {
-                        self.prov_regs[i] = self.cpu.regs[i];
-                        self.reg_src[i] = self.mem.last_read.get();
-                        self.reg_rip[i] = cur_rip;
-                    }
-                }
-            }
-            if let Some((i, at, before)) = watch {
-                let after = self.cpu.regs[i];
-                if after != before {
-                    self.watch_log.push((self.steps, at, before, after));
-                    if self.watch_log.len() > 400 {
-                        self.watch_log.remove(0);
-                    }
-                }
-            }
-            self.steps += 1;
-            if let Some(n) = self.watch_stop {
-                if self.mem.watch_count >= n {
-                    self.report.stop_class = Some(StopClass::StepLimit);
-                    self.report.stop_class = Some(StopClass::WatchStop);
-                    self.stop = Some(format!("stopped after {n} write(s) to the watched address"));
-                }
-            }
-        }
-        self.print_trace();
-        let oep_va = self.oep_va;
-        let mut r = std::mem::take(&mut self.report);
+    /// Fill the report every path exports. `run` and `run_and_dump` both call
+    /// this and neither fills a report field itself: two fillers is how a field
+    /// came to be set in one export and not the other, and how a null stopped
+    /// meaning "not measured" while the run had measured it. Nothing that only
+    /// one path can know belongs here; the dump bytes are added by the caller,
+    /// because a dump is not a report field.
+    fn fill_report(&mut self, r: &mut EmuReport) {
         r.stack_leaks = self.call_leaks.clone();
         r.api_stubs = self.apis.iter().map(|(va, (d, n))| (*va, d.clone(), n.clone())).collect();
         r.stack_audit = format!(
@@ -2594,7 +2542,7 @@ impl Emu {
                 (va, e, kind)
             })
             .collect();
-        self.seh_chain_report(&mut r);
+        self.seh_chain_report(r);
         r.reg_watch = self.watch_log.clone();
         let (chain, origin, end) = self.mem.chase();
         r.prov_chain = chain;
@@ -2605,6 +2553,8 @@ impl Emu {
         r.probe_hits = self.probe_hits.borrow().clone();
         r.step_states = self.step_states.clone();
         r.writes = self.mem.writes;
+        r.perm_faults = self.mem.perm_hits;
+        r.perm_sites = self.mem.perm_sites.clone();
         r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
         r.alloc_dump = self
             .oep_va
@@ -2630,8 +2580,70 @@ impl Emu {
         if let Some(note) = self.step_budget_note(&r.stop_reason) {
             r.stop_reason.push_str(&note);
         }
-        detect_chains(&mut r);
-        r.summary = summarize(&r);
+        detect_chains(r);
+        r.summary = summarize(r);
+    }
+
+    pub fn run_and_dump(mut self, spans: &[(u64, u64)]) -> (EmuReport, Option<Vec<u8>>, Option<u64>, Vec<(u64, Vec<u8>)>) {
+        self.unpack_armed = true;
+        while self.stop.is_none() {
+            if let Some(c) = &self.cancel {
+                if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.report.stop_class = Some(StopClass::UserStop);
+                    self.stop = Some(format!("stopped by user after {} instructions", self.steps));
+                    break;
+                }
+            }
+            if self.steps >= self.max_steps {
+                let still_writing = self.mem.writes_heap > 0 && self.steps.saturating_sub(self.last_heap_write) < 2_000_000;
+                if still_writing && self.max_steps < self.step_ceiling {
+                    let before = self.max_steps;
+                    self.max_steps = (self.max_steps * 2).min(self.step_ceiling);
+                    self.report.unpack_events.push(format!(
+                        "step budget raised from {before} to {} while the stub was still writing memory (last write at step {}, {} writes so far)",
+                        self.max_steps, self.last_write_step, self.mem.writes
+                    ));
+                    continue;
+                }
+                self.report.stop_class = Some(StopClass::StepLimit);
+                self.stop = Some(format!("step limit reached ({} instructions)", self.max_steps));
+                break;
+            }
+            let watch = self.watch_reg.map(|i| (i, self.cpu.rip, self.cpu.regs[i]));
+            let cur_rip = self.cpu.rip;
+            self.step();
+            self.note_stack();
+            if self.mem.watch.is_some() {
+                for i in 0..16 {
+                    if self.cpu.regs[i] != self.prov_regs[i] {
+                        self.prov_regs[i] = self.cpu.regs[i];
+                        self.reg_src[i] = self.mem.last_read.get();
+                        self.reg_rip[i] = cur_rip;
+                    }
+                }
+            }
+            if let Some((i, at, before)) = watch {
+                let after = self.cpu.regs[i];
+                if after != before {
+                    self.watch_log.push((self.steps, at, before, after));
+                    if self.watch_log.len() > 400 {
+                        self.watch_log.remove(0);
+                    }
+                }
+            }
+            self.steps += 1;
+            if let Some(n) = self.watch_stop {
+                if self.mem.watch_count >= n {
+                    self.report.stop_class = Some(StopClass::StepLimit);
+                    self.report.stop_class = Some(StopClass::WatchStop);
+                    self.stop = Some(format!("stopped after {n} write(s) to the watched address"));
+                }
+            }
+        }
+        self.print_trace();
+        let oep_va = self.oep_va;
+        let mut r = std::mem::take(&mut self.report);
+        self.fill_report(&mut r);
         // Regions the program wrote that are not part of the loaded image: this is
         // where a crypter that allocates memory puts its decrypted payload.
         let mut extra: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -2853,101 +2865,8 @@ impl Emu {
             }
         }
         self.print_trace();
-        let budget_note = self.stop.as_deref().and_then(|s| self.step_budget_note(s));
-        let ds = self.disasm_now();
         let mut r = std::mem::take(&mut self.report);
-        r.watchdog = self.watchdog.events().to_vec();
-        r.watchdog_dropped = self.watchdog.dropped();
-        r.disasm = ds;
-        r.steps = self.steps;
-        r.sec_exec = self.sec_ranges.iter().enumerate().map(|(i, (n, _, _))| (n.clone(), self.sec_steps[i], self.sec_first[i])).collect();
-        r.transfers = self.transfers_head.iter().cloned().chain(self.transfers_tail.iter().cloned()).collect();
-        r.transfers_dropped = self.transfers_dropped;
-        r.wx_events = Some(self.wx_events.clone());
-        r.wx_dropped = self.wx_dropped;
-        r.data_refs_dropped = self.mem.data_refs_dropped.get();
-        r.data_refs_became_code = self.mem.became_code();
-        r.data_refs = Some(
-            self.mem
-                .data_refs
-                .borrow()
-                .iter()
-                .map(|(step, va, bytes)| DataRef { step: *step, va: *va, bytes: bytes.clone() })
-                .collect(),
-        );
-        r.watched = Some(
-            self.watch_counts
-                .iter()
-                .map(|(va, (hits, first, last))| Watch { va: *va, hits: *hits, first_step: *first, last_step: *last })
-                .collect(),
-        );
-        r.distinct_exec = self.exec_counts_seen as usize;
-        if self.esp_lo != u64::MAX {
-            r.esp_range = Some((self.esp_lo, self.esp_hi));
-        }
-        r.esp_off_stack = self.esp_out;
-        r.recent = self.recent.iter().copied().collect();
-        if self.trace {
-            r.exec_ring = Some(self.exec_ring.iter().copied().collect());
-            r.exec_ring_dropped = self.exec_ring_dropped;
-        }
-        r.map_events = self.mem.map_log.clone();
-        r.ea_log = self.ea_log.borrow().iter().copied().collect();
-        r.write_log_capped = self.mem.write_log_dropped > 0;
-        r.write_log_dropped = self.mem.write_log_dropped;
-        r.write_log = self.mem.write_log.iter().copied().collect();
-        r.watch_hits = self.mem.watch_hits.clone();
-        r.watch_count = self.mem.watch_count;
-        r.watch_reads = self.watch_reads.borrow().clone();
-        r.mz_hits = self.mem.mz_hits.clone();
-        r.mz_scan = self
-            .mem
-            .scan_pe_pages()
-            .into_iter()
-            .map(|(va, e)| {
-                let kind = if va == self.img_base {
-                    1u8
-                } else if self.mem.map_log.iter().any(|(b, _)| *b == va) {
-                    2u8
-                } else {
-                    0u8
-                };
-                (va, e, kind)
-            })
-            .collect();
-        self.seh_chain_report(&mut r);
-        r.reg_watch = self.watch_log.clone();
-        let (chain, origin, end) = self.mem.chase();
-        r.prov_chain = chain;
-        r.prov_origin = origin;
-        r.prov_end = end.to_string();
-        r.prov_dropped = self.mem.prov_wraps;
-        r.prov_truncated = end.starts_with("a write the ring") && self.mem.prov_wraps > 0;
-        r.probe_hits = self.probe_hits.borrow().clone();
-        r.step_states = self.step_states.clone();
-        r.writes = self.mem.writes;
-        r.perm_faults = self.mem.perm_hits;
-        r.perm_sites = self.mem.perm_sites.clone();
-        r.dump = self.dump_spec.and_then(|(va, len)| self.mem.read(va, len).ok().map(|b| (va, b)));
-        r.alloc_dump = self
-            .oep_va
-            .filter(|t| !self.sec_ranges.iter().any(|(_, lo, hi)| *t >= *lo && *t < *hi))
-            .and_then(|t| {
-                let lo = t & !0xFFF;
-                self.mem.read(lo, 0x10000).ok().map(|b| (lo, b))
-            });
-        r.reg_last = self
-            .reg_last
-            .iter()
-            .enumerate()
-            .flat_map(|(i, hist)| hist.iter().map(move |(rip, val)| (i, *rip, *val)))
-            .collect();
-        r.stop_reason = self.stop.unwrap_or_else(|| "finished".into());
-        if let Some(note) = budget_note {
-            r.stop_reason.push_str(&note);
-        }
-        detect_chains(&mut r);
-        r.summary = summarize(&r);
+        self.fill_report(&mut r);
         r
     }
 
@@ -9442,6 +9361,31 @@ mod tests {
         let _ = e.mem.read(0x0040_2000, 1).unwrap();
         assert_eq!(e.mem.data_refs.borrow().len(), 1, "no second entry: the address is already listed");
         assert_eq!(e.mem.became_code(), 1, "counted once per address, not once per read");
+    }
+
+    #[test]
+    fn both_export_paths_fill_the_same_report() {
+        // One report, two exporters. A field that only one of them fills reads as
+        // "not measured" in the other, so the two must agree on every field. No
+        // exceptions: a field the dump changes is still a field both paths fill,
+        // and an empty span list changes nothing.
+        let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+        let a = serde_json::to_value(blob_emu32(&code).run()).unwrap();
+        let (b, dump, oep, extra) = blob_emu32(&code).run_and_dump(&[]);
+        assert!(dump.is_none(), "an empty span list dumps nothing");
+        assert!(oep.is_none(), "no transfer out of the image, so no oep");
+        assert!(extra.is_empty(), "nothing was written outside the image");
+        let b = serde_json::to_value(&b).unwrap();
+        let (ma, mb) = (a.as_object().expect("a report is an object"), b.as_object().expect("a report is an object"));
+        let mut keys: Vec<&String> = ma.keys().chain(mb.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        let diffs: Vec<String> = keys
+            .into_iter()
+            .filter(|k| ma.get(*k) != mb.get(*k))
+            .map(|k| format!("{k}: run={:?} run_and_dump={:?}", ma.get(k), mb.get(k)))
+            .collect();
+        assert!(diffs.is_empty(), "the two export paths disagree: {diffs:#?}");
     }
 
     #[test]
