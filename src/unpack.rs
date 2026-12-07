@@ -947,6 +947,12 @@ fn run_outcome(class: Option<crate::emu::StopClass>, code: Option<u32>, reason: 
     }
 }
 
+/// Whether the file at `path` parses as a PE now, which is the only evidence a
+/// file written outside this run's rebuilt path can offer for being one.
+fn parses_as_pe(path: &str) -> bool {
+    std::fs::read(path).ok().and_then(|b| crate::pe_info::parse(b).ok()).is_some()
+}
+
 /// How many of the files the run left actually parse as a PE, which is what the
 /// sentence about them claims.
 fn recovered_that_reparse(facts: &UnpackFacts) -> usize {
@@ -1438,7 +1444,7 @@ fn keep_rebuilt(path: &str, out: &str, facts: &UnpackFacts, res: &Result<String>
                     files.push((r.report.clone(), m.len() as usize));
                 }
             }
-            Ok(UnpackOutput { text: o, files, rebuilt_pe: true })
+            Ok(UnpackOutput { text: o, files, rebuilt_pe: *parses })
         }
         None => {
             let dump_ok = !facts.output_path.is_empty()
@@ -1510,12 +1516,13 @@ pub fn unpack_for_gui_output(path: &str) -> std::result::Result<UnpackOutput, St
         Ok(m) => {
             if std::fs::metadata(&out).map(|x| x.len() > 0).unwrap_or(false) {
                 let size = std::fs::metadata(&out).map(|x| x.len() as usize).unwrap_or(0);
+                let rebuilt_pe = parses_as_pe(&out);
                 return Ok(UnpackOutput {
                     text: format!(
                         "unpacked: {out}\nstatic recovery: {m}\noriginal left untouched at {path}; the new file is only re-parsed inside Don, never run"
                     ),
                     files: vec![(out, size)],
-                    rebuilt_pe: true,
+                    rebuilt_pe,
                 });
             }
             first = format!("static recovery produced no file: {m}\n");
@@ -3788,6 +3795,16 @@ mod injector_tests {
         for (f, _) in &r.files {
             assert!(r.text.contains(f.as_str()), "the text names every file returned; {f} is not in {}", r.text);
         }
+
+        let mut unparsed = UnpackFacts::default();
+        unparsed.steps = 40;
+        unparsed.stop_class = Some(crate::emu::StopClass::CleanExit);
+        unparsed.stop_reason = "sample called ExitProcess (code 0)".into();
+        unparsed.rebuilt = Some((src.to_string_lossy().into_owned(), body.len(), 0x1000, false));
+        let out3 = dir.join("sample_unpacked3.exe");
+        let _ = std::fs::remove_file(&out3);
+        let r = keep_rebuilt(src.to_str().unwrap(), out3.to_str().unwrap(), &unparsed, &Ok(String::new())).expect("the file is still handed over");
+        assert!(!r.rebuilt_pe, "a rebuilt file that does not parse is not a rebuilt PE: {}", r.text);
     }
 
     #[test]
