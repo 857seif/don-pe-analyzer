@@ -2,7 +2,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const LIMIT: Duration = Duration::from_secs(90);
+/// The whole-folder pass took 18.0 s for 132 rows on the development machine at
+/// f0e74ba (debug build). The deadline is a stored multiple of that number, not a
+/// multiple of the run in progress: a limit derived from the current run rises
+/// with a regression and never fails. Three times leaves room for a slower machine
+/// and is still tight enough that a real slowdown fails the test.
+const BASELINE_SECS: u64 = 18;
+const LIMIT: Duration = Duration::from_secs(BASELINE_SECS * 3);
 
 /// Run the binary and fail the test instead of hanging if it never finishes. A
 /// test that cannot finish hides whatever it was guarding, so every invocation
@@ -20,8 +26,15 @@ fn run_bounded(args: &[&str], limit: Duration) -> String {
     loop {
         match child.try_wait().unwrap() {
             Some(status) => {
+                let took = start.elapsed();
                 let text = std::fs::read_to_string(&out_path).unwrap_or_default();
                 let _ = std::fs::remove_file(&out_path);
+                println!(
+                    "don {:?}: {:.2}s (limit {:.0}s = {BASELINE_SECS}s baseline x3)",
+                    args,
+                    took.as_secs_f64(),
+                    LIMIT.as_secs_f64()
+                );
                 assert!(status.success(), "don {:?} exited with {status}", args);
                 return text;
             }
@@ -30,7 +43,11 @@ fn run_bounded(args: &[&str], limit: Duration) -> String {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = std::fs::remove_file(&out_path);
-                    panic!("don {:?} did not finish within {limit:?}: treat this as a hang, not as a slow test", args);
+                    panic!(
+                        "don {:?} did not finish within {limit:?} ({BASELINE_SECS}s baseline x3, {:.2}s elapsed): treat this as a hang, not as a slow test",
+                        args,
+                        start.elapsed().as_secs_f64()
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
