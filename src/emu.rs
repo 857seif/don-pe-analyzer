@@ -1367,7 +1367,18 @@ pub struct EmuReport {
     /// one record per sampled step window
     pub exec_growth: Vec<ExecWindow>,
     /// execution counts for the addresses a reader asked about; None when the
-    /// run kept no counts
+    /// run kept no counts, Some(empty) when it kept them and no address was
+    /// watched.
+    ///
+    /// What it covers: every address within 16 bytes of a target of a transfer
+    /// the recording rule accepted - a transfer that crossed a section, entered
+    /// memory the run had written, or left the image. That includes transfers
+    /// whose record was dropped from the middle of `transfers`, so this list and
+    /// that one do not cover the same set: `transfers` keeps 512 records,
+    /// `watched` keeps every accepted target. What it does not cover is any
+    /// address the run never transferred to, and address zero is never watched.
+    /// There is no cap of its own; its size grows with the number of accepted
+    /// transfers.
     pub watched: Option<Vec<Watch>>,
     /// image data the run read outside the pages it executed
     pub data_refs: Option<Vec<DataRef>>,
