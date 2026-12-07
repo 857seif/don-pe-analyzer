@@ -3009,7 +3009,7 @@ fn unpack_verdict(text: &str, files: &[(String, usize)], rebuilt_pe: bool) -> (&
         (
             "MEMORY IMAGE ONLY",
             WARN,
-            format!("No rebuilt PE. A file was written next to the original, but it is not a rebuilt PE.{note}"),
+            format!("A file was written next to the original, but the run did not hand over to a rebuilt PE.{note}"),
         )
     }
 }
@@ -6889,8 +6889,9 @@ mod panel_coverage_tests {
     fn a_memory_image_is_not_a_rebuilt_pe_whatever_the_text_says() {
         let files = vec![("/tmp/a_unpacked.exe".to_string(), 512usize)];
         let text = "unpacked: /tmp/a_unpacked.exe\nrebuilt PE: 512 bytes, entry RVA 0x1000, headers parse: yes";
-        let (word, _, _) = unpack_verdict(text, &files, false);
+        let (word, _, sentence) = unpack_verdict(text, &files, false);
         assert_eq!(word, "MEMORY IMAGE ONLY");
+        assert_eq!(sentence, "A file was written next to the original, but the run did not hand over to a rebuilt PE.");
     }
 
     #[test]
