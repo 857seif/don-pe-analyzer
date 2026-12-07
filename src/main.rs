@@ -1676,6 +1676,16 @@ fn main() -> Result<()> {
                     Some(ih) => println!("imphash: {ih}"),
                     None => println!("imphash: (no imports)"),
                 }
+                match &h.authentihash {
+                    Some(a) => {
+                        println!("auth   : {}", a.sha256);
+                        println!("         {} section(s), {} B extra data, {} B certificate table (not hashed)", a.sections_hashed, a.extra_bytes, a.certificate_table_bytes);
+                        if let Some(n) = &a.note {
+                            println!("         {n}");
+                        }
+                    }
+                    None => println!("auth   : (not computed: {})", h.authentihash_skipped.as_deref().unwrap_or("no reason recorded")),
+                }
                 println!("section hashes (SHA-256 of raw bytes):");
                 for sh in &h.sections {
                     match &sh.sha256 {
