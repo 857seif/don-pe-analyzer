@@ -21,7 +21,7 @@
 - [1. What Don is](#1-what-don-is)
 - [2. Safety model (read this once)](#2-safety-model-read-this-once)
 - [3. Quick start](#3-quick-start)
-- [4. Video guide](#4-video-guide)
+- [4. Screenshots](#4-screenshots)
 - [5. The Summary tab](#5-the-summary-tab)
 - [6. The Structure tab](#6-the-structure-tab)
 - [7. The Code tab](#7-the-code-tab)
@@ -176,31 +176,7 @@ tools/build-fixtures.sh
 
 It runs the generators in `tests/fixtures/` and packs the UPX fixtures with `DON_UPX`, a `upx` on `PATH`, or `tools/upx.exe` on Windows. It ends by printing every fixture the tests read that it could not build, so a fixture that needs a compiler or an external sample is named instead of silently missing.
 
-## 4. Video guide
-
-Thirteen walkthrough videos are planned and none is published yet. The first, the complete tour, is being recorded now and will go into section 1 when it is ready. When a video is published it is placed in the section it covers. Narration is in English, and every video uses harmless test files that were built for teaching.
-
-The shooting script for all 13 - which sample to open, what to click, what to say, and how long each beat runs - is in [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md). Page copy for the project page is in [`docs/LANDING.md`](docs/LANDING.md).
-
-What follows is the plan for the series, not a list of published videos.
-
-| # | Planned video | Covers | Section |
-|---|---|---|---|
-| 1 | Complete tour of Don | Quick tour of every area | 1 to 4 |
-| 2 | Summary and Structure tabs | Summary and Structure | 5, 6 |
-| 3 | Packers and unpacking | Packers, UPX unpack, Go + UPX | 6.5 |
-| 4 | The Code tab | Functions, Pseudo C, Hex, APIs, Crypto, Reverse engineering | 7 |
-| 5 | The Data tab | Strings, Network IOCs, Rules, Capa, Search, Diff | 8 |
-| 6 | The 13 Views | All 13 Views | 11 |
-| 7 | Runtime, Settings and VirusTotal | Sandbox emulator, Dynamic, VM hand-off, Live, Memory, Settings, VirusTotal | 9, 10 |
-| 8 | Command line, part 1: looking inside a file | Command line: look inside a file | 14 |
-| 9 | Command line, part 2: folders, exports, reports, integrations | Command line: folders, exports, reports, optional integrations | 14, 15 |
-| 10 | Analyzing a ransomware-like look-alike (harmless test file) | Ransomware-like look-alike: rules, ransom view, triage, script layers | 16 |
-| 11 | JAR files, archives, Android and Office documents | JAR, ZIP archive, APK, Office | 17 |
-| 12 | Other file types: scripts, installers, drivers, libraries, Python, Electron, Linux | Scripts, installers, drivers, libraries, Python, Electron, ELF, Android, Office | 17 |
-| 13 | Compiled languages: C/C++, Go, Rust and Linux ELF | C/C++, Go, Rust, Linux ELF | 18 |
-
-
+## 4. Screenshots
 
 ## 5. The Summary tab
 
@@ -448,7 +424,7 @@ What comes back is shown in the tab and in the HTML, Markdown and JSON exports:
 
 **The server address and token** live in the config file, which is written `0600` on unix, so other accounts on the machine cannot read the token.
 
-This feature needs your own server and was not tested against a real CAPE server, so the walkthrough will show only the setup screen. Uploads are plain `http` to your server, with no TLS, so keep it on a network you trust.
+This feature needs your own server and was not tested against a real CAPE server, so the tab stops at its setup screen. Uploads are plain `http` to your server, with no TLS, so keep it on a network you trust.
 
 ### 9.3 VM hand-off
 
@@ -456,11 +432,11 @@ VM hand-off prepares a package (a checklist and a SHA-256 manifest) for an **iso
 
 ### 9.4 Live
 
-Live lists the network connections of processes already running on **your own** computer (process id, protocol, local and remote address, state). It does not run the file. In the walkthrough the rows will be hidden for privacy.
+Live lists the network connections of processes already running on **your own** computer (process id, protocol, local and remote address, state). It does not run the file.
 
 ### 9.5 Memory
 
-Memory reads regions of a running process that you choose. It may need special permissions, and the walkthrough will show the layout only.
+Memory reads regions of a running process that you choose. It may need special permissions, and the screen shows the layout only.
 
 
 
@@ -2888,7 +2864,7 @@ Usage: `don <FILE> live [OPTIONS]`
 
 None of these run unless you set them up, and none of them run the file on your computer.
 
-| Feature | What it needs | What is sent | What the walkthrough will show |
+| Feature | What it needs | What is sent | What the tab shows |
 |---|---|---|---|
 | `vt` / VirusTotal tab | Your own VirusTotal API key | SHA-256 hash only. The file only with `--upload --yes` (or the separate GUI button) | Shown as setup screen |
 | `dynamic` / Dynamic tab | Your own CAPE server and token (`--server`, `--token` or `DON_CAPE_TOKEN`, or the config file) | The file, only to your server, only with `--yes`; `--task <id>` collects a report and sends nothing | Help screen only, not tested against a real server |
@@ -2932,7 +2908,7 @@ Don decides the type from the content and says when the name disagrees (for exam
 | Android APK | Permissions (for example reading and sending SMS), program calls that load extra code, embedded payloads, URLs | `triage` |
 | Office documents (`.docm`, `.rtf`) | Auto-run macros, macros that start PowerShell, remote template links, old Equation Editor objects. A static text scan: nothing is opened or run | `triage` |
 | NSIS / Inno installers | Recognized from text and structure; the installer name is shown by Compiler | `compiler`, `triage` |
-| .NET | Metadata overview and CIL listing commands exist (`dotnet`, `il`). There is no .NET sample in the fixtures, so these are described but not demonstrated | `dotnet`, `il` |
+| .NET | Metadata overview and CIL listing commands exist (`dotnet`, `il`). There is no .NET sample in the fixtures, so these are documented without a worked example | `dotnet`, `il` |
 
 
 
