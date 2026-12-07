@@ -161,9 +161,17 @@ pub struct RunFacts {
     /// (address, executions, first step, last step) for the addresses the emulator
     /// watched. None when the run kept no counts, which is not the same as zero.
     pub watched: Option<Vec<(u64, u64, Option<u64>, Option<u64>)>>,
-    /// image data the run read outside the pages it executed, as
-    /// (step, address, bytes read). None when the run kept no such log.
+    /// the image addresses the run read as data before it executed them, as
+    /// (step, address, bytes read), one entry per address and the first 4,096 of
+    /// them. The rule is the byte, not the page, so a table beside a decoder's
+    /// code is in here. None when the run kept no such log.
     pub data_refs: Option<Vec<(u64, u64, Vec<u8>)>>,
+    /// distinct addresses that fell past that cap, so `len() + this` is every
+    /// address the run read and a capped list never reads as a complete one
+    pub data_refs_dropped: u64,
+    /// how many addresses of that whole set the run executed after reading them,
+    /// counted over the dropped ones too and once per address
+    pub data_refs_became_code: u64,
     /// every import the image declares, as (dll, name, slot address, the target in
     /// the slot when the run stopped). An empty list is "the run exported no table".
     pub imports: Vec<(String, String, u64, Option<u64>)>,
@@ -1131,17 +1139,35 @@ fn handover_lines_inner(img: &Image, run: &RunFacts, stop: Option<StopClass>) ->
             ));
         }
     } else if let Some((hop, vbytes)) = vm_entry_at(run, t) {
-        // A VM entry with no rip-relative data reference anywhere in the executed code is
-        // the protector running its own interpreter: the original program's native code is
-        // not in the image, so there is no native entry to certify or to refuse.
-        let no_data_ref = run.data_refs.as_ref().map(|v| v.is_empty());
-        if no_data_ref == Some(true) {
+        // A VM entry whose executed code reads no image data of its own is the protector
+        // running its own interpreter: the original program's native code is not in the
+        // image, so there is no native entry to certify or to refuse.
+        //
+        // A decoder is the other shape: it reads its own encoded bytes and executes them
+        // after, so those reads are not data the program used. `data_refs_became_code` is
+        // counted over the whole read set - the kept list plus the dropped count, since a
+        // dropped reference is still a reference the run counted - so when it equals the
+        // total, every address the run read was executed afterwards and the reads are the
+        // decoder. When it is less than the total, some reads stayed data and others did
+        // not, and a partial count tells a reader nothing they can act on, so nothing is
+        // claimed and the refusal below stands.
+        let read_total = run.data_refs.as_ref().map(|v| v.len() as u64 + run.data_refs_dropped);
+        if read_total == Some(0) {
             lines.push(format!(
                 "entry: none to name, and none is missing. The protector virtualizes the entry: {} shows a VM entry, {}, a pushfq entry rather than a prologue, and the executed code made no rip-relative data reference at all. The original program's native code is not present in the image to name as an entry, so this run has no native entry to certify and none was refused",
                 if hop == 0 { format!("the handover target {}", rva0(t.to)) } else { format!("hop {hop} out of the handover target, at {}", rva0(t.to)) },
                 hex_head(&vbytes)
             ));
             lines.push("note: the native-entry checks above are printed for completeness. g fails on a virtualized entry by construction, because the interpreter reads no image data of its own and calls no import of its own".to_string());
+            return (lines, false, None, true);
+        }
+        if read_total.is_some() && read_total == Some(run.data_refs_became_code) {
+            lines.push(format!(
+                "entry: none to name, and none is missing. The protector virtualizes the entry: {} shows a VM entry, {}, a pushfq entry rather than a prologue, and every address the run read as data ({}) was executed afterwards, so those reads are the decoder's own bytes rather than tables of the original program. The original program's native code is not present in the image to name as an entry, so this run has no native entry to certify and none was refused",
+                if hop == 0 { format!("the handover target {}", rva0(t.to)) } else { format!("hop {hop} out of the handover target, at {}", rva0(t.to)) },
+                hex_head(&vbytes),
+                read_total.unwrap_or(0)
+            ));
             return (lines, false, None, true);
         }
     }
@@ -2299,6 +2325,75 @@ mod tests {
         let j = journal(&img, &vec![0u8; 0x400], &run);
         assert!(!j.virtualized, "the code read image data, so it is not an interpreter that never does");
         assert!(!j.text().contains("The protector virtualizes the entry"));
+    }
+
+    #[test]
+    fn a_read_set_that_all_became_code_is_the_decoder_not_tables() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &VM_ENTRY)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![(400, 0x1_400A_4000, b"encoded".to_vec())]),
+            data_refs_became_code: 1,
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert!(j.virtualized, "a decoder's own bytes are not data the program used");
+        let text = j.text();
+        assert!(text.contains("every address the run read as data (1) was executed afterwards"), "{text}");
+        assert!(text.contains("the decoder's own bytes rather than tables"), "{text}");
+        assert!(!text.contains("none certified"), "{text}");
+    }
+
+    #[test]
+    fn a_dropped_read_counts_towards_the_read_set() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &VM_ENTRY)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![(400, 0x1_400A_4000, b"encoded".to_vec())]),
+            data_refs_dropped: 2,
+            data_refs_became_code: 3,
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert!(j.virtualized, "one kept and two dropped reads, all three executed afterwards");
+        assert!(j.text().contains("every address the run read as data (3) was executed afterwards"), "{}", j.text());
+    }
+
+    #[test]
+    fn a_partial_count_of_reads_that_became_code_claims_nothing() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &VM_ENTRY)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![(400, 0x1_400A_4000, b"license".to_vec())]),
+            data_refs_dropped: 2,
+            data_refs_became_code: 1,
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert!(!j.virtualized, "some reads stayed data, so this is not the decoder shape either");
+        assert!(!j.text().contains("was executed afterwards"), "{}", j.text());
+    }
+
+    #[test]
+    fn an_empty_list_with_dropped_reads_is_not_an_absence_of_reads() {
+        let img = handoff_image();
+        let run = RunFacts {
+            steps: 5_000,
+            transfers: vec![tr(100, 0x1_4058_2100, 0x1_400A_1000, true, &VM_ENTRY)],
+            wx_events: Some(vec![(90, 0x1_400A_1000, 16)]),
+            data_refs: Some(vec![]),
+            data_refs_dropped: 4,
+            ..Default::default()
+        };
+        let j = journal(&img, &vec![0u8; 0x400], &run);
+        assert!(!j.virtualized, "the run did read addresses, they were only dropped from the list");
+        assert!(!j.text().contains("no rip-relative data reference at all"), "{}", j.text());
     }
 
     #[test]

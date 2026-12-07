@@ -1625,6 +1625,8 @@ fn themida_run(report: &crate::emu::EmuReport, oep: Option<u64>) -> crate::themi
             .data_refs
             .as_ref()
             .map(|v| v.iter().map(|d| (d.step, d.va, d.bytes.clone())).collect()),
+        data_refs_dropped: report.data_refs_dropped,
+        data_refs_became_code: report.data_refs_became_code,
         imports: report
             .imports
             .iter()
