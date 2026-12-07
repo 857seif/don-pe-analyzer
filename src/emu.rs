@@ -4820,8 +4820,18 @@ fn summarize(r: &EmuReport) -> Vec<String> {
     if !r.mutexes.is_empty() {
         out.push(format!("mutexes: {}", r.mutexes.join(", ")));
     }
-    if !r.unpack_events.is_empty() {
-        out.push(format!("{} write-then-execute events - in-memory unpacking/decoding observed", r.unpack_events.len()));
+    if let Some(wx) = &r.wx_events {
+        if !wx.is_empty() {
+            let capped = if r.wx_dropped > 0 {
+                format!(" (and {} more address(es) past the cap)", r.wx_dropped)
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "{} write-then-execute event(s) - in-memory unpacking/decoding observed{capped}",
+                wx.len()
+            ));
+        }
     }
     if !r.unsupported.is_empty() {
         out.push(format!("coverage limits hit (unstubbed APIs or unsupported instructions); trace may be partial"));
