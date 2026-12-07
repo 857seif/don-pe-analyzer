@@ -585,8 +585,15 @@ fn print_resources(p: &pe_info::Parsed) {
         by_type.entry(Box::leak(r.type_name.clone().into_boxed_str())).or_default().push(r);
     }
     for (t, rs) in &by_type {
-        let total: u32 = rs.iter().map(|r| r.size).sum();
-        println!("  {:<12} {:>3} entries, {} bytes total", t, rs.len(), total);
+        // A resource directory is attacker-shaped input: its sizes can add past 4 GiB
+        // (crypt-xoralloc-upx.exe.recovered1.exe.unpacked.bin does). Sum in 64 bits and
+        // say so when the printed u32 total had to be clamped.
+        let total: u64 = rs.iter().fold(0u64, |a, r| a.saturating_add(r.size as u64));
+        if total > u32::MAX as u64 {
+            println!("  {:<12} {:>3} entries, {} bytes total (clamped at 4 GiB: the sizes add past what a u32 holds)", t, rs.len(), u32::MAX);
+        } else {
+            println!("  {:<12} {:>3} entries, {} bytes total", t, rs.len(), total);
+        }
     }
     if let Some(vi) = &p.version_info {
         println!("\nVersion info:");
