@@ -3273,12 +3273,20 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     match crate::gpl::upx::unpack_pe(&bytes) {
         Ok(u) => {
             std::fs::write(&out_path, &u.pe)?;
-            // sanity: the rebuilt dump must parse as PE
-            let parse_note = match crate::pe_info::parse(u.pe) {
-                Ok(_) => "the rebuilt image re-parses as a PE (structure only; the decode is all-or-nothing - a block that decodes short is an error, not a partial image)".to_string(),
-                Err(e) => format!("warning: rebuilt dump does not fully parse as PE ({e}); raw sections are still in the file for carving"),
+            // The operation and the artifact are two facts: the file is written
+            // and named either way, so the text leads with whether it parses and
+            // says what is left to carve when it does not.
+            let (verdict, note) = match crate::pe_info::parse(u.pe) {
+                Ok(_) => (
+                    "the rebuilt image re-parses as a PE".to_string(),
+                    "the decode is all-or-nothing - a block that decodes short is an error, not a partial image".to_string(),
+                ),
+                Err(e) => (
+                    format!("the rebuilt image does NOT re-parse as a PE ({e})"),
+                    "the raw sections are still in the file for carving".to_string(),
+                ),
             };
-            return Ok(format!("{out_path}: {}. {parse_note}", u.summary));
+            return Ok(format!("{verdict}. {out_path}: {}\n{note}", u.summary));
         }
         Err(native_err) => {
             let Some(upx) = config::find_upx() else {
@@ -3756,6 +3764,21 @@ mod injector_tests {
     }
 
     #[test]
+    #[test]
+    fn a_native_upx_unpack_leads_with_the_parse_verdict() {
+        let dir = std::env::temp_dir().join("don-upx-verdict-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("t64_unpacked.exe");
+        let _ = std::fs::remove_file(&out);
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64-upx.exe");
+        let t = unpack(src, Some(out.to_str().unwrap())).expect("the native decoder handles this fixture");
+        let first = t.lines().next().unwrap_or("");
+        assert!(first.starts_with("the rebuilt image re-parses as a PE"), "the first line states the parse: {first}");
+        assert!(!first.contains("warning:"), "nothing leads with a warning: {first}");
+        assert!(first.contains(out.to_str().unwrap()), "the path is still named on the first line: {first}");
+        assert!(t.lines().nth(1).unwrap_or("").contains("all-or-nothing"), "the note follows the first line: {t}");
+    }
+
     #[test]
     fn the_files_an_unpack_returns_are_the_files_its_text_names() {
         let dir = std::env::temp_dir().join("don-unpack-files-test");
