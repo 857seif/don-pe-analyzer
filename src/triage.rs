@@ -237,6 +237,21 @@ fn triage_core(bytes: &[u8]) -> String {
         }
     }
     o.push_str(&format!("rules     : {label} ({w}/100)\n"));
+    // The yara-x engine over the bundled rule files, on its own line and named
+    // as its own engine: it answers a different question from the line above.
+    let yr = crate::report::scan_bundled(&p.bytes);
+    match (&yr.failed, yr.matches.len()) {
+        (Some(f), _) => o.push_str(&format!("yara-x    : did not run - {f}\n")),
+        (None, 0) => o.push_str(&format!("yara-x    : no match from {} bundled rule(s) ({})\n", yr.rules, yr.origin)),
+        (None, n) => {
+            let names: Vec<&str> = yr.matches.iter().map(|m| m.name.as_str()).take(4).collect();
+            let more = if n > names.len() { format!(" (+{} more)", n - names.len()) } else { String::new() };
+            o.push_str(&format!("yara-x    : {n} of {} bundled rule(s) matched: {}{more}\n", yr.rules, names.join(", ")));
+        }
+    }
+    if !yr.errors.is_empty() {
+        o.push_str(&format!("            {} rule file(s) did not compile, so they were not evaluated: {}\n", yr.errors.len(), yr.errors.join("; ")));
+    }
     o.push_str(&format!("signature : {}\n", if p.certs.is_empty() { "unsigned" } else { "has a certificate table (not verified)" }));
     {
         let ts = p.headers.timestamp;

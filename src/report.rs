@@ -181,6 +181,178 @@ pub struct ReportData<'a> {
     pub strings_floor: usize,
     pub api_sites: &'a [(String, Vec<u64>)],
     pub previews: &'a [DecodePreview],
+    /// The yara-x pass over the bundled rule sets. Separate from the verdict's
+    /// own rule scoring: a different engine over a different rule set, so the
+    /// report keeps them in separate fields and never adds them into one count.
+    pub rules: Option<&'a RuleSection>,
+}
+
+/// One rule that matched, flattened for the report.
+#[derive(Debug, Clone)]
+pub struct RuleRow {
+    pub name: String,
+    pub namespace: String,
+    pub tags: Vec<String>,
+    pub severity: String,
+    pub description: String,
+    /// (string identifier, offset) for each hit the engine reported.
+    pub hits: Vec<(String, usize)>,
+}
+
+/// The result of one yara-x pass: what was loaded, what failed to compile, and
+/// what matched. `failed` is set when the engine did not run at all, so a
+/// report can never read "no matches" for "the rules did not compile".
+#[derive(Debug, Clone)]
+pub struct RuleSection {
+    pub engine: &'static str,
+    pub origin: String,
+    pub rules: usize,
+    pub files: usize,
+    pub errors: Vec<String>,
+    pub failed: Option<String>,
+    pub matches: Vec<RuleRow>,
+}
+
+/// The bundled sets this report scans with, named so a reader can tell them
+/// apart from the verdict's own rule set.
+pub const RULE_ORIGIN: &str = "bundled: don-default.rules + die-yara-gpl.rules";
+
+/// The compiled bundled sets, built once per process. Compiling 107 rules
+/// costs about a quarter of a second, which is fine once and wrong once per
+/// file: a triage run over a folder would pay it for every sample.
+static BUNDLED: std::sync::OnceLock<Result<crate::yara_engine::Engine, String>> =
+    std::sync::OnceLock::new();
+
+fn bundled() -> &'static Result<crate::yara_engine::Engine, String> {
+    BUNDLED.get_or_init(|| {
+        let files = vec![
+            ("don-default.rules".to_string(), crate::rules::BUNDLED.to_string()),
+            ("die-yara-gpl.rules".to_string(), crate::rules::DIE_YARA_GPL.to_string()),
+        ];
+        crate::yara_engine::load_pairs(files, RULE_ORIGIN.to_string())
+    })
+}
+
+/// Run the yara-x engine over the bundled rule sets for this file. Never
+/// panics and never hides a compile error: a failure is part of the result.
+pub fn scan_bundled(bytes: &[u8]) -> RuleSection {
+    let mut sec = RuleSection { engine: "yara-x", origin: RULE_ORIGIN.to_string(), rules: 0, files: 0, errors: Vec::new(), failed: None, matches: Vec::new() };
+    let engine = match bundled() {
+        Ok(e) => e,
+        Err(e) => {
+            sec.failed = Some(e.clone());
+            return sec;
+        }
+    };
+    sec.rules = engine.rule_count;
+    sec.files = engine.files;
+    sec.errors = engine.errors.clone();
+    match engine.scan(bytes) {
+        Ok(ms) => {
+            sec.matches = ms
+                .iter()
+                .map(|m| RuleRow {
+                    name: m.rule.clone(),
+                    namespace: m.namespace.clone(),
+                    tags: m.tags.clone(),
+                    severity: m.severity.clone(),
+                    description: m.description.clone(),
+                    hits: m.strings.iter().map(|s| (s.id.clone(), s.offset)).collect(),
+                })
+                .collect();
+        }
+        Err(e) => sec.failed = Some(e),
+    }
+    sec
+}
+
+fn rule_html(r: Option<&RuleSection>) -> String {
+    let Some(r) = r else { return String::new() };
+    let mut s = String::from("<div class=card><h2 style=margin-top:0>Rules (yara-x engine)</h2>");
+    s.push_str(&format!(
+        "<p>engine <b>{}</b>, {} rule(s) from {} ({} file(s)), {} matched</p>",
+        esc(r.engine), r.rules, esc(&r.origin), r.files, r.matches.len()
+    ));
+    if let Some(f) = &r.failed {
+        s.push_str(&format!("<p><b>the engine did not run:</b> {} - this is not a clean result</p>", esc(f)));
+    }
+    if !r.errors.is_empty() {
+        s.push_str("<p><b>rules that did not compile</b> (they were not evaluated):</p><ul>");
+        for e in &r.errors {
+            s.push_str(&format!("<li><code>{}</code></li>", esc(e)));
+        }
+        s.push_str("</ul>");
+    }
+    if r.matches.is_empty() && r.failed.is_none() {
+        s.push_str("<p class=dim>no rule matched</p>");
+    }
+    if !r.matches.is_empty() {
+        s.push_str("<ul>");
+        for m in &r.matches {
+            let tags = if m.tags.is_empty() { String::new() } else { format!(" tags: {}", esc(&m.tags.join(", "))) };
+            s.push_str(&format!(
+                "<li><b>{}</b> [{}] from {}{} - {}</li>",
+                esc(&m.name), esc(&m.severity), esc(&m.namespace), tags, esc(&m.description)
+            ));
+            for (id, off) in m.hits.iter().take(6) {
+                s.push_str(&format!("<li><code>{}</code> at offset {:#x}</li>", esc(id), off));
+            }
+        }
+        s.push_str("</ul>");
+    }
+    s.push_str("<p class=dim>This is the yara-x engine over the bundled rule files. The verdict's own rule score comes from Don's built-in matcher over its own rule set and is counted separately.</p></div>");
+    s
+}
+
+fn rule_md(r: Option<&RuleSection>) -> String {
+    let Some(r) = r else { return String::new() };
+    let mut s = String::new();
+    s.push_str("## rules (yara-x engine)
+
+");
+    s.push_str(&format!("- engine: **{}**, {} rule(s) from {} ({} file(s)), {} matched
+", r.engine, r.rules, r.origin, r.files, r.matches.len()));
+    if let Some(f) = &r.failed {
+        s.push_str(&format!("- **the engine did not run:** {f} - this is not a clean result
+"));
+    }
+    for e in &r.errors {
+        s.push_str(&format!("- rule that did not compile: `{e}`
+"));
+    }
+    if r.matches.is_empty() && r.failed.is_none() {
+        s.push_str("- no rule matched
+");
+    }
+    for m in &r.matches {
+        s.push_str(&format!("- **{}** [{}] from {}{} - {}
+", m.name, m.severity, m.namespace, if m.tags.is_empty() { String::new() } else { format!(" (tags: {})", m.tags.join(", ")) }, m.description));
+        for (id, off) in m.hits.iter().take(6) {
+            s.push_str(&format!("  - `{id}` at offset {off:#x}
+"));
+        }
+    }
+    s.push_str("
+This is the yara-x engine over the bundled rule files; the verdict's own rule score comes from Don's built-in matcher and is counted separately.
+
+");
+    s
+}
+
+fn rule_json(r: &RuleSection) -> serde_json::Value {
+    serde_json::json!({
+        "engine": r.engine,
+        "origin": r.origin,
+        "rules": r.rules,
+        "rule_files": r.files,
+        "compile_errors": r.errors,
+        "failed": r.failed,
+        "matches": r.matches.iter().map(|m| serde_json::json!({
+            "name": m.name, "namespace": m.namespace, "tags": m.tags,
+            "severity": m.severity, "description": m.description,
+            "strings": m.hits.iter().map(|(id, off)| serde_json::json!({"id": id, "offset": off})).collect::<Vec<_>>()
+        })).collect::<Vec<_>>()
+    })
 }
 
 fn row(k: &str, v: &str) -> String {
@@ -381,6 +553,7 @@ td.k{{color:#6a7788}}ul{{margin:4px 0}}li{{margin:1px 0}}
 <div class=card><h2 style=margin-top:0>Indicators</h2>{iocs}</div>
 <div class=card><h2 style=margin-top:0>Imports ({nimp})</h2><ul>{imports}</ul></div>
 <p class=dim>generated by don — static analysis only; the file was never executed. Empty indicator lists do not prove a file is clean.</p>
+{rules}
 </body></html>"#,
         name = esc(d.path),
         file = row("file", d.path),
@@ -414,6 +587,7 @@ td.k{{color:#6a7788}}ul{{margin:4px 0}}li{{margin:1px 0}}
         iocs = ioc_html,
         nimp = p.imports.len() + p.delay_imports.len(),
         imports = imports,
+        rules = rule_html(d.rules),
     )
 }
 
@@ -564,6 +738,7 @@ pub fn markdown(d: &ReportData) -> String {
     }
     let regs: Vec<String> = d.endpoints.regions.iter().map(|(n, sz, ex)| format!("{n} {sz} bytes{}", if *ex { " (executable)" } else { "" })).collect();
     s.push_str(&format!("\nregions read: {}\n\n", if regs.is_empty() { "none (no section table)".to_string() } else { regs.join(", ") }));
+    s.push_str(&rule_md(d.rules));
     s.push_str("\n---\ngenerated by don — static analysis only; the file was never executed.\n");
     s
 }
@@ -615,6 +790,7 @@ pub fn json(d: &ReportData) -> String {
         "static_config": crate::capecfg::extract(&crate::strings::extract(&p.bytes, 5)),
         "dotnet": crate::dotnet::info(p),
         "embedded_payloads": crate::carve::carve(&p.bytes),
+        "rules": match d.rules { Some(r) => rule_json(r), None => serde_json::Value::Null },
         "note": "static analysis only; the file was never executed",
     });
     serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -650,4 +826,55 @@ pub fn generic_html(path: &str, md5: &str, sha256: &str, size: usize, r: &crate:
     for (id, name) in crate::script_scan::mitre(r) { s.push_str(&format!("<li>{} {}</li>", esc(&id), esc(&name))); }
     s.push_str("</ul></body></html>");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    #[test]
+    fn the_rules_section_names_its_engine_and_its_rule_set() {
+        let sec = scan_bundled(&fixture("t64.exe"));
+        assert_eq!(sec.engine, "yara-x");
+        assert_eq!(sec.rules, 107, "21 in don-default.rules + 86 in die-yara-gpl.rules");
+        assert_eq!(sec.files, 2);
+        assert!(sec.failed.is_none() && sec.errors.is_empty());
+        assert!(sec.matches.iter().any(|m| m.name == "dynamic_api_resolution"), "{:?}", sec.matches.iter().map(|m| &m.name).collect::<Vec<_>>());
+        let md = rule_md(Some(&sec));
+        assert!(md.contains("engine: **yara-x**"), "{md}");
+        assert!(md.contains("107 rule(s)"), "{md}");
+        assert!(md.contains("dynamic_api_resolution"), "{md}");
+        let j = rule_json(&sec);
+        assert_eq!(j["engine"], "yara-x");
+        assert_eq!(j["rules"], 107);
+    }
+
+    #[test]
+    fn a_rule_that_did_not_compile_never_reads_as_no_match() {
+        let sec = RuleSection {
+            engine: "yara-x",
+            origin: "a test rule file".into(),
+            rules: 3,
+            files: 1,
+            errors: vec!["broken.yar: line 4: syntax error".into()],
+            failed: None,
+            matches: Vec::new(),
+        };
+        let md = rule_md(Some(&sec));
+        assert!(md.contains("did not compile"), "{md}");
+        let failed = RuleSection { failed: Some("compiler refused the file".into()), ..sec.clone() };
+        let md = rule_md(Some(&failed));
+        assert!(md.contains("did not run") && !md.contains("no rule matched"), "{md}");
+        let html = rule_html(Some(&failed));
+        assert!(html.contains("did not run"), "{html}");
+    }
+
+    #[test]
+    fn the_section_is_absent_when_no_scan_was_made() {
+        assert!(rule_md(None).is_empty() && rule_html(None).is_empty());
+    }
 }
