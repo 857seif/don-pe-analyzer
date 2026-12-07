@@ -68,8 +68,37 @@ const EP_SIGS: &[(&[u8], &str, &str)] = &[
     (&[0xE8, 0x47, 0x19], "Obsidium", "protector"),
 ];
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle)
+/// Which body signatures occur in `bytes`, found in one pass over the file
+/// instead of one full-file scan per signature. The first byte of a signature
+/// indexes the signatures that can start at that byte, so a byte that starts no
+/// signature costs one table lookup. The result is the same set of signatures a
+/// per-signature substring search would find, in signature order.
+fn body_markers(bytes: &[u8]) -> Vec<bool> {
+    let mut found = vec![false; BODY_SIGS.len()];
+    let mut first: [Vec<u16>; 256] = std::array::from_fn(|_| Vec::new());
+    for (i, (needle, ..)) in BODY_SIGS.iter().enumerate() {
+        if let Some(&b) = needle.first() {
+            first[b as usize].push(i as u16);
+        }
+    }
+    let starts: [bool; 256] = std::array::from_fn(|i| !first[i].is_empty());
+    let mut left = BODY_SIGS.len();
+    for i in 0..bytes.len() {
+        if left == 0 {
+            break;
+        }
+        if !starts[bytes[i] as usize] {
+            continue;
+        }
+        for &si in &first[bytes[i] as usize] {
+            let si = si as usize;
+            if !found[si] && bytes[i..].starts_with(BODY_SIGS[si].0) {
+                found[si] = true;
+                left -= 1;
+            }
+        }
+    }
+    found
 }
 
 pub fn detect(p: &Parsed) -> Vec<PackerHit> {
@@ -133,10 +162,12 @@ pub fn detect(p: &Parsed) -> Vec<PackerHit> {
             }
         }
     }
-for (needle, name, kind, conf) in BODY_SIGS {
-        if contains(&p.bytes, needle) {
+let body_found = body_markers(&p.bytes);
+    for si in 0..BODY_SIGS.len() {
+        if body_found[si] {
+            let (needle, name, kind, conf) = BODY_SIGS[si];
             let ev = format!("file contains marker string \"{}\"", String::from_utf8_lossy(needle));
-            if let Some(h) = hits.iter_mut().find(|h| h.name == *name) {
+            if let Some(h) = hits.iter_mut().find(|h| h.name == name) {
                 h.evidence.push(ev);
             } else {
                 hits.push(PackerHit {
