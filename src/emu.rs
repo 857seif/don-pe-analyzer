@@ -1448,10 +1448,14 @@ pub struct EmuReport {
     pub ea_log: Vec<(u64, u64)>,
     /// the newest executed steps as (step, rip), oldest first, at most 200,000 of
     /// them; exec_ring_dropped counts the ones that fell out, so a full ring never
-    /// passes for the whole run
-    pub exec_ring: Vec<(u64, u64)>,
+    /// passes for the whole run.
+    ///
+    /// None when the run kept no step history: the ring is recorded and exported
+    /// only when the step trace is on, because 200,000 pairs is several megabytes
+    /// of JSON that an ordinary report does not need.
+    pub exec_ring: Option<Vec<(u64, u64)>>,
     /// how many steps fell out of the execution ring; 0 when the ring holds the
-    /// whole run
+    /// whole run, and 0 when no ring was kept
     pub exec_ring_dropped: u64,
     /// the newest writes after load: (rip, address, value, byte count), oldest
     /// first, at most 200,000 of them; write_log_dropped counts the ones that
@@ -1962,7 +1966,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: Vec::new(), exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2510,8 +2514,10 @@ impl Emu {
         r.write_log_dropped = self.mem.write_log_dropped;
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
-        r.exec_ring = self.exec_ring.iter().copied().collect();
-        r.exec_ring_dropped = self.exec_ring_dropped;
+        if self.trace {
+            r.exec_ring = Some(self.exec_ring.iter().copied().collect());
+            r.exec_ring_dropped = self.exec_ring_dropped;
+        }
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log = self.mem.write_log.iter().copied().collect();
@@ -2824,8 +2830,10 @@ impl Emu {
         }
         r.esp_off_stack = self.esp_out;
         r.recent = self.recent.iter().copied().collect();
-        r.exec_ring = self.exec_ring.iter().copied().collect();
-        r.exec_ring_dropped = self.exec_ring_dropped;
+        if self.trace {
+            r.exec_ring = Some(self.exec_ring.iter().copied().collect());
+            r.exec_ring_dropped = self.exec_ring_dropped;
+        }
         r.map_events = self.mem.map_log.clone();
         r.ea_log = self.ea_log.borrow().iter().copied().collect();
         r.write_log_capped = self.mem.write_log_dropped > 0;
@@ -2989,11 +2997,13 @@ impl Emu {
         self.mem.last_read.set(None);
         self.mem.last_read_rip.set(None);
         let rip = self.cpu.rip;
-        if self.exec_ring.len() >= self.exec_ring_cap {
-            self.exec_ring.pop_front();
-            self.exec_ring_dropped += 1;
+        if self.trace {
+            if self.exec_ring.len() >= self.exec_ring_cap {
+                self.exec_ring.pop_front();
+                self.exec_ring_dropped += 1;
+            }
+            self.exec_ring.push_back((self.steps, rip));
         }
-        self.exec_ring.push_back((self.steps, rip));
         let page = rip / PAGE;
         if page != self.last_exec_page {
             self.mem.exec_pages.insert(page);
@@ -7975,7 +7985,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: Vec::new(), exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -9428,6 +9438,7 @@ mod tests {
     #[test]
     fn the_execution_ring_keeps_the_newest_steps_and_counts_the_rest() {
         let mut e = blob_emu32(&[0x90, 0x90, 0xC3]);
+        e.trace = true;
         e.exec_ring_cap = 2;
         e.step();
         e.step();
@@ -9437,6 +9448,12 @@ mod tests {
         assert_eq!(e.exec_ring.len(), 2, "the ring stays at the cap");
         assert_eq!(e.exec_ring_dropped, 1, "the oldest step is counted as dropped");
         assert_eq!(e.exec_ring.back().map(|r| r.1), Some(0x0040_1002), "the newest step is kept");
+        let (r, _, _, _) = e.run_and_dump(&[]);
+        assert!(r.exec_ring.is_some(), "a traced run exports the ring");
+        let mut quiet = blob_emu32(&[0xC3]);
+        quiet.step();
+        let (r, _, _, _) = quiet.run_and_dump(&[]);
+        assert!(r.exec_ring.is_none(), "an untraced run keeps no step history");
     }
 
     #[test]
