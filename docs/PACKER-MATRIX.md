@@ -17,6 +17,20 @@ PECompact does not decode at all.
 
 Anyone reading this list should assume the reverse of what the two names suggest only if they check, because MPRESS and PECompact sit next to each other in most packer lists and their capability here is not the same.
 
+## FSG: the codec is ported and tested, and no path calls it yet
+
+`src/fsg_unpack.rs` is a Rust port of the FSG stream decoder (ClamAV's
+`cli_unfsg`, GPL-2.0, attributed in NOTICE). It decodes one FSG stream to the
+size the stream declares, refuses a stream that would read or write outside its
+buffers, and ends where the format's distance-zero marker is.
+
+What it is not: a file-level unpacker. FSG 2.0 keeps that stream in its stub
+beside the sizes and the original entry point, and where those fields sit has to
+be measured on a real file before the module is wired to a file path. There is
+no FSG sample in the repo, so the only evidence today is the decoder's own
+tests on hand-built streams - it decodes what the format says it decodes, and
+nothing here is a claim that a real FSG file unpacks.
+
 ## ASPack: the codec decodes real objects, and no path walks them
 
 ASPack is not in the table above because it does not decode. It is also not a name and a verdict, because every input the port needs has now been measured on three real ASPack 2.12 files (`aspack_cmd.exe`, `aspack_du.exe`, `aspack_calc.exe`, hashes recorded beside the samples).
