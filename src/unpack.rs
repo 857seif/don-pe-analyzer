@@ -206,6 +206,7 @@ fn injection_calls(report: &crate::emu::EmuReport) -> Vec<String> {
 
 fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
     let fault = report.recent.last().map(|(rip, _, _, _)| *rip)?;
+    let initial = if report.initial_sp != 0 { report.initial_sp } else { crate::emu::INITIAL_SP };
     let mut slots: Vec<(u64, u64)> = Vec::new();
     for (rip, ea) in report.ea_log.iter().rev() {
         if *rip != fault && !slots.iter().any(|(_, a)| a == ea) {
@@ -228,10 +229,20 @@ fn write_origin_line(report: &crate::emu::EmuReport) -> Option<String> {
         };
         let origin = if hits.is_empty() {
             if crate::emu::is_stack_region(slot) {
-                if slot >= crate::emu::INITIAL_SP {
+                if slot >= initial {
+                    let modelled: Vec<String> = report
+                        .frame_slots
+                        .iter()
+                        .filter(|s| s.source != crate::emu::FrameSource::Zero)
+                        .map(|s| format!("{:#x} = {:#x}", s.va, s.value))
+                        .collect();
+                    let named = if modelled.is_empty() {
+                        "no slot of it is modelled".to_string()
+                    } else {
+                        format!("the slots modelled in it are {}", modelled.join(", "))
+                    };
                     format!(
-                        "no write to it is recorded and it sits at or above the initial stack pointer {:#x}, above the frame the loader built: loader territory, not a slot a frame used{capped}",
-                        crate::emu::INITIAL_SP
+                        "no write to it is recorded and it sits at or above the initial stack pointer {initial:#x}, inside the frame the loader leaves: {named}, so a read of any other slot there is reading a slot this model leaves zero{capped}"
                     )
                 } else {
                     format!("no write to it is recorded: a stack slot below the initial frame that the run never touched{capped}")
@@ -1082,6 +1093,12 @@ fn sections_point_into_headers(p: &crate::pe_info::Parsed) -> Option<String> {
 }
 
 fn push_emulated(out: &mut String, report: &crate::emu::EmuReport) {
+    if !report.thread_frame.is_empty() {
+        out.push_str("\ninitial thread frame, as modelled (not recovered from the sample):");
+        for line in &report.thread_frame {
+            out.push_str(&format!("\n  {line}"));
+        }
+    }
     if !report.seh.is_empty() {
         out.push_str("\n32-bit exception dispatch, emulated: the handler ran in the interpreter, not in a real Windows dispatcher");
         for line in report.seh.iter().take(8) {

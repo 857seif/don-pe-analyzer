@@ -28,25 +28,189 @@ use std::collections::{HashMap, HashSet};
 /// the self pointer at +0x18. Writing the 64-bit offsets into a 32-bit TEB left
 /// fs:[4] and fs:[0x18] at zero and put the stack base where the limit belongs,
 /// which reads to a stub as a thread with no stack and no TEB.
-/// The thread frame the loader builds before the entry point runs.
-///
-/// A real thread starts with a return address already on its stack, so code
-/// that saves and restores the whole register file - packers do exactly that
-/// around their VM - reads a real value back instead of a zero. The frame is
-/// modeled from what the loader does, not recovered from the sample, and the
-/// address in it is the emulator's stand-in for BaseThreadInitThunk, not an
-/// address read out of the image.
-fn install_thread_frame(mem: &mut Memory, bits: u8) -> Result<u64, String> {
-    let w: u64 = if bits == 32 { 4 } else { 8 };
-    let top = (STACK_TOP - 0x100) & !0xF;
-    let sp = top - w;
-    if bits == 32 {
-        mem.write_at_load(sp, &(LOADER_RETURN as u32).to_le_bytes())?;
-    } else {
-        mem.write_at_load(sp, &LOADER_RETURN.to_le_bytes())?;
-    }
-    Ok(sp)
+/// Where a slot of the initial thread frame came from. A slot is modelled only
+/// when its value follows from the image or from documented loader behaviour;
+/// anything else is left zero and reported as not modelled, because a fabricated
+/// pointer would trade one wrong answer for another.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FrameSource {
+    /// the value follows from what the loader does before the first instruction
+    Loader,
+    /// the value is a field of the image itself
+    Image,
+    /// left as the stack page was mapped: zero, and reported as not modelled
+    #[default]
+    Zero,
 }
+
+/// One slot of the initial thread frame, and where its value came from.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct FrameSlot {
+    pub va: u64,
+    /// bytes the slot covers: one word for a modelled slot, a whole region for
+    /// the span that is left zero
+    pub len: u64,
+    pub value: u64,
+    pub name: &'static str,
+    pub why: &'static str,
+    pub source: FrameSource,
+}
+
+/// A value the loader leaves in a register before the first instruction.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct FrameReg {
+    pub reg: &'static str,
+    pub value: u64,
+    pub name: &'static str,
+    pub why: &'static str,
+}
+
+/// The frame the loader leaves on the thread stack before the entry point runs.
+///
+/// A real thread starts with a return address already on its stack, so code that
+/// saves and restores the whole register file - packers do exactly this around
+/// their VM - reads a real value back instead of a zero. Every slot is derived
+/// from the image or from documented loader behaviour; a slot that cannot be
+/// derived is left zero and named as not modelled, so a partial frame is never
+/// read as a complete one.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ThreadFrame {
+    pub sp: u64,
+    pub slots: Vec<FrameSlot>,
+    pub registers: Vec<FrameReg>,
+    /// one line per slot or region, ready for the report
+    pub lines: Vec<String>,
+}
+
+const FRAME_SLACK: u64 = 0x100;
+/// The top of the frame: the frame runs from the initial stack pointer up to here.
+const FRAME_TOP: u64 = (STACK_TOP - FRAME_SLACK) & !0xF;
+
+const FRAME_RETURN_WHY: &str = "the entry point is called, not jumped to, so a return address is on the stack at the first instruction and reaching it ends the thread: ReactOS kernel32 BaseProcessStartup calls the start routine and then ExitThread, and Windows Internals describes RtlUserThreadStart calling the start address and then RtlExitUserThread. The value is the emulator's stand-in for that return, not an address read out of the image";
+const FRAME_ABOVE_WHY: &str = "the thread-start frames above the modelled slots - BaseThreadInitThunk, BaseProcessStartup and their caller each leave one - depend on the Windows version and on how that build's compiler laid them out, and neither the PE nor documented loader behaviour fixes their contents, so they stay zero rather than being invented. What a stub looks for in them (the PEB, the process parameters with the command line and environment, the image base) is reachable from the PEB, which is modelled at fs:[0x30] on a 32-bit image and gs:[0x60] on a 64-bit one, with its ProcessParameters built";
+const FRAME_HINST_WHY: &str = "DllMain's first argument is the module handle, and the handle of a module the loader mapped is the address it mapped it at, which the image's own optional header declares";
+const FRAME_ATTACH_WHY: &str = "DllMain's fdwReason is DLL_PROCESS_ATTACH, which is 1, when the loader runs the entry point for a static load";
+const FRAME_RESERVED_WHY: &str = "DllMain's lpvReserved is NULL for a static load";
+const FRAME_HOME_WHY: &str = "the 64-bit calling convention reserves this home space for the first four arguments; the caller owns it and its contents are not defined for this call";
+const FRAME_REG_WHY: &str = "the 64-bit entry point takes its arguments in registers, and which register holds what at the thread start is not declared by the PE";
+
+/// SizeOfStackReserve and SizeOfStackCommit, as the optional header declares them.
+fn declared_stack(bytes: &[u8], wide: bool) -> (u64, u64) {
+    let rd32 = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64).unwrap_or(0);
+    let rd64 = |at: usize| bytes.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).unwrap_or(0);
+    let nt = rd32(0x3C) as usize;
+    let opt = nt + 24;
+    if wide {
+        (rd64(opt + 0x48), rd64(opt + 0x50))
+    } else {
+        (rd32(opt + 0x48), rd32(opt + 0x4C))
+    }
+}
+
+fn build_thread_frame(mem: &mut Memory, bits: u8, is_dll: bool, image_base: u64, reserve: u64, commit: u64) -> Result<ThreadFrame, String> {
+    let wide = bits != 32;
+    let w: u64 = if wide { 8 } else { 4 };
+    let sp = if wide { FRAME_TOP - 8 } else { FRAME_TOP - 4 };
+    let mask: u64 = if wide { u64::MAX } else { 0xFFFF_FFFF };
+    let mut frame = ThreadFrame { sp, ..Default::default() };
+    let write = |mem: &mut Memory, va: u64, value: u64| -> Result<(), String> {
+        if wide {
+            mem.write_at_load(va, &value.to_le_bytes())
+        } else {
+            mem.write_at_load(va, &(value as u32).to_le_bytes())
+        }
+    };
+    write(mem, sp, LOADER_RETURN)?;
+    frame.slots.push(FrameSlot {
+        va: sp,
+        len: w,
+        value: LOADER_RETURN & mask,
+        name: "return address into the thread-start code",
+        why: FRAME_RETURN_WHY,
+        source: FrameSource::Loader,
+    });
+    if is_dll {
+        if wide {
+            frame.registers.push(FrameReg { reg: "rcx", value: image_base, name: "hinstDLL", why: FRAME_HINST_WHY });
+            frame.registers.push(FrameReg { reg: "rdx", value: 1, name: "fdwReason", why: FRAME_ATTACH_WHY });
+            frame.registers.push(FrameReg { reg: "r8", value: 0, name: "lpvReserved", why: FRAME_RESERVED_WHY });
+        } else {
+            let args: [(u64, u64, &'static str, &'static str, FrameSource); 3] = [
+                (4, image_base, "hinstDLL", FRAME_HINST_WHY, FrameSource::Image),
+                (8, 1, "fdwReason", FRAME_ATTACH_WHY, FrameSource::Loader),
+                (12, 0, "lpvReserved", FRAME_RESERVED_WHY, FrameSource::Loader),
+            ];
+            for (off, value, name, why, source) in args {
+                write(mem, sp + off, value)?;
+                frame.slots.push(FrameSlot { va: sp + off, len: w, value: value & mask, name, why, source });
+            }
+        }
+    }
+    let mut modelled_to = sp + w;
+    if is_dll && !wide {
+        modelled_to = sp + 4 * w;
+    }
+    if wide {
+        frame.slots.push(FrameSlot {
+            va: sp + 8,
+            len: 0x20,
+            value: 0,
+            name: "the home space for the first four arguments",
+            why: FRAME_HOME_WHY,
+            source: FrameSource::Zero,
+        });
+        modelled_to = modelled_to.max(sp + 0x28);
+    }
+    frame.slots.push(FrameSlot {
+        va: modelled_to,
+        len: FRAME_TOP.saturating_sub(modelled_to),
+        value: 0,
+        name: "the thread-start frames above the modelled slots",
+        why: FRAME_ABOVE_WHY,
+        source: FrameSource::Zero,
+    });
+    let sp_name = if wide { "rsp" } else { "esp" };
+    frame.lines.push(format!(
+        "thread frame, one line per slot: {sp_name} starts at {sp:#x} and the frame runs from there to {FRAME_TOP:#x}; the modelled slots are derived from the image and from documented loader behaviour, never recovered from the sample"
+    ));
+    for slot in &frame.slots {
+        match slot.source {
+            FrameSource::Zero => frame.lines.push(format!(
+                "not modelled, left zero [{:#x}..{:#x}] ({:#x} byte(s)): {} - {}",
+                slot.va,
+                slot.va + slot.len,
+                slot.len,
+                slot.name,
+                slot.why
+            )),
+            FrameSource::Image => frame.lines.push(format!(
+                "modelled [{:#x}] = {:#x} ({}, from the image): {}",
+                slot.va, slot.value, slot.name, slot.why
+            )),
+            FrameSource::Loader => frame.lines.push(format!(
+                "modelled [{:#x}] = {:#x} ({}, from loader behaviour): {}",
+                slot.va, slot.value, slot.name, slot.why
+            )),
+        }
+    }
+    for reg in &frame.registers {
+        frame.lines.push(format!(
+            "modelled {} = {:#x} ({}, from the image and loader behaviour): {}",
+            reg.reg, reg.value, reg.name, reg.why
+        ));
+    }
+    if wide && !is_dll {
+        frame.lines.push(format!("not modelled, left zero: the argument registers rcx, rdx, r8 and r9 - {FRAME_REG_WHY}"));
+    }
+    frame.lines.push(format!(
+        "below {sp_name} [{STACK_BASE:#x}..{sp:#x}]: the rest of the thread stack, zero, which is what a fresh stack page holds on Windows for a slot the loader never filled"
+    ));
+    frame.lines.push(format!(
+        "stack sizes: the image declares SizeOfStackReserve {reserve:#x} and SizeOfStackCommit {commit:#x}; the emulator's thread stack is a fixed {STACK_SIZE:#x}-byte region at {STACK_BASE:#x}..{STACK_TOP:#x}, so the frame sits at the top of that region and not at the top of the reserve the image asks for"
+    ));
+    Ok(frame)
+}
+
 
 /// A readable heap header at a heap handle we own.
 ///
@@ -199,7 +363,7 @@ fn sign_extend_to_i128(v: u64, size: usize) -> i128 {
 const STACK_BASE: u64 = 0x10_0000;
 const STACK_SIZE: u64 = 0x10_0000; // 1 MiB
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
-pub const INITIAL_SP: u64 = STACK_TOP - 0x100;
+pub const INITIAL_SP: u64 = FRAME_TOP - 4;
 const STUB_BASE: u64 = 0x7FF0_0000_0000;
 const STUB_BASE_32: u64 = 0x7FF0_0000;
 const HEAP_BASE: u64 = 0x500_0000;
@@ -1403,6 +1567,14 @@ pub struct EmuReport {
     pub seh_dispatches: u64,
     /// the run returned to the loader's return address instead of exiting
     pub returned_to_loader: bool,
+    /// the stack pointer the run started with, which the frame lines describe
+    pub initial_sp: u64,
+    /// the initial thread frame, one line per slot or region: which slots are
+    /// modelled and which are left zero, so a partial frame is never read as a
+    /// complete one
+    pub thread_frame: Vec<String>,
+    /// the same frame as data, for a reader that asks about an address
+    pub frame_slots: Vec<FrameSlot>,
     /// why the run stopped, as a class set where the stop is set, so nothing
     /// has to infer it from the sentence
     pub stop_class: Option<StopClass>,
@@ -1954,7 +2126,6 @@ impl Emu {
         } else {
             mem.write_at_load(TEB_VA, &SEH_BASE_FRAME.to_le_bytes())?;
         }
-        let thread_sp = install_thread_frame(&mut mem, p.headers.bits as u8)?;
         mem.map(EXIT_SENTINEL, PAGE * 4);
         mem.map(CALL_GUEST_RETURN, PAGE);
         mem.map(SEH_SCRATCH, PAGE * 2);
@@ -2034,7 +2205,7 @@ impl Emu {
                 seh: Vec::new(),
                 fault_rip: None,
                 fault_bytes: None,
-                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, data_refs_became_code: 0, imports: Vec::new(),
+                stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, initial_sp: 0, thread_frame: Vec::new(), frame_slots: Vec::new(), stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, data_refs_became_code: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 img_trace: Vec::new(),
@@ -2172,11 +2343,24 @@ impl Emu {
             initterm_queue: Vec::new(),
             initterm_ret: 0,
         };
-        emu.cpu.regs[RSP] = thread_sp;
+        // The frame the loader leaves before the first instruction. It is
+        // installed here, once, and nothing later overwrites it: the frame the
+        // report describes has to be the frame the run starts from.
+        let (stack_reserve, stack_commit) = declared_stack(&p.bytes, p.headers.bits != 32);
+        let frame = build_thread_frame(&mut emu.mem, p.headers.bits as u8, p.headers.is_dll, base, stack_reserve, stack_commit)?;
+        emu.cpu.regs[RSP] = frame.sp;
         emu.cpu.regs[RBP] = 0;
-        emu.report.seh.push(format!(
-            "thread frame: modeled, not recovered from the sample - esp starts at {thread_sp:#x} with {LOADER_RETURN:#x} on the stack as the stand-in for the loader's return address, ebp is 0, and the slots above esp are left as a fresh stack leaves them"
-        ));
+        for reg in &frame.registers {
+            match reg.reg {
+                "rcx" => emu.cpu.regs[RCX] = reg.value,
+                "rdx" => emu.cpu.regs[RDX] = reg.value,
+                "r8" => emu.cpu.regs[R8] = reg.value,
+                _ => {}
+            }
+        }
+        emu.report.initial_sp = frame.sp;
+        emu.report.thread_frame = frame.lines.clone();
+        emu.report.frame_slots = frame.slots.clone();
         emu.mem.map(HEAP_BASE, 0x40_0000);
         // IAT: one stub VA per imported function
         for imp in p.imports.iter().chain(p.delay_imports.iter()) {
@@ -2193,23 +2377,6 @@ impl Emu {
             });
         }
 
-        // entry: push sentinel so a top-level ret exits cleanly
-        emu.cpu.regs[RSP] = INITIAL_SP;
-        let ret_to = entry_return(p.headers.bits != 32);
-        let sentinel = if p.headers.bits == 32 { (ret_to as u32).to_le_bytes().to_vec() } else { ret_to.to_le_bytes().to_vec() };
-        emu.mem.write_at_load(emu.cpu.regs[RSP], &sentinel)?;
-        if p.headers.is_dll {
-            if p.headers.bits == 32 {
-                let rsp = emu.cpu.regs[RSP];
-                emu.mem.write_at_load(rsp + 4, &(base as u32).to_le_bytes())?;
-                emu.mem.write_at_load(rsp + 8, &1u32.to_le_bytes())?;
-                emu.mem.write_at_load(rsp + 12, &0u32.to_le_bytes())?;
-            } else {
-                emu.cpu.regs[RCX] = base;
-                emu.cpu.regs[RDX] = 1;
-                emu.cpu.regs[R8] = 0;
-            }
-        }
         emu.publish_exports()?;
         if emu.bits != 32 {
             let (ntdll_base, _) = fake_module_bases(true);
@@ -7971,7 +8138,7 @@ mod tests {
                 registry: vec![], network: vec![], mutexes: vec![], processes: vec![],
                 unpack_events: vec![], mem_events: vec![], unsupported: vec![], chains: vec![], summary: vec![], trace_capped: false, vector_skipped: 0, syscalls: vec![],
                 seh: vec![], synthetic: vec![],
-                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, data_refs_became_code: 0, imports: Vec::new(),
+                fault_rip: None, fault_bytes: None, stop_slot: None, stop_stack: None, stack_write_high: None, stop_transfer: None, stop_stack_write: None, stop_stack_write_capped: false, write_log_capped: false, write_log_dropped: 0, exec_ring: None, exec_ring_dropped: 0, seh_dispatches: 0, returned_to_loader: false, initial_sp: 0, thread_frame: Vec::new(), frame_slots: Vec::new(), stop_class: None, exit_code: None, not_implemented: Vec::new(), transfers: Vec::new(), transfers_dropped: 0, wx_events: None, wx_dropped: 0, code_at: Vec::new(), exec_growth: Vec::new(), watched: None, data_refs: None, data_refs_dropped: 0, data_refs_became_code: 0, imports: Vec::new(),
                 oep_own_section: None,
                 handoff_return: None,
                 api_stubs: Vec::new(),
@@ -9630,28 +9797,103 @@ mod tests {
     }
 
     #[test]
-    fn the_thread_starts_with_a_return_address_on_its_stack() {
+    fn the_thread_starts_on_the_frame_the_report_describes() {
         let mut mem = Memory::default();
         mem.map(STACK_BASE, STACK_SIZE);
-        let sp = install_thread_frame(&mut mem, 32).unwrap();
-        assert!(is_stack_region(sp));
-        assert_eq!(mem.read_int(sp, 4).unwrap(), LOADER_RETURN);
-        assert!(sp < STACK_TOP - 0x40);
-        let sp64 = install_thread_frame(&mut mem, 64).unwrap();
-        assert_eq!(mem.read_int(sp64, 8).unwrap(), LOADER_RETURN);
-        assert_ne!(sp, sp64);
+        let f = build_thread_frame(&mut mem, 32, false, 0x0040_0000, 0x10_0000, 0x1000).unwrap();
+        assert!(is_stack_region(f.sp));
+        assert_eq!(f.sp, INITIAL_SP);
+        assert_eq!((f.sp + 4) % 16, 0, "the caller leaves the stack 16-byte aligned before the call, so at the first instruction esp plus one word is aligned");
+        let ret = f.slots.iter().find(|s| s.va == f.sp).unwrap();
+        assert_eq!(ret.source, FrameSource::Loader, "the return address is the slot the loader fixes");
+        assert_eq!(ret.value, LOADER_RETURN);
+        assert_eq!(mem.read_int(f.sp, 4).unwrap(), LOADER_RETURN, "a modelled slot is written, not only described");
+        let zero = f.slots.iter().find(|s| s.source == FrameSource::Zero).unwrap();
+        assert_eq!(zero.va, f.sp + 4, "nothing above the return address is claimed");
+        assert_eq!(zero.va + zero.len, FRAME_TOP, "the region left zero runs to the top of the frame");
+        for va in [f.sp + 4, f.sp + 8, FRAME_TOP - 4] {
+            assert_eq!(mem.read_int(va, 4).unwrap(), 0, "a slot the model leaves zero holds zero at {va:#x}");
+        }
+        let modelled = format!("modelled [{:#x}] = {:#x}", f.sp, LOADER_RETURN);
+        assert!(f.lines.iter().any(|l| l.starts_with(&modelled)), "{:?}", f.lines);
+        assert!(f.lines.iter().any(|l| l.contains("not modelled, left zero")), "{:?}", f.lines);
+        assert!(f.lines.iter().any(|l| l.contains("SizeOfStackReserve 0x100000") && l.contains("SizeOfStackCommit 0x1000")), "{:?}", f.lines);
+        assert!(f.registers.is_empty(), "an executable's entry point has no declared argument registers here");
+    }
+
+    #[test]
+    fn a_dll_entry_point_gets_the_three_arguments_its_signature_declares() {
+        let mut mem = Memory::default();
+        mem.map(STACK_BASE, STACK_SIZE);
+        let f = build_thread_frame(&mut mem, 32, true, 0x1000_0000, 0x10_0000, 0x1000).unwrap();
+        assert_eq!(mem.read_int(f.sp + 4, 4).unwrap(), 0x1000_0000, "hinstDLL is the base the loader mapped the module at");
+        assert_eq!(mem.read_int(f.sp + 8, 4).unwrap(), 1, "fdwReason is DLL_PROCESS_ATTACH");
+        assert_eq!(mem.read_int(f.sp + 12, 4).unwrap(), 0, "lpvReserved is NULL for a static load");
+        let zero = f.slots.iter().find(|s| s.source == FrameSource::Zero).unwrap();
+        assert_eq!(zero.va, f.sp + 16, "the unmodelled region starts above the three arguments");
+        assert!(f.lines.iter().any(|l| l.contains("hinstDLL")), "{:?}", f.lines);
+    }
+
+    #[test]
+    fn a_64_bit_frame_keeps_the_home_space_and_leaves_the_argument_registers_alone() {
+        let mut mem = Memory::default();
+        mem.map(STACK_BASE, STACK_SIZE);
+        let f = build_thread_frame(&mut mem, 64, false, 0x1_4000_0000, 0x10_0000, 0x1000).unwrap();
+        assert_eq!(mem.read_int(f.sp, 8).unwrap(), LOADER_RETURN);
+        assert_eq!((f.sp + 8) % 16, 0, "the same rule at 8 bytes: rsp plus one word is 16-byte aligned");
+        let home = f.slots.iter().find(|s| s.name.contains("home space")).unwrap();
+        assert_eq!((home.va, home.len), (f.sp + 8, 0x20));
+        assert_eq!(home.source, FrameSource::Zero);
+        assert!(f.registers.is_empty(), "an executable's entry point has no documented register arguments here");
+        assert!(f.lines.iter().any(|l| l.contains("rcx, rdx, r8 and r9")), "{:?}", f.lines);
+        let dll = build_thread_frame(&mut mem, 64, true, 0x1_4000_0000, 0x10_0000, 0x1000).unwrap();
+        let rcx = dll.registers.iter().find(|r| r.reg == "rcx").unwrap();
+        assert_eq!(rcx.value, 0x1_4000_0000, "on a 64-bit image DllMain's arguments travel in registers");
     }
 
     #[test]
     fn returning_to_the_loader_is_not_a_clean_finish() {
         let mut e = blob_emu32(&[0xC3]);
-        let sp = install_thread_frame(&mut e.mem, 32).unwrap();
-        e.cpu.regs[RSP] = sp;
+        let f = build_thread_frame(&mut e.mem, 32, false, 0x0040_0000, 0x10_0000, 0x1000).unwrap();
+        e.cpu.regs[RSP] = f.sp;
         let r = e.run();
         assert!(r.returned_to_loader, "{}", r.stop_reason);
+        assert_eq!(r.initial_sp, f.sp, "the report names the pointer the run started with");
         assert!(r.stop_reason.contains("returned to the loader"), "{}", r.stop_reason);
         assert!(!r.stop_reason.contains("clean exit"), "{}", r.stop_reason);
         assert!(!r.stop_reason.starts_with("returned from entry point"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_stub_that_reads_the_first_frame_slot_does_not_fault_at_address_four() {
+        // The chain the model gaps document records: the stub reads the slot at
+        // esp, adds 4 to it and reads through the result. With an empty frame
+        // that is address 4 and the read faults; with the loader's return
+        // address there it is a mapped address, which is what a real system
+        // gives a stub that saves and restores the register file.
+        let code = [
+            0x8B, 0x34, 0x24, // mov esi, [esp]
+            0x83, 0xC6, 0x04, // add esi, 4
+            0xAD, // lodsd
+            0xC3, // ret
+        ];
+        let mut e = blob_emu32(&code);
+        let f = build_thread_frame(&mut e.mem, 32, false, 0x0040_0000, 0x10_0000, 0x1000).unwrap();
+        e.cpu.regs[RSP] = f.sp;
+        let r = e.run();
+        assert_eq!(r.stop_class, Some(StopClass::ReturnedToLoader), "{}", r.stop_reason);
+        assert!(r.unsupported.is_empty(), "the chain read a mapped address, not a coverage limit: {:?}", r.unsupported);
+        assert!(r.fault_rip.is_none(), "nothing faulted: {}", r.stop_reason);
+
+        // The same code on the frame the emulator had before this model: the
+        // slot holds zero, esi becomes 4, and the read faults there.
+        let mut empty = blob_emu32(&code);
+        let f = build_thread_frame(&mut empty.mem, 32, false, 0x0040_0000, 0x10_0000, 0x1000).unwrap();
+        empty.cpu.regs[RSP] = f.sp;
+        empty.mem.write_at_load(f.sp, &[0, 0, 0, 0]).unwrap();
+        let r = empty.run();
+        assert_ne!(r.stop_class, Some(StopClass::ReturnedToLoader), "{}", r.stop_reason);
+        assert!(r.fault_rip.is_some() || !r.unsupported.is_empty(), "the read through 4 has to fail: {}", r.stop_reason);
     }
 
     #[test]
