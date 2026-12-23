@@ -163,7 +163,7 @@ fn build_thread_frame(mem: &mut Memory, bits: u8, is_dll: bool, image_base: u64,
     }
     frame.slots.push(FrameSlot {
         va: modelled_to,
-        len: FRAME_TOP.saturating_sub(modelled_to),
+        len: STACK_TOP.saturating_sub(modelled_to),
         value: 0,
         name: "the thread-start frames above the modelled slots",
         why: FRAME_ABOVE_WHY,
@@ -171,7 +171,7 @@ fn build_thread_frame(mem: &mut Memory, bits: u8, is_dll: bool, image_base: u64,
     });
     let sp_name = if wide { "rsp" } else { "esp" };
     frame.lines.push(format!(
-        "thread frame, one line per slot: {sp_name} starts at {sp:#x} and the frame runs from there to {FRAME_TOP:#x}; the modelled slots are derived from the image and from documented loader behaviour, never recovered from the sample"
+        "thread frame, one line per slot: {sp_name} starts at {sp:#x} and the frame runs from there to the top of the thread stack {STACK_TOP:#x}; the modelled slots are derived from the image and from documented loader behaviour, never recovered from the sample"
     ));
     for slot in &frame.slots {
         match slot.source {
@@ -3286,18 +3286,20 @@ impl Emu {
         }
         if rip == LOADER_RETURN {
             // The loader put this address on the stack before the entry point
-            // ran. Reaching it means the entry point returned instead of
-            // exiting: on Windows that returns to BaseThreadInitThunk, and a
-            // stub that unwinds off the stack has not run the program. It is
-            // not a clean finish and must not be reported as one.
+            // ran, so a return that reaches it is the entry point returning to
+            // the code that called it. On Windows that code takes the value the
+            // entry point returned and ends the thread with it, so this is the
+            // thread finishing, not a run that failed to finish. The report still
+            // says the entry point returned rather than exiting, because for a
+            // packer stub that is the part worth knowing.
             let from = self.recent.iter().rev().nth(1).map(|r| r.0).unwrap_or(0);
             self.report.returned_to_loader = true;
             self.report.seh.push(format!(
-                "the run reached the loader's return address {LOADER_RETURN:#x} from {from:#x}: the entry point returned to the loader instead of exiting, so the run did not finish"
+                "the run reached the loader's return address {LOADER_RETURN:#x} from {from:#x}: the entry point returned instead of exiting, and the thread-start code ends the thread with the value it returned, so the run finished"
             ));
-            self.report.stop_class = Some(StopClass::ReturnedToLoader);
+            self.report.stop_class = Some(StopClass::CleanExit);
             self.stop = Some(format!(
-                "returned to the loader from {from:#x}: the entry point returned instead of exiting, so the run did not reach a clean finish"
+                "returned from entry point (clean exit) at {from:#x}: the entry point returned to the loader's return address and the thread-start code ends the thread with the value it returned"
             ));
             return;
         }
@@ -4999,7 +5001,64 @@ impl Emu {
         } else {
             "no register the transfer used holds a value a stub returned".to_string()
         };
-        format!("the fault at {fault:#x} is taken by `{text}` at {rip:#x}{operand}; {named}")
+        let zero = match self.zero_slot_note(fault) {
+            Some(note) => format!("; {note}"),
+            None => String::new(),
+        };
+        format!("the fault at {fault:#x} is taken by `{text}` at {rip:#x}{operand}; {named}{zero}")
+    }
+
+    /// The stack slots the run read before a fault at a small address, and what
+    /// is known about each one.
+    ///
+    /// A chain that ends at a small address is the shape a zero leaves behind:
+    /// the stub read a slot nothing wrote, added something to it, and read
+    /// through the result. Windows leaves that slot zero as well when the loader
+    /// never filled it, so the fault is the stub's and not the model's; naming
+    /// the slot and saying whether anything wrote it is what tells the two
+    /// apart, and it is also how a slot in the frame above the initial pointer
+    /// is kept from being read as the model's silence.
+    fn zero_slot_note(&self, fault: u64) -> Option<String> {
+        if fault >= 0x10000 {
+            return None;
+        }
+        let mut slots: Vec<(u64, u64)> = Vec::new();
+        for (rip, ea) in self.ea_log.borrow().iter().rev() {
+            if !is_stack_region(*ea) || slots.iter().any(|(_, a)| a == ea) {
+                continue;
+            }
+            slots.push((*rip, *ea));
+            if slots.len() == 3 {
+                break;
+            }
+        }
+        if slots.is_empty() {
+            return None;
+        }
+        let capped = if self.report.writes > self.report.write_log.len() as u64 {
+            " (the write log dropped entries, so an absent record is not proof)"
+        } else {
+            ""
+        };
+        let initial = if self.report.initial_sp != 0 { self.report.initial_sp } else { INITIAL_SP };
+        let mut parts: Vec<String> = Vec::new();
+        for (rip, slot) in slots {
+            let last = self.report.write_log.iter().rev().find(|(_, a, _, _)| *a == slot);
+            let origin = match last {
+                Some((w_rip, _, v, _)) => format!("the last write to it was {w_rip:#x} storing {v:#x}"),
+                None if slot >= initial => format!(
+                    "nothing wrote it and it is at or above the initial stack pointer {initial:#x}, inside the frame the loader leaves, so the frame is what has to answer for it"
+                ),
+                None => format!(
+                    "nothing wrote it and it is below the initial stack pointer {initial:#x}, where Windows leaves the page zero as well, so this fault is the stub's and not the model's"
+                ),
+            };
+            parts.push(format!("{rip:#x} read [{slot:#x}]: {origin}{capped}"));
+        }
+        Some(format!(
+            "the fault address {fault:#x} is a small one, the shape a zero leaves behind; the stack slots the run read before it: {}",
+            parts.join("; ")
+        ))
     }
 
     fn disasm_now(&self) -> Vec<String> {
@@ -9810,8 +9869,8 @@ mod tests {
         assert_eq!(mem.read_int(f.sp, 4).unwrap(), LOADER_RETURN, "a modelled slot is written, not only described");
         let zero = f.slots.iter().find(|s| s.source == FrameSource::Zero).unwrap();
         assert_eq!(zero.va, f.sp + 4, "nothing above the return address is claimed");
-        assert_eq!(zero.va + zero.len, FRAME_TOP, "the region left zero runs to the top of the frame");
-        for va in [f.sp + 4, f.sp + 8, FRAME_TOP - 4] {
+        assert_eq!(zero.va + zero.len, STACK_TOP, "the region left zero runs to the top of the stack");
+        for va in [f.sp + 4, f.sp + 8, STACK_TOP - 4] {
             assert_eq!(mem.read_int(va, 4).unwrap(), 0, "a slot the model leaves zero holds zero at {va:#x}");
         }
         let modelled = format!("modelled [{:#x}] = {:#x}", f.sp, LOADER_RETURN);
@@ -9852,16 +9911,41 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_the_loader_is_not_a_clean_finish() {
+    fn a_return_through_the_frames_slot_is_the_thread_finishing() {
         let mut e = blob_emu32(&[0xC3]);
         let f = build_thread_frame(&mut e.mem, 32, false, 0x0040_0000, 0x10_0000, 0x1000).unwrap();
         e.cpu.regs[RSP] = f.sp;
         let r = e.run();
         assert!(r.returned_to_loader, "{}", r.stop_reason);
-        assert_eq!(r.initial_sp, f.sp, "the report names the pointer the run started with");
-        assert!(r.stop_reason.contains("returned to the loader"), "{}", r.stop_reason);
-        assert!(!r.stop_reason.contains("clean exit"), "{}", r.stop_reason);
-        assert!(!r.stop_reason.starts_with("returned from entry point"), "{}", r.stop_reason);
+        assert_eq!(r.stop_class, Some(StopClass::CleanExit), "a return through the frame's slot is the thread finishing: {}", r.stop_reason);
+        assert!(r.stop_reason.contains("returned from entry point (clean exit)"), "{}", r.stop_reason);
+        assert!(r.stop_reason.contains("the thread-start code ends the thread with the value it returned"), "{}", r.stop_reason);
+    }
+
+    #[test]
+    fn a_fault_at_a_small_address_names_the_stack_slot_it_came_from() {
+        let mut e = blob_emu32(&[0x90]);
+        e.report.initial_sp = INITIAL_SP;
+        e.ea_log.borrow_mut().push_back((0x0040_1000, INITIAL_SP - 0x40));
+        let note = e.zero_slot_note(4).expect("a small fault address gets the note");
+        assert!(note.contains(&format!("[{:#x}]", INITIAL_SP - 0x40)), "{note}");
+        assert!(note.contains("below the initial stack pointer"), "a slot under the frame is the page's zero, not the model's: {note}");
+        assert!(e.zero_slot_note(0x0040_1000).is_none(), "a fault at an ordinary address gets no such note");
+
+        let mut f = blob_emu32(&[0x90]);
+        f.report.initial_sp = INITIAL_SP;
+        f.ea_log.borrow_mut().push_back((0x0040_1000, INITIAL_SP + 8));
+        let note = f.zero_slot_note(4).expect("the note covers the frame as well");
+        assert!(note.contains("inside the frame the loader leaves"), "{note}");
+
+        let mut g = blob_emu32(&[0x90]);
+        g.report.initial_sp = INITIAL_SP;
+        g.ea_log.borrow_mut().push_back((0x0040_1000, INITIAL_SP - 0x40));
+        g.report.write_log.push((0x0040_0900, INITIAL_SP - 0x40, 0x1234, 4));
+        g.report.writes = 1;
+        let note = g.zero_slot_note(4).expect("a written slot is named by its write");
+        assert!(note.contains("the last write to it was 0x400900 storing 0x1234"), "{note}");
+        assert!(!note.contains("Windows leaves the page zero"), "{note}");
     }
 
     #[test]
@@ -9881,7 +9965,7 @@ mod tests {
         let f = build_thread_frame(&mut e.mem, 32, false, 0x0040_0000, 0x10_0000, 0x1000).unwrap();
         e.cpu.regs[RSP] = f.sp;
         let r = e.run();
-        assert_eq!(r.stop_class, Some(StopClass::ReturnedToLoader), "{}", r.stop_reason);
+        assert_eq!(r.stop_class, Some(StopClass::CleanExit), "{}", r.stop_reason);
         assert!(r.unsupported.is_empty(), "the chain read a mapped address, not a coverage limit: {:?}", r.unsupported);
         assert!(r.fault_rip.is_none(), "nothing faulted: {}", r.stop_reason);
 
@@ -9892,7 +9976,7 @@ mod tests {
         empty.cpu.regs[RSP] = f.sp;
         empty.mem.write_at_load(f.sp, &[0, 0, 0, 0]).unwrap();
         let r = empty.run();
-        assert_ne!(r.stop_class, Some(StopClass::ReturnedToLoader), "{}", r.stop_reason);
+        assert_ne!(r.stop_class, Some(StopClass::CleanExit), "{}", r.stop_reason);
         assert!(r.fault_rip.is_some() || !r.unsupported.is_empty(), "the read through 4 has to fail: {}", r.stop_reason);
     }
 

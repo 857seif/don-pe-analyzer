@@ -66,7 +66,7 @@ fn the_run_starts_on_the_frame_the_report_describes() {
 fn the_chain_that_read_address_four_reads_the_frame_instead() {
     let p = don::pe_info::parse(pe32(&CHAIN)).expect("the fixture parses");
     let r = Emu::load(&p, 100_000).expect("the fixture loads").run();
-    assert_eq!(r.stop_class, Some(StopClass::ReturnedToLoader), "{}", r.stop_reason);
+    assert_eq!(r.stop_class, Some(StopClass::CleanExit), "{}", r.stop_reason);
     assert!(r.fault_rip.is_none(), "nothing faulted: {}", r.stop_reason);
     assert!(r.unsupported.is_empty(), "no coverage limit was hit: {:?}", r.unsupported);
     assert_eq!(r.seh_dispatches, 0, "no exception was dispatched: {:?}", r.seh);
@@ -79,6 +79,6 @@ fn the_same_chain_on_an_empty_frame_still_faults_at_four() {
     let sp = e.cpu.regs[ESP];
     e.mem.write_at_load(sp, &[0, 0, 0, 0]).expect("the slot can be cleared");
     let r = e.run();
-    assert_ne!(r.stop_class, Some(StopClass::ReturnedToLoader), "an empty frame walks off the stack: {}", r.stop_reason);
+    assert_ne!(r.stop_class, Some(StopClass::CleanExit), "an empty frame walks off the stack: {}", r.stop_reason);
     assert!(r.fault_rip.is_some() || !r.unsupported.is_empty(), "the read through 4 has to fail: {}", r.stop_reason);
 }

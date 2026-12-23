@@ -7,8 +7,9 @@ we do, what Windows does, and how to tell which one a trace is showing.
 ## The initial thread frame
 
 What we do: the guest stack is mapped from 0x100000 to 0x200000. The frame the
-loader leaves runs from the initial stack pointer up to 0x1fff00, and it is
-built from the image and from documented loader behaviour, one slot at a time:
+loader leaves runs from the initial stack pointer up to the top of the stack,
+0x200000, and it is built from the image and from documented loader behaviour,
+one slot at a time:
 
 - At the initial stack pointer (0x1ffefc on a 32-bit image, 0x1ffef8 on a
   64-bit one) sits the return address into the thread-start code, 0xdead0010.
@@ -16,8 +17,12 @@ built from the image and from documented loader behaviour, one slot at a time:
   `BaseProcessStartup` calls the start routine and then `ExitThread`, and
   Windows Internals describes `RtlUserThreadStart` calling the start address
   and then `RtlExitUserThread`. The value is the emulator's stand-in for that
-  return, not an address read out of the image. Reaching it is its own stop
-  class, not a clean exit.
+  return, not an address read out of the image. A return that reaches it is the
+  thread finishing, not a run that failed to finish: on Windows the code that
+  called the entry point takes the value it returned and ends the thread with
+  it, so the stop is a clean exit and the report still says the entry point
+  returned instead of exiting, which for a packer stub is the part worth
+  knowing.
 - A DLL's entry point is `DllMain`, and its signature is the one thing about
   the entry point that is documented rather than guessed: on a 32-bit image
   `[esp+4]` is hinstDLL (the base the image's own optional header declares),
