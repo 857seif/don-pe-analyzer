@@ -132,3 +132,25 @@ fn a_jump_over_a_branch_renders_as_the_inverted_block() {
     }
     assert_eq!(left, 0, "{left} recoverable jump(s) survived as gotos");
 }
+
+/// A jump at the end of a branch that lands on the label right after the branch's closing brace
+/// is the same place the branch already falls to, so the view should not make the reader follow
+/// it. `} else {` is not that case: the other branch runs there.
+#[test]
+fn a_jump_out_of_a_branch_is_not_left_for_the_reader_to_follow() {
+    let t = don(&[F, "pseudo", "--all"]);
+    let lines: Vec<&str> = t.lines().collect();
+    let mut left = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        let Some(target) = l.trim().strip_prefix("goto ").and_then(|x| x.strip_suffix(';')) else { continue };
+        let mut j = i + 1;
+        while j < lines.len() && lines[j].trim() == "}" {
+            j += 1;
+        }
+        if j > i + 1 && j < lines.len() && lines[j].trim().strip_suffix(':') == Some(target) {
+            left += 1;
+            assert!(left < 3, "a fall-through jump across a closing brace survived: {l}");
+        }
+    }
+    assert_eq!(left, 0, "{left} fall-through jump(s) across a closing brace");
+}

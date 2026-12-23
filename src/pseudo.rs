@@ -2439,6 +2439,17 @@ fn tidy_gotos(text: &str) -> (String, usize, usize) {
                     fell_through += 1;
                 }
             }
+            // A jump at the end of a branch lands where the branch itself lands: the label after
+            // the closing brace is the same place. `} else {` is not that - the other branch runs
+            // there - so only plain closing braces are crossed.
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim() == "}" {
+                j += 1;
+            }
+            if j > i + 1 && j < lines.len() && lines[j].trim().strip_suffix(':') == Some(l) && keep[i] {
+                keep[i] = false;
+                fell_through += 1;
+            }
         }
     }
     let mut out = String::new();
