@@ -176,6 +176,15 @@ pub fn unfsg(source: &[u8], dsize: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// MEW's stub compresses with the same stream format FSG's does. ClamAV keeps
+/// two copies of this loop, `cli_unfsg` and `unmew`, and the difference between
+/// them is a missing size guard and debug logging, so one decoder serves both
+/// families; the second name is here so a caller can say which packer it is
+/// reading.
+pub fn unmew(source: &[u8], dsize: usize) -> Result<Vec<u8>, String> {
+    unfsg(source, dsize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +218,13 @@ mod tests {
         let stream = [b'A', 0b0110_0000, b'B', 0x00];
         let e = unfsg(&stream, 40).unwrap_err();
         assert!(e.contains("declares"), "{e}");
+    }
+
+    #[test]
+    fn the_mew_entry_point_decodes_the_same_stream_the_same_way() {
+        let stream = [b'A', 0b0110_0000, b'B', 0x00];
+        assert_eq!(unmew(&stream, 2).unwrap(), unfsg(&stream, 2).unwrap());
+        assert_eq!(unmew(&stream, 2).unwrap(), b"AB");
     }
 
     #[test]

@@ -17,12 +17,17 @@ PECompact does not decode at all.
 
 Anyone reading this list should assume the reverse of what the two names suggest only if they check, because MPRESS and PECompact sit next to each other in most packer lists and their capability here is not the same.
 
-## FSG: the codec is ported and tested, and no path calls it yet
+## FSG and MEW: the codec is ported and tested, and no path calls it yet
 
 `src/fsg_unpack.rs` is a Rust port of the FSG stream decoder (ClamAV's
 `cli_unfsg`, GPL-2.0, attributed in NOTICE). It decodes one FSG stream to the
 size the stream declares, refuses a stream that would read or write outside its
 buffers, and ends where the format's distance-zero marker is.
+
+The same stream format is what MEW's stub compresses with: ClamAV keeps a second
+copy of the loop for MEW (`unmew`), and the two differ only by a missing size
+guard and by logging, so `unmew` is the same decoder under the name of the
+family that uses it.
 
 What it is not: a file-level unpacker. FSG 2.0 keeps that stream in its stub
 beside the sizes and the original entry point, and where those fields sit has to
@@ -102,4 +107,4 @@ Detection covers 25 section-name signatures, 17 body markers and 3 entry-point s
 
 1. ASPack decodes nothing on a real file, and the codec is no longer the reason. `src/aspack_lzx.rs` decodes real ASPack 2.12 objects - `tests/aspack_lzx_real.rs` decodes object 0 of `aspack_du.exe` to real x86 at the table's own size - but no path walks the object table, applies the E8/E9 fixup and writes an image. See the ASPack section above for exactly what is measured and what is still missing.
 
-2. The seven structural-only families are seven codecs nobody has ported, and they are not equal in difficulty: FSG and Petite are small LZ-style codecs, PECompact and NsPack are larger, kkrunchy is a byte-oriented context mixer with no published format description.
+2. The structural-only families were codecs nobody had ported, and they are not equal in difficulty: FSG, MEW and Petite are small LZ-style codecs, PECompact and NsPack are larger, kkrunchy is a byte-oriented context mixer with no published format description. FSG, MEW and Petite now have a decoder in the tree (`src/fsg_unpack.rs`, `src/petite_unpack.rs`) tested on hand-built streams; what none of them has is a real file to prove the file-level path on, so none is wired into `unpack` yet and none is claimed as a decode.
