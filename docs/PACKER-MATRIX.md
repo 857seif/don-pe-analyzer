@@ -114,6 +114,54 @@ are always passed, every match comes out up to two bytes too long, and the same
 file decodes to 0.1% containment - noise that still terminates and still looks
 like a decode until it is measured.
 
+## PECompact, NsPack, WinUpack, kkrunchy: measured on real files, no codec yet
+
+Four families arrived with samples on Dec 23, each the packer's own output on the
+same Windows 7 Calculator, plus `ORIGINAL_not-packed_calc.exe`, the unpacked
+calculator they were built from. Nothing has been decoded for any of them. What
+is here is the measurement each codec needs before one line of it is written.
+
+| file | sections (raw / virtual, entropy) | entry |
+|---|---|---|
+| `PECompact_pecompact_calc.exe` | `.text` 0x36a00 / 0xbf000, 8.00; `.rsrc` 0x17200 / 0x18000, 6.45; `.reloc` 0x200 / 0x200, 0.24 | 0x12d6c |
+| `NsPack_nspack_calc.exe` | `nsp0` 0x169 / 0xbd000, 3.58; `nsp1` 0x4c1a9 / 0x4d74c, 7.71 | 0x101b, in the headers |
+| `WinUpack_winupack_calc.exe` | `.Upack` 0 / 0xc3000, 0.00; `.rsrc` 0x4c0f3 / 0x54000, 7.72 | 0x10fe17 |
+| `WinUpack_WinUpackE_039_selfpacked.exe` | three sections with garbage names, 0x1f0 / 0x12000, 0x6908 / 0xb000, 0x1f0 / 0x1000 | 0x1018 |
+| `kkrunchy_kkrunchy_023a4_asm07.exe` | one section `kkrunchy`, 0xb200 / 0xc6c717, 7.99 | 0xbee6 |
+
+The shapes say what each codec has to be given. NsPack's `nsp0` is the stub and
+`nsp1` the stream, with the entry jumping out of the header into it. WinUpack
+leaves `.Upack` with nothing on disk and puts its stream in the section after it,
+which is the same shape FSG has and the reason FSG's routing test is worth
+generalising rather than copying. kkrunchy declares one section whose virtual
+size is a hundred times its raw size, so its stub has to be measured inside that
+raw range, not at the end of the image. The two WinUpack files do not share a
+shape, so a codec written for one of them proves nothing about the other.
+
+PECompact 2 keeps a signature block at file offset 0x1e8, and it can be read
+without decoding anything:
+
+    0x1e8  "PEC2NO" + four zero bytes
+    0x1f0  dword 0
+    0x1f4  dword 0xe0000020, the characteristics of the section it compressed in place
+    then, for each section it kept, 36 bytes: name (8), virtual size, virtual
+    address, raw size, raw offset, three zero dwords, characteristics
+
+On the sample that is exactly two records, `.rsrc` (0x18000, 0xc0000, 0x17200,
+0x36e00, 0xe0000020) and `.reloc` (0x200, 0xd8000, 0x200, 0x4e000, 0xc0000040),
+and the record after the last one starts on the next section name at 0x220,
+which is what fixes the record at 36 bytes rather than a section header's 40.
+
+What is not established yet: where PECompact's stream starts and how it is
+framed, the same for NsPack's and WinUpack's and kkrunchy's, and what each stub
+does with the result. None of the four is claimed, and none is routed.
+
+The acceptance test for PECompact, NsPack and WinUpack is now a byte diff
+against `ORIGINAL_not-packed_calc.exe`, not containment: the original is in hand,
+so a decode can be compared byte for byte and the count and location of every
+difference reported. Containment stays as the check for kkrunchy, which has no
+original in the set.
+
 ## ASPack: the codec decodes real objects, and no path walks them
 
 ASPack is not in the table above because it does not decode. It is also not a name and a verdict, because every input the port needs has now been measured on three real ASPack 2.12 files (`aspack_cmd.exe`, `aspack_du.exe`, `aspack_calc.exe`, hashes recorded beside the samples).
