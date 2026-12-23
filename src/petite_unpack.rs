@@ -720,3 +720,4 @@ mod rebuild_tests {
         assert!(e.contains("between one and 96"), "{e}");
     }
 }
+

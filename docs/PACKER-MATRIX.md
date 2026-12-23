@@ -79,6 +79,12 @@ refused; and a match that runs past the length its record declares copies only
 the bytes that length still needs, where the reference writes the whole match
 into the image.
 
+The imports are not in the decoded data at all: a scan of the three decoded
+sections for `IMAGE_IMPORT_DESCRIPTOR` arrays - 20-byte entries whose name field
+points at a readable `*.dll` string - finds none, so the stub keeps the original
+imports in its own form and builds the table at load time. That is a measured
+absence, not an unfinished search.
+
 `petite_unpack::rebuild` lays those decoded sections out at their own RVAs in
 the original headers and drops the stub's section. On `petite_capa` the result
 is 540672 bytes with three sections at 0x1000, 0x61000 and 0x74000, and it
