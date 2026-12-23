@@ -204,7 +204,7 @@ base into it, so the constant in the file is a placeholder. With the handler's
 value in it, `lea ebx, [eax+0x10001257]` resolves to image base plus 0xd6fc8,
 and 0x24 bytes before the handler sits the loader's parameter block:
 
-    +0x00  0x000d6354   the stream, RVA - file offset 0x35754
+    +0x00  0x000d6354   the stream, RVA - file offset 0x4d154, in `.rsrc`
     +0x04  0x00001714   the stream's length, 5908 bytes
     +0x08  0x00000a18   2584
     +0x0c  0x000d6f1c   the decompressor, RVA - file offset 0x4dd1c
@@ -226,10 +226,12 @@ stream. It is the same shape as the FSG and MEW loops already in the tree, which
 is where the port will start from.
 
 A first port of that decompressor is in `src/pecompact_unpack.rs`, transcribed
-branch by branch from the listing. It does not decode the sample yet: it stops
-after 1784 bytes, where the loader's own arithmetic says the decoded buffer
-holds a blob ending at 0xa18 that the loader then calls into, so a flag path is
-still misread. The distance-14 match that appears after two literals is the first
+branch by branch from the listing. With the stream read from file 0x4d154 it
+matches, byte for byte, the first 2324 bytes of what an emulated run of the stub
+produced, and then diverges, so one token is still misread near the end. The
+emulated run was bounded at 70560 instructions - it stops as the loader calls
+into the decoded buffer - and it is a measuring instrument here, not the decoder:
+the point is to find the token the port gets wrong and fix the static path. The distance-14 match that appears after two literals is the first
 sign - with a freshly allocated destination the stub reads zeros there and the
 port does the same, so the divergence is in the token loop, not in the buffer.
 

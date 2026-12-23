@@ -8,10 +8,11 @@
 //! seven bits of a byte. See docs/PACKER-MATRIX.md for the parameter block that
 //! says where the stream and this routine sit.
 //!
-//! It does not reproduce the real sample yet: on the stream at file 0x35754 it
-//! stops after 1784 bytes, where the loader's own arithmetic says the buffer
-//! holds a blob that ends at 0xa18 and is then called into, so a flag path is
-//! still misread and nothing here is claimed as a decode. The transcription is kept because every branch of it is
+//! The stream is at file 0x4d154 - RVA 0xd6354, which the parameter block names,
+//! inside `.rsrc`'s raw data and not in `.text`. From there this decodes and
+//! matches, byte for byte, the first 2324 bytes of the 2584 that an emulated run
+//! of the stub produced; it then diverges, so one token is still misread near
+//! the end and nothing here is claimed as a decode until that is fixed. The transcription is kept because every branch of it is
 //! read from the file, and the gap is in the transcription, not in the layout.
 
 /// The stub's bit reader: the mask doubles, and a spent mask reloads a byte and
@@ -67,6 +68,15 @@ fn gamma(bits: &mut Bits, start: u32) -> Result<u32, String> {
 
 /// Decode one PECompact 2 stream until the stub's own end condition.
 pub fn inflate(src: &[u8]) -> Result<Vec<u8>, String> {
+    inflate_pos(src).map(|(out, _)| out)
+}
+
+/// Decode one stream, and say how many bytes of it the decode consumed.
+///
+/// The byte count is what tells a wrong decode from a right one when the output
+/// size is not known in advance: a decode that stops after a fraction of the
+/// stream has misread a token early, however plausible its bytes look.
+pub fn inflate_pos(src: &[u8]) -> Result<(Vec<u8>, usize), String> {
     let mut bits = Bits::new(src);
     let mut out: Vec<u8> = Vec::with_capacity(0x10000);
     let mut last: u32 = 0;
@@ -106,7 +116,7 @@ pub fn inflate(src: &[u8]) -> Result<Vec<u8>, String> {
                 let b = bits.byte()?;
                 let eax = (b as u32) >> 1;
                 if eax == 0 {
-                    return Ok(out);
+                    return Ok((out, bits.pos));
                 }
                 ecx = ecx.wrapping_mul(2).wrapping_add((b & 1) as u32);
                 ecx = ecx.wrapping_add(1);
