@@ -29,12 +29,21 @@ copy of the loop for MEW (`unmew`), and the two differ only by a missing size
 guard and by logging, so `unmew` is the same decoder under the name of the
 family that uses it.
 
-What it is not: a file-level unpacker. FSG 2.0 keeps that stream in its stub
-beside the sizes and the original entry point, and where those fields sit has to
-be measured on a real file before the module is wired to a file path. There is
-no FSG sample in the repo, so the only evidence today is the decoder's own
-tests on hand-built streams - it decodes what the format says it decodes, and
-nothing here is a claim that a real FSG file unpacks.
+On a real file: `decode_pe` finds the stream by trying each start and keeping
+the one that decodes cleanly, and reports where the stream sits, how long the
+decoded block is, and how many `E8`/`E9` rel32 targets land inside it. On the FSG
+2.0 packer packed with itself (`tests/fixtures/fsg20_fsg.exe`) the stream is at
+file offset 0x6a0, the decoded block is 0xc000 bytes, it begins `2b db` - the
+original code, not noise - and 1771 of its 1896 rel32 targets land inside the
+block, 93%. On the FSG 2.0 distribution's own installer the stream is at 0x1650,
+the block is 0x40000 bytes, it begins `2b db b8 e3 11 40 00 e8`, and 1307 of
+1763 targets land inside, 74%.
+
+What it is not yet: a full unpacker. The decoded block is the original section's
+bytes, but the original entry point inside it is not confirmed, the import table
+is not rebuilt, and no PE is written out - the packer's own sections are not yet
+replaced by the decoded one. So the matrix keeps FSG out of the decode table
+until that is done and proven.
 
 ## Petite: the codec is ported and tested, and no path calls it yet
 

@@ -165,6 +165,9 @@ pub fn unfsg(source: &[u8], dsize: usize) -> Result<Vec<u8>, String> {
         if out.len() + backsize as usize > dsize {
             return Err("FSG: a back-reference would write past the declared output size".into());
         }
+        if start >= out.len() {
+            return Err("FSG: a back-reference points at nothing already decoded".into());
+        }
         for i in 0..backsize as usize {
             let v = out[start + i];
             out.push(v);
@@ -174,6 +177,188 @@ pub fn unfsg(source: &[u8], dsize: usize) -> Result<Vec<u8>, String> {
         return Err(format!("FSG: the stream ended after {} of the {dsize} bytes it declares", out.len()));
     }
     Ok(out)
+}
+
+/// What a file-level FSG decode found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FsgDecode {
+    /// where in the file the compressed stream starts
+    pub stream_at: usize,
+    /// where in the file the stream ends, one past its last byte
+    pub stream_end: usize,
+    /// the bytes the stub would decompress, in the order it would write them
+    pub out: Vec<u8>,
+    /// `E8`/`E9` rel32 targets that land inside `out`, and ones that do not
+    pub calls_inside: usize,
+    pub calls_outside: usize,
+}
+
+impl FsgDecode {
+    /// The share of `E8`/`E9` targets that land inside the decoded bytes.
+    ///
+    /// A correct decode of code puts almost all of them inside; a wrong one puts
+    /// almost none there, because a rel32 read out of the wrong place lands
+    /// anywhere in the 4 GiB. It is a check on the decode, not proof of a run.
+    pub fn containment(&self) -> f64 {
+        let total = self.calls_inside + self.calls_outside;
+        if total == 0 {
+            0.0
+        } else {
+            self.calls_inside as f64 / total as f64
+        }
+    }
+}
+
+/// Decode the FSG stream a packed file carries, without running anything.
+///
+/// FSG 2.0 puts its stub in the header block and its stream further into the
+/// file, and which offset that is depends on what the original image held, so
+/// the stream is found by trying each start and keeping the one that decodes
+/// cleanly: the format's own end marker has to appear, the bytes before it have
+/// to satisfy every containment rule in [`unfsg`], and the result has to be big
+/// enough to be a section rather than a coincidence. A wrong start fails one of
+/// those almost always.
+pub fn decode_pe(file: &[u8]) -> Result<FsgDecode, String> {
+    let mut best: Option<FsgDecode> = None;
+    let limit = file.len().min(0x4000);
+    for start in 0x40..limit {
+        let Ok((out, end)) = unfsg_open(file, start) else { continue };
+        if out.len() < 0x400 {
+            continue;
+        }
+        let (inside, outside) = count_calls(&out);
+        let cand = FsgDecode { stream_at: start, stream_end: end, out, calls_inside: inside, calls_outside: outside };
+        if best.as_ref().map(|b| cand.out.len() > b.out.len()).unwrap_or(true) {
+            best = Some(cand);
+        }
+    }
+    best.ok_or_else(|| "FSG: no stream in this file decodes cleanly, so nothing is claimed".to_string())
+}
+
+/// Decode from `start` with no declared size: the format's own end marker stops
+/// it, and the length is whatever was produced.
+fn unfsg_open(file: &[u8], start: usize) -> Result<(Vec<u8>, usize), String> {
+    let mut bits = Bits { src: file, pos: start, mask: 0x80 };
+    let mut out: Vec<u8> = Vec::with_capacity(0x10000);
+    let first = bits.byte()? as u8;
+    out.push(first);
+    let mut oldback: u32 = 0;
+    let mut lostbit: u32 = 1;
+    loop {
+        if bits.bit()? == 0 {
+            let b = bits.byte()? as u8;
+            out.push(b);
+            lostbit = 1;
+            continue;
+        }
+        let (backsize, backbytes);
+        if bits.bit()? == 1 {
+            if bits.bit()? == 1 {
+                lostbit = 1;
+                let mut dist: u32 = 0x10;
+                while dist < 0x100 {
+                    dist = dist * 2 + bits.bit()?;
+                }
+                dist &= 0xff;
+                if dist == 0 {
+                    out.push(0);
+                    continue;
+                }
+                backsize = 1;
+                backbytes = dist;
+            } else {
+                let b = bits.byte()?;
+                let len = (b & 1) + 2;
+                let dist = (b & 0xff) >> 1;
+                if dist == 0 {
+                    return Ok((out, bits.pos));
+                }
+                oldback = dist;
+                lostbit = 0;
+                backsize = len;
+                backbytes = dist;
+            }
+        } else {
+            let mut size: u32 = 1;
+            loop {
+                size = size * 2 + bits.bit()?;
+                if bits.bit()? == 0 {
+                    break;
+                }
+            }
+            let len = size.wrapping_sub(1).wrapping_sub(lostbit);
+            if len == 0 {
+                let mut size: u32 = 1;
+                loop {
+                    size = size * 2 + bits.bit()?;
+                    if bits.bit()? == 0 {
+                        break;
+                    }
+                }
+                backsize = size;
+                backbytes = oldback;
+            } else {
+                let b = bits.byte()?;
+                let dist = b + ((len - 1) << 8);
+                let mut size: u32 = 1;
+                loop {
+                    size = size * 2 + bits.bit()?;
+                    if bits.bit()? == 0 {
+                        break;
+                    }
+                }
+                let mut size = size;
+                if dist >= 0x7d00 {
+                    size += 1;
+                }
+                if dist >= 0x500 {
+                    size += 1;
+                }
+                if dist <= 0x7f {
+                    size += 2;
+                }
+                oldback = dist;
+                backsize = size;
+                backbytes = dist;
+            }
+            lostbit = 0;
+        }
+        let start_at = match (out.len() as u64).checked_sub(backbytes as u64) {
+            Some(s) => s as usize,
+            None => return Err("FSG: a back-reference reaches before the output".into()),
+        };
+        if out.len() + backsize as usize > 1 << 26 {
+            return Err("FSG: the output grows past any section this format describes".into());
+        }
+        if start_at >= out.len() {
+            // A distance of zero has nothing behind it to copy: the reference
+            // reads its own uninitialised destination here.
+            return Err("FSG: a back-reference points at nothing already decoded".into());
+        }
+        for i in 0..backsize as usize {
+            let v = out[start_at + i];
+            out.push(v);
+        }
+    }
+}
+
+fn count_calls(out: &[u8]) -> (usize, usize) {
+    let mut inside = 0;
+    let mut outside = 0;
+    let mut i = 0;
+    while i + 5 <= out.len() {
+        if out[i] == 0xE8 || out[i] == 0xE9 {
+            let rel = i32::from_le_bytes([out[i + 1], out[i + 2], out[i + 3], out[i + 4]]) as i64;
+            let tgt = i as i64 + 5 + rel;
+            if tgt >= 0 && (tgt as usize) < out.len() {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        i += 1;
+    }
+    (inside, outside)
 }
 
 /// MEW's stub compresses with the same stream format FSG's does. ClamAV keeps
@@ -218,6 +403,26 @@ mod tests {
         let stream = [b'A', 0b0110_0000, b'B', 0x00];
         let e = unfsg(&stream, 40).unwrap_err();
         assert!(e.contains("declares"), "{e}");
+    }
+
+    #[test]
+    fn a_real_fsg_2_0_file_decodes_to_code_that_calls_inside_itself() {
+        // tests/fixtures/fsg20_fsg.exe is the FSG 2.0 packer packed with FSG
+        // 2.0: entry RVA 0x154 in the header block, the first section with no raw
+        // data, and the stream in the file. Nothing is executed.
+        let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fsg20_fsg.exe")).unwrap();
+        let d = decode_pe(&file).expect("the sample carries a decodable stream");
+        assert_eq!(d.out.len(), 0xc000, "the decoded block is one section, not a coincidence");
+        assert_eq!(d.stream_at, 0x6a0);
+        assert_eq!(&d.out[..2], &[0x2b, 0xdb], "the decoded bytes are the original code, not noise");
+        assert!(d.containment() > 0.8, "most E8/E9 targets land inside the decoded block: {:.3}", d.containment());
+        assert!(d.calls_inside > 1000, "{}", d.calls_inside);
+    }
+
+    #[test]
+    fn a_file_with_no_fsg_stream_is_refused() {
+        let e = decode_pe(&vec![0u8; 0x2000]).unwrap_err();
+        assert!(e.contains("nothing is claimed"), "{e}");
     }
 
     #[test]
