@@ -31,6 +31,24 @@ no FSG sample in the repo, so the only evidence today is the decoder's own
 tests on hand-built streams - it decodes what the format says it decodes, and
 nothing here is a claim that a real FSG file unpacks.
 
+## Petite: the codec is ported and tested, and no path calls it yet
+
+`src/petite_unpack.rs` is a Rust port of the inflate loop in ClamAV's
+`petite_inflate2x_1to9` (GPL-2.0, attributed in NOTICE). It decodes one Petite
+stream to the byte count the stub declares, refuses a stream that would read
+outside its input, write past that count, or copy from before the start of the
+output, and refuses rather than wraps where the reference lets a negative length
+go through unsigned arithmetic.
+
+What it is not: a Petite unpacker. Walking the stub's section table, unmangling
+the import table, decrypting the original entry point and rebuilding the PE are
+the parts ClamAV does around this loop, and each of them needs a real file to
+measure against. The repo's Petite sample fails before any of that - its entry
+point is in `.petite` and none of its 39 relative jumps lands where an entry
+point is accepted - and there is no second sample, so the evidence here is the
+decoder's tests on hand-built streams: literals, a back-reference, and the
+refusals.
+
 ## ASPack: the codec decodes real objects, and no path walks them
 
 ASPack is not in the table above because it does not decode. It is also not a name and a verdict, because every input the port needs has now been measured on three real ASPack 2.12 files (`aspack_cmd.exe`, `aspack_du.exe`, `aspack_calc.exe`, hashes recorded beside the samples).
