@@ -770,7 +770,10 @@ struct App {
     ln_cache: Option<(u64, String)>,
     cg_sel: Option<u64>,
     cg_cache: Option<(u64, Vec<(u64, String)>, Vec<(u64, String)>)>,
-    cg_draw: Option<(Vec<(u64, String, usize, usize)>, Vec<(u64, u64)>)>,
+    cg_draw: Option<((bool, Option<u64>), Vec<(u64, String, usize, usize)>, Vec<(u64, u64)>)>,
+    cg_zoom: f32,
+    cg_pan: egui::Vec2,
+    cg_all: bool,
     fn_hl_applied: Option<u64>,
     fn_filter: String,
     fn_cache: Option<(u64, String)>,
@@ -956,6 +959,9 @@ impl App {
             cg_sel: None,
             cg_cache: None,
             cg_draw: None,
+            cg_zoom: 1.0,
+            cg_pan: egui::Vec2::ZERO,
+            cg_all: true,
             fn_hl_applied: None,
             fn_filter: String::new(),
             fn_cache: None,
@@ -2261,7 +2267,7 @@ impl eframe::App for App {
                             tab_functions(ui, a, self.fn_highlight, &mut self.fn_sel, &mut self.fn_filter, &mut self.fn_cache)
                         }
                         Tab::Listing => tab_listing(ui, a, &mut self.ln_sel, &mut self.ln_cache),
-                        Tab::Callgraph => tab_callgraph(ui, a, &mut self.cg_sel, &mut self.cg_cache, &mut self.cg_draw),
+                        Tab::Callgraph => tab_callgraph(ui, a, &mut self.cg_sel, &mut self.cg_cache, &mut self.cg_draw, &mut self.cg_zoom, &mut self.cg_pan, &mut self.cg_all),
                         Tab::Crypto => tab_crypto(ui, a),
                         Tab::Behavior => tab_behavior(ui, a),
                         Tab::Anomalies => tab_anomalies(ui, a),
@@ -7203,7 +7209,10 @@ fn tab_callgraph(
     a: &Analysis,
     sel: &mut Option<u64>,
     cache: &mut Option<(u64, Vec<(u64, String)>, Vec<(u64, String)>)>,
-    drawn: &mut Option<(Vec<(u64, String, usize, usize)>, Vec<(u64, u64)>)>,
+    drawn: &mut Option<((bool, Option<u64>), Vec<(u64, String, usize, usize)>, Vec<(u64, u64)>)>,
+    zoom: &mut f32,
+    pan: &mut egui::Vec2,
+    all: &mut bool,
 ) {
     if a.functions.is_empty() {
         card(ui, |ui| {
@@ -7241,7 +7250,8 @@ fn tab_callgraph(
                 });
             });
         ui.add_space(8.0);
-        if drawn.is_none() {
+        let want_mode = (*all, if *all { None } else { *sel });
+        if drawn.as_ref().map(|(k, _, _)| *k) != Some(want_mode) {
             let r = xrefs::build(&a.parsed, 2000);
             let mut degree: std::collections::BTreeMap<u64, (usize, usize)> = std::collections::BTreeMap::new();
             for (start, _, _, _) in &a.functions {
@@ -7271,11 +7281,30 @@ fn tab_callgraph(
                     (*start, name.clone(), ins, outs)
                 })
                 .collect();
-            nodes.sort_by_key(|(start, _, ins, _)| (std::cmp::Reverse(*ins), *start));
-            nodes.truncate(60);
+            nodes.sort_by_key(|(start, _, ins, outs)| (std::cmp::Reverse(*ins + *outs), *start));
+            if !*all {
+                // reachable from the selection in either direction: what this function drags in
+                // and what drags it in, which is the neighbourhood a reader is following
+                let mut near: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+                if let Some(root) = *sel {
+                    near.insert(root);
+                    let mut queue = std::collections::VecDeque::from(vec![root]);
+                    while let Some(at) = queue.pop_front() {
+                        for (f, t) in &edges {
+                            for (a1, b1) in [(*f, *t), (*t, *f)] {
+                                if a1 == at && near.insert(b1) {
+                                    queue.push_back(b1);
+                                }
+                            }
+                        }
+                    }
+                }
+                nodes.retain(|(start, _, _, _)| near.contains(start));
+            }
+            nodes.truncate(200);
             let keep: std::collections::BTreeSet<u64> = nodes.iter().map(|(a, _, _, _)| *a).collect();
             edges.retain(|(f, t)| keep.contains(f) && keep.contains(t));
-            *drawn = Some((nodes, edges));
+            *drawn = Some((want_mode, nodes, edges));
         }
         let want = pick.or(*sel);
         if let Some(start) = want {
@@ -7309,10 +7338,14 @@ fn tab_callgraph(
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 12.0).max(160.0));
                     ui.vertical(|ui| {
-                        if let Some(nodes) = drawn.as_ref() {
-                            ui.label(RichText::new(format!("call graph: {} functions", nodes.0.len())).size(12.0).strong());
+                        if let Some((_, nodes, edges)) = drawn.as_ref() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("call graph: {} functions", nodes.len())).size(12.0).strong());
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(format!("{:.0}%  scroll to zoom, drag to pan", *zoom * 100.0)).size(10.0).color(muted()));
+                            });
                             ui.label(RichText::new("click a box to select that function").size(10.5).color(muted()));
-                            draw_callgraph(ui, &nodes.0, &nodes.1, sel);
+                            draw_callgraph(ui, nodes, edges, sel, zoom, pan);
                             ui.add_space(8.0);
                         }
                         if let Some((_, calls, called_by)) = cache.as_ref() {
@@ -7350,11 +7383,13 @@ fn draw_callgraph(
     nodes: &[(u64, String, usize, usize)],
     edges: &[(u64, u64)],
     sel: &mut Option<u64>,
+    zoom: &mut f32,
+    pan: &mut egui::Vec2,
 ) {
-    const COL: f32 = 210.0;
-    const ROW: f32 = 52.0;
-    const BOX_W: f32 = 170.0;
-    const BOX_H: f32 = 34.0;
+    let COL: f32 = 210.0 * *zoom;
+    let ROW: f32 = 52.0 * *zoom;
+    let BOX_W: f32 = 170.0 * *zoom;
+    let BOX_H: f32 = 34.0 * *zoom;
     let mut out_edges: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
     let mut has_caller: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     for (from, to) in edges {
@@ -7408,9 +7443,18 @@ fn draw_callgraph(
     let height = counter.values().copied().max().unwrap_or(1) as f32 * ROW + BOX_H + 10.0;
     let width = (counter.keys().copied().max().unwrap_or(1) as f32 + 1.0) * COL;
     egui::ScrollArea::both().id_salt("cg_canvas").show(ui, |ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                *zoom = (*zoom * (1.0 + scroll * 0.0015)).clamp(0.35, 3.0);
+            }
+        }
+        if resp.dragged() {
+            *pan += resp.drag_delta();
+        }
         let painter = ui.painter_at(rect);
-        let origin = rect.min;
+        let origin = rect.min + *pan;
         for (from, to) in edges {
             let (Some(a), Some(b)) = (pos.get(from), pos.get(to)) else { continue };
             let p1 = origin + egui::vec2(a.right(), a.center().y - a.top());
