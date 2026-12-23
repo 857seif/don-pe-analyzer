@@ -3592,7 +3592,12 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
             e >= base && e < end
         })
         .unwrap_or(false);
-    let petite_shaped = entry_in_last || hits.iter().any(|h| h.name.contains("Petite")) || p.sections.iter().any(|s| s.name.to_ascii_lowercase().contains("petite"));
+    // The stub leaves its own name in the file, so that is the cheap gate: the
+    // codec is not run over every image whose entry happens to sit in its last
+    // section, which is most single-section files.
+    let petite_marker = bytes.windows(6).any(|w| w == b"Petite");
+    let petite_shaped = petite_marker
+        || entry_in_last && (hits.iter().any(|h| h.name.contains("Petite")) || p.sections.iter().any(|s| s.name.to_ascii_lowercase().contains("petite")));
     if petite_shaped {
         if let Ok(d) = crate::petite_unpack::decode_pe(bytes) {
             if d.containment() >= 0.7 {
