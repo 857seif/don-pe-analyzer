@@ -51,7 +51,7 @@ points at is the one the packer left in its kept section, so the imports in the
 rebuilt image are the stub's, not the original program's. Rebuilding the
 original import table is the next step.
 
-## Petite: the sections decode from a real file, and no path calls it yet
+## Petite: the sections decode, rebuild into a PE that re-parses, and `unpack` writes it
 
 `src/petite_unpack.rs` is a Rust port of the inflate loop in ClamAV's
 `petite_inflate2x_1to9` (GPL-2.0, attributed in NOTICE), plus a walk of the
@@ -78,6 +78,19 @@ the reference lets wrap through unsigned arithmetic into a huge length, is
 refused; and a match that runs past the length its record declares copies only
 the bytes that length still needs, where the reference writes the whole match
 into the image.
+
+`petite_unpack::rebuild` lays those decoded sections out at their own RVAs in
+the original headers and drops the stub's section. On `petite_capa` the result
+is 540672 bytes with three sections at 0x1000, 0x61000 and 0x74000, and it
+re-parses. Because Petite keeps the original RVAs, the header's data directories
+still point where they did, which FSG's rebuild cannot do; what the rebuilt image
+does not have is imports - the stub keeps the original import array outside the
+section table and rebuilds it at load time, and this decoder does not rebuild it,
+so the image reports zero imports and a run of it would stop at its first import
+call. `unpack` now takes this path for a file whose entry sits in its last
+section (or that names a Petite section) and only when the table decodes and
+containment is at least 70%, so a file that is not Petite-packed falls through
+to the structural route instead.
 
 The entry point is not recovered yet. `petite_unpack::tail` reads the two words
 the stub keeps there - the original entry point xored with a value the stub's

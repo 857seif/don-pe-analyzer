@@ -545,3 +545,178 @@ mod tail_tests {
         assert_eq!(tail(&image, 0), None);
     }
 }
+
+
+/// What a rebuilt Petite image says about itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PetiteRebuild {
+    pub bytes: Vec<u8>,
+    /// the entry point the image is given, and whether that is where the stub
+    /// transferred control or only where the decoded code begins
+    pub entry_rva: u32,
+    pub entry_confirmed: bool,
+    /// how many sections the rebuilt image has
+    pub sections: usize,
+}
+
+/// Rebuild a PE around the sections the stub decoded, without running anything.
+///
+/// Petite keeps every original section at the RVA it had, so the rebuilt image
+/// is the original headers with the decoded sections laid out at those RVAs and
+/// the stub's own section dropped. That also keeps the header's data directories
+/// pointing where they did: the import table, the resources and the relocations
+/// live inside the sections the stub wrote back, not in a section of the
+/// packer's. The entry point is the start of the first decoded section, and the
+/// image says that is a placement: the stub's own code is where the original
+/// entry point is recorded, and this build's stub does not carry it where the
+/// reference reads it.
+pub fn rebuild(file: &[u8], d: &PetiteDecode) -> Result<PetiteRebuild, String> {
+    let rd16 = |at: usize| -> Result<u16, String> {
+        file.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes).ok_or_else(|| "Petite: the header is truncated".to_string())
+    };
+    let rd32 = |at: usize| -> Result<u32, String> {
+        file.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or_else(|| "Petite: the header is truncated".to_string())
+    };
+    let lfanew = rd32(0x3c)? as usize;
+    if file.get(lfanew..lfanew + 4) != Some(b"PE\0\0") {
+        return Err("Petite: no PE header to rebuild around".into());
+    }
+    let nsec = rd16(lfanew + 6)? as usize;
+    let optsz = rd16(lfanew + 20)? as usize;
+    let opt = lfanew + 24;
+    let sec_tab = opt + optsz;
+    let sect_align = rd32(opt + 32)?.max(0x1000) as usize;
+    let file_align = rd32(opt + 36)?.max(0x200) as usize;
+    if file.len() < sec_tab + nsec * 40 || nsec == 0 {
+        return Err("Petite: the section table does not fit in the file".into());
+    }
+    let mut secs: Vec<&PetiteSection> = d.sections.iter().collect();
+    secs.sort_by_key(|s| s.rva);
+    if secs.is_empty() || secs.len() > 96 {
+        return Err("Petite: the rebuilt image needs between one and 96 sections".into());
+    }
+    let align = |v: usize, a: usize| (v + a - 1) / a * a;
+    let new_tab_end = sec_tab + secs.len() * 40;
+    let mut cursor = align(new_tab_end, file_align);
+    let mut plan: Vec<(usize, usize, usize)> = Vec::new(); // (raw_at, raw_size, len)
+    for s in &secs {
+        let raw_size = align(s.len, file_align);
+        plan.push((cursor, raw_size, s.len));
+        cursor += raw_size;
+    }
+    let mut out = vec![0u8; cursor];
+    out[..sec_tab].copy_from_slice(&file[..sec_tab]);
+    out[lfanew + 6..lfanew + 8].copy_from_slice(&(secs.len() as u16).to_le_bytes());
+    let put32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    for (i, (s, (raw_at, raw_size, len))) in secs.iter().zip(plan.iter()).enumerate() {
+        let at = sec_tab + i * 40;
+        // take the original entry that covered this RVA, for its name and its
+        // flags, and rewrite only where it lives and how big it is
+        let covering = (0..nsec).find(|k| {
+            let e = sec_tab + k * 40;
+            let va = u32::from_le_bytes([file[e + 12], file[e + 13], file[e + 14], file[e + 15]]) as usize;
+            let vs = u32::from_le_bytes([file[e + 8], file[e + 9], file[e + 10], file[e + 11]]) as usize;
+            s.rva as usize >= va && (s.rva as usize) < va + vs.max(1)
+        });
+        let mut named = false;
+        if let Some(k) = covering {
+            let e = sec_tab + k * 40;
+            // a packed section often has no name left; give it the one its
+            // position earns rather than carrying the blank through
+            named = file[e..e + 8].iter().any(|b| *b != 0 && *b != b' ');
+            if named {
+                out[at..at + 8].copy_from_slice(&file[e..e + 8]);
+            }
+            let ch = u32::from_le_bytes([file[e + 36], file[e + 37], file[e + 38], file[e + 39]]);
+            put32(&mut out, at + 36, ch);
+        }
+        if !named {
+            let name: &[u8] = if i == 0 { b".text\0\0\0" } else { b".data\0\0\0" };
+            out[at..at + 8].copy_from_slice(name);
+            put32(&mut out, at + 36, if i == 0 { 0x6000_0020 } else { 0xC000_0040 });
+        }
+        put32(&mut out, at + 8, s.vsz);
+        put32(&mut out, at + 12, s.rva);
+        put32(&mut out, at + 16, *raw_size as u32);
+        put32(&mut out, at + 20, *raw_at as u32);
+        let from = s.rva as usize;
+        out[*raw_at..*raw_at + *len].copy_from_slice(&d.image[from..from + *len]);
+    }
+    let size_of_image = secs
+        .iter()
+        .map(|s| align(s.rva as usize + s.vsz as usize, sect_align))
+        .max()
+        .unwrap_or(sect_align);
+    put32(&mut out, opt + 56, size_of_image as u32);
+    let entry = secs[0].rva;
+    put32(&mut out, opt + 16, entry);
+    Ok(PetiteRebuild { bytes: out, entry_rva: entry, entry_confirmed: false, sections: secs.len() })
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+
+    /// A 32-bit PE header with one section and nothing else, enough to rebuild
+    /// around without a real file.
+    fn header() -> Vec<u8> {
+        let mut h = vec![0u8; 0x400];
+        h[0..2].copy_from_slice(b"MZ");
+        h[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        h[0x80..0x84].copy_from_slice(b"PE\0\0");
+        h[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes()); // machine i386
+        h[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // sections
+        h[0x94..0x96].copy_from_slice(&0xe0u16.to_le_bytes()); // optional header size
+        let opt = 0x98;
+        h[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes()); // PE32
+        h[opt + 16..opt + 20].copy_from_slice(&0x2000u32.to_le_bytes()); // entry
+        h[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // section align
+        h[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // file align
+        h
+    }
+
+    fn decode_with_one_section() -> PetiteDecode {
+        let mut image = vec![0u8; 0x2000];
+        image[0x1000..0x1004].copy_from_slice(&[0x55, 0x8b, 0xec, 0xc3]);
+        PetiteDecode {
+            table_at: 0,
+            sections: vec![PetiteSection { rva: 0x1000, len: 4, vsz: 0x1000 }],
+            image,
+            stored_blocks: 0,
+            tail_at: 0,
+            calls_inside: 0,
+            calls_outside: 0,
+        }
+    }
+
+    #[test]
+    fn a_decoded_section_becomes_a_pe_that_parses() {
+        let file = header();
+        let d = decode_with_one_section();
+        let r = rebuild(&file, &d).unwrap();
+        let p = crate::pe_info::parse(r.bytes.clone()).expect("the rebuilt image parses");
+        assert_eq!(p.sections.len(), 1);
+        assert_eq!(p.sections[0].virtual_address, 0x1000);
+        assert_eq!(p.sections[0].virtual_size, 0x1000);
+        assert_eq!(r.entry_rva, 0x1000);
+        assert!(!r.entry_confirmed, "the entry is a placement, not a recovered value");
+        let raw = p.sections[0].raw_offset as usize;
+        assert_eq!(&r.bytes[raw..raw + 4], &[0x55, 0x8b, 0xec, 0xc3]);
+        assert_eq!(p.headers.size_of_image, 0x2000);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_pe_is_refused() {
+        let d = decode_with_one_section();
+        let e = rebuild(&vec![0u8; 0x400], &d).unwrap_err();
+        assert!(e.contains("no PE header"), "{e}");
+    }
+
+    #[test]
+    fn a_decode_with_no_sections_is_refused() {
+        let mut d = decode_with_one_section();
+        d.sections.clear();
+        let e = rebuild(&header(), &d).unwrap_err();
+        assert!(e.contains("between one and 96"), "{e}");
+    }
+}

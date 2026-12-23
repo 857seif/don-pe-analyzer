@@ -3575,6 +3575,60 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
             return Ok(text);
         }
     }
+    // Petite: the stub writes every original section back at the RVA it had, so
+    // a file whose entry sits inside its last section is shaped like a Petite
+    // file, and its record table has to decode for the claim to stand. The
+    // sections are decoded and a PE is rebuilt around them; the entry point is
+    // the start of the decoded code section and is reported as a placement,
+    // because this build's stub does not carry the recorded entry point where
+    // the reference reads it.
+    let entry_in_last = p
+        .sections
+        .last()
+        .map(|s| {
+            let base = s.virtual_address as u64;
+            let end = base + s.virtual_size.max(s.raw_size) as u64;
+            let e = p.headers.entry_rva as u64;
+            e >= base && e < end
+        })
+        .unwrap_or(false);
+    let petite_shaped = entry_in_last || hits.iter().any(|h| h.name.contains("Petite")) || p.sections.iter().any(|s| s.name.to_ascii_lowercase().contains("petite"));
+    if petite_shaped {
+        if let Ok(d) = crate::petite_unpack::decode_pe(bytes) {
+            if d.containment() >= 0.7 {
+                if let Ok(r) = crate::petite_unpack::rebuild(bytes, &d) {
+                    if let Ok(p2) = crate::pe_info::parse(r.bytes.clone()) {
+                        let dst = output.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.unpacked"));
+                        std::fs::write(&dst, &r.bytes)?;
+                        let secs: Vec<String> = d
+                            .sections
+                            .iter()
+                            .map(|s| format!("{:#x} ({} bytes, {:#x} claimed)", s.rva, s.len, s.vsz))
+                            .collect();
+                        let mut text = format!(
+                            "Petite: sections decoded from the file, nothing run\n  record table: file offset {:#x}, {} section(s) and {} stored block(s)\n  decoded sections: {}\n  containment: {} of {} E8/E9 rel32 targets land inside a decoded section ({:.1}%)\n  written: {dst} ({} bytes), and it re-parses: {} section(s), entry RVA {:#x}, {} import(s)\n  entry point: RVA {:#x}, taken as the start of the decoded code section - the stub's own code records the original entry point, and this build's stub does not carry it where the reference reads it, so this is a placement and not a recovered value",
+                            d.table_at,
+                            d.sections.len(),
+                            d.stored_blocks,
+                            secs.join(", "),
+                            d.calls_inside,
+                            d.calls_inside + d.calls_outside,
+                            d.containment() * 100.0,
+                            r.bytes.len(),
+                            p2.sections.len(),
+                            p2.headers.entry_rva,
+                            p2.imports.len(),
+                            r.entry_rva
+                        );
+                        if p2.imports.is_empty() {
+                            text.push_str("\n  imports: none in the rebuilt image. Petite's stub keeps the original import array outside the section table and rebuilds it at load time, and this decoder does not rebuild it, so a run of this file would stop at its first import call");
+                        }
+                        return Ok(text);
+                    }
+                }
+            }
+        }
+    }
     let Some(hit) = hits.iter().find(|h| h.kind == "packer" || h.kind == "protector") else {
         bail!("no known packer detected (try `unpack --emu` for generic sandbox unpacking. VM-based commercial protectors are not unpacked)");
     };
