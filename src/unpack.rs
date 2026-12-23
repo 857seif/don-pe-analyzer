@@ -3559,6 +3559,7 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                 d.containment() * 100.0,
                 r.entry_rva
             );
+            text.push_str(&format!("\n  shape: {}", d.shape.summary()));
             match &reparsed {
                 Some(p2) => {
                     std::fs::write(&dst, &r.bytes)?;
@@ -3625,6 +3626,7 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                             p2.imports.len(),
                             r.entry_rva
                         );
+                        text.push_str(&format!("\n  shape: {}", d.shape.summary()));
                         if p2.imports.is_empty() {
                             text.push_str("\n  imports: none in the rebuilt image. Petite's stub keeps the original import array outside the section table and rebuilds it at load time, and this decoder does not rebuild it, so a run of this file would stop at its first import call");
                         }

@@ -51,6 +51,26 @@ points at is the one the packer left in its kept section, so the imports in the
 rebuilt image are the stub's, not the original program's. Rebuilding the
 original import table is the next step.
 
+## What a decode has to look like before either codec calls it code
+
+A stream can terminate where it says it does and still decode to the wrong
+bytes, so both codecs now gate their output on `src/code_shape.rs` before
+claiming anything. Two of the three checks there carry the weight:
+
+| check | decoded FSG | decoded Petite | packed bytes they came from | gate |
+|---|---|---|---|---|
+| entropy, bits per byte | 4.86 | 6.69 | 7.84 and 7.98 | at most 7.40 |
+| rel32 targets on an instruction boundary | 0.578 | 0.526 | 0.296 and 0.360 | at least 0.45 |
+| share of the range a linear sweep covers | 0.985 | 0.999 | 0.979 and 0.968 | at least 0.90 |
+
+The third row is why this is not a disassembly check: x86 decodes 96 to 99% of
+random bytes as instructions, so coverage alone separates nothing and is kept
+only as a floor against a truncated range. Entropy is the check that does the
+work, because a decode that produced the input's own bytes keeps the input's
+entropy, and the boundary rate is the second opinion. A wrong start of the FSG
+stream, or a record walk over a file that is not Petite-packed, now comes back
+as nothing rather than as bytes that happen to end where they were told.
+
 ## Petite: the sections decode, rebuild into a PE that re-parses, and `unpack` writes it
 
 `src/petite_unpack.rs` is a Rust port of the inflate loop in ClamAV's

@@ -306,6 +306,9 @@ pub struct PetiteDecode {
     /// that do not
     pub calls_inside: usize,
     pub calls_outside: usize,
+    /// what the decoded code section looks like: entropy and call targets on
+    /// instructions
+    pub shape: crate::code_shape::CodeShape,
 }
 
 impl PetiteDecode {
@@ -431,7 +434,15 @@ pub fn decode_pe(file: &[u8]) -> Result<PetiteDecode, String> {
         return Err("Petite: the table has no compressed record, so nothing is claimed".into());
     }
     let (inside, outside) = count_calls(&image, &sections);
-    Ok(PetiteDecode { table_at, sections, image, stored_blocks, tail_at, calls_inside: inside, calls_outside: outside })
+    // The table has to have produced code, not just bytes: a record walk over a
+    // file that is not Petite-packed can inflate something and still be wrong.
+    let code = sections.iter().min_by_key(|s| s.rva).map(|s| s.rva as usize).unwrap_or(0);
+    let len = sections.iter().min_by_key(|s| s.rva).map(|s| s.len).unwrap_or(0);
+    let shape = crate::code_shape::sweep(&image[code..code + len], code as u64);
+    if !shape.is_code() {
+        return Err(format!("Petite: the decoded code section does not look like code ({}), so nothing is claimed", shape.summary()));
+    }
+    Ok(PetiteDecode { table_at, sections, image, stored_blocks, tail_at, calls_inside: inside, calls_outside: outside, shape })
 }
 
 /// Count `E8`/`E9` rel32 targets that land inside a decoded section.
@@ -686,6 +697,7 @@ mod rebuild_tests {
             tail_at: 0,
             calls_inside: 0,
             calls_outside: 0,
+            shape: crate::code_shape::CodeShape { instructions: 0, covered: 0, total: 0, calls_on_boundary: 0, calls: 0, entropy: 0.0 },
         }
     }
 

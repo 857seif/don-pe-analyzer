@@ -1,3 +1,4 @@
+pub mod code_shape;
 pub mod packer_tail;
 pub mod secrecov;
 pub mod gpl;

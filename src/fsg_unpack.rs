@@ -191,6 +191,8 @@ pub struct FsgDecode {
     /// `E8`/`E9` rel32 targets that land inside `out`, and ones that do not
     pub calls_inside: usize,
     pub calls_outside: usize,
+    /// what the decoded bytes look like: entropy and call targets on instructions
+    pub shape: crate::code_shape::CodeShape,
 }
 
 impl FsgDecode {
@@ -227,7 +229,13 @@ pub fn decode_pe(file: &[u8]) -> Result<FsgDecode, String> {
             continue;
         }
         let (inside, outside) = count_calls(&out);
-        let cand = FsgDecode { stream_at: start, stream_end: end, out, calls_inside: inside, calls_outside: outside };
+        // A start that decodes cleanly but produces bytes that are not code is a
+        // wrong start, however cleanly it ended.
+        let shape = crate::code_shape::sweep(&out, 0x1000);
+        if !shape.is_code() {
+            continue;
+        }
+        let cand = FsgDecode { stream_at: start, stream_end: end, out, calls_inside: inside, calls_outside: outside, shape };
         if best.as_ref().map(|b| cand.out.len() > b.out.len()).unwrap_or(true) {
             best = Some(cand);
         }
