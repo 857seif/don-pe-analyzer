@@ -1,0 +1,18 @@
+readable copy: tests/fixtures/c32-upx.exe.readable.exe (37376 bytes, from the rebuilt image, 37376 byte(s))
+what this is: the bytes the stub had produced when the run stopped, written out to be read statically - in your own tools or by eye. Nothing in this copy has been run.
+what it is not: the original program. No entry point and no imports are claimed as the original's, so a reader should treat the code as the stub's output and the headers as the stub's own.
+file: tests/fixtures/c32-upx.exe.readable.exe, 37376 byte(s), 4 section(s)
+  section UPX0  virtual 0x1000 (24576 byte(s))  raw 0x1000 (24576 byte(s))
+  section UPX1  virtual 0x7000 (4096 byte(s))  raw 0x7000 (4096 byte(s))
+  section UPX2  virtual 0x8000 (4096 byte(s))  raw 0x8000 (4096 byte(s))
+  section .idata  virtual 0x9000 (160 byte(s))  raw 0x9000 (512 byte(s))
+imports rebuilt: 4 function(s) in 1 module(s)
+decode layers peeled: 1 distinct layer(s) from 2 report(s)
+  static decode of the recovered bytes: nothing further to decode
+    the same layer was reported 2 times
+rule and capa hits: 
+  rules on the recovered bytes: 2 match(es): upx_packer, dynamic_api_resolution
+  capa on the recovered bytes: 4 of 620 rule(s) matched: check for trap flag exception, packed with UPX, encrypt data using DES, encrypt data using RC6
+  rules on the recovered bytes: 1 match(es): upx_packer
+  capa on the recovered bytes: 4 of 620 rule(s) matched: check for trap flag exception, packed with UPX, encrypt data using DES, encrypt data using RC6
+the stop that ended the run: returned from entry point (clean exit) at 0x401000: the entry point returned to the loader's return address and the thread-start code ends the thread with the value it returned after 49239 step(s)

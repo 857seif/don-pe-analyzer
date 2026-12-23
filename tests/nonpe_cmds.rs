@@ -61,8 +61,10 @@ fn yara_export_works_on_non_pe() {
 
 #[test]
 fn version_flag_matches_beta() {
+    // The flag has to report the version the crate is built as, not a label
+    // from an older build.
     let out = run(&["--version"]);
-    assert!(out.1.contains("v1"), "wrong version: {}", out.1);
+    assert!(out.1.contains(env!("CARGO_PKG_VERSION")), "wrong version: {} (expected {})", out.1, env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
