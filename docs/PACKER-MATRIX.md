@@ -257,7 +257,26 @@ and it starts by finding itself:
     0x5000a41  lea edi, [ebp+0x10001f2f]
     0x5000a47  lodsd / stosd, four times   ; copy 16 bytes of its own header
     0x5000a50  cmp dword [ebx+0x48], 1
-    0x5000a54  je ...
+    0x5000a54  je 0x5000a6b
+    0x5000a56  mov esi, [ebx+0x44]     ; a 0x23-byte block it copies when the flag says so
+    0x5000a5d  mov ecx, 0x23
+    0x5000a69  rep movsb
+    0x5000a6b  lea edi, [ebp+0x10001f1b]
+    0x5000a73  add [edi], ebp          ; three pointers relocated by the load base
+    0x5000a75  add [edi+4], ebp
+    0x5000a78  add [edi+8], ebp
+    0x5000a82  call 0x5000bcd
+    0x5000a8f  mov ecx, [esi+0x2c]     ; a size
+    0x5000a98  push 0x40 / 0x1000 / ecx / 0
+    0x5000aa2  call [ebp+0x10001f37]   ; VirtualAlloc(0, size, 0x1000, 0x40)
+    0x5000aaf  call 0x5000eaa
+    0x5000ac3  call 0x5000e08
+    0x5000ac9  call 0x5000d23
+
+So the work is in four helpers at 0x5000bcd, 0x5000eaa, 0x5000e08 and 0x5000d23,
+called in that order after it has allocated the section it is about to fill. Those
+four are what a codec for the second stage has to reproduce, and they have not
+been read yet.
 
 What that blob is: 2584 bytes of data, ending in a copy of the loader's own
 parameter block, followed by the code the loader calls. The second stage that code
