@@ -79,6 +79,14 @@ refused; and a match that runs past the length its record declares copies only
 the bytes that length still needs, where the reference writes the whole match
 into the image.
 
+The entry point is not recovered yet. `petite_unpack::tail` reads the two words
+the stub keeps there - the original entry point xored with a value the stub's
+own code gives, and the array of imports - the way the reference does, from the
+end of the last section the stub wrote. On `petite_capa_2a7429d6.exe` the two
+magic words that mark the stub's code are not at that end, so the reader returns
+nothing and no entry point is claimed; finding where the stub's code actually
+starts in this build is the next measurement.
+
 One correction worth recording, because it is what the real file showed: the
 reference compares the inverted back distance against two constants cast to a
 signed int, so they are thresholds at 928 and 16288 bytes, and each one the

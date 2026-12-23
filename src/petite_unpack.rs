@@ -299,6 +299,9 @@ pub struct PetiteDecode {
     pub image: Vec<u8>,
     /// stored (uncompressed) blocks moved into place, which carry no section
     pub stored_blocks: usize,
+    /// one past the last byte the last record wrote, which is where the stub's
+    /// own code begins in the image
+    pub tail_at: usize,
     /// `E8`/`E9` rel32 targets that land inside a decoded section, and ones
     /// that do not
     pub calls_inside: usize,
@@ -367,6 +370,7 @@ pub fn decode_pe(file: &[u8]) -> Result<PetiteDecode, String> {
     let mut sections: Vec<PetiteSection> = Vec::new();
     let mut stored_blocks = 0usize;
     let mut bottom: Option<u32> = None;
+    let mut tail_at = 0usize;
     loop {
         if sections.len() >= 96 {
             return Err("Petite: the record table runs past the 96 sections the stub allows".into());
@@ -415,6 +419,7 @@ pub fn decode_pe(file: &[u8]) -> Result<PetiteDecode, String> {
                 inflate_at(&stream, size, &whole, thisrva)?
             };
             image[thisrva..thisrva + size].copy_from_slice(&out);
+            tail_at = thisrva + size;
             let vsz = match bottom {
                 Some(b) if b as i64 - thisrva as i64 > 0 => b - thisrva as u32,
                 _ => size as u32,
@@ -426,7 +431,7 @@ pub fn decode_pe(file: &[u8]) -> Result<PetiteDecode, String> {
         return Err("Petite: the table has no compressed record, so nothing is claimed".into());
     }
     let (inside, outside) = count_calls(&image, &sections);
-    Ok(PetiteDecode { table_at, sections, image, stored_blocks, calls_inside: inside, calls_outside: outside })
+    Ok(PetiteDecode { table_at, sections, image, stored_blocks, tail_at, calls_inside: inside, calls_outside: outside })
 }
 
 /// Count `E8`/`E9` rel32 targets that land inside a decoded section.
@@ -464,3 +469,79 @@ fn count_calls(image: &[u8], sections: &[PetiteSection]) -> (usize, usize) {
     (inside, outside)
 }
 
+
+/// What the stub's own code says about the original entry point and imports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PetiteTail {
+    /// the entry point the stub recorded, decrypted with the value the two
+    /// magic words give; a value, not a placement
+    pub entry_rva: u32,
+    /// where the stub's array of imports sits
+    pub imports_rva: u32,
+    /// whether the import array is mangled and has to be rebuilt
+    pub imports_mangled: bool,
+    /// how many bytes at the end of the last section are the stub's own code
+    pub stub_len: usize,
+    /// the reloc skew the stub was found under, 0 when the original had none
+    pub skew: u32,
+}
+
+/// Read the entry point and the import array out of the stub's own code.
+///
+/// The stub sits at the end of the last section it wrote, and its code carries
+/// the original entry point and the import array as two words xored with a
+/// value the code itself gives. The reference finds the code by two long magic
+/// words and then decrypts those two fields; this does the same reads over the
+/// image and refuses anything that does not land inside it, so a file that is
+/// not Petite-packed comes back as nothing rather than as a made-up entry point.
+pub fn tail(image: &[u8], end: usize) -> Option<PetiteTail> {
+    const GROWN: usize = 0x355;
+    const SKEW: u32 = 0x35;
+    let rd = |at: i64| -> Option<u32> {
+        if at < 0 {
+            return None;
+        }
+        let at = at as usize;
+        image.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes)
+    };
+    let e = end as i64;
+    let magic = |base: i64| -> bool {
+        rd(base + 5 + 0x4f) == Some(0x645e_c033) && rd(base + 5 + 0x4f + 4) == Some(0x1b8b_188b)
+    };
+    let reloc = if end > GROWN && magic(e - GROWN as i64) {
+        0u32
+    } else if end > GROWN + SKEW as usize && magic(e - GROWN as i64 - SKEW as i64) {
+        SKEW
+    } else {
+        return None;
+    };
+    let r = reloc as i64;
+    let test1 = rd(e - GROWN as i64 + 0x0f - 8 - r)? ^ 0x9d66_61aa;
+    let test2 = rd(e - GROWN as i64 + 0x0f - 4 - r)? ^ 0xe908_c483;
+    if test1 != test2 {
+        return None;
+    }
+    let entry_rva = rd(e - GROWN as i64 + 0x0f - r)? ^ test1;
+    let imports_rva = rd(e - GROWN as i64 + 0x121 - r)?;
+    let imports_mangled = rd(e - GROWN as i64 + 0x1c0 - r)? != 0x9090_9090;
+    Some(PetiteTail { entry_rva, imports_rva, imports_mangled, stub_len: GROWN + reloc as usize, skew: reloc })
+}
+
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn an_image_without_the_stub_magics_has_no_entry_point_to_give() {
+        let image = vec![0u8; 0x1000];
+        assert_eq!(tail(&image, 0x800), None);
+    }
+
+    #[test]
+    fn a_tail_that_ends_before_the_stub_could_sit_there_is_refused() {
+        let image = vec![0u8; 0x1000];
+        assert_eq!(tail(&image, 0x100), None);
+        assert_eq!(tail(&image, 0), None);
+    }
+}
