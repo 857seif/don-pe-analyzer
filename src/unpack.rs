@@ -3535,6 +3535,46 @@ pub fn unpack_outcome(text: &str) -> &'static str {
 /// and the output is labeled a structural recovery, never "unpacked".
 fn unpack_other(path: &str, bytes: &[u8], p: &crate::pe_info::Parsed, output: Option<&str>) -> Result<String> {
     let hits = crate::packers::detect(p);
+    // FSG and MEW: the detection can come from a body marker rather than a
+    // section name, so the codec is tried before the packer-name lookup below
+    // and before the structural route. Nothing is executed and nothing is
+    // claimed that the rebuilt file does not show.
+    // The shape is the evidence: FSG leaves its code section with no raw data
+    // at all, because the code is the stream. A file of that shape that decodes
+    // cleanly is an FSG (or MEW) file whatever the signature rules called it.
+    let stream_shaped = p.sections.first().map(|s| s.raw_size == 0 && s.virtual_size > 0).unwrap_or(false);
+    if stream_shaped {
+if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
+            let r = crate::fsg_unpack::rebuild(bytes, &d).map_err(|e| anyhow::anyhow!(e))?;
+            let reparsed = crate::pe_info::parse(r.bytes.clone()).ok();
+            let dst = output.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.unpacked"));
+            let engine_name = if hits.iter().any(|h| h.name.contains("MEW")) { "MEW" } else { "FSG" };
+            let mut text = format!(
+                "{engine_name}: decoded from the file, nothing run\n  stream: file offset {:#x} to {:#x}\n  decoded block: {} bytes, {} of {} E8/E9 rel32 targets land inside it ({:.1}%)\n  entry point: RVA {:#x}, taken as the start of the decoded block - the stub's own transfer into it is not decoded, so this is a placement and not a recovered value",
+                d.stream_at,
+                d.stream_end,
+                d.out.len(),
+                d.calls_inside,
+                d.calls_inside + d.calls_outside,
+                d.containment() * 100.0,
+                r.entry_rva
+            );
+            match &reparsed {
+                Some(p2) => {
+                    std::fs::write(&dst, &r.bytes)?;
+                    text.push_str(&format!(
+                        "\n  written: {dst} ({} bytes), and it re-parses: {} section(s), entry RVA {:#x}, first import slot at RVA {:#x}\n  state: the code section is the decoded bytes at the RVA the packed code section had, the packer's other section is carried over with its raw data, and the imports and resources the header points at live in that section",
+                        r.bytes.len(),
+                        p2.sections.len(),
+                        p2.headers.entry_rva,
+                        p2.imports.iter().map(|i| i.iat_rva).min().unwrap_or(0)
+                    ));
+                }
+                None => text.push_str("\n  the rebuilt image does not re-parse, so nothing was written and this is not a decode"),
+            }
+            return Ok(text);
+        }
+    }
     let Some(hit) = hits.iter().find(|h| h.kind == "packer" || h.kind == "protector") else {
         bail!("no known packer detected (try `unpack --emu` for generic sandbox unpacking. VM-based commercial protectors are not unpacked)");
     };

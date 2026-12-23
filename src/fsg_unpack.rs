@@ -361,6 +361,88 @@ fn count_calls(out: &[u8]) -> (usize, usize) {
     (inside, outside)
 }
 
+/// What a rebuilt FSG image says about itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FsgRebuild {
+    pub bytes: Vec<u8>,
+    /// the entry point the image is given, and whether that is where the stub
+    /// transferred control or only where the decoded block begins
+    pub entry_rva: u32,
+    pub entry_confirmed: bool,
+}
+
+/// Rebuild a PE around the decoded block, without running anything.
+///
+/// FSG leaves the image's import directory and resources in a section it does
+/// not compress, and replaces the code section with a stream. So the rebuilt
+/// image is the original headers, the decoded block as the code section at the
+/// RVA that section had, and the packer's other section carried over with its
+/// raw data where it was. The entry point is the start of the decoded block:
+/// the stub's own transfer into it is not decoded, so the image says the entry
+/// is a placement, not a recovered value.
+pub fn rebuild(file: &[u8], d: &FsgDecode) -> Result<FsgRebuild, String> {
+    let rd16 = |at: usize| -> Result<u16, String> {
+        file.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes).ok_or_else(|| "FSG: the header is truncated".to_string())
+    };
+    let rd32 = |at: usize| -> Result<u32, String> {
+        file.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or_else(|| "FSG: the header is truncated".to_string())
+    };
+    let lfanew = rd32(0x3c)? as usize;
+    if file.get(lfanew..lfanew + 4) != Some(b"PE  ") {
+        return Err("FSG: no PE header to rebuild around".into());
+    }
+    let nsec = rd16(lfanew + 6)? as usize;
+    let optsz = rd16(lfanew + 20)? as usize;
+    let opt = lfanew + 24;
+    let sec_tab = opt + optsz;
+    let file_align = rd32(opt + 36)?.max(0x200) as usize;
+    let hdr_end = sec_tab + nsec * 40;
+    if file.len() < hdr_end || nsec == 0 {
+        return Err("FSG: the section table does not fit in the file".into());
+    }
+    let align = |v: usize, a: usize| (v + a - 1) / a * a;
+    let raw1 = align(hdr_end, file_align);
+    let raw1_size = align(d.out.len(), file_align);
+    let raw2 = raw1 + raw1_size;
+    // The packer's own sections: the first holds no raw data (it is the stream's
+    // destination), everything after it is carried over as it stands.
+    let s1 = sec_tab;
+    let s2 = sec_tab + 40;
+    let (v2, vs2, rs2, ro2, ch2) = if nsec >= 2 {
+        (rd32(s2 + 12)?, rd32(s2 + 8)?, rd32(s2 + 16)? as usize, rd32(s2 + 20)? as usize, rd32(s2 + 36)?)
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+    if nsec >= 2 && (ro2 > file.len() || rs2 > file.len() - ro2) {
+        return Err("FSG: the kept section points outside the file".into());
+    }
+    let mut out = vec![0u8; raw2 + align(rs2, file_align)];
+    out[..hdr_end].copy_from_slice(&file[..hdr_end]);
+    let put32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    // the decoded block becomes the code section, at the RVA the first section had
+    let v1 = rd32(s1 + 12)?;
+    out[s1..s1 + 8].copy_from_slice(b".text\0\0\0");
+    put32(&mut out, s1 + 8, d.out.len() as u32);
+    put32(&mut out, s1 + 12, v1);
+    put32(&mut out, s1 + 16, raw1_size as u32);
+    put32(&mut out, s1 + 20, raw1 as u32);
+    put32(&mut out, s1 + 36, 0x6000_0020);
+    if nsec >= 2 {
+        put32(&mut out, s2 + 12, v2);
+        put32(&mut out, s2 + 8, vs2);
+        put32(&mut out, s2 + 16, rs2 as u32);
+        put32(&mut out, s2 + 20, raw2 as u32);
+        put32(&mut out, s2 + 36, ch2);
+    }
+    out[raw1..raw1 + d.out.len()].copy_from_slice(&d.out);
+    if nsec >= 2 && rs2 > 0 {
+        out[raw2..raw2 + rs2].copy_from_slice(&file[ro2..ro2 + rs2]);
+    }
+    let entry = v1;
+    put32(&mut out, opt + 16, entry);
+    Ok(FsgRebuild { bytes: out, entry_rva: entry, entry_confirmed: false })
+}
+
 /// MEW's stub compresses with the same stream format FSG's does. ClamAV keeps
 /// two copies of this loop, `cli_unfsg` and `unmew`, and the difference between
 /// them is a missing size guard and debug logging, so one decoder serves both
@@ -417,6 +499,22 @@ mod tests {
         assert_eq!(&d.out[..2], &[0x2b, 0xdb], "the decoded bytes are the original code, not noise");
         assert!(d.containment() > 0.8, "most E8/E9 targets land inside the decoded block: {:.3}", d.containment());
         assert!(d.calls_inside > 1000, "{}", d.calls_inside);
+    }
+
+    #[test]
+    fn a_real_fsg_file_rebuilds_into_a_pe_that_re_parses() {
+        let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fsg20_fsg.exe")).unwrap();
+        let d = decode_pe(&file).unwrap();
+        let r = rebuild(&file, &d).unwrap();
+        let p = crate::pe_info::parse(r.bytes.clone()).expect("the rebuilt image parses");
+        assert_eq!(p.headers.bits, 32);
+        assert_eq!(p.headers.entry_rva, 0x1000, "the entry is the start of the decoded block");
+        assert_eq!(p.sections.len(), 2, "the code section and the packer's kept section");
+        assert_eq!(p.sections[0].virtual_address, 0x1000);
+        assert_eq!(p.sections[0].virtual_size.max(p.sections[0].raw_size) as usize, d.out.len());
+        let raw = p.sections[0].raw_offset as usize;
+        assert_eq!(&r.bytes[raw..raw + 2], &[0x2b, 0xdb], "the decoded code is in the file");
+        assert!(!r.entry_confirmed, "the entry is a placement until the stub's transfer is decoded");
     }
 
     #[test]
