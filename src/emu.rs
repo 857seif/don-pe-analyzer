@@ -87,11 +87,11 @@ const FRAME_SLACK: u64 = 0x100;
 const FRAME_TOP: u64 = (STACK_TOP - FRAME_SLACK) & !0xF;
 
 const FRAME_RETURN_WHY: &str = "the entry point is called, not jumped to, so a return address is on the stack at the first instruction and reaching it ends the thread: ReactOS kernel32 BaseProcessStartup calls the start routine and then ExitThread, and Windows Internals describes RtlUserThreadStart calling the start address and then RtlExitUserThread. The value is the emulator's stand-in for that return, not an address read out of the image";
-const FRAME_ABOVE_WHY: &str = "the thread-start frames above the modelled slots - BaseThreadInitThunk, BaseProcessStartup and their caller each leave one - depend on the Windows version and on how that build's compiler laid them out, and neither the PE nor documented loader behaviour fixes their contents, so they stay zero rather than being invented. What a stub looks for in them (the PEB, the process parameters with the command line and environment, the image base) is reachable from the PEB, which is modelled at fs:[0x30] on a 32-bit image and gs:[0x60] on a 64-bit one, with its ProcessParameters built";
+const FRAME_ABOVE_WHY: &str = "BaseThreadInitThunk, BaseProcessStartup and their caller each leave a frame there, and their contents depend on the Windows version and on how that build's compiler laid those frames out; neither the PE nor documented loader behaviour fixes them, so they stay zero rather than being invented. What a stub looks for in them (the PEB, the process parameters with the command line and environment, the image base) is reachable from the PEB, which is modelled at fs:[0x30] on a 32-bit image and gs:[0x60] on a 64-bit one, with its ProcessParameters built";
 const FRAME_HINST_WHY: &str = "DllMain's first argument is the module handle, and the handle of a module the loader mapped is the address it mapped it at, which the image's own optional header declares";
 const FRAME_ATTACH_WHY: &str = "DllMain's fdwReason is DLL_PROCESS_ATTACH, which is 1, when the loader runs the entry point for a static load";
 const FRAME_RESERVED_WHY: &str = "DllMain's lpvReserved is NULL for a static load";
-const FRAME_HOME_WHY: &str = "the 64-bit calling convention reserves this home space for the first four arguments; the caller owns it and its contents are not defined for this call";
+const FRAME_HOME_WHY: &str = "the 64-bit calling convention reserves it for the first four arguments, the caller owns it, and its contents are not defined for this call";
 const FRAME_REG_WHY: &str = "the 64-bit entry point takes its arguments in registers, and which register holds what at the thread start is not declared by the PE";
 
 /// SizeOfStackReserve and SizeOfStackCommit, as the optional header declares them.
@@ -155,7 +155,7 @@ fn build_thread_frame(mem: &mut Memory, bits: u8, is_dll: bool, image_base: u64,
             va: sp + 8,
             len: 0x20,
             value: 0,
-            name: "the home space for the first four arguments",
+            name: "the home space the first four arguments are passed in",
             why: FRAME_HOME_WHY,
             source: FrameSource::Zero,
         });
