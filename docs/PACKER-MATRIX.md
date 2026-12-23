@@ -225,6 +225,13 @@ a literal copied by `movsb`, and lengths and distances assembled from the bit
 stream. It is the same shape as the FSG and MEW loops already in the tree, which
 is where the port will start from.
 
+A first port of that decompressor is in `src/pecompact_unpack.rs`, transcribed
+branch by branch from the listing. It does not decode the sample yet: it stops
+after 806 bytes where the stub writes a whole code section, so a flag path is
+still misread. The distance-14 match that appears after two literals is the first
+sign - with a freshly allocated destination the stub reads zeros there and the
+port does the same, so the divergence is in the token loop, not in the buffer.
+
 So the loader does not run where the entry point says: the entry faults on
 purpose, the handler writes a jump at the original entry point and returns, and
 the thread continues into the loader from there. The address in `eax` is not a
