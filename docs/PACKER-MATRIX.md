@@ -198,6 +198,33 @@ where PECompact 2's loader lives, and its first instructions are a patched jump:
     0x10d700c  xor eax, eax
     0x10d700e  ret                      ; the thread resumes at the patched entry
 
+The loader's first instruction is `mov eax, 0x12345678`, and that immediate is
+the handler's other job: the same `mov [ecx+1], eax` writes the loader's real
+base into it, so the constant in the file is a placeholder. With the handler's
+value in it, `lea ebx, [eax+0x10001257]` resolves to image base plus 0xd6fc8,
+and 0x24 bytes before the handler sits the loader's parameter block:
+
+    +0x00  0x000d6354   the stream, RVA - file offset 0x35754
+    +0x04  0x00001714   the stream's length, 5908 bytes
+    +0x08  0x00000a18   2584
+    +0x0c  0x000d6f1c   the decompressor, RVA - file offset 0x4dd1c
+    +0x10  0x000d5f48   a table of RVAs the loader reads through
+    +0x14  0x000d5f4c
+    +0x18  0x01000000   the image base, which the loader adds to every RVA it uses
+    +0x1c  0x000d5f40
+    +0x20  0x000d5f44
+
+The loader calls VirtualAlloc(0, 0x1714, 0x1000, 0x40) through the pointer at
++0x10 and then calls the routine at +0x0c with the stream and the buffer, so the
+framing is `(stream, length, decompressor)` and nothing has to be guessed from
+the file's layout.
+
+The decompressor at 0xd6f1c is a bit-oriented LZ, read the same way: `mov dl,
+0x80` with a bit routine that shifts the mask and reloads a byte when it wraps,
+a literal copied by `movsb`, and lengths and distances assembled from the bit
+stream. It is the same shape as the FSG and MEW loops already in the tree, which
+is where the port will start from.
+
 So the loader does not run where the entry point says: the entry faults on
 purpose, the handler writes a jump at the original entry point and returns, and
 the thread continues into the loader from there. The address in `eax` is not a
