@@ -383,10 +383,16 @@ impl<'a> Disassembler<'a> {
     }
 
     pub fn print_listing_refs(&self, f: &Function, strings: &[(u64, String)]) {
+        print!("{}", self.listing_text(f, strings));
+    }
+
+    /// The listing as text, so the same rendering reaches the terminal and the window.
+    pub fn listing_text(&self, f: &Function, strings: &[(u64, String)]) -> String {
+        let mut out = String::new();
         let mut fm = Self::formatter();
-        println!("; function {} @ 0x{:x}  ({} blocks)", f.name, f.start, f.blocks.len());
+        out.push_str(&format!("; function {} @ 0x{:x}  ({} blocks)\n", f.name, f.start, f.blocks.len()));
         for b in &f.blocks {
-            println!("loc_{:x}:", b.start);
+            out.push_str(&format!("loc_{:x}:\n", b.start));
             for i in &b.insns {
                 let off = self.p.rva_to_offset((i.ip() - self.base) as u32).unwrap_or(0);
                 let bytes: String = self.p.bytes[off..off + i.len()].iter().map(|b| format!("{b:02x}")).collect();
@@ -403,9 +409,10 @@ impl<'a> Disassembler<'a> {
                         text.push_str(&format!("   ; \"{t}\""));
                     }
                 }
-                println!("  0x{:08x}  {:<24} {}", i.ip(), bytes, text);
+                out.push_str(&format!("  0x{:08x}  {:<24} {}\n", i.ip(), bytes, text));
             }
         }
+        out
     }
 
     pub fn print_dot(&self, f: &Function) {

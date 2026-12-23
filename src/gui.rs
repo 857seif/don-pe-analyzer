@@ -606,6 +606,7 @@ enum Tab {
     Strings,
     Functions,
     Pseudo,
+    Listing,
     Crypto,
     Behavior,
     Anomalies,
@@ -644,6 +645,7 @@ impl Tab {
         Tab::Strings,
         Tab::Functions,
         Tab::Pseudo,
+        Tab::Listing,
         Tab::Crypto,
         Tab::Behavior,
         Tab::Anomalies,
@@ -676,6 +678,7 @@ impl Tab {
             Tab::Strings => "Strings",
             Tab::Functions => "Functions",
             Tab::Pseudo => "Pseudo-C",
+            Tab::Listing => "Listing",
             Tab::Crypto => "Crypto",
             Tab::Behavior => "Behavior",
             Tab::Anomalies => "Anomalies",
@@ -715,6 +718,7 @@ impl Tab {
             Tab::Strings => "every string, with the encoding it used",
             Tab::Functions => "functions found by recursive descent",
             Tab::Pseudo => "pseudo-C for one function at a time",
+            Tab::Listing => "instructions with the data they name, one function at a time",
             Tab::Crypto => "cipher constants, keys and encoding",
             Tab::Behavior => "what the code asks the system for",
             Tab::Anomalies => "structural oddities and their evidence",
@@ -758,6 +762,8 @@ struct App {
     palette_open: bool,
     search_q: String,
     fn_sel: Option<u64>,
+    ln_sel: Option<u64>,
+    ln_cache: Option<(u64, String)>,
     fn_hl_applied: Option<u64>,
     fn_filter: String,
     fn_cache: Option<(u64, String)>,
@@ -938,6 +944,8 @@ impl App {
             palette_open: false,
             search_q: String::new(),
             fn_sel: None,
+            ln_sel: None,
+            ln_cache: None,
             fn_hl_applied: None,
             fn_filter: String::new(),
             fn_cache: None,
@@ -1106,7 +1114,7 @@ impl App {
 const GROUPS: &[(&str, &[Tab])] = &[
     ("Summary", &[Tab::Overview, Tab::Anomalies, Tab::Behavior, Tab::Mitre]),
     ("Structure", &[Tab::Profile, Tab::Sections, Tab::Imports, Tab::Resources, Tab::Compiler, Tab::Packers, Tab::Decode, Tab::Advanced]),
-    ("Code", &[Tab::Functions, Tab::Pseudo, Tab::Apis, Tab::Crypto, Tab::Hex, Tab::Reverse]),
+    ("Code", &[Tab::Functions, Tab::Pseudo, Tab::Listing, Tab::Apis, Tab::Crypto, Tab::Hex, Tab::Reverse]),
     ("Data", &[Tab::Search, Tab::Strings, Tab::Network, Tab::Rules, Tab::Capa, Tab::Diff]),
     ("Runtime", &[Tab::Sandbox, Tab::Dynamic, Tab::Vmhandoff, Tab::Live, Tab::Memory]),
     ("Settings", &[Tab::Settings]),
@@ -2242,6 +2250,7 @@ impl eframe::App for App {
                             });
                             tab_functions(ui, a, self.fn_highlight, &mut self.fn_sel, &mut self.fn_filter, &mut self.fn_cache)
                         }
+                        Tab::Listing => tab_listing(ui, a, &mut self.ln_sel, &mut self.ln_cache),
                         Tab::Crypto => tab_crypto(ui, a),
                         Tab::Behavior => tab_behavior(ui, a),
                         Tab::Anomalies => tab_anomalies(ui, a),
@@ -7102,4 +7111,76 @@ mod triage_header_tests {
         assert_ne!(scan_label(true), scan_label(false));
         assert_ne!(scan_note(true), scan_note(false));
     }
+}
+
+/// Instructions with the data they name. The left side is every discovered function; the right
+/// side is the listing for the selected one, rendered by the same code the CLI prints, so the
+/// window and the terminal cannot drift apart.
+fn tab_listing(ui: &mut egui::Ui, a: &Analysis, sel: &mut Option<u64>, cache: &mut Option<(u64, String)>) {
+    if a.functions.is_empty() {
+        card(ui, |ui| {
+            ui.label(RichText::new("no functions were discovered in this file").color(muted()));
+        });
+        return;
+    }
+    if sel.is_none() {
+        *sel = Some(a.functions[0].0);
+    }
+    let mut pick: Option<u64> = None;
+    ui.horizontal_top(|ui| {
+        egui::Frame::default()
+            .fill(card_bg())
+            .stroke(Stroke::new(1.0_f32, border()))
+            .corner_radius(10u8)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(250.0);
+                ui.set_max_width(300.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format!("{} functions", a.functions.len())).size(11.0).color(muted()));
+                    ui.add_space(3.0);
+                    egui::ScrollArea::vertical().id_salt("listing_functions").max_height((ui.available_height() - 8.0).max(120.0)).show(ui, |ui| {
+                        for (start, name, blocks, insns) in &a.functions {
+                            let on = *sel == Some(*start);
+                            if ui
+                                .selectable_label(on, RichText::new(format!("{start:#x}  {name}")).monospace().size(11.5))
+                                .on_hover_text(format!("{blocks} blocks, {insns} instructions"))
+                                .clicked()
+                            {
+                                pick = Some(*start);
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(8.0);
+        let want = pick.or(*sel);
+        if let Some(start) = want {
+            if cache.as_ref().map(|(s, _)| *s) != Some(start) {
+                let mut d = disasm::Disassembler::new(&a.parsed);
+                let funcs = d.discover(2000);
+                let strings = disasm::string_map(&a.parsed, 4);
+                let text = funcs
+                    .iter()
+                    .find(|f| f.start == start)
+                    .map(|f| d.listing_text(f, &strings))
+                    .unwrap_or_else(|| format!("function {start:#x} is not in this file's discovered set"));
+                *cache = Some((start, text));
+                *sel = Some(start);
+            }
+            egui::Frame::default()
+                .fill(card_bg())
+                .stroke(Stroke::new(1.0_f32, border()))
+                .corner_radius(10u8)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 12.0).max(120.0));
+                    egui::ScrollArea::both().id_salt("listing_text").show(ui, |ui| {
+                        if let Some((_, text)) = cache.as_ref() {
+                            ui.add(egui::Label::new(RichText::new(text.as_str()).monospace().size(11.5)).selectable(true));
+                        }
+                    });
+                });
+        }
+    });
 }
