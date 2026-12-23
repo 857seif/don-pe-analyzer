@@ -227,7 +227,8 @@ is where the port will start from.
 
 A first port of that decompressor is in `src/pecompact_unpack.rs`, transcribed
 branch by branch from the listing. It does not decode the sample yet: it stops
-after 806 bytes where the stub writes a whole code section, so a flag path is
+after 1784 bytes, where the loader's own arithmetic says the decoded buffer
+holds a blob ending at 0xa18 that the loader then calls into, so a flag path is
 still misread. The distance-14 match that appears after two literals is the first
 sign - with a freshly allocated destination the stub reads zeros there and the
 port does the same, so the divergence is in the token loop, not in the buffer.

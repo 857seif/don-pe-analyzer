@@ -8,10 +8,10 @@
 //! seven bits of a byte. See docs/PACKER-MATRIX.md for the parameter block that
 //! says where the stream and this routine sit.
 //!
-//! It does not reproduce the real sample yet: on the 5908-byte stream at file
-//! 0x35754 it stops after 806 bytes, where the stub would write a whole code
-//! section, so something in the flag paths is still misread and nothing here is
-//! claimed as a decode. The transcription is kept because every branch of it is
+//! It does not reproduce the real sample yet: on the stream at file 0x35754 it
+//! stops after 1784 bytes, where the loader's own arithmetic says the buffer
+//! holds a blob that ends at 0xa18 and is then called into, so a flag path is
+//! still misread and nothing here is claimed as a decode. The transcription is kept because every branch of it is
 //! read from the file, and the gap is in the transcription, not in the layout.
 
 /// The stub's bit reader: the mask doubles, and a spent mask reloads a byte and
@@ -118,11 +118,15 @@ pub fn inflate(src: &[u8]) -> Result<Vec<u8>, String> {
             }
             bl = 2;
             ecx = ecx.wrapping_add(1);
+            // The loop ends on the carry out of the 8-bit doubling, not on the
+            // bit it read: al starts at 0x10, so four bits fill it and the
+            // fifth doubling carries, leaving a distance of 0 to 15.
             let mut al: u8 = 0x10;
             loop {
-                let b = bits.bit()?;
-                al = al.wrapping_add(al).wrapping_add(b as u8);
-                if b {
+                let b = bits.bit()? as u16;
+                let sum = al as u16 * 2 + b;
+                al = sum as u8;
+                if sum > 0xff {
                     break;
                 }
             }
