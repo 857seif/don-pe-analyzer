@@ -239,6 +239,26 @@ decoder: it is what caught the stream's true offset (0x4d154, in `.rsrc`, not th
 0x35754 that `.text`'s mapping suggests) and it is what makes the 5908 bytes
 checkable. The static path produces them on its own.
 
+The code at +0xa18, read out of the decoded bytes with iced, is the second stage
+and it starts by finding itself:
+
+    0x5000a18  push ebx / edi / esi / ebp
+    0x5000a1c  call 0x5000a21        ; a call to the next instruction, to get eip
+    0x5000a21  pop ebp
+    0x5000a22  sub ebp, 0x1000134c   ; ebp = where the blob was loaded
+    0x5000a28  lea esi, [ebp+0x10001343]
+    0x5000a2e  mov eax, [esi-4]      ; the blob's own length, stored four bytes before
+    0x5000a31  add eax, 4
+    0x5000a34  sub esi, eax          ; esi = the blob's header
+    0x5000a37  mov ebx, esi
+    0x5000a39  mov edx, [esi+8]      ; the image base
+    0x5000a3c  mov esi, [esi+0x1c]
+    0x5000a3f  add esi, edx
+    0x5000a41  lea edi, [ebp+0x10001f2f]
+    0x5000a47  lodsd / stosd, four times   ; copy 16 bytes of its own header
+    0x5000a50  cmp dword [ebx+0x48], 1
+    0x5000a54  je ...
+
 What that blob is: 2584 bytes of data, ending in a copy of the loader's own
 parameter block, followed by the code the loader calls. The second stage that code
 runs is not decoded, and nothing is wired to a file path.
