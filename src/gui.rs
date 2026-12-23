@@ -607,6 +607,7 @@ enum Tab {
     Functions,
     Pseudo,
     Listing,
+    Callgraph,
     Crypto,
     Behavior,
     Anomalies,
@@ -646,6 +647,7 @@ impl Tab {
         Tab::Functions,
         Tab::Pseudo,
         Tab::Listing,
+        Tab::Callgraph,
         Tab::Crypto,
         Tab::Behavior,
         Tab::Anomalies,
@@ -679,6 +681,7 @@ impl Tab {
             Tab::Functions => "Functions",
             Tab::Pseudo => "Pseudo-C",
             Tab::Listing => "Listing",
+            Tab::Callgraph => "Call graph",
             Tab::Crypto => "Crypto",
             Tab::Behavior => "Behavior",
             Tab::Anomalies => "Anomalies",
@@ -719,6 +722,7 @@ impl Tab {
             Tab::Functions => "functions found by recursive descent",
             Tab::Pseudo => "pseudo-C for one function at a time",
             Tab::Listing => "instructions with the data they name, one function at a time",
+            Tab::Callgraph => "who calls this function and what it calls",
             Tab::Crypto => "cipher constants, keys and encoding",
             Tab::Behavior => "what the code asks the system for",
             Tab::Anomalies => "structural oddities and their evidence",
@@ -764,6 +768,8 @@ struct App {
     fn_sel: Option<u64>,
     ln_sel: Option<u64>,
     ln_cache: Option<(u64, String)>,
+    cg_sel: Option<u64>,
+    cg_cache: Option<(u64, Vec<(u64, String)>, Vec<(u64, String)>)>,
     fn_hl_applied: Option<u64>,
     fn_filter: String,
     fn_cache: Option<(u64, String)>,
@@ -946,6 +952,8 @@ impl App {
             fn_sel: None,
             ln_sel: None,
             ln_cache: None,
+            cg_sel: None,
+            cg_cache: None,
             fn_hl_applied: None,
             fn_filter: String::new(),
             fn_cache: None,
@@ -1114,7 +1122,7 @@ impl App {
 const GROUPS: &[(&str, &[Tab])] = &[
     ("Summary", &[Tab::Overview, Tab::Anomalies, Tab::Behavior, Tab::Mitre]),
     ("Structure", &[Tab::Profile, Tab::Sections, Tab::Imports, Tab::Resources, Tab::Compiler, Tab::Packers, Tab::Decode, Tab::Advanced]),
-    ("Code", &[Tab::Functions, Tab::Pseudo, Tab::Listing, Tab::Apis, Tab::Crypto, Tab::Hex, Tab::Reverse]),
+    ("Code", &[Tab::Functions, Tab::Pseudo, Tab::Listing, Tab::Callgraph, Tab::Apis, Tab::Crypto, Tab::Hex, Tab::Reverse]),
     ("Data", &[Tab::Search, Tab::Strings, Tab::Network, Tab::Rules, Tab::Capa, Tab::Diff]),
     ("Runtime", &[Tab::Sandbox, Tab::Dynamic, Tab::Vmhandoff, Tab::Live, Tab::Memory]),
     ("Settings", &[Tab::Settings]),
@@ -2251,6 +2259,7 @@ impl eframe::App for App {
                             tab_functions(ui, a, self.fn_highlight, &mut self.fn_sel, &mut self.fn_filter, &mut self.fn_cache)
                         }
                         Tab::Listing => tab_listing(ui, a, &mut self.ln_sel, &mut self.ln_cache),
+                        Tab::Callgraph => tab_callgraph(ui, a, &mut self.cg_sel, &mut self.cg_cache),
                         Tab::Crypto => tab_crypto(ui, a),
                         Tab::Behavior => tab_behavior(ui, a),
                         Tab::Anomalies => tab_anomalies(ui, a),
@@ -7178,6 +7187,109 @@ fn tab_listing(ui: &mut egui::Ui, a: &Analysis, sel: &mut Option<u64>, cache: &m
                     egui::ScrollArea::both().id_salt("listing_text").show(ui, |ui| {
                         if let Some((_, text)) = cache.as_ref() {
                             ui.add(egui::Label::new(RichText::new(text.as_str()).monospace().size(11.5)).selectable(true));
+                        }
+                    });
+                });
+        }
+    });
+}
+
+/// Who calls this function and what it calls, with each row a jump to that function. The edges
+/// are the same ones the CLI prints, built from the same cross-reference pass.
+fn tab_callgraph(
+    ui: &mut egui::Ui,
+    a: &Analysis,
+    sel: &mut Option<u64>,
+    cache: &mut Option<(u64, Vec<(u64, String)>, Vec<(u64, String)>)>,
+) {
+    if a.functions.is_empty() {
+        card(ui, |ui| {
+            ui.label(RichText::new("no functions were discovered in this file").color(muted()));
+        });
+        return;
+    }
+    if sel.is_none() {
+        *sel = Some(a.functions[0].0);
+    }
+    let mut pick: Option<u64> = None;
+    ui.horizontal_top(|ui| {
+        egui::Frame::default()
+            .fill(card_bg())
+            .stroke(Stroke::new(1.0_f32, border()))
+            .corner_radius(10u8)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(250.0);
+                ui.set_max_width(300.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format!("{} functions", a.functions.len())).size(11.0).color(muted()));
+                    ui.add_space(3.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("cg_functions")
+                        .max_height((ui.available_height() - 8.0).max(120.0))
+                        .show(ui, |ui| {
+                            for (start, name, _, _) in &a.functions {
+                                let on = *sel == Some(*start);
+                                if ui.selectable_label(on, RichText::new(format!("{start:#x}  {name}")).monospace().size(11.5)).clicked() {
+                                    pick = Some(*start);
+                                }
+                            }
+                        });
+                });
+            });
+        ui.add_space(8.0);
+        let want = pick.or(*sel);
+        if let Some(start) = want {
+            if cache.as_ref().map(|(s, _, _)| *s) != Some(start) {
+                let r = xrefs::build(&a.parsed, 2000);
+                let mut calls: Vec<(u64, String)> = Vec::new();
+                let mut called_by: Vec<(u64, String)> = Vec::new();
+                for x in &r.xrefs {
+                    if !matches!(x.kind, xrefs::XrefKind::Call) {
+                        continue;
+                    }
+                    if x.from_func == start {
+                        calls.push((x.to, x.target.clone()));
+                    }
+                    if x.to == start {
+                        called_by.push((x.from_func, format!("{:#x}", x.from)));
+                    }
+                }
+                calls.sort();
+                calls.dedup();
+                called_by.sort();
+                called_by.dedup();
+                *cache = Some((start, calls, called_by));
+                *sel = Some(start);
+            }
+            egui::Frame::default()
+                .fill(card_bg())
+                .stroke(Stroke::new(1.0_f32, border()))
+                .corner_radius(10u8)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 12.0).max(160.0));
+                    ui.vertical(|ui| {
+                        if let Some((_, calls, called_by)) = cache.as_ref() {
+                            ui.label(RichText::new(format!("calls ({})", calls.len())).size(12.0).strong());
+                            if calls.is_empty() {
+                                ui.label(RichText::new("this function makes no direct call").size(11.0).color(muted()));
+                            }
+                            for (to, name) in calls.iter().take(60) {
+                                if ui.link(RichText::new(format!("{to:#x}  {name}")).monospace().size(11.5)).clicked() {
+                                    pick = Some(*to);
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(format!("called by ({})", called_by.len())).size(12.0).strong());
+                            if called_by.is_empty() {
+                                ui.label(RichText::new("nothing in this file calls it directly").size(11.0).color(muted()));
+                            }
+                            for (from, site) in called_by.iter().take(60) {
+                                if ui.link(RichText::new(format!("{from:#x}  from {site}")).monospace().size(11.5)).clicked() {
+                                    pick = Some(*from);
+                                }
+                            }
                         }
                     });
                 });
