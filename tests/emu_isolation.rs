@@ -4,7 +4,11 @@
 //! this test fails loudly.
 #[test]
 fn emu_module_has_no_host_io() {
+    // The shipped module is what must never touch host services. The unit-test
+    // module under `#[cfg(test)]` is not compiled into the emulator and does
+    // read fixtures from disk, so the scan stops where that module begins.
     let src = include_str!("../src/emu.rs");
+    let src = src.split("#[cfg(test)]").next().unwrap_or(src);
     for banned in [
         "std::fs", "std::net", "std::process", "Command::", "TcpStream", "UdpSocket",
         "std::os::windows::registry", "winreg", "reqwest", "ureq", "hyper",
