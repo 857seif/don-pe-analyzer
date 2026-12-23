@@ -8,6 +8,13 @@ FSG codec (src/fsg_unpack.rs)
   Licensed under the GNU General Public License version 2; this file is
   distributed under the same terms as the rest of Don.
 
+Petite codec (src/petite_unpack.rs)
+  Ported from ClamAV libclamav (petite.c: the inflate loop of
+  petite_inflate2x_1to9), https://github.com/Cisco-Talos/clamav,
+  Copyright (C) 2007-2013 Sourcefire, Inc. and (C) 2013-2026 Cisco Systems,
+  Inc., author Alberto Wu. Licensed under the GNU General Public License
+  version 2; this file is distributed under the same terms as the rest of Don.
+
 UPX / UCL (src/gpl/upx.rs)
   Portions ported from UPX 5.0.2 (https://github.com/upx/upx),
   GPL-2.0-or-later. (c) Markus Oberhumer, Laszlo Molnar & John Reiser.
