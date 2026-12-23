@@ -51,41 +51,41 @@ points at is the one the packer left in its kept section, so the imports in the
 rebuilt image are the stub's, not the original program's. Rebuilding the
 original import table is the next step.
 
-## Petite: the codec is ported and tested, and no path calls it yet
+## Petite: the sections decode from a real file, and no path calls it yet
 
 `src/petite_unpack.rs` is a Rust port of the inflate loop in ClamAV's
-`petite_inflate2x_1to9` (GPL-2.0, attributed in NOTICE). It decodes one Petite
-stream to the byte count the stub declares, refuses a stream that would read
-outside its input, write past that count, or copy from before the start of the
-output, and refuses rather than wraps where the reference lets a negative length
-go through unsigned arithmetic.
+`petite_inflate2x_1to9` (GPL-2.0, attributed in NOTICE), plus a walk of the
+stub's record table. The table sits at the last section's RVA plus 0x1b8 in
+16-byte `(srva, size, thisrva, unused)` records and ends at a zero `srva`. A
+record with bit 31 of `srva` set is a block that was stored rather than
+compressed: `size` counts dwords and both runs are anchored at their end. Every
+other record is a stream at `srva` that unpacks `size` bytes to `thisrva`. The
+walk places the sections where the loader would put them, because those fields
+are RVAs, and runs the codec over each compressed record in table order.
 
-What it is not: a Petite unpacker. Walking the stub's section table, unmangling
-the import table, decrypting the original entry point and rebuilding the PE are
-the parts ClamAV does around this loop, and each of them needs a real file to
-measure against. The repo's Petite sample fails before any of that - its entry
-point is in `.petite` and none of its 39 relative jumps lands where an entry
-point is accepted - and there is no second sample, so the evidence here is the
-decoder's tests on hand-built streams: literals, a back-reference, and the
-refusals.
+Measured on `petite_capa_2a7429d6.exe`: one stored block and three compressed
+sections, at RVA 0x1000 (0x5f3be bytes), 0x61000 (0x12436) and 0x74000
+(0x120c3). Of the 11598 `E8`/`E9` rel32 candidates in the decoded code section,
+9147 land inside a decoded section, 78.9%. The decoded code section starts
+`b8 6a da 45 00 e8 2b a2 01 00`, a `mov eax, imm32` followed by a call into the
+section itself. That is the sections decoded, not the file: nothing rebuilds a
+PE yet, the import table the stub leaves is not unmangled, and the original
+entry point is still encrypted by the stub, so no entry point is recovered and
+nothing here is a claim that the program is unpacked.
 
-### Petite's stub, measured on the real file
+Two deliberate differences from the reference: a back distance below -1, which
+the reference lets wrap through unsigned arithmetic into a huge length, is
+refused; and a match that runs past the length its record declares copies only
+the bytes that length still needs, where the reference writes the whole match
+into the image.
 
-`petite_capa_2a7429d6.exe` (232 KB, ".petite" section at RVA 0x8f000, entry
-0x8f042 inside it, the "Compressed by Petite (c)1999 Ian Luck." marker in the
-clear) carries its record table 0x1b8 bytes into the last section's raw data, in
-16-byte records of `(srva, size, thisrva, unused)`, where bit 31 of `srva` marks
-a block that was stored rather than compressed:
-
-    0x8000e0b9  0x392e0  0x8effc
-    0x5f3be     0x1000   0x1885
-    0x12436     0x61000  0x1794
-    0x120c3     0x74000  0x9e7a
-    0            -        -
-
-That is read off the file, not decoded: no stream has been run through the codec
-from this file yet, so nothing about Petite is claimed beyond the table's shape
-and where it sits.
+One correction worth recording, because it is what the real file showed: the
+reference compares the inverted back distance against two constants cast to a
+signed int, so they are thresholds at 928 and 16288 bytes, and each one the
+distance passes adds a byte to the match length. Read as unsigned values both
+are always passed, every match comes out up to two bytes too long, and the same
+file decodes to 0.1% containment - noise that still terminates and still looks
+like a decode until it is measured.
 
 ## ASPack: the codec decodes real objects, and no path walks them
 
