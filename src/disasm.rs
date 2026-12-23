@@ -354,6 +354,35 @@ impl<'a> Disassembler<'a> {
     }
 
     pub fn print_listing(&self, f: &Function) {
+        self.print_listing_refs(f, &[]);
+    }
+
+    /// A data address an instruction touches, when the instruction names one.
+    fn data_ref(&self, i: &Instruction) -> Option<u64> {
+        if i.is_ip_rel_memory_operand() {
+            return Some(i.ip_rel_memory_address());
+        }
+        if i.op_count() >= 1 && i.op0_kind() == OpKind::Memory && i.memory_base() == Register::None && i.memory_index() == Register::None {
+            let d = i.memory_displacement64();
+            if d >= self.base {
+                return Some(d);
+            }
+        }
+        for n in 0..i.op_count() {
+            match i.op_kind(n) {
+                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
+                    let v = i.immediate(n);
+                    if v >= self.base && v < self.base + 0x4000_0000 {
+                        return Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn print_listing_refs(&self, f: &Function, strings: &[(u64, String)]) {
         let mut fm = Self::formatter();
         println!("; function {} @ 0x{:x}  ({} blocks)", f.name, f.start, f.blocks.len());
         for b in &f.blocks {
@@ -367,6 +396,11 @@ impl<'a> Disassembler<'a> {
                 } else if matches!(i.flow_control(), FlowControl::Call) {
                     if matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) {
                         text.push_str(&format!("   ; {}", self.name_of(i.near_branch_target())));
+                    }
+                }
+                if let Some(a) = self.data_ref(i) {
+                    if let Some(t) = str_at(strings, a) {
+                        text.push_str(&format!("   ; \"{t}\""));
                     }
                 }
                 println!("  0x{:08x}  {:<24} {}", i.ip(), bytes, text);
@@ -394,4 +428,41 @@ impl<'a> Disassembler<'a> {
             println!("  loc_{:x} ({} insns) -> [{}]", b.start, b.insns.len(), s.join(", "));
         }
     }
+}
+
+/// The string that starts at or before `va` and still covers it.
+fn str_at(strings: &[(u64, String)], va: u64) -> Option<&str> {
+    let i = strings.partition_point(|(a, _)| *a <= va);
+    if i == 0 {
+        return None;
+    }
+    let (start, text) = &strings[i - 1];
+    if va - start < text.len() as u64 {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+/// Printable strings keyed by the address they live at, sorted, so a listing can name the data an
+/// instruction points at instead of only its address.
+pub fn string_map(p: &crate::pe_info::Parsed, min_len: usize) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = Vec::new();
+    for f in crate::strings::extract(&p.bytes, min_len) {
+        let Some((va, _)) = p.sections.iter().find_map(|s| {
+            let start = s.raw_offset as usize;
+            if f.offset >= start && f.offset < start + s.raw_size as usize {
+                Some((p.headers.image_base + s.virtual_address as u64 + (f.offset - start) as u64, s))
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+        let text = f.text.replace('"', "'").replace('\\', "/");
+        out.push((va, text));
+    }
+    out.sort_by_key(|(a, _)| *a);
+    out.dedup_by_key(|(a, _)| *a);
+    out
 }

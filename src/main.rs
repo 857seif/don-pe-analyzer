@@ -1833,7 +1833,10 @@ fn main() -> Result<()> {
             if cli.json {
                 let v: Vec<_> = chosen.iter().map(|f| d.to_json(f)).collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
-            } else { for f in chosen { d.print_listing(f); println!(); } }
+            } else {
+                let strings = disasm::string_map(&p, 4);
+                for f in chosen { d.print_listing_refs(f, &strings); println!(); }
+            }
         }
         Cmd::Graph { func, dot } => {
             let mut d = disasm::Disassembler::new(&p);
