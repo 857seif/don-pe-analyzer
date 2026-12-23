@@ -7302,8 +7302,6 @@ fn tab_callgraph(
                 nodes.retain(|(start, _, _, _)| near.contains(start));
             }
             nodes.truncate(200);
-            let keep: std::collections::BTreeSet<u64> = nodes.iter().map(|(a, _, _, _)| *a).collect();
-            edges.retain(|(f, t)| keep.contains(f) && keep.contains(t));
             *drawn = Some((want_mode, nodes, edges));
         }
         let want = pick.or(*sel);
@@ -7428,20 +7426,67 @@ fn draw_callgraph(
     for (addr, _, _, _) in nodes {
         depth.entry(*addr).or_insert(deepest);
     }
-    let mut counter: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    let mut pos: std::collections::BTreeMap<u64, egui::Rect> = std::collections::BTreeMap::new();
-    let mut ordered: Vec<&(u64, String, usize, usize)> = nodes.iter().collect();
-    ordered.sort_by_key(|(addr, _, _, _)| (depth.get(addr).copied().unwrap_or(0), *addr));
-    for (addr, _, _, _) in ordered {
+    // one list per column, then two passes of barycentre ordering: a box sits opposite the
+    // average row of the boxes that call it, which is what keeps arrows from crossing
+    let mut columns: std::collections::BTreeMap<usize, Vec<u64>> = std::collections::BTreeMap::new();
+    for (addr, _, _, _) in nodes {
         let d = depth.get(addr).copied().unwrap_or(0);
-        let row = counter.entry(d).or_insert(0);
-        let x = d as f32 * COL;
-        let y = *row as f32 * ROW;
-        pos.insert(*addr, egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(BOX_W, BOX_H)));
-        *row += 1;
+        columns.entry(d).or_default().push(*addr);
     }
-    let height = counter.values().copied().max().unwrap_or(1) as f32 * ROW + BOX_H + 10.0;
-    let width = (counter.keys().copied().max().unwrap_or(1) as f32 + 1.0) * COL;
+    for v in columns.values_mut() {
+        v.sort_unstable();
+    }
+    let mut callers: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
+    for (from, to) in edges {
+        callers.entry(*to).or_default().push(*from);
+    }
+    let mut row_of: std::collections::BTreeMap<u64, f32> = std::collections::BTreeMap::new();
+    for (d, v) in columns.iter() {
+        let _ = d;
+        for (i, a) in v.iter().enumerate() {
+            row_of.insert(*a, i as f32);
+        }
+    }
+    let depths: Vec<usize> = columns.keys().copied().collect();
+    for _ in 0..2 {
+        for d in depths.iter().copied() {
+            let Some(v) = columns.get(&d).cloned() else { continue };
+            let mut keyed: Vec<(f32, u64)> = v
+                .iter()
+                .map(|a| {
+                    let cs = callers.get(a).cloned().unwrap_or_default();
+                    let known: Vec<f32> = cs.iter().filter_map(|c| row_of.get(c).copied()).collect();
+                    let k = if known.is_empty() { row_of.get(a).copied().unwrap_or(0.0) } else { known.iter().sum::<f32>() / known.len() as f32 };
+                    (k, *a)
+                })
+                .collect();
+            keyed.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal).then(x.1.cmp(&y.1)));
+            for (i, (_, a)) in keyed.iter().enumerate() {
+                row_of.insert(*a, i as f32);
+            }
+            columns.insert(d, keyed.into_iter().map(|(_, a)| a).collect());
+        }
+    }
+    let mut pos: std::collections::BTreeMap<u64, egui::Rect> = std::collections::BTreeMap::new();
+    let mut max_rows = 1usize;
+    for (d, v) in columns.iter() {
+        max_rows = max_rows.max(v.len());
+        for (i, addr) in v.iter().enumerate() {
+            let x = *d as f32 * COL;
+            let y = i as f32 * ROW;
+            pos.insert(*addr, egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(BOX_W, BOX_H)));
+        }
+    }
+    // edges whose other end is not drawn: counted and shown on the box, so a box that says
+    // "15 out" has fifteen arrows leaving it, drawn or counted
+    let mut hidden_out: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    for (from, to) in edges {
+        if pos.contains_key(from) && !pos.contains_key(to) {
+            *hidden_out.entry(*from).or_insert(0) += 1;
+        }
+    }
+    let height = max_rows as f32 * ROW + BOX_H + 10.0;
+    let width = (columns.keys().copied().max().unwrap_or(1) as f32 + 1.0) * COL;
     egui::ScrollArea::both().id_salt("cg_canvas").show(ui, |ui| {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
         if resp.hovered() {
@@ -7477,7 +7522,9 @@ fn draw_callgraph(
             painter.rect_stroke(r, 5.0, Stroke::new(1.0_f32, if on { ACCENT } else { border() }), egui::StrokeKind::Inside);
             let short = if name.len() > 22 { format!("{}\u{2026}", &name[..22]) } else { name.clone() };
             painter.text(r.left_top() + egui::vec2(5.0, 3.0), egui::Align2::LEFT_TOP, short, egui::FontId::monospace(10.5), fg());
-            painter.text(r.left_top() + egui::vec2(5.0, 18.0), egui::Align2::LEFT_TOP, format!("{ins} in / {outs} out"), egui::FontId::monospace(9.5), muted());
+            let hidden = hidden_out.get(addr).copied().unwrap_or(0);
+            let degree = if hidden > 0 { format!("{ins} in / {outs} out, {hidden} off-canvas") } else { format!("{ins} in / {outs} out") };
+            painter.text(r.left_top() + egui::vec2(5.0, 18.0), egui::Align2::LEFT_TOP, degree, egui::FontId::monospace(9.5), muted());
             if ui.interact(r, egui::Id::new(("cgnode", *addr)), Sense::click()).clicked() {
                 *sel = Some(*addr);
             }
