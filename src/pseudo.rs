@@ -2059,6 +2059,38 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
                 text.insert_str(line_end, &ev);
             }
         }
+        // Arguments passed on the stack are read as frame slots, so the signature cannot name
+        // them and must not stay silent about them: the body is the evidence that they exist.
+        let mut stack_args: BTreeSet<usize> = BTreeSet::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            for w in words(t) {
+                if let Some(hex) = w.strip_prefix("arg_") {
+                    if let Ok(n) = usize::from_str_radix(hex, 16) {
+                        stack_args.insert(n);
+                    }
+                }
+            }
+        }
+        if let Some(top) = stack_args.iter().next_back() {
+            if *top >= 4 {
+                let names: Vec<String> = stack_args.iter().map(|n| format!("arg_{n:x}")).collect();
+                let note = format!(
+                    "// the body reads {} stack argument{} ({}), so this function takes at least {} parameters; they are named by frame offset because the binary does not carry their names\n",
+                    names.len(),
+                    if names.len() == 1 { "" } else { "s" },
+                    names.join(", "),
+                    top + 1
+                );
+                if let Some(at) = text.find(") {\n") {
+                    let line_end = text[at..].find('\n').map(|i| at + i + 1).unwrap_or(text.len());
+                    text.insert_str(line_end, &note);
+                }
+            }
+        }
     }
     if !slot_ty.is_empty() {
         // What each slot is used for is the only evidence that it is anything at all: the name
