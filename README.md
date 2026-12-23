@@ -16,8 +16,20 @@
 
 > **About the build:** the desktop window is a **native egui application**. It is **not** a Tauri or web-view app. The program ships as two binaries: `don` (the command line) and `don-gui` (the window). Both use the same analysis engine, so the window and the terminal print the same results.
 
+## Download
+
+The current build is the [V1 release](https://github.com/857seif/don-pe-analyzer/releases/tag/V1): 64-bit, no installer, nothing to configure.
+
+| Platform | Download |
+|---|---|
+| Windows 10/11, x64 | [don-windows-x86_64.zip](https://github.com/857seif/don-pe-analyzer/releases/download/V1/don-windows-x86_64.zip) - the window (`don-gui.exe`) and the command line (`don.exe`) · [don.zip](https://github.com/857seif/don-pe-analyzer/releases/download/V1/don.zip) - `don.exe` on its own |
+| Linux, x64, glibc 2.35 or newer | [don-linux-x86_64.zip](https://github.com/857seif/don-pe-analyzer/releases/download/V1/don-linux-x86_64.zip) - the window (`don-gui`) and the command line (`don`) |
+
+[Live site](https://857seif.github.io/don-pe-analyzer/) · [Live demo](https://857seif.github.io/don-pe-analyzer/demo.html), the window rebuilt from two real runs with nothing executing · [CHANGELOG.md](CHANGELOG.md) · [CREDITS.md](CREDITS.md)
+
 ## Contents
 
+- [Download](#download)
 - [1. What Don is](#1-what-don-is)
 - [2. Safety model (read this once)](#2-safety-model-read-this-once)
 - [3. Quick start](#3-quick-start)
