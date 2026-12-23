@@ -39,11 +39,17 @@ block, 93%. On the FSG 2.0 distribution's own installer the stream is at 0x1650,
 the block is 0x40000 bytes, it begins `2b db b8 e3 11 40 00 e8`, and 1307 of
 1763 targets land inside, 74%.
 
-What it is not yet: a full unpacker. The decoded block is the original section's
-bytes, but the original entry point inside it is not confirmed, the import table
-is not rebuilt, and no PE is written out - the packer's own sections are not yet
-replaced by the decoded one. So the matrix keeps FSG out of the decode table
-until that is done and proven.
+`unpack` writes the image: the decoded block becomes the code section at the RVA
+the packed code section had, the packer's other section is carried over with its
+raw data, and the file re-parses. Both real files produce one - 71168 bytes, 2
+sections, entry RVA 0x1000 for the packer; 345088 bytes for the installer.
+
+Two things are placements and not recoveries, and the report says so on every
+run: the entry point is the start of the decoded block, because the stub's own
+transfer into it is not decoded; and the import directory the rebuilt header
+points at is the one the packer left in its kept section, so the imports in the
+rebuilt image are the stub's, not the original program's. Rebuilding the
+original import table is the next step.
 
 ## Petite: the codec is ported and tested, and no path calls it yet
 
