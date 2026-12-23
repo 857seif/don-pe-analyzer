@@ -225,13 +225,23 @@ a literal copied by `movsb`, and lengths and distances assembled from the bit
 stream. It is the same shape as the FSG and MEW loops already in the tree, which
 is where the port will start from.
 
-A first port of that decompressor is in `src/pecompact_unpack.rs`, transcribed
-branch by branch from the listing. With the stream read from file 0x4d154 it
-matches, byte for byte, the first 2324 bytes of what an emulated run of the stub
-produced, and then diverges, so one token is still misread near the end. The
-emulated run was bounded at 70560 instructions - it stops as the loader calls
-into the decoded buffer - and it is a measuring instrument here, not the decoder:
-the point is to find the token the port gets wrong and fix the static path. The distance-14 match that appears after two literals is the first
+The port of that decompressor is in `src/pecompact_unpack.rs`, transcribed
+branch by branch from the listing. Read from file 0x4d154 it decodes 5908 bytes
+that match, byte for byte, the buffer an emulated run of the stub produced - and
+the 2358 copies it makes match the stub's own 2358 copy operations one for one in
+destination and length. Three bytes differ, at 0x924, and they are not the
+decoder's: the loader writes the decompressor's RVA into +0x14 of the block it
+copied out of the decoded buffer, and those three bytes are that write.
+
+The emulated run was bounded at 70561 instructions - it stops as the loader calls
+into the decoded buffer at +0xa18 - and it is a measuring instrument, not the
+decoder: it is what caught the stream's true offset (0x4d154, in `.rsrc`, not the
+0x35754 that `.text`'s mapping suggests) and it is what makes the 5908 bytes
+checkable. The static path produces them on its own.
+
+What that blob is: 2584 bytes of data, ending in a copy of the loader's own
+parameter block, followed by the code the loader calls. The second stage that code
+runs is not decoded, and nothing is wired to a file path. The distance-14 match that appears after two literals is the first
 sign - with a freshly allocated destination the stub reads zeros there and the
 port does the same, so the divergence is in the token loop, not in the buffer.
 

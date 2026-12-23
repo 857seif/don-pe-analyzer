@@ -9,10 +9,14 @@
 //! says where the stream and this routine sit.
 //!
 //! The stream is at file 0x4d154 - RVA 0xd6354, which the parameter block names,
-//! inside `.rsrc`'s raw data and not in `.text`. From there this decodes and
-//! matches, byte for byte, the first 2324 bytes of the 2584 that an emulated run
-//! of the stub produced; it then diverges, so one token is still misread near
-//! the end and nothing here is claimed as a decode until that is fixed. The transcription is kept because every branch of it is
+//! inside `.rsrc`'s raw data and not in `.text`. From there this decodes 5908
+//! bytes that match, byte for byte, the buffer an emulated run of the stub
+//! produced, except for three bytes at 0x924 that the loader itself writes after
+//! the call (it stores the decompressor's RVA at +0x14 of the block it copied),
+//! and the token stream matches the stub's 2358 copies one for one in
+//! destination and length. What is not done: finding that stream in a file that
+//! has not been measured, rebuilding the PE, and the second stage the decoded
+//! blob runs - so nothing here is wired to a file path or claimed as an unpack. The transcription is kept because every branch of it is
 //! read from the file, and the gap is in the transcription, not in the layout.
 
 /// The stub's bit reader: the mask doubles, and a spent mask reloads a byte and
