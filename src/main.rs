@@ -294,6 +294,9 @@ enum Cmd {
     Xrefs {
         #[arg(long)]
         to: Option<String>,
+        /// Show what one instruction or one function references
+        #[arg(long)]
+        from: Option<String>,
         #[arg(long, default_value_t = 500)]
         max: usize,
     },
@@ -1994,11 +1997,13 @@ fn main() -> Result<()> {
             }
             if cli.json { println!("{}", serde_json::to_string_pretty(&pr)?) } else { println!("{}", read_line(p.bytes.len(), s.len(), 5)); don::profile::print_human(&pr) }
         }
-        Cmd::Xrefs { to, max } => {
+        Cmd::Xrefs { to, from, max } => {
             let r = xrefs::build(&p, max);
             let to_addr = to.as_deref().map(|s| parse_addr(s).with_context(|| format!("bad address '{s}'"))).transpose()?;
             let to_addr = to_addr.map(|a| if a < p.headers.image_base { a + p.headers.image_base } else { a });
-            if cli.json { println!("{}", serde_json::to_string_pretty(&r)?) } else { xrefs::print_human(&r, to_addr) }
+            let from_addr = from.as_deref().map(|s| parse_addr(s).with_context(|| format!("bad address '{s}'"))).transpose()?;
+            let from_addr = from_addr.map(|a| if a < p.headers.image_base { a + p.headers.image_base } else { a });
+            if cli.json { println!("{}", serde_json::to_string_pretty(&r)?) } else { xrefs::print_human(&r, to_addr, from_addr) }
         }
         Cmd::Callgraph { dot, max } => {
             let r = xrefs::build(&p, max);

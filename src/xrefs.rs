@@ -31,6 +31,8 @@ impl std::fmt::Display for XrefKind {
 #[derive(Serialize, Clone)]
 pub struct Xref {
     pub from: u64,
+    /// start of the function the reference sits in, so a whole function can be asked about
+    pub from_func: u64,
     pub to: u64,
     pub kind: XrefKind,
     /// resolved name of the target when known (function / import / string preview)
@@ -89,7 +91,7 @@ pub fn build(p: &Parsed, max_funcs: usize) -> XrefResult {
                             if kind == XrefKind::Call {
                                 graph.entry(f.name.clone()).or_default().insert(target.clone());
                             }
-                            xrefs.push(Xref { from: ins.ip(), to, kind, target });
+                            xrefs.push(Xref { from: ins.ip(), from_func: f.start, to, kind, target });
                         }
                     }
                     _ => {}
@@ -124,6 +126,7 @@ pub fn build(p: &Parsed, max_funcs: usize) -> XrefResult {
                     };
                     xrefs.push(Xref {
                         from: ins.ip(),
+                        from_func: f.start,
                         to: va,
                         kind: if is_write { XrefKind::DataWrite } else { XrefKind::DataRead },
                         target,
@@ -160,7 +163,26 @@ pub fn api_call_sites(r: &XrefResult, hits: &[ApiHit]) -> Vec<(String, Vec<u64>)
         .collect()
 }
 
-pub fn print_human(r: &XrefResult, to_filter: Option<u64>) {
+pub fn print_human(r: &XrefResult, to_filter: Option<u64>, from_filter: Option<u64>) {
+    if let Some(from) = from_filter {
+        let hits: Vec<&Xref> = r.xrefs.iter().filter(|x| x.from == from || x.from_func == from).collect();
+        if hits.is_empty() {
+            println!("nothing is referenced from {from:#x}");
+            return;
+        }
+        println!("{} references out of {from:#x}", hits.len());
+        let mut seen: BTreeMap<(u64, String), (XrefKind, usize)> = BTreeMap::new();
+        for x in hits {
+            let e = seen.entry((x.to, x.target.clone())).or_insert((x.kind.clone(), 0));
+            e.1 += 1;
+        }
+        let mut rows: Vec<_> = seen.into_iter().collect();
+        rows.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+        for ((to, target), (kind, n)) in rows {
+            println!("  {to:#x}  {:<6} {n:>3}x  {target}", kind);
+        }
+        return;
+    }
     match to_filter {
         Some(to) => {
             let hits: Vec<&Xref> = r.xrefs.iter().filter(|x| x.to == to).collect();
