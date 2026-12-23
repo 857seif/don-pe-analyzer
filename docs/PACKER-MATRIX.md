@@ -172,6 +172,38 @@ On the sample that is exactly two records, `.rsrc` (0x18000, 0xc0000, 0x17200,
 and the record after the last one starts on the next section name at 0x220,
 which is what fixes the record at 36 bytes rather than a section header's 40.
 
+The loader's entry, read with Don's own disassembler, is a structured-exception
+trick and it says where the rest of the loader is:
+
+    0x1012d6c  mov eax, 0x10d6fec        ; the handler it registers
+    0x1012d71  push eax
+    0x1012d72  push dword ptr fs:[0]
+    0x1012d79  mov fs:[0], esp
+    0x1012d80  xor eax, eax
+    0x1012d82  mov [eax], ecx            ; a deliberate fault at address 0
+
+The handler it registers is at RVA 0xd6fec, which is file offset 0x4ddec - inside
+`.rsrc`'s raw data, at the end of it, in a section the file marks RWX. That is
+where PECompact 2's loader lives, and its first instructions are a patched jump:
+
+    0x10d6fec  mov eax, 0xf10d5d71
+    0x10d6ff1  lea ecx, [eax+0x1000129e]
+    0x10d6ff7  mov [ecx+1], eax
+    0x10d6ffa  mov edx, [esp+4]          ; the exception pointers
+    0x10d6ffe  mov edx, [edx+0xc]        ; the context record
+    0x10d7001  mov byte ptr [edx], 0xe9  ; a jmp at the original entry point
+    0x10d7004  add edx, 5
+    0x10d7007  sub ecx, edx
+    0x10d7009  mov [edx-4], ecx          ; its rel32
+    0x10d700c  xor eax, eax
+    0x10d700e  ret                      ; the thread resumes at the patched entry
+
+So the loader does not run where the entry point says: the entry faults on
+purpose, the handler writes a jump at the original entry point and returns, and
+the thread continues into the loader from there. The address in `eax` is not a
+plain RVA in this file, so the loader's own location is computed at run time
+rather than stored, which is the part a codec still has to account for.
+
 What is not established yet: where PECompact's stream starts and how it is
 framed, the same for NsPack's and WinUpack's and kkrunchy's, and what each stub
 does with the result. None of the four is claimed, and none is routed.

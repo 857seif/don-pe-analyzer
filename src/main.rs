@@ -497,7 +497,7 @@ fn parse_span(spec: &str, flag: &str) -> Result<(u64, usize)> {
     Ok((va, n))
 }
 
-fn pick<'a>(d: &disasm::Disassembler, funcs: &'a [disasm::Function], sel: &Option<String>) -> Result<&'a disasm::Function> {
+fn pick(d: &disasm::Disassembler, funcs: &[disasm::Function], sel: &Option<String>) -> Result<disasm::Function> {
     let want = match sel {
         None => d.base + d.p.headers.entry_rva as u64,
         Some(s) => {
@@ -510,7 +510,17 @@ fn pick<'a>(d: &disasm::Disassembler, funcs: &'a [disasm::Function], sel: &Optio
             }
         }
     };
-    funcs.iter().find(|f| f.start == want).with_context(|| format!("no function decoded at 0x{want:x} (not executable or undecodable)"))
+    if let Some(f) = funcs.iter().find(|f| f.start == want) {
+        return Ok(f.clone());
+    }
+    // An address named outright is decoded here when recursive descent never
+    // reached it: a stub that runs from a handler the entry point does not fall
+    // through to is real code in an executable section, and refusing it would be
+    // the tool's limit rather than the file's.
+    if let Some(f) = d.function_at(want) {
+        return Ok(f);
+    }
+    bail!("no function decoded at 0x{want:x} (not executable or undecodable)")
 }
 
 fn print_table_sections(p: &pe_info::Parsed) {
@@ -1832,7 +1842,8 @@ fn main() -> Result<()> {
         Cmd::Disasm { func, all } => {
             let mut d = disasm::Disassembler::new(&p);
             let funcs = d.discover(2000);
-            let chosen: Vec<&disasm::Function> = if all { funcs.iter().collect() } else { vec![pick(&d, &funcs, &func)?] };
+            let one = if all { None } else { Some(pick(&d, &funcs, &func)?) };
+            let chosen: Vec<&disasm::Function> = if all { funcs.iter().collect() } else { vec![one.as_ref().unwrap()] };
             if cli.json {
                 let v: Vec<_> = chosen.iter().map(|f| d.to_json(f)).collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1845,7 +1856,7 @@ fn main() -> Result<()> {
             let mut d = disasm::Disassembler::new(&p);
             let funcs = d.discover(2000);
             let f = pick(&d, &funcs, &func)?;
-            if dot { d.print_dot(f) } else if cli.json { println!("{}", serde_json::to_string_pretty(&d.to_json(f))?) } else { d.print_graph(f) }
+            if dot { d.print_dot(&f) } else if cli.json { println!("{}", serde_json::to_string_pretty(&d.to_json(&f))?) } else { d.print_graph(&f) }
         }
         Cmd::Pseudo { out: Some(dir), .. } => {
             let s = don::export_fn::export_all(&p, &dir, 5000)?;
@@ -1854,7 +1865,8 @@ fn main() -> Result<()> {
         Cmd::Pseudo { func, all, .. } => {
             let mut d = disasm::Disassembler::new(&p);
             let funcs = d.discover(2000);
-            let chosen: Vec<&disasm::Function> = if all { funcs.iter().collect() } else { vec![pick(&d, &funcs, &func)?] };
+            let one = if all { None } else { Some(pick(&d, &funcs, &func)?) };
+            let chosen: Vec<&disasm::Function> = if all { funcs.iter().collect() } else { vec![one.as_ref().unwrap()] };
             for f in chosen { println!("{}", pseudo::render(&d, f)); }
         }
         Cmd::Packers => {

@@ -4,12 +4,14 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, Instruction, Int
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(Clone)]
 pub struct Block {
     pub start: u64,
     pub insns: Vec<Instruction>,
     pub succ: Vec<u64>,
 }
 
+#[derive(Clone)]
 pub struct Function {
     pub start: u64,
     pub name: String,
@@ -160,6 +162,23 @@ impl<'a> Disassembler<'a> {
                 self.names.insert(f.start, name.clone());
                 f.name = name;
             }
+        }
+    }
+
+    /// Decode the function at `va` whether or not recursive descent reached it.
+    ///
+    /// A stub can run from a handler the entry point never falls through to, and
+    /// an address the caller named outright is worth decoding even when the
+    /// discovery pass never found it.
+    pub fn function_at(&self, va: u64) -> Option<Function> {
+        if !self.is_exec(va) {
+            return None;
+        }
+        let f = self.decode_function(va);
+        if f.blocks.is_empty() {
+            None
+        } else {
+            Some(f)
         }
     }
 
@@ -472,4 +491,42 @@ pub fn string_map(p: &crate::pe_info::Parsed, min_len: usize) -> Vec<(u64, Strin
     out.sort_by_key(|(a, _)| *a);
     out.dedup_by_key(|(a, _)| *a);
     out
+}
+
+#[cfg(test)]
+mod function_at_tests {
+    use super::*;
+
+    #[test]
+    fn an_address_discovery_missed_is_decoded_when_it_is_asked_for() {
+        let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).unwrap();
+        let p = crate::pe_info::parse(file).unwrap();
+        let mut d = Disassembler::new(&p);
+        let funcs = d.discover(2000);
+        let mut missed = None;
+        for s in p.sections.iter().filter(|s| s.executable) {
+            let mut a = d.base + s.virtual_address as u64;
+            let end = a + s.raw_size as u64;
+            while a < end {
+                if !funcs.iter().any(|f| f.start == a) {
+                    missed = Some(a);
+                    break;
+                }
+                a += 0x10;
+            }
+            if missed.is_some() {
+                break;
+            }
+        }
+        let at = missed.expect("the fixture has executable bytes discovery did not cover");
+        assert!(d.function_at(at).is_some(), "an executable address discovery missed was refused: {at:#x}");
+    }
+
+    #[test]
+    fn an_address_outside_every_executable_section_is_refused() {
+        let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t64.exe")).unwrap();
+        let p = crate::pe_info::parse(file).unwrap();
+        let d = Disassembler::new(&p);
+        assert!(d.function_at(0x10).is_none());
+    }
 }
