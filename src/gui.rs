@@ -770,6 +770,7 @@ struct App {
     ln_cache: Option<(u64, String)>,
     cg_sel: Option<u64>,
     cg_cache: Option<(u64, Vec<(u64, String)>, Vec<(u64, String)>)>,
+    cg_draw: Option<(Vec<(u64, String, usize, usize)>, Vec<(u64, u64)>)>,
     fn_hl_applied: Option<u64>,
     fn_filter: String,
     fn_cache: Option<(u64, String)>,
@@ -954,6 +955,7 @@ impl App {
             ln_cache: None,
             cg_sel: None,
             cg_cache: None,
+            cg_draw: None,
             fn_hl_applied: None,
             fn_filter: String::new(),
             fn_cache: None,
@@ -2259,7 +2261,7 @@ impl eframe::App for App {
                             tab_functions(ui, a, self.fn_highlight, &mut self.fn_sel, &mut self.fn_filter, &mut self.fn_cache)
                         }
                         Tab::Listing => tab_listing(ui, a, &mut self.ln_sel, &mut self.ln_cache),
-                        Tab::Callgraph => tab_callgraph(ui, a, &mut self.cg_sel, &mut self.cg_cache),
+                        Tab::Callgraph => tab_callgraph(ui, a, &mut self.cg_sel, &mut self.cg_cache, &mut self.cg_draw),
                         Tab::Crypto => tab_crypto(ui, a),
                         Tab::Behavior => tab_behavior(ui, a),
                         Tab::Anomalies => tab_anomalies(ui, a),
@@ -7201,6 +7203,7 @@ fn tab_callgraph(
     a: &Analysis,
     sel: &mut Option<u64>,
     cache: &mut Option<(u64, Vec<(u64, String)>, Vec<(u64, String)>)>,
+    drawn: &mut Option<(Vec<(u64, String, usize, usize)>, Vec<(u64, u64)>)>,
 ) {
     if a.functions.is_empty() {
         card(ui, |ui| {
@@ -7238,6 +7241,42 @@ fn tab_callgraph(
                 });
             });
         ui.add_space(8.0);
+        if drawn.is_none() {
+            let r = xrefs::build(&a.parsed, 2000);
+            let mut degree: std::collections::BTreeMap<u64, (usize, usize)> = std::collections::BTreeMap::new();
+            for (start, _, _, _) in &a.functions {
+                degree.insert(*start, (0, 0));
+            }
+            let mut edges: Vec<(u64, u64)> = Vec::new();
+            for x in &r.xrefs {
+                if matches!(x.kind, xrefs::XrefKind::Call) && x.from_func != x.to {
+                    edges.push((x.from_func, x.to));
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            for (from, to) in &edges {
+                if let Some(e) = degree.get_mut(from) {
+                    e.1 += 1;
+                }
+                if let Some(e) = degree.get_mut(to) {
+                    e.0 += 1;
+                }
+            }
+            let mut nodes: Vec<(u64, String, usize, usize)> = a
+                .functions
+                .iter()
+                .map(|(start, name, _, _)| {
+                    let (ins, outs) = degree.get(start).copied().unwrap_or((0, 0));
+                    (*start, name.clone(), ins, outs)
+                })
+                .collect();
+            nodes.sort_by_key(|(start, _, ins, _)| (std::cmp::Reverse(*ins), *start));
+            nodes.truncate(60);
+            let keep: std::collections::BTreeSet<u64> = nodes.iter().map(|(a, _, _, _)| *a).collect();
+            edges.retain(|(f, t)| keep.contains(f) && keep.contains(t));
+            *drawn = Some((nodes, edges));
+        }
         let want = pick.or(*sel);
         if let Some(start) = want {
             if cache.as_ref().map(|(s, _, _)| *s) != Some(start) {
@@ -7270,6 +7309,12 @@ fn tab_callgraph(
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 12.0).max(160.0));
                     ui.vertical(|ui| {
+                        if let Some(nodes) = drawn.as_ref() {
+                            ui.label(RichText::new(format!("call graph: {} functions", nodes.0.len())).size(12.0).strong());
+                            ui.label(RichText::new("click a box to select that function").size(10.5).color(muted()));
+                            draw_callgraph(ui, &nodes.0, &nodes.1, sel);
+                            ui.add_space(8.0);
+                        }
                         if let Some((_, calls, called_by)) = cache.as_ref() {
                             ui.label(RichText::new(format!("calls ({})", calls.len())).size(12.0).strong());
                             if calls.is_empty() {
@@ -7293,6 +7338,105 @@ fn tab_callgraph(
                         }
                     });
                 });
+        }
+    });
+}
+
+/// The call graph drawn by hand: one column per depth from the roots, one box per function, an
+/// arrow per direct call. No layout engine - the graph is a few hundred nodes at most and a grid
+/// is enough to read it.
+fn draw_callgraph(
+    ui: &mut egui::Ui,
+    nodes: &[(u64, String, usize, usize)],
+    edges: &[(u64, u64)],
+    sel: &mut Option<u64>,
+) {
+    const COL: f32 = 210.0;
+    const ROW: f32 = 52.0;
+    const BOX_W: f32 = 170.0;
+    const BOX_H: f32 = 34.0;
+    let mut out_edges: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
+    let mut has_caller: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for (from, to) in edges {
+        out_edges.entry(*from).or_default().push(*to);
+        has_caller.insert(*to);
+    }
+    // depth from the roots: a function nothing in the drawing calls is a root, and everything
+    // reachable from it sits one column further out. Unreached nodes keep their own column at the
+    // end rather than pretending to a depth they do not have.
+    let mut depth: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    let mut queue: std::collections::VecDeque<(u64, usize)> = std::collections::VecDeque::new();
+    for (addr, _, _, _) in nodes {
+        if !has_caller.contains(addr) {
+            depth.insert(*addr, 0);
+            queue.push_back((*addr, 0));
+        }
+    }
+    if queue.is_empty() {
+        if let Some((addr, _, _, _)) = nodes.first() {
+            depth.insert(*addr, 0);
+            queue.push_back((*addr, 0));
+        }
+    }
+    while let Some((at, d)) = queue.pop_front() {
+        if d >= 8 {
+            continue;
+        }
+        for to in out_edges.get(&at).cloned().unwrap_or_default() {
+            if !depth.contains_key(&to) {
+                depth.insert(to, d + 1);
+                queue.push_back((to, d + 1));
+            }
+        }
+    }
+    let deepest = depth.values().copied().max().unwrap_or(0) + 1;
+    for (addr, _, _, _) in nodes {
+        depth.entry(*addr).or_insert(deepest);
+    }
+    let mut counter: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut pos: std::collections::BTreeMap<u64, egui::Rect> = std::collections::BTreeMap::new();
+    let mut ordered: Vec<&(u64, String, usize, usize)> = nodes.iter().collect();
+    ordered.sort_by_key(|(addr, _, _, _)| (depth.get(addr).copied().unwrap_or(0), *addr));
+    for (addr, _, _, _) in ordered {
+        let d = depth.get(addr).copied().unwrap_or(0);
+        let row = counter.entry(d).or_insert(0);
+        let x = d as f32 * COL;
+        let y = *row as f32 * ROW;
+        pos.insert(*addr, egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(BOX_W, BOX_H)));
+        *row += 1;
+    }
+    let height = counter.values().copied().max().unwrap_or(1) as f32 * ROW + BOX_H + 10.0;
+    let width = (counter.keys().copied().max().unwrap_or(1) as f32 + 1.0) * COL;
+    egui::ScrollArea::both().id_salt("cg_canvas").show(ui, |ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+        let painter = ui.painter_at(rect);
+        let origin = rect.min;
+        for (from, to) in edges {
+            let (Some(a), Some(b)) = (pos.get(from), pos.get(to)) else { continue };
+            let p1 = origin + egui::vec2(a.right(), a.center().y - a.top());
+            let p2 = origin + egui::vec2(b.left(), b.center().y - b.top());
+            let stroke = Stroke::new(1.0_f32, border().gamma_multiply(1.4));
+            painter.line_segment([p1, p2], stroke);
+            let d = (p2 - p1).normalized();
+            let n = egui::vec2(-d.y, d.x);
+            painter.add(egui::Shape::convex_polygon(
+                vec![p2, p2 - d * 6.0 + n * 3.0, p2 - d * 6.0 - n * 3.0],
+                border().gamma_multiply(1.6),
+                Stroke::NONE,
+            ));
+        }
+        for (addr, name, ins, outs) in nodes {
+            let Some(r) = pos.get(addr) else { continue };
+            let r = r.translate(origin.to_vec2());
+            let on = *sel == Some(*addr);
+            painter.rect_filled(r, 5.0, if on { ACCENT.gamma_multiply(0.25) } else { card_bg() });
+            painter.rect_stroke(r, 5.0, Stroke::new(1.0_f32, if on { ACCENT } else { border() }), egui::StrokeKind::Inside);
+            let short = if name.len() > 22 { format!("{}\u{2026}", &name[..22]) } else { name.clone() };
+            painter.text(r.left_top() + egui::vec2(5.0, 3.0), egui::Align2::LEFT_TOP, short, egui::FontId::monospace(10.5), fg());
+            painter.text(r.left_top() + egui::vec2(5.0, 18.0), egui::Align2::LEFT_TOP, format!("{ins} in / {outs} out"), egui::FontId::monospace(9.5), muted());
+            if ui.interact(r, egui::Id::new(("cgnode", *addr)), Sense::click()).clicked() {
+                *sel = Some(*addr);
+            }
         }
     });
 }
