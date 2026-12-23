@@ -241,7 +241,14 @@ checkable. The static path produces them on its own.
 
 What that blob is: 2584 bytes of data, ending in a copy of the loader's own
 parameter block, followed by the code the loader calls. The second stage that code
-runs is not decoded, and nothing is wired to a file path. The distance-14 match that appears after two literals is the first
+runs is not decoded, and nothing is wired to a file path.
+
+Finding that stream needs no emulator: `pecompact_unpack::locate` reads the
+entry's `mov eax, <handler>`, takes the handler's RVA, reads the 0x24-byte block
+immediately before it, and gets the stream and the decompressor out of the block.
+On the sample it reports handler 0xd6fec, block at file 0x4ddc8, stream at
+0x4d154, decompressor 0xd6f1c, image base 0x01000000, and `decode_pe` returns the
+same 5908 bytes with the same three-byte difference. The distance-14 match that appears after two literals is the first
 sign - with a freshly allocated destination the stub reads zeros there and the
 port does the same, so the divergence is in the token loop, not in the buffer.
 
