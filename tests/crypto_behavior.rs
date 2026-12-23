@@ -103,3 +103,13 @@ fn anomaly_flags_upx_but_not_clean() {
     let a2 = don::anomaly::scan(&p2);
     assert!(!a2.iter().any(|x| x.severity == "alert"), "clean fixture must have no alerts: {a2:?}");
 }
+
+#[test]
+fn nano_node_wallet_file_is_a_wallet_hit() {
+    // the Nano node keeps its wallets in %LOCALAPPDATA%\\Nano\\wallets.ldb
+    let names = vec!["CopyFileW".to_string()];
+    let strs = vec!["c:\\users\\a\\appdata\\local\\nano\\wallets.ldb".to_string()];
+    let bs = behavior::scan(&names, &strs, Default::default());
+    let b = bs.iter().find(|b| b.name == "crypto wallet file access").expect("wallet hit");
+    assert!(b.evidence.iter().any(|e| e == "string: \\nano\\wallets.ldb"));
+}

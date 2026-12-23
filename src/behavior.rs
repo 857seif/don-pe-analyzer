@@ -100,7 +100,7 @@ const DETS: &[Det] = &[
         explanation: "names the files that hold cryptocurrency keys: taking them moves the funds with no password needed",
         confidence: "high",
         groups: &[&["CreateFile", "CopyFile", "ReadFile", "FindFirstFile"]],
-        needles: &["wallet.dat", "electrum\\wallets", "exodus.wallet", "keystore\\utc--", "metamask", "\\wallets\\"],
+        needles: &["wallet.dat", "electrum\\wallets", "exodus.wallet", "keystore\\utc--", "metamask", "\\wallets\\", "\\nano\\wallets.ldb"],
         min_needles: 1,
     },
     Det {
