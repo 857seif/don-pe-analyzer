@@ -63,6 +63,24 @@ point is accepted - and there is no second sample, so the evidence here is the
 decoder's tests on hand-built streams: literals, a back-reference, and the
 refusals.
 
+### Petite's stub, measured on the real file
+
+`petite_capa_2a7429d6.exe` (232 KB, ".petite" section at RVA 0x8f000, entry
+0x8f042 inside it, the "Compressed by Petite (c)1999 Ian Luck." marker in the
+clear) carries its record table 0x1b8 bytes into the last section's raw data, in
+16-byte records of `(srva, size, thisrva, unused)`, where bit 31 of `srva` marks
+a block that was stored rather than compressed:
+
+    0x8000e0b9  0x392e0  0x8effc
+    0x5f3be     0x1000   0x1885
+    0x12436     0x61000  0x1794
+    0x120c3     0x74000  0x9e7a
+    0            -        -
+
+That is read off the file, not decoded: no stream has been run through the codec
+from this file yet, so nothing about Petite is claimed beyond the table's shape
+and where it sits.
+
 ## ASPack: the codec decodes real objects, and no path walks them
 
 ASPack is not in the table above because it does not decode. It is also not a name and a verdict, because every input the port needs has now been measured on three real ASPack 2.12 files (`aspack_cmd.exe`, `aspack_du.exe`, `aspack_calc.exe`, hashes recorded beside the samples).
