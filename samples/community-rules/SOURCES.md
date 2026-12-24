@@ -31,7 +31,8 @@ upstream repo, file, and license. Full license texts are in this directory:
 
 Copyleft note: the DIE yara_rules are GPL-2.0, included per the project owner's
 explicit decision (2026-11-30). They ship as clearly separated rule data files
-(src/data/die-yara-gpl.rules) with their license text; don's own code stays MIT.
+(src/data/die-yara-gpl.rules) with their license text; Don's own code is
+GPL-2.0-or-later (see LICENSE).
 
 Filtering is lossy by design: xor/base64-modified strings, hex jumps and
 alternations, nibble wildcards, regex outside the `.`/`.*`/`\xNN` subset,
