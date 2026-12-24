@@ -311,10 +311,10 @@ Three of the four helpers are now read, and they say what the second stage is:
   `GetProcAddress` through +0x10001f33 for each name and stores the result into
   the IAT with `stosd`, moving on when a name pointer is zero and to the next
   module twelve bytes later.
-- `0x5000d23` walks the section records in 0x50-byte steps, checks the
+- `0x5000d23` walks the section records in 0x1c-byte steps, checks the
   characteristics word at +0x10 for 0x200 and for 0x8, and rewrites `E8`/`E9`
   relative calls as it copies each section - the relocation pass.
-- `0x5000e08` walks the same 0x50-byte records with the allocation from the
+- `0x5000e08` walks the same 0x1c-byte records with the allocation from the
   stage's own `VirtualAlloc` in hand, which is the copy of each section into the
   image it is building.
 
@@ -331,8 +331,26 @@ the sizes it asks for are not the section sizes the second stage used.
 
 So the second stage is a section-by-section image builder with its own import
 rebuild and rel32 relocation pass, and the blob's records, not the packed file's
-section table, are what drive it. The record is 0x50 bytes: a pointer at +0, a
-size at +8, a flags word at +0x10, a second size at +0x14.
+section table, are what drive it.
+
+The record is 0x1c bytes, read from the loop tail of all three helpers rather
+than inferred: each one ends `add esi, 1Ch` (the copy helper advances `ebx`),
+`dec ecx`, `jne`. The 0x50 in the walk is the header's own size - the step from
+the header to the first record - not the per-record stride. That also settles
+the arithmetic that did not add up before: the header is 0x50 bytes, the count
+at +0x3c is 7, and 0x50 + 7 x 0x1c = 0x114, exactly the block the length field
+at 0xa14 measures, so the table ends four bytes before the stage's own entry at
+0xa18.
+
+The fields are a data pointer at +0, a second pointer at +4, a size at +8, a
+word of flags at +0x10 - 0x10 marks a stored record, 0x8 sends it through the
+relocation walk, and 0x200 hands the word at +0x12 to the routine at 0xc9d - a
+second size at +0x14, which the stored copy subtracts from +8, and one more
+dword at +0x18. On the PECompact sample the first four records read
+(0xbc000, 0x3b3c), (0x59000, 0x4c8cf), (0x54000, 0x4038) and a stored record at
+0x1000 of 0x369c9 bytes. The last two records hold dwords that read like code
+rather than like pointers, so the field meanings past +0x14 still have to be
+checked against an emulated run before a parser is written on them.
 
 What that blob is: 2584 bytes of data, ending in a copy of the loader's own
 parameter block, followed by the code the loader calls. The second stage that code
