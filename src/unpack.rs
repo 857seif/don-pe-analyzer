@@ -3612,7 +3612,7 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                             .map(|s| format!("{:#x} ({} bytes, {:#x} claimed)", s.rva, s.len, s.vsz))
                             .collect();
                         let mut text = format!(
-                            "Petite: sections decoded from the file, nothing run\n  record table: file offset {:#x}, {} section(s) and {} stored block(s)\n  decoded sections: {}\n  containment: {} of {} E8/E9 rel32 targets land inside a decoded section ({:.1}%)\n  written: {dst} ({} bytes), and it re-parses: {} section(s), entry RVA {:#x}, {} import(s)\n  entry point: RVA {:#x}, taken as the start of the decoded code section - the stub's own code records the original entry point, and this build's stub does not carry it where the reference reads it, so this is a placement and not a recovered value",
+                            "Petite: sections decoded from the file, nothing run\n  record table: file offset {:#x}, {} section(s) and {} stored block(s)\n  decoded sections: {}\n  containment: {} of {} E8/E9 rel32 targets land inside a decoded section ({:.1}%)\n  written: {dst} ({} bytes), and it re-parses: {} section(s), entry RVA {:#x}, {} import(s)",
                             d.table_at,
                             d.sections.len(),
                             d.stored_blocks,
@@ -3624,8 +3624,18 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                             p2.sections.len(),
                             p2.headers.entry_rva,
                             p2.imports.len(),
-                            r.entry_rva
                         );
+                        if r.entry_confirmed {
+                            text.push_str(&format!(
+                                "\n  entry point: RVA {:#x}, recovered from the stub's own first instructions - the stub installs it as its exception handler and returns to it once the sections are decoded",
+                                r.entry_rva
+                            ));
+                        } else {
+                            text.push_str(&format!(
+                                "\n  entry point: RVA {:#x}, taken as the start of the decoded code section - the stub's own code records the original entry point, and this build's stub does not carry it where the reference reads it, so this is a placement and not a recovered value",
+                                r.entry_rva
+                            ));
+                        }
                         text.push_str(&format!("\n  shape: {}", d.shape.summary()));
                         if p2.imports.is_empty() {
                             text.push_str("\n  imports: none in the rebuilt image. Petite's stub keeps the original import array outside the section table and rebuilds it at load time, and this decoder does not rebuild it, so a run of this file would stop at its first import call");

@@ -227,3 +227,61 @@ fn the_aspack_mov_push_add_shape_yields_the_original_entry_point() {
     assert_eq!(don::packrec::find_oep(&bad, &rp), None);
     let _ = rp;
 }
+
+// Petite 2.2 opens its stub with `mov eax, <its own section VA>` and
+// `push <original entry VA>`: the push installs the original entry as the
+// stub's exception handler. Measured on three real files, this shape is where
+// the entry point is recorded, and the reference's two magic words are not
+// present in two of them.
+fn petite22_stub(oep_va: u32, stub_va: u32) -> Vec<u8> {
+    let mut stub = vec![0x90u8; 0x600];
+    stub[0] = 0xb8;
+    stub[1..5].copy_from_slice(&stub_va.to_le_bytes());
+    stub[5] = 0x68;
+    stub[6..10].copy_from_slice(&oep_va.to_le_bytes());
+    stub
+}
+
+#[test]
+fn the_petite22_mov_push_shape_yields_the_original_entry_point() {
+    // .aspack sits at RVA 0x2000, so the stub's own section VA is 0x402000 and
+    // .text at RVA 0x1000 is the earlier, executable section the push names.
+    let mut pe = aspack_pe(&petite22_stub(0x401000, 0x402000));
+    let sec0 = 0x80 + 24 + 0xe0;
+    pe[sec0 + 40..sec0 + 48].copy_from_slice(b".petite\0");
+    let rp = don::packrec::RecPe::parse(&pe).unwrap();
+    let code = rp.entry_code(&pe).unwrap();
+    assert_eq!(don::packrec::find_oep(code, &rp), Some(0x1000));
+    let (_out, notes, _d) = don::packrec::recover(&pe, "Petite", 0, 1 << 20).unwrap();
+    assert!(notes.iter().any(|n| n.contains("original entry point restored: RVA 0x1000")), "{notes:?}");
+}
+
+#[test]
+fn the_petite22_shape_is_refused_when_either_structural_check_fails() {
+    let sec0 = 0x80 + 24 + 0xe0;
+    let find = |stub: Vec<u8>, tweak: &dyn Fn(&mut Vec<u8>)| {
+        let mut pe = aspack_pe(&stub);
+        pe[sec0 + 40..sec0 + 48].copy_from_slice(b".petite\0");
+        tweak(&mut pe);
+        let rp = don::packrec::RecPe::parse(&pe).unwrap();
+        let code = rp.entry_code(&pe).unwrap().to_vec();
+        don::packrec::find_oep(&code, &rp)
+    };
+    // the base immediate has to name the stub's own section
+    assert_eq!(find(petite22_stub(0x401000, 0x403000), &|_| {}), None);
+    // the pushed value has to land in an earlier section, not the stub's own
+    assert_eq!(find(petite22_stub(0x402010, 0x402000), &|_| {}), None);
+    // and that section has to be executable code
+    assert_eq!(
+        find(petite22_stub(0x401000, 0x402000), &|pe| {
+            pe[sec0 + 36..sec0 + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        }),
+        None
+    );
+    // an ordinary file of the same shape carries no such pair at its entry
+    let mut plain = aspack_pe(&vec![0x90u8; 0x600]);
+    plain[sec0 + 40..sec0 + 48].copy_from_slice(b".petite\0");
+    let rp = don::packrec::RecPe::parse(&plain).unwrap();
+    let code = rp.entry_code(&plain).unwrap().to_vec();
+    assert_eq!(don::packrec::find_oep(&code, &rp), None);
+}

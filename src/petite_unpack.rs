@@ -558,6 +558,46 @@ mod tail_tests {
 }
 
 
+/// The original entry point as the stub's own first instructions give it.
+///
+/// Petite 2.2 opens its stub with `mov eax, <VA of the section the stub lives
+/// in>` and then `push <original entry VA>`: that push installs the original
+/// entry as the stub's own exception handler, which is where the stub returns
+/// once the sections are decoded. Three checks gate the read, so a file that is
+/// not Petite-packed comes back as nothing: the first immediate has to name the
+/// section the entry point is in, the pushed value has to land in a different
+/// section that comes before it, and that section has to be executable code.
+pub fn entry_from_stub(file: &[u8]) -> Option<u32> {
+    let p = crate::pe_info::parse(file.to_vec()).ok()?;
+    let ep = p.headers.entry_rva;
+    let stub = p
+        .sections
+        .iter()
+        .find(|s| ep >= s.virtual_address && (ep - s.virtual_address) < s.virtual_size.max(s.raw_size))?;
+    let off = stub.raw_offset as usize + (ep - stub.virtual_address) as usize;
+    let at = file.get(off..off + 10)?;
+    if at[0] != 0xb8 || at[5] != 0x68 {
+        return None;
+    }
+    let stub_va = u64::from(u32::from_le_bytes(at[1..5].try_into().ok()?));
+    let oep_va = u64::from(u32::from_le_bytes(at[6..10].try_into().ok()?));
+    if stub_va != p.headers.image_base + u64::from(stub.virtual_address) {
+        return None;
+    }
+    let rva = u32::try_from(oep_va.checked_sub(p.headers.image_base)?).ok()?;
+    if rva == ep {
+        return None;
+    }
+    let target = p
+        .sections
+        .iter()
+        .find(|s| rva >= s.virtual_address && (rva - s.virtual_address) < s.virtual_size.max(s.raw_size))?;
+    if target.virtual_address >= stub.virtual_address || target.characteristics & 0x2000_0020 == 0 {
+        return None;
+    }
+    Some(rva)
+}
+
 /// What a rebuilt Petite image says about itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PetiteRebuild {
@@ -659,9 +699,15 @@ pub fn rebuild(file: &[u8], d: &PetiteDecode) -> Result<PetiteRebuild, String> {
         .max()
         .unwrap_or(sect_align);
     put32(&mut out, opt + 56, size_of_image as u32);
-    let entry = secs[0].rva;
+    // The stub records the original entry point in its own first instructions.
+    // Where that read lands inside a section this rebuild wrote, it is the entry
+    // point; where it does not, the start of the first decoded section is stated
+    // as a placement instead.
+    let recovered = entry_from_stub(file)
+        .filter(|r| secs.iter().any(|s| *r >= s.rva && (*r - s.rva) < s.vsz.max(s.len as u32)));
+    let entry = recovered.unwrap_or(secs[0].rva);
     put32(&mut out, opt + 16, entry);
-    Ok(PetiteRebuild { bytes: out, entry_rva: entry, entry_confirmed: false, sections: secs.len() })
+    Ok(PetiteRebuild { bytes: out, entry_rva: entry, entry_confirmed: recovered.is_some(), sections: secs.len() })
 }
 
 #[cfg(test)]

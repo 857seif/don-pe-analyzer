@@ -249,6 +249,42 @@ impl RecPe {
     }
 }
 
+/// The `mov eax, <stub section VA> ; push <original entry VA>` transfer that
+/// Petite 2.2 stubs open with, read at one offset. The push installs the
+/// original entry as the stub's own exception handler, which is where the stub
+/// returns once the sections are decoded, so the immediate is the original
+/// entry VA. Three structural checks keep it from firing on a file that merely
+/// looks like this: the first immediate has to name the section the stub itself
+/// lives in, the pushed value has to land in a different section that comes
+/// before it, and that section has to be executable code. The target is checked
+/// against the section's claimed size rather than its file-backed size, because
+/// the original entry sits in the part of the section the stub has not written
+/// yet.
+fn mov_eax_push_oep(code: &[u8], i: usize, pe: &RecPe, base_rva: u32) -> Option<u32> {
+    if code.get(i) != Some(&0xb8) || code.get(i + 5) != Some(&0x68) {
+        return None;
+    }
+    let stub_va = u64::from(u32le(code, i + 1).ok()?);
+    let entry_va = u64::from(u32le(code, i + 6).ok()?);
+    let stub = pe.section_at(base_rva)?;
+    if stub_va != pe.image_base + u64::from(stub.rva) {
+        return None;
+    }
+    let rva = u32::try_from(entry_va.checked_sub(pe.image_base)?).ok()?;
+    let target = pe.section_at(rva)?;
+    if target.header == stub.header || target.rva >= stub.rva || rva == pe.entry {
+        return None;
+    }
+    let code_section = target.flags & 0x2000_0020 != 0;
+    if !code_section || PACKED_SECTIONS.contains(&target.name.as_str()) {
+        return None;
+    }
+    if rva - target.rva >= target.virtual_size.max(target.size) {
+        return None;
+    }
+    Some(rva)
+}
+
 /// The `mov eax, imm32 ; push eax ; add eax, [ebp+...]` transfer, read at one
 /// offset. Returns the immediate, which is the original entry RVA. Kept as its
 /// own shape so it can be tested without a PE around it: find_oep still applies
@@ -295,6 +331,16 @@ pub fn find_oep_from(code: &[u8], pe: &RecPe, base_rva: u32) -> Option<u32> {
             if pe.valid_oep(imm) {
                 return Some(imm);
             }
+        }
+        // Fourth transfer shape, the one Petite 2.2 stubs use:
+        // mov eax, <VA of the section the stub lives in> ; push <original entry VA>.
+        // The push installs the original entry as the stub's own exception
+        // handler, which is where the stub returns once the sections are
+        // decoded. Two structural checks keep it from firing by accident: the
+        // first immediate has to name the stub's own section, and the pushed
+        // value has to land in an earlier section that is executable code.
+        if let Some(oep) = mov_eax_push_oep(code, i, pe, base_rva) {
+            return Some(oep);
         }
         if code[i] == 0xe9 {
             let target = i64::from(base_rva) + i as i64 + 5 + i64::from(immediate as i32);

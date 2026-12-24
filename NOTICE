@@ -83,7 +83,12 @@ Community YARA rule bundle (embedded rules, src/data/ and samples/community-rule
   - reversinglabs/reversinglabs-yara-rules https://github.com/reversinglabs/reversinglabs-yara-rules MIT (0 rules embedded)
   - horsicq/Detect-It-Easy yara_rules https://github.com/horsicq/Detect-It-Easy        GPL-2.0 (86 rules, kept as the separate
     data file src/data/die-yara-gpl.rules with full text in samples/community-rules/LICENSE-GPL-2.0.txt;
-    included on the project owner's explicit instruction of 2026-11-30; Don's own code stays MIT)
+    included on the project owner's explicit instruction of 2026-11-30; Don's own code is GPL-2.0-or-later)
+
+capa rules (rules/capa/)
+  Mandiant capa-rules, https://github.com/mandiant/capa-rules, 623 rule files,
+  Apache License 2.0, (c) Mandiant, a part of Google Cloud. The licence text
+  ships with the rules in rules/capa/LICENSE.txt.
 
 Detect It Easy signature data and scripts (bundled DIE database)
   https://github.com/horsicq/Detect-It-Easy, MIT, (c) 2012-2026 horsicq and contributors;

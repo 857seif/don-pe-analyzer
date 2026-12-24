@@ -1945,6 +1945,15 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
             break;
         }
     }
+    let mut folds = 0usize;
+    loop {
+        let (t, n) = fold_temporaries(&out);
+        out = t;
+        folds += n;
+        if n == 0 {
+            break;
+        }
+    }
     let mut text = out;
     if fell_through > 0 || unreferenced > 0 {
         let mut parts: Vec<String> = Vec::new();
@@ -2872,4 +2881,119 @@ mod tidy_gotos_tests {
         assert_eq!(out, text);
         assert_eq!((gotos, labels), (0, 0));
     }
+}
+
+/// The 64-bit register a name belongs to, so `eax` and `ax` are recognised as the same register.
+fn canonical(reg: &str) -> Option<&'static str> {
+    Some(match reg {
+        "rax" | "eax" | "ax" | "al" => "rax",
+        "rcx" | "ecx" | "cx" | "cl" => "rcx",
+        "rdx" | "edx" | "dx" | "dl" => "rdx",
+        "rbx" | "ebx" | "bx" | "bl" => "rbx",
+        "rsi" | "esi" | "si" | "sil" => "rsi",
+        "rdi" | "edi" | "di" | "dil" => "rdi",
+        "rbp" | "ebp" | "bp" | "bpl" => "rbp",
+        "rsp" | "esp" | "sp" | "spl" => "rsp",
+        "r8" | "r8d" | "r8w" | "r8b" => "r8",
+        "r9" | "r9d" | "r9w" | "r9b" => "r9",
+        "r10" | "r10d" | "r10w" | "r10b" => "r10",
+        "r11" | "r11d" | "r11w" | "r11b" => "r11",
+        "r12" | "r12d" | "r12w" | "r12b" => "r12",
+        "r13" | "r13d" | "r13w" | "r13b" => "r13",
+        "r14" | "r14d" | "r14w" | "r14b" => "r14",
+        "r15" | "r15d" | "r15w" | "r15b" => "r15",
+        _ => return None,
+    })
+}
+
+/// A register that is written once and read once, and never again, is a temporary the compiler
+/// needed and the reader does not. Folding it into the line that reads it removes a line and
+/// shortens another without changing what runs.
+fn fold_temporaries(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep = vec![true; lines.len()];
+    let mut folded = 0usize;
+    for i in 0..lines.len() {
+        let Some((lhs, expr)) = lines[i].trim().split_once(" = ") else { continue };
+        let Some(expr) = expr.strip_suffix(';') else { continue };
+        let Some(reg) = canonical(lhs) else { continue };
+        if expr.contains("goto ") || expr.starts_with('(') && expr.contains(" ? ") {
+            continue;
+        }
+        // a constant is already as short as it gets, and a return reads better with the value
+        // it returns named in a variable of its own
+        let first = expr.chars().next().unwrap_or(' ');
+        if first.is_ascii_digit() || first == '-' {
+            continue;
+        }
+        let Some(next) = lines.get(i + 1) else { continue };
+        let t = next.trim();
+        if t.starts_with("//") || t.starts_with("loc_") || t.starts_with("return ") {
+            continue;
+        }
+        // the register must be dead from here on, or the assignment has to stay
+        let mut dead = true;
+        // the scan runs to the end of the function: a register written in one block can be read
+        // in a block that follows it, and stopping at a label would call that dead
+        for line in lines.iter().skip(i + 2) {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            if words(t).filter_map(canonical).any(|w| w == reg) {
+                let wrote = t.split_once(" = ").map(|(l, _)| l.trim() == lhs).unwrap_or(false);
+                if !wrote {
+                    dead = false;
+                    break;
+                }
+            }
+        }
+        if !dead {
+            continue;
+        }
+        // the use has to be in the value, not in the destination
+        let (next_lhs, next_rhs) = t.split_once(" = ").unwrap_or(("", t));
+        if words(next_lhs).any(|w| canonical(w) == Some(reg)) {
+            continue;
+        }
+        let uses: Vec<&str> = words(next_rhs).filter(|w| canonical(w) == Some(reg)).collect();
+        if uses.len() != 1 {
+            continue;
+        }
+        let use_alias = uses[0];
+        // a narrower name is only the same value when the expression is a load of that width
+        if use_alias != lhs {
+            if !expr.starts_with("*(u") {
+                continue;
+            }
+            let want: u32 = match use_alias {
+                "rax" | "rcx" | "rdx" | "rbx" | "rsi" | "rdi" | "rbp" | "rsp" => 64,
+                n if n.ends_with('d') => 32,
+                n if n.ends_with('w') => 16,
+                n if n.ends_with('b') || n.ends_with('l') => 8,
+                _ => 0,
+            };
+            let have: u32 = expr[3..].split('*').next().unwrap_or("").parse().unwrap_or(0);
+            if want != have {
+                continue;
+            }
+        }
+        let folded_line = t.replacen(use_alias, &format!("({expr})"), 1);
+        keep[i] = false;
+        folded += 1;
+        // rewrite the next line in place through a replacement map
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        for (j, l) in lines.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            if j == i + 1 {
+                out.push(format!("{}{}", &l[..l.len() - l.trim_start().len()], folded_line));
+            } else if keep[j] {
+                out.push((*l).to_string());
+            }
+        }
+        return (out.join("\n") + "\n", folded);
+    }
+    (text.to_string(), 0)
 }

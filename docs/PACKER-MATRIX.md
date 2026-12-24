@@ -118,13 +118,30 @@ section (or that names a Petite section) and only when the table decodes and
 containment is at least 70%, so a file that is not Petite-packed falls through
 to the structural route instead.
 
-The entry point is not recovered yet. `petite_unpack::tail` reads the two words
-the stub keeps there - the original entry point xored with a value the stub's
-own code gives, and the array of imports - the way the reference does, from the
-end of the last section the stub wrote. On `petite_capa_2a7429d6.exe` the two
-magic words that mark the stub's code are not at that end, so the reader returns
-nothing and no entry point is claimed; finding where the stub's code actually
-starts in this build is the next measurement.
+The entry point is recovered on all three real Petite files, from the stub's own
+first two instructions: `mov eax, <VA of the section the stub lives in>` then
+`push <original entry VA>`. That push installs the original entry as the stub's
+exception handler, which is where the stub returns once the sections are
+decoded. Measured: `petite22_PETITE-08152370.exe` entry 0xda042 pushes 0x411c2b
+(RVA 0x11c2b), `petite22_PETGUI-0f30df1f.exe` entry 0xe0042 pushes 0x4153f3 (RVA
+0x153f3), and `petite_capa_2a7429d6.exe` entry 0x8f042 pushes 0x4730e1 (RVA
+0x730e1). The reader in `src/packrec.rs` (`mov_eax_push_oep`, reached from
+`find_oep_from`) fires only when three things hold: the first immediate names the
+section the stub is in, the pushed value lands in a different section that comes
+before it, and that section is executable code. The target is measured against
+the section's claimed size rather than its file-backed size, because the original
+entry sits in the part of the section the stub has not written yet - which is why
+`valid_oep`, whose `offset` check wants file-backed bytes, refuses it.
+
+`petite_unpack::tail` still reads the reference's two magic words, and on these
+builds they are not where the reference looks, so the codec's own rebuild keeps
+its placement at the start of the decoded code section. The two files the codec
+cannot decode at all are the ones this now serves: both 2.2 samples used to refuse
+with "no verifiable original entry point" and now come back through the
+structural route with the entry restored (and the sections still packed, which the
+report says). Unifying the two - the codec's rebuild taking the same recovered
+value - is the next step, so that all three files report a recovered entry rather
+than two of them.
 
 One correction worth recording, because it is what the real file showed: the
 reference compares the inverted back distance against two constants cast to a
@@ -273,10 +290,35 @@ and it starts by finding itself:
     0x5000ac3  call 0x5000e08
     0x5000ac9  call 0x5000d23
 
-So the work is in four helpers at 0x5000bcd, 0x5000eaa, 0x5000e08 and 0x5000d23,
-called in that order after it has allocated the section it is about to fill. Those
-four are what a codec for the second stage has to reproduce, and they have not
-been read yet.
+Three of the four helpers are now read, and they say what the second stage is:
+
+- `0x5000bcd` rebuilds the imports. It walks the blob's own table, calls
+  `LoadLibraryA` through the pointer at +0x10001f2f for each module, then
+  `GetProcAddress` through +0x10001f33 for each name and stores the result into
+  the IAT with `stosd`, moving on when a name pointer is zero and to the next
+  module twelve bytes later.
+- `0x5000d23` walks the section records in 0x50-byte steps, checks the
+  characteristics word at +0x10 for 0x200 and for 0x8, and rewrites `E8`/`E9`
+  relative calls as it copies each section - the relocation pass.
+- `0x5000e08` walks the same 0x50-byte records with the allocation from the
+  stage's own `VirtualAlloc` in hand, which is the copy of each section into the
+  image it is building.
+
+- `0x5000eaa` copies the records whose flag word at +0x10 has 0x10 into the image
+  at the allocation, `[esi+8] - [esi+0x14]` bytes from `[esi] + base` - the
+  stored sections, moved rather than decoded.
+
+The blob is not only that code: it opens with an eight-byte header, then a `jmp`
+at +8 to +0x86d, and the code there sizes a `VirtualAlloc` from a byte at
+`[edi+4]` - `(byte % 9)` and `(byte % 5)` pick a shift, and the size is
+`(0x300 << (a + b)) + 0x736` shifted left four - before calling the allocator
+through the table at `[ebx+8]`. So there is a third stage behind the second, and
+the sizes it asks for are not the section sizes the second stage used.
+
+So the second stage is a section-by-section image builder with its own import
+rebuild and rel32 relocation pass, and the blob's records, not the packed file's
+section table, are what drive it. The record is 0x50 bytes: a pointer at +0, a
+size at +8, a flags word at +0x10, a second size at +0x14.
 
 What that blob is: 2584 bytes of data, ending in a copy of the loader's own
 parameter block, followed by the code the loader calls. The second stage that code
