@@ -133,6 +133,20 @@ the section's claimed size rather than its file-backed size, because the origina
 entry sits in the part of the section the stub has not written yet - which is why
 `valid_oep`, whose `offset` check wants file-backed bytes, refuses it.
 
+The record table's own offset is read out of the stub rather than assumed: the
+stub loads its base and points at the table with `lea edx, [eax + disp32]`, and
+that displacement is 0x1b8 in the build the reference was written against and
+0x178 in both Petite 2.2 samples. Every `lea r32, [r32 + disp32]` in the stub
+section is a candidate, the reference's 0x1b8 is kept as the last one, and a
+candidate is used only if the table it points at decodes. With that, both 2.2
+samples walk their tables - three records and one stored block, and four and
+two - and decode real code, but containment comes out at 0.380 and 0.323
+against the 0.70 gate, so neither is written out as a decode yet. Of the 748
+`E8`/`E9` targets in the first sample's decoded code that land outside the
+decoded bytes, 354 point into 0x10000 to 0x1ffff, past the last record's end at
+0x156e4 and inside the 0xd9000 the stub claims for that section, which is what
+the next measurement has to explain.
+
 `petite_unpack::tail` still reads the reference's two magic words, and on these
 builds they are not where the reference looks, so the codec's own rebuild keeps
 its placement at the start of the decoded code section. The two files the codec

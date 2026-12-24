@@ -347,8 +347,66 @@ fn rd32(b: &[u8], at: usize) -> Result<u32, String> {
 /// records are walked there. Nothing is executed.
 pub fn decode_pe(file: &[u8]) -> Result<PetiteDecode, String> {
     let p = crate::pe_info::parse(file.to_vec()).map_err(|e| format!("Petite: the file does not parse as a PE: {e}"))?;
-    let last = p.sections.last().ok_or_else(|| "Petite: the file has no sections".to_string())?;
-    let table_at = last.virtual_address as usize + 0x1b8;
+    if p.sections.is_empty() {
+        return Err("Petite: the file has no sections".to_string());
+    }
+    let mut first: Option<String> = None;
+    for table_at in table_candidates(file, &p) {
+        match decode_at(file, &p, table_at) {
+            Ok(d) => return Ok(d),
+            Err(e) => {
+                if first.is_none() {
+                    first = Some(e);
+                }
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| "Petite: the stub names no record table".to_string()))
+}
+
+/// Where the stub's record table can be, best first.
+///
+/// The table's offset is a displacement the stub itself carries: it loads its
+/// own base into a register and then points at the table with
+/// `lea edx, [eax + disp32]`. That displacement is 0x1b8 in the build the
+/// reference was written against and 0x178 in both Petite 2.2 samples in hand,
+/// so it is read out of the stub rather than assumed. Every `lea r32, [r32 +
+/// disp32]` in the stub section is a candidate, the reference's own 0x1b8 is
+/// kept as the last one, and `decode_at` decides: a candidate that does not walk
+/// a table that decodes is refused like any other wrong start.
+fn table_candidates(file: &[u8], p: &crate::pe_info::Parsed) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let stub = p.sections.iter().find(|s| {
+        let ep = p.headers.entry_rva;
+        ep >= s.virtual_address && (ep - s.virtual_address) < s.virtual_size.max(s.raw_size)
+    });
+    if let Some(stub) = stub {
+        let raw = stub.raw_offset as usize;
+        let n = (stub.raw_size as usize).min(file.len().saturating_sub(raw));
+        if let Some(code) = file.get(raw..raw + n) {
+            for i in 0..code.len().saturating_sub(6) {
+                if code[i] != 0x8d || code[i + 1] & 0xf8 != 0x90 {
+                    continue;
+                }
+                let disp = u32::from_le_bytes([code[i + 2], code[i + 3], code[i + 4], code[i + 5]]) as usize;
+                if disp < 0x40 || disp >= stub.virtual_size.max(stub.raw_size) as usize {
+                    continue;
+                }
+                let at = stub.virtual_address as usize + disp;
+                if !out.contains(&at) {
+                    out.push(at);
+                }
+            }
+        }
+    }
+    let last = p.sections.last().map(|s| s.virtual_address as usize + 0x1b8).unwrap_or(0x1b8);
+    if !out.contains(&last) {
+        out.push(last);
+    }
+    out
+}
+
+fn decode_at(file: &[u8], p: &crate::pe_info::Parsed, table_at: usize) -> Result<PetiteDecode, String> {
     let img_end = p
         .sections
         .iter()
