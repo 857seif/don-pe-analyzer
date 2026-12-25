@@ -330,6 +330,17 @@ Three of the four helpers are now read, and they say what the second stage is:
   at the allocation, `[esi+8] - [esi+0x14]` bytes from `[esi] + base` - the
   stored sections, moved rather than decoded.
 
+Two more of the stage's own routines are read:
+
+- `0x5000c27` applies the PE base relocations, from the blocks the two 0x200
+  records point at: a block RVA, then 16-bit entries where 0xFFFF continues the
+  previous value, and an entry whose high four bits are 3 (HIGHLOW) adds the
+  load delta at block base + (entry & 0xFFF).
+- `0x50001138` walks a table at image base + the header's +0x34 (0x51afc on the
+  sample) in 0x14-byte entries and calls `0x5000118e` once per entry with three
+  pointers taken from +0, +0xc and +0x10 of the entry, which is the per-section
+  decode call rather than another copy.
+
 The blob is not only that code: it opens with an eight-byte header, then a `jmp`
 at +8 to +0x86d, and the code there sizes a `VirtualAlloc` from a byte at
 `[edi+4]` - `(byte % 9)` and `(byte % 5)` pick a shift, and the size is
