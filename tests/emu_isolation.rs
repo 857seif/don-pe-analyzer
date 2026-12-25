@@ -11,7 +11,10 @@ fn emu_module_has_no_host_io() {
     let src = src.split("#[cfg(test)]").next().unwrap_or(src);
     for banned in [
         "std::fs", "std::net", "std::process", "Command::", "TcpStream", "UdpSocket",
-        "std::os::windows::registry", "winreg", "reqwest", "ureq", "hyper",
+        // `hyper` is matched as a crate path: the CPUID anti-VM code talks about the
+        // hypervisor bit, which is not the network crate.
+        "std::os::windows::registry", "winreg", "reqwest", "ureq", "hyper::",
+        "use hyper",
         "libc::", "std::env::var(", "File::open", "File::create", "OpenOptions",
     ] {
         assert!(
