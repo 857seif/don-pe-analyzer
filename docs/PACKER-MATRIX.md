@@ -354,11 +354,30 @@ The fields are a data pointer at +0, a second pointer at +4, a size at +8, a
 word of flags at +0x10 - 0x10 marks a stored record, 0x8 sends it through the
 relocation walk, and 0x200 hands the word at +0x12 to the routine at 0xc9d - a
 second size at +0x14, which the stored copy subtracts from +8, and one more
-dword at +0x18. On the PECompact sample the first four records read
-(0xbc000, 0x3b3c), (0x59000, 0x4c8cf), (0x54000, 0x4038) and a stored record at
-0x1000 of 0x369c9 bytes. The last two records hold dwords that read like code
-rather than like pointers, so the field meanings past +0x14 still have to be
-checked against an emulated run before a parser is written on them.
+dword at +0x18.
+
+All seven records now read, and they are the four sections of the program the
+packer started from, which is the check that they are understood rather than
+merely parsed:
+
+| # | dest RVA | source | size | flags | what it is |
+|---|---|---|---|---|---|
+| 0 | 0xbc000 | 0xa454b | 0x3b3c | 0x2 | `.reloc` moved - the original's `.reloc` is 0xbc000, 0x3b3c exactly |
+| 1 | 0x59000 | 0x57c7c | 0x4c8cf | 0x2 | `.rsrc` moved - the original's is at 0x59000, 0x62798 claimed |
+| 2 | 0x54000 | 0x53c44 | 0x4038 | 0x2 | `.data` moved - the original's is at 0x54000, 0x40c0 claimed |
+| 3 | 0x1000 | 0x1000 | 0x369c9 | 0x10 | `.text`, the stored part, moved into the image |
+| 4 | 0x1000 | 0x1000 | 0x52c3e | 0x8 | `.text`'s range for the relocation walk - the original's is 0x52ca1 |
+| 5 | 0xd5f2f | 0 | 0 | 0x200 | metadata for the walker at 0xc9d, word 0xb6e9 |
+| 6 | 0xd5ed7 | 0 | 0 | 0x200 | metadata for the walker at 0xc9d, word 0xdee8 |
+
+Records 0, 1, 2 and 4 carry the same dword 0xac4ecd9f at +0x14 and 0xffff0000 at
++0x18, which is a stamp the packer writes into fields those records do not use,
+not data. Record 3's +0xc holds 0xa7087, one page below the size the header asks
+the allocator for, and that is where its stored copy ends.
+
+So the second stage rebuilds the image from the original's own section list, and
+the `.text` it produces is the one record the records do not carry: the third
+stage decodes it.
 
 What that blob is: 2584 bytes of data, ending in a copy of the loader's own
 parameter block, followed by the code the loader calls. The second stage that code
