@@ -493,66 +493,141 @@ struct Analysis {
     fn_calls: std::collections::BTreeMap<u64, Vec<u64>>,
     /// (callback VA, pseudo-C) for each TLS callback that decodes
     tls_pseudo: Vec<(u64, String)>,
+    /// deep stages that were not attempted because the time budget ran out
+    skipped_stages: Vec<&'static str>,
 }
 
 
+/// What the analysis worker tells the window while it runs.
+enum Progress {
+    /// what is running now, stages finished, stages planned
+    Stage(&'static str, usize, usize),
+    Done(Result<Analysis, String>),
+}
+
+/// Once this much time has gone into the deep stages, the rest are skipped instead of
+/// attempted. That is the guard that stops a huge or pathological file from keeping the
+/// window waiting forever; whatever was skipped is named in the window, never dropped
+/// silently.
+const DEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Cancellation and progress for one analysis run.
+struct Ctx<'a> {
+    tx: Option<&'a mpsc::Sender<Progress>>,
+    cancel: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+    skipped: Vec<&'static str>,
+    done: usize,
+    total: usize,
+}
+
+impl Ctx<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false)
+    }
+    fn tick(&mut self, label: &'static str) {
+        self.done += 1;
+        if let Some(tx) = self.tx {
+            let _ = tx.send(Progress::Stage(label, self.done, self.total));
+        }
+    }
+    fn over_budget(&self) -> bool {
+        self.deadline.map(|d| std::time::Instant::now() >= d).unwrap_or(false)
+    }
+}
+
 fn analyze(path: &str) -> Result<Analysis, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let p = pe_info::parse(bytes).map_err(|e| e.to_string())?;
+    analyze_with(path, None, None, None)
+}
+
+/// The whole analysis. `cancel` is polled between stages and `deadline` bounds the deep
+/// ones; both are optional so the CLI-side callers keep the plain behaviour.
+fn analyze_with(
+    path: &str,
+    tx: Option<&mpsc::Sender<Progress>>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+) -> Result<Analysis, String> {
+    let mut ctx = Ctx { tx, cancel, deadline, skipped: Vec::new(), done: 0, total: 30 };
+    // a stage that must run: cancelling stops here, nothing is skipped
+    macro_rules! core_stage {
+        ($label:expr, $e:expr) => {{
+            if ctx.cancelled() { return Err("cancelled".into()); }
+            ctx.tick($label);
+            $e
+        }};
+    }
+    // a stage that may be skipped once the budget is gone: the window says so
+    macro_rules! deep_stage {
+        ($label:expr, $e:expr) => {{
+            if ctx.cancelled() { return Err("cancelled".into()); }
+            ctx.tick($label);
+            if ctx.over_budget() {
+                ctx.skipped.push($label);
+                Default::default()
+            } else {
+                $e
+            }
+        }};
+    }
+    let bytes = core_stage!("reading the file", std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?);
+    let p = core_stage!("parsing the headers", pe_info::parse(bytes).map_err(|e| e.to_string())?);
     let all: Vec<pe_info::Import> = p.imports.iter().chain(p.delay_imports.iter()).cloned().collect();
-    let s = strings::extract(&p.bytes, 5);
-    let shown = strings::extract(&p.bytes, 6);
-    let io = strings::find_iocs(&s);
-    let cl = classify::classify(&s);
-    let ni = netscan::net_imports(&all);
-    let ep = netscan::endpoints(&p, &s);
-    let v = verdict::analyze(&p);
-    let h = hashes::compute(&p.bytes, &all, &p.sections);
-    let fz = fuzzy::hash(&p.bytes);
-    let dets = compiler::detect(&p, &s);
-    let hits = apis::scan(&p.imports, &p.delay_imports);
-    let pk = packers::detect(&p);
-    let cr = crypto::scan(&p);
-    let an = anomaly::scan(&p);
-    let strs: Vec<String> = s.iter().map(|f| f.text.clone()).collect();
-    let bh = behavior::scan_parsed(&p, &strs);
-    let prof = crate::profile::build(&p, &strs, None);
-    let stbs = stub::identify(&p);
-    let kcands = keyscan::scan(&p);
-    let prevs = deobf::preview(&p, &kcands);
-    let (stacks, stack_functions) = stackstr::scan_counted(&p);
-    let er = entropy::scan(&p);
-    let asites = xrefs::api_call_sites(&xrefs::build(&p, 2000), &hits);
-    let die_hits = die::run(path);
-    let mh = mitre::map(&hits);
-    let sc = mitre::score(&hits);
+    let s = core_stage!("extracting strings", strings::extract(&p.bytes, 5));
+    let shown = core_stage!("extracting display strings", strings::extract(&p.bytes, 6));
+    let io = core_stage!("finding indicators", strings::find_iocs(&s));
+    let cl = core_stage!("classifying", classify::classify(&s));
+    let ni = core_stage!("network imports", netscan::net_imports(&all));
+    let ep = core_stage!("placing endpoints", netscan::endpoints_with_io(&p, &s, &io));
+    let v = core_stage!("scoring the verdict", verdict::analyze(&p));
+    let h = core_stage!("hashing", hashes::compute(&p.bytes, &all, &p.sections));
+    let fz = core_stage!("fuzzy hashing", fuzzy::hash(&p.bytes));
+    let dets = core_stage!("compiler detection", compiler::detect(&p, &s));
+    let hits = core_stage!("api scan", apis::scan(&p.imports, &p.delay_imports));
+    let pk = core_stage!("packer detection", packers::detect(&p));
+    let cr = core_stage!("crypto constants", crypto::scan(&p));
+    let an = core_stage!("anomalies", anomaly::scan(&p));
+    let strs: Vec<String> = core_stage!("preparing the deep stages", s.iter().map(|f| f.text.clone()).collect());
+    let bh = deep_stage!("behaviour patterns", behavior::scan_parsed(&p, &strs));
+    let prof = deep_stage!("behaviour profile", crate::profile::build_with_crypto(&p, &strs, None, &cr));
+    let stbs = deep_stage!("stub detection", stub::identify(&p));
+    let kcands = deep_stage!("key candidates", keyscan::scan(&p));
+    let prevs = deep_stage!("deobfuscation preview", deobf::preview(&p, &kcands));
+    let (stacks, stack_functions) = deep_stage!("stack strings", stackstr::scan_counted(&p));
+    let er = deep_stage!("entropy regions", entropy::scan(&p));
+    let asites = deep_stage!("cross-references", xrefs::api_call_sites(&xrefs::build(&p, 2000), &hits));
+    let die_hits = deep_stage!("Detect It Easy database", die::run(path));
+    let mh = core_stage!("MITRE mapping", mitre::map(&hits));
+    let sc = core_stage!("capability score", mitre::score(&hits));
     let x86 = p.headers.machine.starts_with("x86");
     let (functions, pseudo_entry, tls_pseudo, fn_names, fn_calls) = if x86 {
-        let mut d = disasm::Disassembler::new(&p);
-        let funcs = d.discover(2000);
-        let meta: Vec<(u64, String, usize, usize)> = funcs
-            .iter()
-            .map(|f| (f.start, f.name.clone(), f.blocks.len(), f.blocks.iter().map(|b| b.insns.len()).sum()))
-            .collect();
-        let entry_va = d.base + p.headers.entry_rva as u64;
-        let pseudo = funcs
-            .iter()
-            .find(|f| f.start == entry_va)
-            .or(funcs.first())
-            .map(|f| pseudo::render(&d, f))
-            .unwrap_or_default();
-        let tls_pc: Vec<(u64, String)> = p.tls.as_ref()
-            .map(|t| t.callbacks.iter().take(4)
-                .filter(|va| d.is_exec(**va))
-                .map(|va| (*va, pseudo::render(&d, &d.decode_function(*va))))
-                .collect())
-            .unwrap_or_default();
-        let calls: std::collections::BTreeMap<u64, Vec<u64>> = funcs.iter().map(|f| (f.start, f.calls.iter().copied().collect())).collect();
-        (meta, pseudo, tls_pc, d.names.clone(), calls)
+        deep_stage!("disassembly", {
+            let mut d = disasm::Disassembler::new(&p);
+            let funcs = d.discover(2000);
+            let meta: Vec<(u64, String, usize, usize)> = funcs
+                .iter()
+                .map(|f| (f.start, f.name.clone(), f.blocks.len(), f.blocks.iter().map(|b| b.insns.len()).sum()))
+                .collect();
+            let entry_va = d.base + p.headers.entry_rva as u64;
+            let pseudo = funcs
+                .iter()
+                .find(|f| f.start == entry_va)
+                .or(funcs.first())
+                .map(|f| pseudo::render(&d, f))
+                .unwrap_or_default();
+            let tls_pc: Vec<(u64, String)> = p.tls.as_ref()
+                .map(|t| t.callbacks.iter().take(4)
+                    .filter(|va| d.is_exec(**va))
+                    .map(|va| (*va, pseudo::render(&d, &d.decode_function(*va))))
+                    .collect())
+                .unwrap_or_default();
+            let calls: std::collections::BTreeMap<u64, Vec<u64>> = funcs.iter().map(|f| (f.start, f.calls.iter().copied().collect())).collect();
+            (meta, pseudo, tls_pc, d.names.clone(), calls)
+        })
     } else {
         (Vec::new(), format!("// disassembly supports x86/x64 only; this file is {}", p.headers.machine), Vec::new(), Default::default(), Default::default())
     };
-    let die_db = crate::die_js::analyze(&p.bytes, 0);
+    let die_db = deep_stage!("Detect It Easy scripts", crate::die_js::analyze(&p.bytes, 0));
     Ok(Analysis {
         file: path.to_string(),
         parsed: p,
@@ -588,6 +663,7 @@ fn analyze(path: &str) -> Result<Analysis, String> {
         fn_names,
         fn_calls,
         tls_pseudo,
+        skipped_stages: ctx.skipped,
     })
 }
 
@@ -752,7 +828,12 @@ struct App {
     fn_highlight: Option<u64>,
     path_input: String,
     analysis: Option<Analysis>,
-    pending: Option<mpsc::Receiver<Result<Analysis, String>>>,
+    pending: Option<mpsc::Receiver<Progress>>,
+    /// set by the Cancel button; the worker stops at the next stage boundary
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// what the worker is doing now, and how far along it is
+    progress: Option<(&'static str, usize, usize)>,
+    started_at: Option<std::time::Instant>,
     error: Option<String>,
     export_msg: Option<String>,
     /// archive view: (path, report) when the opened file is a ZIP-family archive
@@ -948,6 +1029,9 @@ impl App {
             path_input: String::new(),
             analysis: None,
             pending: None,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: None,
+            started_at: None,
             error: None,
             export_msg: None,
             archive: None,
@@ -1113,10 +1197,17 @@ impl App {
     fn start_analysis(&mut self, path: PathBuf) {
         let (tx, rx) = mpsc::channel();
         let ps = path.to_string_lossy().to_string();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(analyze(&ps));
+            let deadline = Some(std::time::Instant::now() + DEEP_BUDGET);
+            let res = analyze_with(&ps, Some(&tx), Some(&worker_cancel), deadline);
+            let _ = tx.send(Progress::Done(res));
         });
         self.pending = Some(rx);
+        self.cancel = cancel;
+        self.progress = None;
+        self.started_at = Some(std::time::Instant::now());
         self.error = None;
         self.path_input = path.to_string_lossy().to_string();
         self.recent = crate::recent::push(&self.recent, &self.path_input);
@@ -1378,7 +1469,16 @@ impl eframe::App for App {
         }
         // collect finished analysis
         if let Some(rx) = &self.pending {
-            if let Ok(res) = rx.try_recv() {
+            // progress first, then the result: draining in one go keeps the window
+            // showing the newest stage instead of one frame behind
+            let mut finished: Option<Result<Analysis, String>> = None;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    Progress::Stage(label, d, t) => self.progress = Some((label, d, t)),
+                    Progress::Done(r) => { finished = Some(r); break; }
+                }
+            }
+            if let Some(res) = finished {
                 match res {
                     Ok(a) => {
                         self.elf = None;
@@ -1505,8 +1605,12 @@ impl eframe::App for App {
                     }
                 }
                 self.pending = None;
+                self.progress = None;
+                self.started_at = None;
             } else {
-                ctx.request_repaint();
+                // a slow repaint is enough: asking for one every frame burned a core
+                // that the analysis thread needed
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
         // keep live tabs fresh
@@ -2142,12 +2246,40 @@ impl eframe::App for App {
             .show(ctx, |ui| {
             if self.pending.is_some() {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("analyzing…").size(16.0).color(ACCENT));
+                    ui.vertical_centered(|ui| {
+                        let (label, done, total) = self.progress.unwrap_or(("starting", 0, 0));
+                        ui.label(RichText::new(format!("analyzing… {label}")).size(16.0).color(ACCENT));
+                        if total > 0 {
+                            ui.add(egui::ProgressBar::new(done as f32 / total as f32)
+                                .desired_width(320.0)
+                                .text(format!("{done}/{total}")));
+                        }
+                        if let Some(t0) = self.started_at {
+                            ui.label(RichText::new(format!("{:.1}s", t0.elapsed().as_secs_f32())).color(ACCENT));
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Cancel").clicked() {
+                            self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
                 });
                 return;
             }
             if let Some(e) = &self.error {
-                ui.label(RichText::new(format!("error: {e}")).color(BAD));
+                if e == "cancelled" {
+                    ui.label(RichText::new("analysis cancelled").color(ACCENT));
+                } else {
+                    ui.label(RichText::new(format!("error: {e}")).color(BAD));
+                }
+            }
+            // never let a skipped deep stage look like "nothing found"
+            if let Some(a) = &self.analysis {
+                if !a.skipped_stages.is_empty() {
+                    ui.label(RichText::new(format!(
+                        "deep stages skipped (time budget): {} - those tabs are incomplete",
+                        a.skipped_stages.join(", ")
+                    )).color(BAD));
+                }
             }
             if self.analysis.is_none() && self.script.is_some() && !matches!(self.tab, Tab::Settings | Tab::Cli) {
                 if let Some((path, rep, m, tri, cov)) = &self.script { tab_script(ui, path, rep, m, *tri, cov, &self.script_extra); }

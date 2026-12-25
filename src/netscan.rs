@@ -179,6 +179,12 @@ fn region_name(name: &str, exec: bool) -> String {
 /// Nothing is executed.
 pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize, usize), found: &[Found]) -> EndpointScan {
     let io = crate::strings::find_iocs(found);
+    endpoint_scan_with(sections, overlay, found, &io)
+}
+
+/// Same scan with the indicator list the caller already extracted, so a caller that
+/// runs find_iocs for itself does not pay for it twice.
+pub fn endpoint_scan_with(sections: &[(String, usize, usize, bool)], overlay: (usize, usize), found: &[Found], io: &crate::strings::Iocs) -> EndpointScan {
     let mut values: Vec<String> = vec![];
     for v in io.urls.iter().chain(io.ips.iter()).chain(io.domains.iter()).chain(io.emails.iter()) {
         values.push(v.clone());
@@ -186,14 +192,17 @@ pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize,
     let mut out: Vec<Endpoint> = vec![];
     let mut families: Vec<String> = vec![];
     let url_values: Vec<String> = values.iter().filter(|v| v.starts_with("http")).cloned().collect();
+    // lowercase each string once: the per-value loop used to rebuild this copy for
+    // every (value, string) pair, which is what made this stage slow on big files
+    let lowered: Vec<String> = found.iter().map(|f| f.text.to_ascii_lowercase()).collect();
     for raw in &values {
         let value = raw.clone();
         if !value.starts_with("http") && url_values.iter().any(|u| u.contains(&value)) { continue; }
         let needle = value.to_ascii_lowercase();
         let mut where_: Vec<String> = vec![];
         let mut in_code = false;
-        for f in found {
-            if !f.text.to_ascii_lowercase().contains(&needle) { continue; }
+        for (f, low) in found.iter().zip(lowered.iter()) {
+            if low.len() < needle.len() || !low.contains(&needle) { continue; }
             let off = f.offset;
             let mut placed = false;
             for (name, start, size, exec) in sections {
@@ -233,6 +242,16 @@ pub fn endpoints(p: &Parsed, found: &[Found]) -> EndpointScan {
         .collect();
     let overlay = p.overlay.as_ref().map(|o| (o.offset as usize, o.size as usize)).unwrap_or((0, 0));
     endpoint_scan(&sections, overlay, found)
+}
+
+/// Endpoints when the caller already has the indicator list, so find_iocs runs once
+/// for the whole analysis instead of once here and once outside.
+pub fn endpoints_with_io(p: &Parsed, found: &[Found], io: &crate::strings::Iocs) -> EndpointScan {
+    let sections: Vec<(String, usize, usize, bool)> = p.sections.iter()
+        .map(|s| (s.name.clone(), s.raw_offset as usize, s.raw_size as usize, s.executable))
+        .collect();
+    let overlay = p.overlay.as_ref().map(|o| (o.offset as usize, o.size as usize)).unwrap_or((0, 0));
+    endpoint_scan_with(&sections, overlay, found, io)
 }
 
 fn find_sub(h: &[u8], n: &[u8]) -> Option<usize> {

@@ -300,58 +300,56 @@ pub fn parse_ipv6(tok: &str) -> Option<String> {
     Some(t.to_ascii_lowercase())
 }
 
+/// Collects every URL, IP, domain and e-mail in the string list. One pass over the
+/// strings: a big binary has hundreds of thousands of them, so the buffers are reused
+/// and a string that cannot hold any indicator (no '.', ':' or '@' at all) is skipped
+/// before any work is done on it.
 pub fn find_iocs(strings: &[Found]) -> Iocs {
     let (mut urls, mut ips, mut doms, mut mails) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut lower = String::new();
+    let mut run = String::new();
+    let mut ends: Vec<(usize, usize)> = Vec::new();
     for f in strings {
         let t = &f.text;
-        let lower = t.to_ascii_lowercase();
-        for sch in SCHEMES {
-            let mut from = 0;
-            while let Some(p) = lower[from..].find(sch) {
-                let s = from + p;
-                let rest: String = t[s..].chars().take_while(|&c| url_char(c)).collect();
-                if rest.len() > sch.len() {
-                    let u = trim_glued_url(&rest);
-                    if url_ok(&u) {
-                        urls.insert(u);
+        let raw = t.as_bytes();
+        if !raw.contains(&b'.') && !raw.contains(&b':') && !raw.contains(&b'@') {
+            continue;
+        }
+        // every scheme in SCHEMES contains "://", so a string without it holds no URL
+        if t.contains("://") {
+            lower.clear();
+            lower.push_str(&t.to_ascii_lowercase());
+            for sch in SCHEMES {
+                let mut from = 0;
+                while let Some(p) = lower[from..].find(sch) {
+                    let s = from + p;
+                    let rest: String = t[s..].chars().take_while(|&c| url_char(c)).collect();
+                    if rest.len() > sch.len() {
+                        let u = trim_glued_url(&rest);
+                        if url_ok(&u) {
+                            urls.insert(u);
+                        }
                     }
+                    from = s + sch.len();
                 }
-                from = s + sch.len();
             }
         }
         // IPv4: maximal runs of digits and dots, with version-number suppression
-        let chars: Vec<(usize, char)> = t.char_indices().collect();
-        let mut run = String::new();
+        run.clear();
         let mut run_start = 0usize;
-        let flush = |run: &mut String, run_start: usize, run_end: usize, ips: &mut BTreeSet<String>| {
-            let r = run.trim_matches('.').to_string();
-            if let Some(ip) = parse_ipv4(&r) {
-                if looks_like_version(t, run_start, run_end) {
-                    // strong context ("FileVersion 1.2.3.4"): drop entirely
-                } else if version_shaped(&ip) {
-                    ips.insert(format!("{ip}  (also matches a version-number pattern - verify)"));
-                } else {
-                    ips.insert(ip);
-                }
-            }
-            run.clear();
-        };
-        for (idx, (bi, c)) in chars.iter().enumerate() {
-            if c.is_ascii_digit() || *c == '.' {
+        for (bi, c) in t.char_indices() {
+            if c.is_ascii_digit() || c == '.' {
                 if run.is_empty() {
-                    run_start = *bi;
+                    run_start = bi;
                 }
-                run.push(*c);
-            } else {
-                if !run.is_empty() {
-                    flush(&mut run, run_start, *bi, &mut ips);
-                }
+                run.push(c);
+            } else if !run.is_empty() {
+                flush_ipv4(t, &mut run, run_start, bi, &mut ips);
             }
-            let _ = idx;
         }
         if !run.is_empty() {
-            flush(&mut run, run_start, t.len(), &mut ips);
+            flush_ipv4(t, &mut run, run_start, t.len(), &mut ips);
         }
         // IPv6: hex groups joined by colons. A MAC address (6 groups of two hex
         // digits, no "::") and a clock time (3 or 4 groups, no "::") never pass:
@@ -363,7 +361,7 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
         // domains / emails
         let keep = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '@' || c == '_';
         let mut start = 0usize;
-        let mut ends: Vec<(usize, usize)> = Vec::new();
+        ends.clear();
         for (i, c) in t.char_indices() {
             if !keep(c) {
                 if i > start {
@@ -375,10 +373,9 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
         if start < t.len() {
             ends.push((start, t.len()));
         }
-        for (a, b) in ends {
+        for &(a, b) in &ends {
             let raw = &t[a..b];
             let lead = raw.len() - raw.trim_start_matches(['.', '-']).len();
-            let trail = raw.len() - raw.trim_end_matches(['.', '-']).len();
             let tok = raw.trim_matches(|c| c == '.' || c == '-');
             if tok.len() < 4 || !tok.contains('.') {
                 continue;
@@ -396,7 +393,12 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
             let pre = &t[..a + lead];
             let bad_prefix = match pre.chars().next_back() {
                 Some('.') => true,
-                Some('/') | Some('\\') => !pre.to_ascii_lowercase().contains("://"),
+                Some('/') | Some('\\') => {
+                    // "://" is at most three bytes back; no need to lowercase the prefix
+                    let b = pre.as_bytes();
+                    let from = b.len().saturating_sub(8);
+                    !b[from..].windows(3).any(|w| w == b"://")
+                }
                 Some(c) if c.is_ascii_alphanumeric() => true,
                 _ => false,
             };
@@ -408,7 +410,9 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
                     // "http://user:pass@example.com/x" - the userinfo of a URL is
                     // not an e-mail address. "mailto:user@example.com" still is.
                     let pre = t[..a + lead].trim_end();
-                    let userinfo = pre.ends_with(':') && !pre.to_ascii_lowercase().ends_with("mailto:");
+                    let pb = pre.as_bytes();
+                    let is_mailto = pb.len() >= 7 && pb[pb.len() - 7..].eq_ignore_ascii_case(b"mailto:");
+                    let userinfo = pre.ends_with(':') && !is_mailto;
                     if !userinfo {
                         mails.insert(tok.to_string());
                     }
@@ -450,6 +454,21 @@ pub fn find_iocs(strings: &[Found]) -> Iocs {
     }
 }
 
+/// One IPv4 run that just ended: keep it only if it parses and is not a version number.
+fn flush_ipv4(t: &str, run: &mut String, run_start: usize, run_end: usize, ips: &mut BTreeSet<String>) {
+    let r = run.trim_matches('.').to_string();
+    run.clear();
+    if let Some(ip) = parse_ipv4(&r) {
+        if looks_like_version(t, run_start, run_end) {
+            // strong context ("FileVersion 1.2.3.4"): drop entirely
+        } else if version_shaped(&ip) {
+            ips.insert(format!("{ip}  (also matches a version-number pattern - verify)"));
+        } else {
+            ips.insert(ip);
+        }
+    }
+}
+
 /// How a value should be shown: plain for ASCII, labelled when the bytes were
 /// UTF-16LE or when the same value exists in both encodings. Presentation only:
 /// the value itself is never decorated.
@@ -483,7 +502,10 @@ fn encodings_of(strings: &[Found], value: &str) -> (bool, bool) {
 /// "build 1.2.3.4", "FileVersion 1.2.3.4", or the quad continues with more
 /// dotted digits ("1.2.3.4.5" was already rejected as a 5-part run).
 fn looks_like_version(t: &str, start: usize, _end: usize) -> bool {
-    let pre = t[..start].to_ascii_lowercase();
+    // only the tail can matter: the longest marker looked for is "revision", and
+    // lowercasing the whole prefix allocated a copy for every dotted number found
+    let from = t[..start].char_indices().rev().nth(24).map(|(i, _)| i).unwrap_or(0);
+    let pre = t[from..start].to_ascii_lowercase();
     let pre = pre.trim_end();
     // immediately preceded by 'v' (v1.2.3.4) or a version-ish word
     if pre.ends_with('v') || pre.ends_with("ver") || pre.ends_with("version") || pre.ends_with("ver.")

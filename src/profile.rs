@@ -267,6 +267,13 @@ fn packing_fact_of(facts: &[SectionFact], p: &Parsed) -> Option<String> {
 }
 
 pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>) -> Profile {
+    let crypto = crate::crypto::scan(p);
+    build_with_crypto(p, strings, emu, &crypto)
+}
+
+/// Same profile with the crypto scan the caller already ran: on a large binary that
+/// scan walks the whole image, so running it twice was pure cost.
+pub fn build_with_crypto(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>, crypto_hits: &[crate::crypto::CryptoHit]) -> Profile {
     let imps: Vec<String> = p.imports.iter().chain(p.delay_imports.iter()).map(|i| i.name.to_lowercase()).collect();
     let low: Vec<String> = strings.iter().map(|s| s.to_lowercase()).collect();
     let imp = |pat: &str| imps.iter().find(|n| n.contains(pat)).cloned();
@@ -284,7 +291,7 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
     let runtime_embeds = low.iter().any(|s| s.contains("runtime.goexit") || s.contains("go build id") || s.contains("rust_begin_unwind") || s.contains("core::panicking") || s.contains("\\.cargo\\registry"));
 
     // ---- encryption
-    let crypto = crate::crypto::scan(p);
+    let crypto: Vec<crate::crypto::CryptoHit> = crypto_hits.to_vec();
     if runtime_embeds {
         push_unique(&mut pr.encryption, "this is a Go/Rust program: its runtime embeds standard-library crypto tables, so constants below are weak evidence of use".into());
     }
@@ -465,7 +472,7 @@ pub fn build(p: &Parsed, strings: &[String], emu: Option<&crate::emu::EmuReport>
                 !before && !after
             })
         };
-        if let Some(s) = low.iter().find(|s| word(s)).cloned() {
+        if let Some(s) = strings.iter().find(|s| word(&s.to_ascii_lowercase())).cloned() {
             if pr.family_guesses.iter().any(|g| g.label == *label) { continue; }
             let corroborated = pr.type_guesses.iter().any(|g| g.label.starts_with(class) || g.label.contains(class.split(' ').next().unwrap_or("")));
             pr.family_guesses.push(Guess {

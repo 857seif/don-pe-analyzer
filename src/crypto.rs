@@ -112,14 +112,32 @@ const IMPORT_RULES: &[(&str, &str)] = &[
     ("CryptBinaryToString", "base64 encode/decode via Crypt32"),
 ];
 
+/// First-byte anchored search: comparing a 16-byte window at every offset of a
+/// 70 MB image is what made this scan take seconds; matching the first byte first
+/// and only then the rest is the same result for a fraction of the work.
 fn find(bytes: &[u8], pat: &[u8]) -> Option<u64> {
-    if pat.len() > bytes.len() {
+    if pat.is_empty() || pat.len() > bytes.len() {
         return None;
     }
-    bytes
-        .windows(pat.len())
-        .position(|w| w == pat)
-        .map(|i| i as u64)
+    let first = pat[0];
+    let last = bytes.len() - pat.len();
+    let mut i = 0usize;
+    while i <= last {
+        match bytes[i..=last].iter().position(|&b| b == first) {
+            Some(p) => {
+                let at = i + p;
+                if at > last {
+                    return None;
+                }
+                if &bytes[at..at + pat.len()] == pat {
+                    return Some(at as u64);
+                }
+                i = at + 1;
+            }
+            None => return None,
+        }
+    }
+    None
 }
 
 fn section_of(p: &Parsed, off: u64) -> Option<String> {
@@ -153,8 +171,11 @@ pub fn scan_bytes(bytes: &[u8]) -> Vec<CryptoHit> {
 /// hint for exactly this reason. A hit survives when the file also names RC4
 /// ("rc4", "arc4") or imports the undocumented RC4 helpers SystemFunction032/033.
 fn gate_rc4(bytes: &[u8], mut hits: Vec<CryptoHit>) -> Vec<CryptoHit> {
-    let has = |n: &[u8]| {
-        bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    let has = |n: &[u8]| -> bool {
+        if n.is_empty() || n.len() > bytes.len() { return false; }
+        let lower = n.to_ascii_lowercase();
+        let upper = n.to_ascii_uppercase();
+        find(bytes, n).is_some() || find(bytes, &lower).is_some() || find(bytes, &upper).is_some()
     };
     let named = has(b"rc4") || has(b"arc4");
     let api = hits.iter().any(|h| h.detail.contains("SystemFunction032") || h.detail.contains("SystemFunction033"));

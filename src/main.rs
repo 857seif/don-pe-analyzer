@@ -1036,6 +1036,43 @@ fn run_dynamic(
     Ok(don::cape_client::summarize(&rep, Some(id)))
 }
 
+// Built as a Windows GUI app (so a double-click never flashes a console) but started from cmd or
+// PowerShell with arguments: borrow the caller's console and give this process working std handles,
+// otherwise the CLI prints into nothing.
+#[cfg(all(windows, not(debug_assertions), feature = "gui"))]
+fn attach_parent_console() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{AllocConsole, AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    unsafe {
+        // attach to the console that launched us; if there is none, make one
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            AllocConsole();
+        }
+        // a handle that already points somewhere (a console, a pipe, a redirected file) is left
+        // alone: only fill in the ones this GUI-subsystem process never got
+        for (which, name, write) in [
+            (STD_OUTPUT_HANDLE, "CONOUT$", true),
+            (STD_ERROR_HANDLE, "CONOUT$", true),
+            (STD_INPUT_HANDLE, "CONIN$", false),
+        ] {
+            let current = GetStdHandle(which);
+            if !current.is_null() && current != INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let opened = if write {
+                std::fs::OpenOptions::new().write(true).open(name)
+            } else {
+                std::fs::OpenOptions::new().read(true).open(name)
+            };
+            if let Ok(handle) = opened {
+                SetStdHandle(which, handle.as_raw_handle() as _);
+                std::mem::forget(handle);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // `don FILE cmd | head` closes stdout early: exit quietly instead of printing a panic message
     let default_hook = std::panic::take_hook();
@@ -1055,9 +1092,7 @@ fn main() -> Result<()> {
     }
     // built as a Windows GUI app but invoked as CLI: attach to the caller's console so output prints
     #[cfg(all(windows, not(debug_assertions), feature = "gui"))]
-    unsafe {
-        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
-    }
+    attach_parent_console();
     let cli = Cli::parse();
     if let Some(Cmd::Batch { html_file, baseline }) = &cli.cmd {
         return run_batch(&cli.file, html_file.as_deref(), baseline.as_deref());
