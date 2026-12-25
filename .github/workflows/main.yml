@@ -1,0 +1,153 @@
+name: release
+
+# Builds the release binaries when a v* tag is pushed, and attaches one zip per
+# platform to that tag's release. Nothing runs on a branch push: a matrix build
+# on every commit is noise nobody asked for.
+on:
+  push:
+    tags:
+      - "v*"
+      - "V*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish. Leave it empty to only build and keep the artifacts."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The suite is the gate: a tag whose tests do not pass produces no binaries.
+  test:
+    name: test suite
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-release
+
+      # The suite builds every target, don-gui included: eframe needs GTK 3 and
+      # the X11/Wayland development headers, wgpu needs EGL and Vulkan.
+      - name: System libraries the window and GPU stack need
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
+
+      - name: Test
+        run: cargo test --release --features gui -- --test-threads=1
+
+  build:
+    name: ${{ matrix.target }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+            cache: windows-release
+          # 22.04 keeps the glibc floor at 2.35, which is what the released
+          # Linux build is documented to need. It is retired on 2027-04-17:
+          # after that, move this leg into `container: ubuntu:22.04` on
+          # ubuntu-latest and install git, curl, zip, pkg-config and the same
+          # libraries with apt-get inside it.
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            cache: linux-release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.cache }}
+
+      - name: System libraries the window and GPU stack need
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev
+
+      - name: Build
+        run: cargo build --release --bin don --bin don-gui
+
+      - name: Package
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp target/release/don target/release/don-gui out/
+          cp README.md CHANGELOG.md NOTICE LICENSE out/
+          ( cd out && zip -r "../don-${{ matrix.target }}.zip" . )
+          mv "don-${{ matrix.target }}.zip" out/
+
+      - name: Package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/don.exe, target/release/don-gui.exe out/
+          Copy-Item README.md, CHANGELOG.md, NOTICE, LICENSE out/
+          Compress-Archive -Path out/* -DestinationPath "don-${{ matrix.target }}.zip" -Force
+          # The name the posts already link to: one exe at the top level.
+          Compress-Archive -Path out/don.exe -DestinationPath don.zip -Force
+          Move-Item "don-${{ matrix.target }}.zip", don.zip out/
+
+      - name: Keep the binaries and the zip as a workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: don-${{ matrix.target }}
+          if-no-files-found: error
+          path: out/
+
+  release:
+    name: attach the zips to the release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Collect the zips
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The release is a draft on purpose: the binaries can be downloaded and
+      # tried before anything is published. Press Publish when they are good.
+      - name: Attach them to the release for this tag
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          files: dist/*.zip
+          fail_on_unmatched_files: true
+          draft: true
+          generate_release_notes: true
