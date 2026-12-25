@@ -1100,6 +1100,15 @@ impl OutWidth {
     }
 }
 
+/// The count a call may be cut to. Absent for a variadic callee, which takes as many as the body
+/// passes, and for anything the table does not declare.
+pub(crate) fn call_arg_count(dll: &str, name: &str) -> Option<usize> {
+    if CDECL_APIS.contains(&name) || is_crt_dll(dll) {
+        return None;
+    }
+    STDCALL_TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c)
+}
+
 fn declared_args(dll: &str, name: &str) -> Option<usize> {
     if CDECL_APIS.contains(&name) || is_crt_dll(dll) {
         return Some(0);
@@ -11060,6 +11069,13 @@ mod declared_arity_tests {
         ] {
             assert_eq!(declared_args(dll, name), Some(args), "{name}");
         }
+    }
+
+    #[test]
+    fn a_variadic_callee_is_never_cut_to_a_count() {
+        assert_eq!(call_arg_count("msvcrt.dll", "printf"), None);
+        assert_eq!(call_arg_count("kernel32.dll", "GetFileType"), Some(1));
+        assert_eq!(call_arg_count("kernel32.dll", "NoSuchApiAnywhere"), None);
     }
 
     #[test]

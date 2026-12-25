@@ -82,10 +82,12 @@ fn mem_name(i: &Instruction, frame: &Frame, bits: u32) -> Option<(String, String
     let name = match frame {
         Frame::Rbp if base == Register::RBP || base == Register::EBP => {
             let arg_base: i64 = if bits == 64 { 0x10 } else { 0x8 };
+            // arguments are numbered by position, so the first stack argument is the fifth
+            let first = if bits == 64 { 5 } else { 1 };
             if disp < 0 {
                 format!("var_{:x}", -disp)
             } else if disp >= arg_base {
-                format!("arg_{:x}", (disp - arg_base) / if bits == 64 { 8 } else { 4 })
+                format!("arg_{:x}", (disp - arg_base) / if bits == 64 { 8 } else { 4 } + first)
             } else {
                 return None;
             }
@@ -95,7 +97,7 @@ fn mem_name(i: &Instruction, frame: &Frame, bits: u32) -> Option<(String, String
             if disp >= 0 && disp < s {
                 format!("var_{:x}", s - disp)
             } else if bits == 32 && disp > s {
-                format!("arg_{:x}", (disp - s - 4) / 4)
+                format!("arg_{:x}", (disp - s - 4) / 4 + 1)
             } else {
                 return None;
             }
@@ -367,6 +369,7 @@ fn one(
     cmp: &mut Option<CmpState>,
     ret: &str,
     ctx: &mut Ctx,
+    sigs: &HashMap<String, usize>,
 ) -> Option<String> {
     use Mnemonic::*;
     let m = i.mnemonic();
@@ -518,14 +521,27 @@ fn one(
             return None;
         }
         Call => {
-            let target = if let Some(imp) = d.import_target(i) {
+            let import = d.import_target(i);
+            let target = if let Some(imp) = import.clone() {
                 imp
             } else if matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) {
                 d.name_of(i.near_branch_target())
             } else {
                 format!("(*{})(/* indirect */)", op(fm, i, 0, ctx))
             };
-            let args = call_args(ctx);
+            let mut args = call_args(ctx);
+            // an import takes the number of arguments its prototype declares, and the rest of the
+            // window is whatever the caller's registers held
+            if let Some((dll, name)) = import.as_deref().and_then(|s| s.split_once('!')) {
+                if let Some(n) = crate::emu::call_arg_count(dll, name) {
+                    args = keep_args(&args, n);
+                }
+            } else if let Some(n) = sigs.get(&target).filter(|n| **n > 0) {
+                // an internal callee's own body says how many arguments it reads; a register the
+                // caller never set up past that count is the window, not an argument, while a value
+                // it did set up is never dropped
+                args = trim_placeholders(&args, *n);
+            }
             ctx.pushes.clear();
             clobber_caller_saved(ctx);
             format!("{ret} = {target}({args});")
@@ -620,6 +636,66 @@ fn one(
         *cmp = Some(CmpState { a: dst.clone(), b: dst, is_test: true, carry });
     }
     Some(stmt)
+}
+
+/// A register name as it appears in the text, kept for the length of the run.
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// The arguments of a call, split at the commas that are not inside a nested call or a cast.
+fn arg_parts(args: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, c) in args.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(args[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = args[start..].trim();
+    if !last.is_empty() {
+        out.push(last);
+    }
+    out
+}
+
+/// Trailing argument registers the caller never set up, trimmed down to the count the callee reads.
+/// A value the caller did set up is never trimmed, whatever the callee's count says.
+fn trim_placeholders(args: &str, n: usize) -> String {
+    let mut parts = arg_parts(args);
+    while parts.len() > n && matches!(parts.last(), Some(&"rcx") | Some(&"rdx") | Some(&"r8") | Some(&"r9")) {
+        parts.pop();
+    }
+    parts.join(", ")
+}
+
+/// The arguments a call prints, cut to the count the callee declares. The list is split at the
+/// commas that are not inside a nested call or a cast.
+fn keep_args(args: &str, n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    let (mut depth, mut seen) = (0usize, 0usize);
+    for (i, c) in args.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                seen += 1;
+                if seen == n {
+                    return args[..i].trim_end().to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    args.to_string()
 }
 
 /// Best-effort call arguments from the linear env of this block.
@@ -863,7 +939,146 @@ fn switch_shape(d: &Disassembler, f: &Function, b: &crate::disasm::Block, ctx: &
     Some((index, jt, default))
 }
 
-fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, PBlock> {
+/// The position the calling convention gives an argument register, counting from one.
+fn position(reg: &str) -> usize {
+    match reg {
+        "rcx" => 1,
+        "rdx" => 2,
+        "r8" => 3,
+        _ => 4,
+    }
+}
+
+/// True when the instruction replaces operand 0 without reading it first.
+fn writes_operand0(i: &Instruction) -> bool {
+    let m = i.mnemonic();
+    if matches!(m, Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Lea | Mnemonic::Pop) {
+        return true;
+    }
+    matches!(m, Mnemonic::Xor | Mnemonic::Sub | Mnemonic::And)
+        && i.op0_kind() == OpKind::Register
+        && i.op1_kind() == OpKind::Register
+        && i.op0_register() == i.op1_register()
+}
+
+/// The argument registers a body reads before it writes them, the widths they are read at, and the
+/// narrow alias a register is first written through. Read from the instruction stream, so a
+/// signature does not depend on how any call happens to print.
+#[allow(clippy::type_complexity)]
+fn param_scan(
+    d: &Disassembler,
+    f: &Function,
+) -> (
+    BTreeMap<&'static str, (&'static str, &'static str, usize)>,
+    BTreeMap<&'static str, (&'static str, &'static str)>,
+    Option<usize>,
+) {
+    const ARGS: [&str; 4] = ["rcx", "rdx", "r8", "r9"];
+    let frame = detect_frame(f, d.bits);
+    let mut first: BTreeMap<&'static str, (&'static str, &'static str, usize)> = BTreeMap::new();
+    let mut narrow: BTreeMap<&'static str, (&'static str, &'static str)> = BTreeMap::new();
+    let mut done: BTreeSet<&'static str> = BTreeSet::new();
+    let mut top: Option<usize> = None;
+    for b in &f.blocks {
+        for i in &b.insns {
+            if let Some((_, name, _)) = mem_name(i, &frame, d.bits) {
+                if let Some(hex) = name.strip_prefix("arg_") {
+                    if let Ok(n) = usize::from_str_radix(hex, 16) {
+                        top = Some(top.map_or(n, |t: usize| t.max(n)));
+                    }
+                }
+            }
+            // a call passes whatever the convention carries in those registers, so the body reads
+            // them here even though the instruction names none of them
+            if i.flow_control() == FlowControl::Call {
+                for r in ARGS {
+                    if !done.contains(r) && !first.contains_key(r) {
+                        first.insert(r, (r, "u64", 0));
+                    }
+                }
+            }
+            for k in 0..i.op_count() {
+                if i.op_kind(k) != OpKind::Register {
+                    continue;
+                }
+                let alias = reg_name(i.op_register(k).full_register());
+                let Some(reg) = canonical(&alias) else { continue };
+                if !ARGS.contains(&reg) || done.contains(reg) || first.contains_key(reg) {
+                    continue;
+                }
+                let size = i.op_register(k).size() as u32;
+                let rank = match size {
+                    8 => 0,
+                    4 => 1,
+                    2 => 2,
+                    _ => 3,
+                };
+                if k == 0 && writes_operand0(i) {
+                    // a write whose source is the same register reads the value the caller passed,
+                    // which is how a body that widens or narrows its own parameter starts
+                    let self_read = (0..i.op_count()).filter(|j| *j != k).find_map(|j| {
+                        if i.op_kind(j) != OpKind::Register {
+                            return None;
+                        }
+                        let a = reg_name(i.op_register(j).full_register());
+                        if canonical(&a) == Some(reg) {
+                            Some((a, i.op_register(j).size() as u32))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((a, w)) = self_read {
+                        first.insert(reg, (leak(a), ty_of(w), 0));
+                        continue;
+                    }
+                    // a write through a wider alias leaves nothing of the caller's value, while a
+                    // 16 or 8 bit write sets part of it and the rest still comes from the caller
+                    if rank >= 2 {
+                        let what = if rank == 2 { "its low 16 bits" } else { "its low byte" };
+                        narrow.insert(reg, (leak(alias), what));
+                    } else {
+                        done.insert(reg);
+                    }
+                    continue;
+                }
+                first.insert(reg, (leak(alias), ty_of(size), rank));
+            }
+            // a register the instruction only addresses through a memory operand is read in full
+            for r in [i.memory_base(), i.memory_index()] {
+                if r == Register::None {
+                    continue;
+                }
+                let Some(reg) = canonical(&reg_name(r.full_register())) else { continue };
+                if ARGS.contains(&reg) && !done.contains(reg) && !first.contains_key(reg) {
+                    first.insert(reg, (leak(reg.to_string()), "u64", 0));
+                }
+            }
+        }
+    }
+    (first, narrow, top)
+}
+
+/// The argument count each function's body supports, for callers that render more than one function.
+/// A function whose body was not decoded has no evidence and is left out, which keeps the output
+/// for calls to it exactly as it is today.
+pub fn signatures(d: &Disassembler, funcs: &[Function]) -> HashMap<String, usize> {
+    let mut out = HashMap::new();
+    if d.bits != 64 {
+        return out;
+    }
+    for f in funcs {
+        if f.blocks.is_empty() {
+            continue;
+        }
+        let (first, _, top) = param_scan(d, f);
+        let regs = ["rcx", "rdx", "r8", "r9"].iter().filter(|r| first.contains_key(*r)).count();
+        let stack = top.filter(|t| *t >= 4).map_or(0, |t| t + 1);
+        out.insert(f.name.clone(), regs.max(stack));
+    }
+    out
+}
+
+fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame, sigs: &HashMap<String, usize>) -> HashMap<u64, PBlock> {
     let mut fm = Disassembler::formatter();
     let ret = if d.bits == 64 { "rax" } else { "eax" };
     let mut out = HashMap::new();
@@ -908,7 +1123,7 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
                     },
                     _ if insn.mnemonic() == Mnemonic::Int3 => Tail::Ret("/* int3 */ return;".into()),
                     _ => {
-                        if let Some(l) = one(d, &mut fm, insn, &mut cmp, ret, &mut ctx) {
+                        if let Some(l) = one(d, &mut fm, insn, &mut cmp, ret, &mut ctx, sigs) {
                             stmts.push(l);
                         }
                         Tail::Fall(insn.next_ip())
@@ -922,7 +1137,7 @@ fn build_pblocks(d: &Disassembler, f: &Function, frame: &Frame) -> HashMap<u64, 
                 out.insert(b.start, PBlock { start: b.start, stmts: kept.into_iter().map(|l| annotate_api(annotate_strings(d, l))).collect(), tail });
                 stmts.clear();
                 stmt_insns.clear();
-            } else if let Some(l) = one(d, &mut fm, insn, &mut cmp, ret, &mut ctx) {
+            } else if let Some(l) = one(d, &mut fm, insn, &mut cmp, ret, &mut ctx, sigs) {
                 stmts.push(l);
                 stmt_insns.push(insn.ip());
             } else {
@@ -1764,9 +1979,15 @@ pub fn render_coverage(d: &Disassembler, f: &Function) -> (String, BTreeSet<u64>
 }
 
 pub fn render(d: &Disassembler, f: &Function) -> String {
+    render_with(d, f, &HashMap::new())
+}
+
+/// `sigs` holds the argument count each function's own body supports, so a call can be cut to the
+/// count its callee really reads. Without it a call prints whatever the caller's registers held.
+pub fn render_with(d: &Disassembler, f: &Function, sigs: &HashMap<String, usize>) -> String {
     INSN.with(|r| r.borrow_mut().clear());
     let frame = detect_frame(f, d.bits);
-    let mut pblocks = build_pblocks(d, f, &frame);
+    let mut pblocks = build_pblocks(d, f, &frame, sigs);
     let saved = rewrite_saved(&mut pblocks, f.start, &frame);
     // a case target that only the switch reaches and that ends by returning is the
     // case body: print it under its `case N:` instead of a goto to a label below
@@ -1870,7 +2091,7 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
         let mut cmp = None;
         let ret = if d.bits == 64 { "rax" } else { "eax" };
         for i in &b.insns {
-            let _ = one(d, &mut fm, i, &mut cmp, ret, &mut ctx);
+            let _ = one(d, &mut fm, i, &mut cmp, ret, &mut ctx, sigs);
         }
         for (k, v) in ctx.vars {
             decl.insert(k, v);
@@ -1993,48 +2214,9 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
             ("r8", [("r8", "u64"), ("r8d", "u32"), ("r8w", "u16"), ("r8b", "u8")]),
             ("r9", [("r9", "u64"), ("r9d", "u32"), ("r9w", "u16"), ("r9b", "u8")]),
         ];
-        let mut first: BTreeMap<&'static str, (&'static str, &'static str, usize)> = BTreeMap::new();
-        let mut narrow: BTreeMap<&'static str, (&'static str, &'static str)> = BTreeMap::new();
-        let mut determined: BTreeSet<&'static str> = BTreeSet::new();
-        for line in text.lines() {
-            let t = line.trim();
-            if t.starts_with("//") || t.starts_with("u64 ") || t.starts_with("u32 ") || t.starts_with("u16 ") || t.starts_with("u8 ") {
-                continue;
-            }
-            let (lhs, rhs) = t.split_once(" = ").unwrap_or(("", t));
-            for (reg, aliases) in &ARGS {
-                let reg: &'static str = *reg;
-                if determined.contains(reg) {
-                    continue;
-                }
-                let mut read: Option<(usize, &'static str, &'static str)> = None;
-                for (rank, (name, ty)) in aliases.iter().enumerate() {
-                    let (name, ty): (&'static str, &'static str) = (*name, *ty);
-                    if words(rhs).any(|w| w == name) && read.map_or(true, |(r, _, _)| rank < r) {
-                        read = Some((rank, name, ty));
-                    }
-                }
-                if let Some((rank, name, ty)) = read {
-                    if first.get(reg).map_or(true, |p| rank < p.2) {
-                        first.insert(reg, (name, ty, rank));
-                    }
-                }
-                let wrote = aliases.iter().enumerate().find(|(_, (n, _))| lhs == *n).map(|(rank, (n, t))| (rank, *n, *t));
-                if let Some((rank, name, _)) = wrote {
-                    let self_read = read.map_or(false, |(_, r, _)| r == name);
-                    if self_read || first.contains_key(reg) {
-                        continue;
-                    }
-                    if rank < 2 {
-                        determined.insert(reg);
-                        narrow.remove(reg);
-                    } else {
-                        let what = if rank == 2 { "its low 16 bits" } else { "its low byte" };
-                        narrow.entry(reg).or_insert((name, what));
-                    }
-                }
-            }
-        }
+        let (first, narrow, _) = param_scan(d, f);
+        // every register the body reads is a parameter, and each keeps the position the calling
+        // convention gives it, so a gap in the numbering says the body never read that one
         let mut params: Vec<(&'static str, &'static str, &'static str, Option<(&'static str, &'static str)>)> = Vec::new();
         for (reg, _) in &ARGS {
             let reg: &'static str = *reg;
@@ -2047,12 +2229,12 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
             let with = format!(
                 "void {}({}) {{",
                 f.name,
-                params.iter().map(|(_, n, t, _)| format!("{t} {n}")).collect::<Vec<_>>().join(", ")
+                params.iter().map(|(r, _, t, _)| format!("{t} arg_{}", position(r))).collect::<Vec<_>>().join(", ")
             );
             text = text.replacen(&sig, &with, 1);
             let mut ev = format!(
                 "// parameters: {} read before this function writes them\n",
-                params.iter().map(|(_, n, _, _)| *n).collect::<Vec<_>>().join(", ")
+                params.iter().map(|(reg, _, _, _)| format!("arg_{} ({reg})", position(reg))).collect::<Vec<_>>().join(", ")
             );
             let partial: Vec<String> = params
                 .iter()
@@ -2079,20 +2261,22 @@ pub fn render(d: &Disassembler, f: &Function) -> String {
             for w in words(t) {
                 if let Some(hex) = w.strip_prefix("arg_") {
                     if let Ok(n) = usize::from_str_radix(hex, 16) {
-                        stack_args.insert(n);
+                        if n >= 5 {
+                            stack_args.insert(n);
+                        }
                     }
                 }
             }
         }
         if let Some(top) = stack_args.iter().next_back() {
-            if *top >= 4 {
+            if *top >= 5 {
                 let names: Vec<String> = stack_args.iter().map(|n| format!("arg_{n:x}")).collect();
                 let note = format!(
                     "// the body reads {} stack argument{} ({}), so this function takes at least {} parameters; they are named by frame offset because the binary does not carry their names\n",
                     names.len(),
                     if names.len() == 1 { "" } else { "s" },
                     names.join(", "),
-                    top + 1
+                    top
                 );
                 if let Some(at) = text.find(") {\n") {
                     let line_end = text[at..].find('\n').map(|i| at + i + 1).unwrap_or(text.len());
@@ -2906,6 +3090,156 @@ fn canonical(reg: &str) -> Option<&'static str> {
     })
 }
 
+/// For each line, the registers read by some path after it. Built backward over the text's own
+/// control flow: fall-through, `goto`, and the two edges of a conditional jump.
+fn live_after(lines: &[&str]) -> Vec<std::collections::BTreeSet<&'static str>> {
+    let mut label_at: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    // a `while` body ends by testing its head again, so the head is reached from the last line of
+    // the body; the closing brace is the one at the head's own indentation
+    let mut back: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let indent = |t: &str| t.len() - t.trim_start().len();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if !t.starts_with("while (") || !t.ends_with('{') {
+            continue;
+        }
+        let want = indent(l);
+        for (j, m) in lines.iter().enumerate().skip(i + 1) {
+            if m.trim() == "}" && indent(m) == want {
+                back.insert(j, i);
+                break;
+            }
+        }
+    }
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(lab) = l.trim().strip_suffix(':') {
+            if lab.starts_with("loc_") {
+                label_at.insert(lab.to_string(), i);
+            }
+        }
+    }
+    let uses = |t: &str| -> std::collections::BTreeSet<&'static str> {
+        let (_, rhs) = t.split_once(" = ").unwrap_or(("", t));
+        let mut set = std::collections::BTreeSet::new();
+        for w in words(rhs) {
+            if let Some(r) = canonical(w) {
+                set.insert(r);
+            }
+        }
+        set
+    };
+    let defs = |t: &str| -> std::collections::BTreeSet<&'static str> {
+        let mut set = std::collections::BTreeSet::new();
+        if let Some((lhs, _)) = t.split_once(" = ") {
+            if let Some(r) = canonical(lhs.trim()) {
+                set.insert(r);
+            }
+        }
+        set
+    };
+    let n = lines.len();
+    let mut live_out: Vec<std::collections::BTreeSet<&'static str>> = vec![Default::default(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            let t = lines[i].trim();
+            let mut out: std::collections::BTreeSet<&'static str> = Default::default();
+            let mut add = |j: usize, out: &mut std::collections::BTreeSet<&'static str>| {
+                if j < n {
+                    let u = uses(lines[j].trim());
+                    let d = defs(lines[j].trim());
+                    for x in live_out[j].iter() {
+                        if !d.contains(x) {
+                            out.insert(x);
+                        }
+                    }
+                    for x in u {
+                        out.insert(x);
+                    }
+                }
+            };
+            if t.starts_with("return") || t == "}" && lines.get(i + 1).is_none() {
+                // nothing follows
+            } else if let Some(target) = t.strip_prefix("goto ").and_then(|x| x.strip_suffix(';')) {
+                if let Some(&j) = label_at.get(target) {
+                    add(j, &mut out);
+                }
+            } else if let Some(rest) = t.strip_prefix("if (") {
+                if let Some(p) = rest.rfind(") goto ") {
+                    let target = &rest[p + 7..rest.len().saturating_sub(1)];
+                    if let Some(&j) = label_at.get(target) {
+                        add(j, &mut out);
+                    }
+                }
+                add(i + 1, &mut out);
+            } else {
+                add(i + 1, &mut out);
+            }
+            if let Some(&head) = back.get(&i) {
+                add(head, &mut out);
+            }
+            if out != live_out[i] {
+                live_out[i] = out;
+                changed = true;
+            }
+        }
+    }
+    live_out
+}
+
+/// The place a statement writes: what is left of a plain assignment or of a compound one.
+fn dest_of(t: &str) -> &str {
+    if let Some((l, _)) = t.split_once(" = ") {
+        return l.trim();
+    }
+    for op in [" >>= ", " <<= ", " += ", " -= ", " *= ", " /= ", " &= ", " |= ", " ^= ", " %= "] {
+        if let Some((l, _)) = t.split_once(op) {
+            return l.trim();
+        }
+    }
+    ""
+}
+
+/// How deeply an expression nests its own brackets. A value that already reads as a chain of
+/// three loads does not get clearer by being moved into the line that uses it.
+fn paren_depth(s: &str) -> usize {
+    let (mut d, mut m) = (0usize, 0usize);
+    for c in s.chars() {
+        if c == '(' {
+            d += 1;
+            m = m.max(d);
+        } else if c == ')' {
+            d = d.saturating_sub(1);
+        }
+    }
+    m
+}
+
+/// A name or a call reads as one token, so it takes a register's place without brackets.
+fn is_primary(s: &str) -> bool {
+    let name = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || "_$!.".contains(c));
+    if name(s) {
+        return true;
+    }
+    let Some(open) = s.find('(') else { return false };
+    if !s.ends_with(')') || !name(&s[..open]) {
+        return false;
+    }
+    let mut d = 0usize;
+    for (i, c) in s.char_indices().skip(open) {
+        if c == '(' {
+            d += 1;
+        } else if c == ')' {
+            d -= 1;
+            if d == 0 {
+                return i == s.len() - 1;
+            }
+        }
+    }
+    false
+}
+
 /// A register that is written once and read once, and never again, is a temporary the compiler
 /// needed and the reader does not. Folding it into the line that reads it removes a line and
 /// shortens another without changing what runs.
@@ -2913,6 +3247,13 @@ fn fold_temporaries(text: &str) -> (String, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let mut keep = vec![true; lines.len()];
     let mut folded = 0usize;
+    // a loop that can leave early, or a switch, has an edge the map below does not draw; there the
+    // older rule stands and the register has to stay unread to the end of the function
+    let plain = !lines.iter().any(|l| {
+        let t = l.trim();
+        t.starts_with("do {") || t == "break;" || t == "continue;"
+    });
+    let mut live: Option<Vec<std::collections::BTreeSet<&'static str>>> = None;
     for i in 0..lines.len() {
         let Some((lhs, expr)) = lines[i].trim().split_once(" = ") else { continue };
         let Some(expr) = expr.strip_suffix(';') else { continue };
@@ -2926,6 +3267,9 @@ fn fold_temporaries(text: &str) -> (String, usize) {
         if first.is_ascii_digit() || first == '-' {
             continue;
         }
+        if paren_depth(expr) > 2 {
+            continue;
+        }
         let Some(next) = lines.get(i + 1) else { continue };
         let t = next.trim();
         if t.starts_with("//") || t.starts_with("loc_") || t.starts_with("return ") {
@@ -2933,18 +3277,27 @@ fn fold_temporaries(text: &str) -> (String, usize) {
         }
         // the register must be dead from here on, or the assignment has to stay
         let mut dead = true;
-        // the scan runs to the end of the function: a register written in one block can be read
-        // in a block that follows it, and stopping at a label would call that dead
-        for line in lines.iter().skip(i + 2) {
-            let t = line.trim();
-            if t.starts_with("//") {
-                continue;
+        if plain {
+            // liveness across the whole function: a register written in one block can be read in a
+            // block that follows it, and only the flow says whether that happens
+            let map = live.get_or_insert_with(|| live_after(&lines));
+            if map[i + 1].contains(reg) {
+                dead = false;
             }
-            if words(t).filter_map(canonical).any(|w| w == reg) {
-                let wrote = t.split_once(" = ").map(|(l, _)| l.trim() == lhs).unwrap_or(false);
-                if !wrote {
-                    dead = false;
-                    break;
+        } else {
+            // a register written again before it is read is dead there, and the scan to the end of
+            // the function cannot see that
+            for line in lines.iter().skip(i + 2) {
+                let t = line.trim();
+                if t.starts_with("//") {
+                    continue;
+                }
+                if words(t).filter_map(canonical).any(|w| w == reg) {
+                    let wrote = t.split_once(" = ").map(|(l, _)| l.trim() == lhs).unwrap_or(false);
+                    if !wrote {
+                        dead = false;
+                        break;
+                    }
                 }
             }
         }
@@ -2954,6 +3307,11 @@ fn fold_temporaries(text: &str) -> (String, usize) {
         // the use has to be in the value, not in the destination
         let (next_lhs, next_rhs) = t.split_once(" = ").unwrap_or(("", t));
         if words(next_lhs).any(|w| canonical(w) == Some(reg)) {
+            continue;
+        }
+        // `reg >>= 3` reads and writes the register, so the value has nowhere to go; a load can
+        // take its place because then the store is the one the two lines already made
+        if canonical(dest_of(t)) == Some(reg) && !expr.starts_with("*(u") {
             continue;
         }
         let uses: Vec<&str> = words(next_rhs).filter(|w| canonical(w) == Some(reg)).collect();
@@ -2978,7 +3336,8 @@ fn fold_temporaries(text: &str) -> (String, usize) {
                 continue;
             }
         }
-        let folded_line = t.replacen(use_alias, &format!("({expr})"), 1);
+        let sub = if is_primary(expr) { expr.to_string() } else { format!("({expr})") };
+        let folded_line = t.replacen(use_alias, &sub, 1);
         keep[i] = false;
         folded += 1;
         // rewrite the next line in place through a replacement map
@@ -2996,4 +3355,71 @@ fn fold_temporaries(text: &str) -> (String, usize) {
         return (out.join("\n") + "\n", folded);
     }
     (text.to_string(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fold_all(t: &str) -> String {
+        let mut cur = t.to_string();
+        loop {
+            let (next, n) = fold_temporaries(&cur);
+            if n == 0 {
+                return next;
+            }
+            cur = next;
+        }
+    }
+
+    #[test]
+    fn a_value_is_folded_after_the_register_is_written_again() {
+        let src = "    rax = sub_1();\n    rbx = rax;\n    rax = sub_2();\n    rcx = rax;\n";
+        let got = fold_all(src);
+        assert_eq!(got, "    rbx = sub_1();\n    rcx = sub_2();\n");
+    }
+
+    #[test]
+    fn a_register_that_reads_again_later_keeps_its_assignment() {
+        let src = "    rax = sub_1();\n    rbx = rax;\n    rdx = rax;\n";
+        assert_eq!(fold_all(src), src);
+    }
+
+    #[test]
+    fn a_register_the_loop_head_reads_keeps_its_assignment() {
+        let src = "    while (rax != 0) {\n        rax = sub_1();\n        rbx = rax;\n    }\n";
+        assert_eq!(fold_all(src), src);
+    }
+
+    #[test]
+    fn a_loop_that_does_not_read_the_register_still_folds() {
+        let src = "    while (rbx != 0) {\n        rax = sub_1();\n        rbx = rax;\n    }\n";
+        assert_eq!(fold_all(src), "    while (rbx != 0) {\n        rbx = sub_1();\n    }\n");
+    }
+
+    #[test]
+    fn a_store_keeps_its_destination() {
+        let src = "    rcx = *(u64*)(rbp);\n    rcx ^= rbp;\n";
+        assert_eq!(fold_all(src), "    (*(u64*)(rbp)) ^= rbp;\n");
+    }
+
+    #[test]
+    fn a_register_written_by_its_own_use_keeps_its_assignment() {
+        let src = "    rcx = rdi;\n    rcx >>= 3;\n";
+        assert_eq!(fold_all(src), src);
+    }
+
+    #[test]
+    fn a_call_is_cut_at_the_count_its_prototype_declares() {
+        assert_eq!(keep_args("rcx, rdx, r8, r9, rbx", 1), "rcx");
+        assert_eq!(keep_args("a, b, c, d", 4), "a, b, c, d");
+        assert_eq!(keep_args("a, b, c", 0), "");
+        assert_eq!(keep_args("0, sub_1(rcx, rdx), r8", 2), "0, sub_1(rcx, rdx)");
+    }
+
+    #[test]
+    fn a_chain_of_loads_stays_named() {
+        let src = "    rax = *(u64*)((*(u64*)((g_u64_1)+rsi*8))+rsi*8);\n    rbx = rax;\n";
+        assert_eq!(fold_all(src), src);
+    }
 }

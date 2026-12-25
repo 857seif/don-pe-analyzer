@@ -16,11 +16,14 @@ const F: &str = "tests/fixtures/t64-signed.exe";
 #[test]
 fn a_body_that_reads_the_stack_says_how_many_arguments_it_needs() {
     let t = don(&[F, "pseudo", "--func", "sub_140001150"]);
-    assert!(t.contains("void sub_140001150(void) {"), "{t}");
+    // arguments are numbered by position: four registers, then the stack, so the slot this body
+    // reads is the tenth argument and the numbering says so
+    assert!(t.contains("void sub_140001150(u64 arg_1, u64 arg_4) {"), "{t}");
     assert!(
-        t.contains("// the body reads 1 stack argument (arg_5), so this function takes at least 6 parameters"),
+        t.contains("// the body reads 1 stack argument (arg_a), so this function takes at least 10 parameters"),
         "the stack argument is read but not declared anywhere: {t}"
     );
+    assert!(t.contains("// parameters: arg_1 (rcx), arg_4 (r9) read before this function writes them"), "{t}");
 }
 
 #[test]

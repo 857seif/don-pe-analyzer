@@ -1919,7 +1919,8 @@ fn main() -> Result<()> {
             let funcs = d.discover(2000);
             let one = if all { None } else { Some(pick(&d, &funcs, &func)?) };
             let chosen: Vec<&disasm::Function> = if all { funcs.iter().collect() } else { vec![one.as_ref().unwrap()] };
-            for f in chosen { println!("{}", pseudo::render(&d, f)); }
+            let sigs = pseudo::signatures(&d, &funcs);
+            for f in chosen { println!("{}", pseudo::render_with(&d, f, &sigs)); }
         }
         Cmd::Packers => {
             let hits = packers::detect(&p);
