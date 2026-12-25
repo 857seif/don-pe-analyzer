@@ -177,10 +177,14 @@ pub fn inflate_at(src: &[u8], dst_len: usize, image: &[u8], dest: usize) -> Resu
         if backsize <= 0 {
             return Err(format!("Petite: a back-reference of {backsize} byte(s) is not a length"));
         }
-        let start = out.len() as i64 + backbytes;
+        let start = (out.len() as i64)
+            .checked_add(backbytes)
+            .ok_or_else(|| "Petite: a back distance that cannot be represented is refused rather than wrapped".to_string())?;
         // The read may land anywhere in the image, but not before its start; a
         // read past what the image holds is caught byte by byte below.
-        let abs_start = start + dest as i64;
+        let abs_start = start
+            .checked_add(dest as i64)
+            .ok_or_else(|| "Petite: a back-reference that cannot be represented is refused rather than wrapped".to_string())?;
         if abs_start < 0 {
             return Err(format!("Petite: a back-reference of {backbytes} reaches outside the image"));
         }
@@ -190,12 +194,21 @@ pub fn inflate_at(src: &[u8], dst_len: usize, image: &[u8], dest: usize) -> Resu
         // the same either way and the ones past it are not this stream's output.
         let n = (backsize as usize).min(size);
         for i in 0..n {
-            let at = start as usize + i;
-            let v = if at < out.len() {
-                out[at]
+            let at = start + i as i64;
+            let v = if at >= 0 && (at as usize) < out.len() {
+                out[at as usize]
             } else {
-                let abs = dest + at;
-                match image.get(abs) {
+                // A reference that reaches back before this record's output is
+                // read from the image, where the stub's own copy of the packed
+                // data still sits. One that reaches before the image itself is
+                // refused rather than wrapped.
+                let abs = (dest as i64).checked_add(at).ok_or_else(|| {
+                    "Petite: a back-reference that cannot be represented is refused rather than wrapped".to_string()
+                })?;
+                if abs < 0 {
+                    return Err(format!("Petite: a back-reference of {backbytes} reaches outside the image"));
+                }
+                match image.get(abs as usize) {
                     Some(b) => *b,
                     None => {
                         return Err(format!(
@@ -266,6 +279,24 @@ mod tests {
         let stream = [0x41, 0b1000_0000];
         let e = inflate(&stream, 8).unwrap_err();
         assert!(e.contains("image"), "{e}");
+    }
+
+    #[test]
+    fn no_stream_panics_the_decoder() {
+        // A back-reference whose distance cannot be represented used to overflow
+        // in release builds and panic in debug ones. Any stream, however broken,
+        // has to come back as a value or an error.
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..64 {
+            let mut s = Vec::with_capacity(64);
+            for _ in 0..64 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                s.push((seed >> 16) as u8);
+            }
+            let image = vec![0u8; 0x2000];
+            let _ = inflate_at(&s, 0x800, &image, 0x400);
+            let _ = inflate_at(&s, 0x40, &image, 0);
+        }
     }
 
     #[test]
@@ -491,6 +522,20 @@ fn decode_at(file: &[u8], p: &crate::pe_info::Parsed, table_at: usize) -> Result
     if sections.is_empty() {
         return Err("Petite: the table has no compressed record, so nothing is claimed".into());
     }
+    // Each record's claimed size is the space from its own RVA to the end of the
+    // original section, which is what the stub's own copy does. Once a build
+    // splits one section into several pieces those claims overlap, and a PE
+    // cannot: the lookup for an RVA would find the first piece and stop, which
+    // made the entry point in a later piece look like it had no file data. Clamp
+    // each piece to where the next one starts.
+    sections.sort_by_key(|s| s.rva);
+    for i in 0..sections.len().saturating_sub(1) {
+        let next = sections[i + 1].rva;
+        let cur = sections[i].rva;
+        if next > cur {
+            sections[i].vsz = sections[i].vsz.min(next - cur).max(sections[i].len as u32);
+        }
+    }
     let (inside, outside) = count_calls(&image, &sections);
     // The table has to have produced code, not just bytes: a record walk over a
     // file that is not Petite-packed can inflate something and still be wrong.
@@ -511,27 +556,23 @@ fn decode_at(file: &[u8], p: &crate::pe_info::Parsed, table_at: usize) -> Result
 /// noise. Targets are checked against every decoded section, because code calls
 /// into the ones after it.
 fn count_calls(image: &[u8], sections: &[PetiteSection]) -> (usize, usize) {
-    let (mut inside, mut outside) = (0usize, 0usize);
+    let mut inside = 0usize;
+    let mut outside = 0usize;
     for s in sections.iter().min_by_key(|s| s.rva) {
         let start = s.rva as usize;
-        let end = start + s.len;
-        let mut i = start;
-        while i + 5 <= end {
-            let op = image[i];
-            if op == 0xe8 || op == 0xe9 {
-                let rel = i32::from_le_bytes([image[i + 1], image[i + 2], image[i + 3], image[i + 4]]);
-                let target = i as i64 + 5 + rel as i64;
-                let lands = sections
-                    .iter()
-                    .any(|t| target >= t.rva as i64 && target < t.rva as i64 + t.len as i64);
-                if lands {
-                    inside += 1;
-                } else {
-                    outside += 1;
-                }
-                i += 5;
+        let end = (start + s.len).min(image.len());
+        // Decoded instructions, not a byte scan: an immediate that happens to
+        // hold E8 or E9 is not a call, and counting those bytes as calls is what
+        // made a correct decode of the 2.2 samples measure 0.380 instead of
+        // 0.711. The sweep is the same one `code_shape` uses.
+        for target in crate::code_shape::relative_targets(&image[start..end], start as u64) {
+            let lands = sections
+                .iter()
+                .any(|t| target >= t.rva as u64 && target < t.rva as u64 + t.len as u64);
+            if lands {
+                inside += 1;
             } else {
-                i += 1;
+                outside += 1;
             }
         }
     }
@@ -713,6 +754,13 @@ pub fn rebuild(file: &[u8], d: &PetiteDecode) -> Result<PetiteRebuild, String> {
         plan.push((cursor, raw_size, s.len));
         cursor += raw_size;
     }
+    // The stub records the original entry point in its own first instructions.
+    // Where that read lands inside a section this rebuild writes, it is the entry
+    // point; where it does not, the start of the first decoded section is stated
+    // as a placement instead.
+    let recovered = entry_from_stub(file)
+        .filter(|r| secs.iter().any(|s| *r >= s.rva && (*r - s.rva) < s.vsz.max(s.len as u32)));
+    let entry = recovered.unwrap_or(secs[0].rva);
     let mut out = vec![0u8; cursor];
     out[..sec_tab].copy_from_slice(&file[..sec_tab]);
     out[lfanew + 6..lfanew + 8].copy_from_slice(&(secs.len() as u16).to_le_bytes());
@@ -728,6 +776,7 @@ pub fn rebuild(file: &[u8], d: &PetiteDecode) -> Result<PetiteRebuild, String> {
             s.rva as usize >= va && (s.rva as usize) < va + vs.max(1)
         });
         let mut named = false;
+        let mut covering_flags: Option<u32> = None;
         if let Some(k) = covering {
             let e = sec_tab + k * 40;
             // a packed section often has no name left; give it the one its
@@ -737,12 +786,24 @@ pub fn rebuild(file: &[u8], d: &PetiteDecode) -> Result<PetiteRebuild, String> {
                 out[at..at + 8].copy_from_slice(&file[e..e + 8]);
             }
             let ch = u32::from_le_bytes([file[e + 36], file[e + 37], file[e + 38], file[e + 39]]);
+            covering_flags = Some(ch);
             put32(&mut out, at + 36, ch);
         }
+        // A section the packer split out of one executable original section is
+        // code, and it has to stay executable: the original entry point lands in
+        // one of the later pieces, not in the first. A name is only a label, so
+        // an unnamed piece keeps its covering section's flags instead of being
+        // demoted to data.
+        let holds_entry = entry >= s.rva && (entry - s.rva) < s.len as u32;
         if !named {
-            let name: &[u8] = if i == 0 { b".text\0\0\0" } else { b".data\0\0\0" };
+            let name: &[u8] = if i == 0 || holds_entry { b".text\0\0\0" } else { b".data\0\0\0" };
             out[at..at + 8].copy_from_slice(name);
-            put32(&mut out, at + 36, if i == 0 { 0x6000_0020 } else { 0xC000_0040 });
+            let flags = covering_flags.unwrap_or(if i == 0 { 0x6000_0020 } else { 0xC000_0040 });
+            put32(&mut out, at + 36, flags);
+        }
+        if holds_entry {
+            let ch = u32::from_le_bytes([out[at + 36], out[at + 37], out[at + 38], out[at + 39]]);
+            put32(&mut out, at + 36, ch | 0x2000_0020);
         }
         put32(&mut out, at + 8, s.vsz);
         put32(&mut out, at + 12, s.rva);
@@ -757,13 +818,6 @@ pub fn rebuild(file: &[u8], d: &PetiteDecode) -> Result<PetiteRebuild, String> {
         .max()
         .unwrap_or(sect_align);
     put32(&mut out, opt + 56, size_of_image as u32);
-    // The stub records the original entry point in its own first instructions.
-    // Where that read lands inside a section this rebuild wrote, it is the entry
-    // point; where it does not, the start of the first decoded section is stated
-    // as a placement instead.
-    let recovered = entry_from_stub(file)
-        .filter(|r| secs.iter().any(|s| *r >= s.rva && (*r - s.rva) < s.vsz.max(s.len as u32)));
-    let entry = recovered.unwrap_or(secs[0].rva);
     put32(&mut out, opt + 16, entry);
     Ok(PetiteRebuild { bytes: out, entry_rva: entry, entry_confirmed: recovered.is_some(), sections: secs.len() })
 }

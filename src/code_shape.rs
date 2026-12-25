@@ -127,6 +127,33 @@ pub fn sweep(code: &[u8], base: u64) -> CodeShape {
     }
 }
 
+/// The targets of every relative `call` and `jmp` a decoded sweep of `code`
+/// finds, with `code` starting at `base`.
+///
+/// A byte scan for `E8`/`E9` is not the same measurement: an immediate or a
+/// table entry that happens to hold those bytes is not an instruction, and on
+/// the Petite 2.2 samples those bytes outnumber the real calls badly enough to
+/// drag a containment figure from 0.711 down to 0.380. Codecs that ask how many
+/// targets land inside a decoded range should ask this, not a byte scan.
+pub fn relative_targets(code: &[u8], base: u64) -> Vec<u64> {
+    let mut dec = Decoder::with_ip(32, code, base, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    let mut out = Vec::new();
+    while dec.can_decode() {
+        dec.decode_out(&mut insn);
+        if insn.is_invalid() {
+            continue;
+        }
+        let flow = insn.flow_control();
+        if (flow == FlowControl::Call || flow == FlowControl::UnconditionalBranch || flow == FlowControl::ConditionalBranch)
+            && (insn.op0_kind() == OpKind::NearBranch32 || insn.op0_kind() == OpKind::NearBranch16)
+        {
+            out.push(insn.near_branch_target());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

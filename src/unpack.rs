@@ -3612,7 +3612,7 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                             .map(|s| format!("{:#x} ({} bytes, {:#x} claimed)", s.rva, s.len, s.vsz))
                             .collect();
                         let mut text = format!(
-                            "Petite: sections decoded from the file, nothing run\n  record table: file offset {:#x}, {} section(s) and {} stored block(s)\n  decoded sections: {}\n  containment: {} of {} E8/E9 rel32 targets land inside a decoded section ({:.1}%)\n  written: {dst} ({} bytes), and it re-parses: {} section(s), entry RVA {:#x}, {} import(s)",
+                            "Petite: sections decoded from the file, nothing run\n  record table: file offset {:#x}, {} section(s) and {} stored block(s)\n  decoded sections: {}\n  containment: {} of {} relative call and jump targets land inside a decoded section ({:.1}%)\n  written: {dst} ({} bytes), and it re-parses: {} section(s), entry RVA {:#x}, {} import(s)",
                             d.table_at,
                             d.sections.len(),
                             d.stored_blocks,

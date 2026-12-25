@@ -138,14 +138,22 @@ stub loads its base and points at the table with `lea edx, [eax + disp32]`, and
 that displacement is 0x1b8 in the build the reference was written against and
 0x178 in both Petite 2.2 samples. Every `lea r32, [r32 + disp32]` in the stub
 section is a candidate, the reference's 0x1b8 is kept as the last one, and a
-candidate is used only if the table it points at decodes. With that, both 2.2
-samples walk their tables - three records and one stored block, and four and
-two - and decode real code, but containment comes out at 0.380 and 0.323
-against the 0.70 gate, so neither is written out as a decode yet. Of the 748
-`E8`/`E9` targets in the first sample's decoded code that land outside the
-decoded bytes, 354 point into 0x10000 to 0x1ffff, past the last record's end at
-0x156e4 and inside the 0xd9000 the stub claims for that section, which is what
-the next measurement has to explain.
+candidate is used only if the table it points at decodes. With that, all three
+real files decode end to end and are written out: the two 2.2 samples at 86.2%
+and 84.0% containment and the third at 89.6%, each rebuilt image re-parsing with
+its entry point recovered from the stub's own instructions.
+
+Getting there took three measurements, not a lowered gate. Containment was
+counting a byte scan for `E8`/`E9`, so an immediate that happens to hold those
+bytes counted as a call and the same decode measured 0.380 and 0.323 on the 2.2
+samples where a decoded sweep gives 0.711 and 0.627; `code_shape::relative_targets`
+is now what both the codec and the shape gate use. Each record claims the space
+from its RVA to the end of the original section, so once a build splits one
+section into several pieces those claims overlap and the lookup for the entry
+point's RVA found the first piece, which has no file data there; the rebuild
+clamps each piece to where the next one starts. And a piece that holds the
+recovered entry point is now marked executable and named `.text` instead of
+being demoted to data.
 
 `petite_unpack::tail` still reads the reference's two magic words, and on these
 builds they are not where the reference looks, so the codec's own rebuild keeps
