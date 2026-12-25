@@ -104,7 +104,6 @@ jobs:
           set -euo pipefail
           mkdir -p out
           cp target/release/don target/release/don-gui out/
-          cp README.md CHANGELOG.md NOTICE LICENSE out/
           ( cd out && zip -r "../don-${{ matrix.target }}.zip" . )
           mv "don-${{ matrix.target }}.zip" out/
 
@@ -114,7 +113,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item target/release/don.exe, target/release/don-gui.exe out/
-          Copy-Item README.md, CHANGELOG.md, NOTICE, LICENSE out/
           Compress-Archive -Path out/* -DestinationPath "don-${{ matrix.target }}.zip" -Force
           # The name the posts already link to: one exe at the top level.
           Compress-Archive -Path out/don.exe -DestinationPath don.zip -Force
