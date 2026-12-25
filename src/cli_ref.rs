@@ -52,6 +52,7 @@ pub const COMMANDS: &[CliCmd] = &[
     CliCmd { name: "switches", args: "", desc: "Jump-table / switch-table recovery", cat: "Code" },
     CliCmd { name: "deadcode", args: "", desc: "Executable bytes no discovered function covers", cat: "Code" },
     CliCmd { name: "emulate", args: "[--steps N] [--trace] [--dump VA:LEN] [--watch-addr VA]", desc: "Interpreted mini-VM + fake Windows API layer (never runs natively)", cat: "Code" },
+    CliCmd { name: "anti-analysis", args: "[--steps N] [--list]", desc: "Run the file twice, answering anti-debug/anti-VM checks as an analysed process and as a clean machine, and compare the two runs: which checks fired, what each returned, where they diverge", cat: "Dynamic" },
     // Detection
     CliCmd { name: "packed", args: "", desc: "Packed/encrypted heuristics with reasons", cat: "Detection" },
     CliCmd { name: "packers", args: "", desc: "Packer/protector detection (UPX, Themida, VMProtect, ...)", cat: "Detection" },

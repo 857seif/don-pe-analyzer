@@ -388,6 +388,23 @@ enum Cmd {
         /// the report says when the ring dropped history.
         #[arg(long, value_name = "N")]
         prov_depth: Option<usize>,
+        /// answer anti-debug and anti-VM checks as a clean machine (on, the
+        /// default) or as an analysed process (off), so a sample that detects
+        /// analysis still runs. `anti-analysis` runs both and compares them.
+        #[arg(long, value_name = "on|off", default_value = "on", value_parser = ["on", "off"])]
+        anti_analysis: String,
+    },
+    /// Run the file twice - once answering anti-debug and anti-VM checks as an
+    /// analysed process, once as a clean machine - and compare them: which
+    /// checks fired, what each run returned, and where the runs diverge. Same
+    /// emulator, same steps, nothing executed natively
+    AntiAnalysis {
+        /// max instructions each run may execute
+        #[arg(long, default_value_t = 1_000_000)]
+        steps: u64,
+        /// print the patch table and exit without running the file
+        #[arg(long)]
+        list: bool,
     },
     /// Try to decode an unknown payload automatically: compression (zlib, gzip,
     /// raw deflate, LZMA), base64/hex, single-byte and repeating-key XOR (including
@@ -2156,7 +2173,7 @@ fn main() -> Result<()> {
                 Err(e) => { println!("{e}"); std::process::exit(1); }
             }
         }
-        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump, watch_addr, watch_reg, watch_stop, prov_depth } => {
+        Cmd::Emulate { steps, trace, trace_at, trace_copy, asm, dump, watch_addr, watch_reg, watch_stop, prov_depth, anti_analysis } => {
             let at = match trace_at.as_deref() {
                 Some(spec) => Some(parse_addr(spec).ok_or_else(|| anyhow::anyhow!("--trace-at needs a hex address, got {spec}"))?),
                 None => None,
@@ -2181,6 +2198,7 @@ fn main() -> Result<()> {
                 return Err(anyhow::anyhow!("--watch-stop needs --watch-addr"));
             }
             let mut e = emu::Emu::load(&p, steps).map_err(|e| anyhow::anyhow!("emulator: {e}"))?;
+            e = e.with_anti_analysis(anti_analysis == "on");
             if trace || at.is_some() {
                 e = e.with_trace(true, None).with_trace_max(256).with_trace_at(at);
             }
@@ -2216,6 +2234,31 @@ fn main() -> Result<()> {
                 if let Some(i) = watch_reg {
                     print_reg_watch(&r, i);
                 }
+            }
+        }
+        Cmd::AntiAnalysis { steps, list } => {
+            if list {
+                print!("{}", don::antianalysis::table_text());
+                return Ok(());
+            }
+            let off = emu::Emu::load(&p, steps)
+                .map_err(|e| anyhow::anyhow!("emulator: {e}"))?
+                .with_anti_analysis(false)
+                .run();
+            let on = emu::Emu::load(&p, steps)
+                .map_err(|e| anyhow::anyhow!("emulator: {e}"))?
+                .with_anti_analysis(true)
+                .run();
+            if cli.json {
+                let doc = json!({
+                    "unpatched": off,
+                    "patched": on,
+                    "comparison": don::antianalysis::compare_text(&off, &on),
+                    "patches": don::antianalysis::PATCHES,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc)?)
+            } else {
+                print!("{}", don::antianalysis::compare_text(&off, &on));
             }
         }
         Cmd::Diff { other } => {

@@ -825,6 +825,9 @@ struct App {
     cmp_b: Option<String>,
     // sandbox tab
     emu_steps: String,
+    /// answer anti-debug and anti-VM checks as a clean machine (on) or as an
+    /// analysed process (off), the same switch `emulate --anti-analysis` has
+    emu_patch: bool,
     emu_filter: String,
     emu_cat: String,
     emu_out: Option<Result<emu::EmuReport, String>>,
@@ -995,6 +998,7 @@ impl App {
             rules_yara_out: None,
             rules_yara_pending: None,
             emu_steps: "1000000".into(),
+            emu_patch: true,
             emu_filter: String::new(),
             emu_cat: "all".into(),
             emu_out: None,
@@ -4437,12 +4441,14 @@ impl App {
         self.emu_note = note;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.emu_cancel = Some(cancel.clone());
+        let patches = self.emu_patch;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let r = std::fs::read(&file)
                 .map_err(|e| e.to_string())
                 .and_then(|b| pe_info::parse(b).map_err(|e| e.to_string()))
                 .and_then(|p| emu::Emu::load(&p, steps))
+                .map(|e| e.with_anti_analysis(patches))
                 .map(|mut e| { e.set_cancel(cancel); e.run() });
             let _ = tx.send(r);
         });
@@ -4464,6 +4470,8 @@ impl App {
             heading(ui, "Sandbox (mini VM)");
             ui.label(RichText::new("steps:").size(12.0).color(muted()));
             ui.add(egui::TextEdit::singleline(&mut self.emu_steps).desired_width(90.0));
+            ui.checkbox(&mut self.emu_patch, "anti-analysis patches")
+                .on_hover_text("on: every anti-debug and anti-VM check is answered the way a clean machine answers, so a sample that detects analysis still runs. off: the analysed-process answers, so the report shows the checks firing. The report names every check either way.");
             let running = self.emu_pending.is_some();
             if ui.add_enabled(!running, egui::Button::new(if running { "running\u{2026}" } else { "\u{25b6}  emulate" })).clicked() {
                 self.emu_out = None;
@@ -4525,6 +4533,19 @@ impl App {
                             ui.label(RichText::new(s).size(12.5).color(col));
                         }
                     });
+                    if !r.anti_analysis.is_empty() {
+                        card(ui, |ui| {
+                            card_title(ui, "shield", if r.anti_analysis_patched { "Anti-analysis checks (answered as a clean machine)" } else { "Anti-analysis checks (answered as an analysed process)" }, Some(r.anti_analysis.len()));
+                            for h in &r.anti_analysis {
+                                let col = match h.modelled {
+                                    crate::antianalysis::Modelled::Yes => fg(),
+                                    crate::antianalysis::Modelled::NotMeasured => WARN,
+                                };
+                                wrap_mono(ui, &format!("[{}] {}: {} -> {} [{}]", h.step, h.id, h.check, h.returned, h.modelled.label()), 11.5, col);
+                            }
+                            ui.label(RichText::new("not measured means the emulator cannot produce this value: it is a gap, not a pass. `don <file> anti-analysis` runs the file both ways and compares them.").size(11.0).italics().color(muted()));
+                        });
+                    }
                     if !r.chains.is_empty() {
                         card(ui, |ui| {
                             card_title(ui, "warn", "Behavior chains (multi-step patterns)", Some(r.chains.len()));

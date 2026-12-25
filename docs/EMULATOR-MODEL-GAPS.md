@@ -124,3 +124,39 @@ would be inventing a value the stub never asked for. Modelling the frame above
 does not change this entry: the recorded read is at 0x1ffd20, under the initial
 pointer, so it is a slot the frame never covered and the walk that reached it is
 still the sample's.
+
+## Anti-debug and anti-VM checks
+
+What we do: every check in the patch set (`src/antianalysis.rs`) has two answers,
+and a run uses one of them. The unpatched answer is what an analysed process
+gives - the debugger is visible, the machine is a virtual one - and the patched
+answer is what a clean machine gives. `emulate` uses the patched answers by
+default, so a sample that detects analysis still runs; `emulate
+--anti-analysis off` uses the unpatched ones, and `anti-analysis` runs both and
+compares them. The values the patch set owns are written before the first
+instruction: the PEB's `BeingDebugged` byte and `NtGlobalFlag` (at +0x68 in a
+32-bit process, +0xBC in a 64-bit one), and the heap header's `Flags` and
+`ForceFlags`. A read of one of those slots is reported as a check that fired, so
+a sample that reads the PEB directly is not invisible to the report.
+
+What Windows does: a debugged process has `BeingDebugged` set to 1 and
+`NtGlobalFlag` carrying 0x70 (FLG_HEAP_ENABLE_TAIL_CHECK |
+FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS); a virtual machine
+answers CPUID leaf 1 with bit 31 of ecx set and leaf 0x40000000 with its vendor
+string. The values here follow those definitions. The timing rates are a model,
+not a measurement: a single-stepping debugger's overhead grows with the
+instruction count, and the model makes the emulator's clocks grow faster when the
+patches are off, so a delta check sees the shape it is looking for. The report
+prints the delta the sample measured next to the rate that produced it.
+
+What it changes: a sample that would exit on the first check keeps running, and
+the report says which checks it asked and what it got, so the analyst can tell a
+sample that never checks from one that checked and was satisfied.
+
+What it does not do: the SMBIOS table behind `GetSystemFirmwareTable`, the
+SetupAPI device stack, WMI, the toolhelp process list and the
+`OutputDebugString` last-error trick are not modelled. Each is listed as `not
+measured` in the patch table and in every report that touches it, because a
+value the emulator cannot produce must read as a gap, never as a clean answer.
+`docs/ANTI-ANALYSIS.md` is the full page: every check with both answers, the
+artifact table, the not-measured list, and how to read a comparison.

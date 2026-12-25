@@ -43,6 +43,7 @@ pub mod keyscan;
 pub mod deobf;
 pub mod stackstr;
 pub mod unpack;
+pub mod antianalysis;
 pub mod emu;
 pub mod fsg_unpack;
 pub mod pecompact_unpack;

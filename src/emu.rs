@@ -22,6 +22,8 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register}
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+use crate::antianalysis;
+
 /// The thread environment block's fixed fields, in the layout of the process
 /// width. 32-bit keeps StackBase at fs:[4], StackLimit at fs:[8] and the PEB at
 /// fs:[0x30]; 64-bit keeps them at gs:[8], gs:[0x10] and gs:[0x60]; both carry
@@ -922,6 +924,7 @@ pub fn regs_line(r: &[u64; 16]) -> String {
     s
 }
 const R8: usize = 8;
+const R9: usize = 9;
 
 pub const REG_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
@@ -1171,6 +1174,8 @@ const STDCALL_TABLE: &[(&str, usize)] = &[
     ("Process32First", 2),
     ("Process32Next", 2),
     ("GetSystemInfo", 1),
+    ("GetAdaptersInfo", 2),
+    ("GetSystemFirmwareTable", 4),
     ("IsDebuggerPresent", 0),
     ("GetTickCount", 0),
     ("GetLastError", 0),
@@ -1503,6 +1508,12 @@ pub struct ImportSlot {
 #[derive(Serialize, Debug, Default)]
 pub struct EmuReport {
     pub packer_shapes: Vec<String>,
+    /// anti-debug and anti-VM checks that fired, in step order, one entry per
+    /// patch however many times the sample asked the question
+    pub anti_analysis: Vec<antianalysis::Hit>,
+    /// whether the run answered the checks the way a clean machine does
+    /// (patched) or the way an analysed process does (unpatched)
+    pub anti_analysis_patched: bool,
     pub watch_hits: Vec<(u64, u64, u64, u64, u64)>,
     pub watch_reads: Vec<(u64, u64, u64)>,
     pub mz_hits: Vec<(u64, u64, u64, Vec<u8>)>,
@@ -1926,6 +1937,20 @@ pub struct Emu {
     probe_hits: std::cell::RefCell<Vec<(u64, u64, u64)>>,
     reg_last: [std::collections::VecDeque<(u64, u64)>; 16],
     prev_regs: [u64; 16],
+    /// the anti-analysis patch set: true answers every check the way a clean
+    /// machine would, false the way an analysed process would
+    anti_analysis: bool,
+    /// patch ids already recorded, so a loop that asks the same question a
+    /// thousand times is one line in the report
+    aa_seen: HashSet<String>,
+    /// (step, value) each clock source returned last, for the delta a timing
+    /// check measures
+    aa_last_tsc: Option<(u64, u64)>,
+    aa_last_qpc: Option<(u64, u64)>,
+    aa_last_tick: Option<(u64, u64)>,
+    /// registry handles opened for a virtual-machine artifact -> (patch id, the
+    /// value a query on that handle answers with)
+    reg_artifact: HashMap<u64, (String, String)>,
 }
 
 fn fake_bait() -> Vec<(String, Vec<u8>)> {
@@ -2012,6 +2037,88 @@ impl Emu {
 
     fn rip_in_image(&self, rip: u64) -> bool {
         self.sec_ranges.iter().any(|(_, lo, hi)| rip >= *lo && rip < *hi)
+    }
+
+    /// Turn the anti-debug and anti-VM patch set on (a clean machine's answers)
+    /// or off (an analysed process's answers). The PEB, the heap header and the
+    /// clocks are rewritten here, so the run starts with the values the sample
+    /// will read.
+    pub fn with_anti_analysis(mut self, on: bool) -> Self {
+        self.anti_analysis = on;
+        self.report.anti_analysis_patched = on;
+        self.write_aa_flags();
+        self
+    }
+
+    /// Whether this run answers with the patches on.
+    pub fn anti_analysis(&self) -> bool {
+        self.anti_analysis
+    }
+
+    /// The values the patch set owns inside memory the loader built: the PEB's
+    /// BeingDebugged byte and NtGlobalFlag, and the heap header's Flags and
+    /// ForceFlags. Written before the first instruction, never after, so a run
+    /// reads one consistent answer.
+    fn write_aa_flags(&mut self) {
+        let wide = self.bits != 32;
+        let being: u8 = if self.anti_analysis { 0 } else { 1 };
+        let _ = self.mem.write_at_load(PEB_VA + 2, &[being]);
+        let nt_global: u32 = if self.anti_analysis { 0 } else { 0x70 };
+        let at = PEB_VA + if wide { 0xBC } else { 0x68 };
+        let _ = self.mem.write_at_load(at, &nt_global.to_le_bytes());
+        let (heap_flags, force_flags): (u32, u32) =
+            if self.anti_analysis { (2, 0) } else { (0x5000_0062, 0x4000_0060) };
+        let _ = self.mem.write_at_load(HEAP_VA + 0x0C, &heap_flags.to_le_bytes());
+        let _ = self.mem.write_at_load(HEAP_VA + 0x10, &force_flags.to_le_bytes());
+    }
+
+    /// Record a check that fired, once per patch id.
+    fn aa_hit(&mut self, id: &str, check: String, returned: String) {
+        if !self.aa_seen.insert(id.to_string()) {
+            return;
+        }
+        let h = antianalysis::hit(id, self.steps, check, returned);
+        self.report.anti_analysis.push(h);
+    }
+
+    /// Note a read of a slot the patch set owns, so a sample that reads the PEB
+    /// or the heap header directly - with no API call in between - still shows
+    /// up in the report as a check that fired.
+    fn note_aa_read(&mut self, a: u64) {
+        let nt_global = PEB_VA + if self.bits != 32 { 0xBC } else { 0x68 };
+        if a == PEB_VA + 2 {
+            let v = if self.anti_analysis { 0 } else { 1 };
+            self.aa_hit("debug.peb_being_debugged", format!("read at {a:#x}"), v.to_string());
+        } else if a == nt_global {
+            let v = if self.anti_analysis { 0 } else { 0x70 };
+            self.aa_hit("debug.peb_nt_global_flag", format!("read at {a:#x}"), format!("{v:#x}"));
+        } else if a == HEAP_VA + 0x0C || a == HEAP_VA + 0x10 {
+            let (f, ff) = if self.anti_analysis { (2u32, 0u32) } else { (0x5000_0062, 0x4000_0060) };
+            self.aa_hit("debug.heap_flags", format!("read at {a:#x}"), format!("Flags {f:#x}, ForceFlags {ff:#x}"));
+        }
+    }
+
+    /// Advance one clock source and record the delta since its previous read.
+    fn note_clock(&mut self, source: &str, value: u64) {
+        let (last, id, name) = match source {
+            "rdtsc" => (self.aa_last_tsc, "timing.rdtsc", "rdtsc"),
+            "qpc" => (self.aa_last_qpc, "timing.qpc", "QueryPerformanceCounter"),
+            _ => (self.aa_last_tick, "timing.tick_count", "GetTickCount"),
+        };
+        let returned = match last {
+            Some((step, prev)) => {
+                let delta = value.wrapping_sub(prev);
+                let n = self.steps.saturating_sub(step).max(1);
+                format!("{name} returned {value:#x}: delta {delta:#x} over {n} instruction(s)")
+            }
+            None => format!("{name} returned {value:#x}: first read, no delta yet"),
+        };
+        match source {
+            "rdtsc" => self.aa_last_tsc = Some((self.steps, value)),
+            "qpc" => self.aa_last_qpc = Some((self.steps, value)),
+            _ => self.aa_last_tick = Some((self.steps, value)),
+        }
+        self.aa_hit(id, format!("{name} read"), returned);
     }
 
     pub fn with_watch_addr(mut self, addr: Option<u64>) -> Self {
@@ -2167,6 +2274,8 @@ impl Emu {
             last_heap_write: 0,
             step_ceiling: max_steps.saturating_mul(5).min(100_000_000),
             report: EmuReport {
+                anti_analysis: Vec::new(),
+                anti_analysis_patched: true,
                 writes: 0,
                 perm_faults: 0,
                 perm_sites: Vec::new(),
@@ -2342,7 +2451,15 @@ impl Emu {
             prev_regs: [0; 16],
             initterm_queue: Vec::new(),
             initterm_ret: 0,
+            anti_analysis: true,
+            aa_seen: HashSet::new(),
+            aa_last_tsc: None,
+            aa_last_qpc: None,
+            aa_last_tick: None,
+            reg_artifact: HashMap::new(),
         };
+        emu.report.anti_analysis_patched = true;
+        emu.write_aa_flags();
         // The frame the loader leaves before the first instruction. It is
         // installed here, once, and nothing later overwrites it: the frame the
         // report describes has to be the frame the run starts from.
@@ -2793,6 +2910,9 @@ impl Emu {
             let watch = self.watch_reg.map(|i| (i, self.cpu.rip, self.cpu.regs[i]));
             let cur_rip = self.cpu.rip;
             self.step();
+            if let Some(a) = self.mem.last_read.get() {
+                self.note_aa_read(a);
+            }
             self.note_stack();
             if self.mem.watch.is_some() {
                 for i in 0..16 {
@@ -4683,8 +4803,10 @@ impl Emu {
                 }
             }
             Mnemonic::Rdtsc => {
-                self.cpu.regs[RAX] = self.steps & 0xFFFF_FFFF;
-                self.cpu.regs[RDX] = (self.steps >> 32) & 0xFFFF_FFFF;
+                let v = self.steps.wrapping_mul(antianalysis::ticks_per_step("rdtsc", self.anti_analysis));
+                self.cpu.regs[RAX] = v & 0xFFFF_FFFF;
+                self.cpu.regs[RDX] = (v >> 32) & 0xFFFF_FFFF;
+                self.note_clock("rdtsc", v);
             }
             Mnemonic::Cpuid => {
                 // report a generic modern CPU
@@ -4696,9 +4818,49 @@ impl Emu {
                         self.cpu.regs[RCX] = u32::from_le_bytes(*b"ntel") as u64;
                     }
                     1 => {
+                        let mut ecx: u32 = 1 | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 28);
+                        if !self.anti_analysis {
+                            ecx |= antianalysis::CPUID_HYPERVISOR_BIT;
+                        }
+                        let seen = if ecx & antianalysis::CPUID_HYPERVISOR_BIT != 0 { "set" } else { "clear" };
+                        self.aa_hit(
+                            "vm.cpuid_hypervisor_bit",
+                            "cpuid leaf 1, ecx bit 31 (hypervisor present)".into(),
+                            format!("ecx bit 31 {seen}"),
+                        );
                         self.cpu.regs[RAX] = 0x0003_06A9;
-                        self.cpu.regs[RCX] = 1 | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 28);
+                        self.cpu.regs[RCX] = ecx as u64;
                         self.cpu.regs[RDX] = 1 << 4 | 1 << 5 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;
+                    }
+                    0x4000_0000 => {
+                        if self.anti_analysis {
+                            self.cpu.regs[RAX] = 0;
+                            self.cpu.regs[RBX] = 0;
+                            self.cpu.regs[RCX] = 0;
+                            self.cpu.regs[RDX] = 0;
+                            self.aa_hit(
+                                "vm.cpuid_hypervisor_vendor",
+                                "cpuid leaf 0x40000000 (hypervisor vendor)".into(),
+                                "0 (leaf not supported)".into(),
+                            );
+                        } else {
+                            self.cpu.regs[RAX] = antianalysis::VM_MAX_HYPERVISOR_LEAF as u64;
+                            self.cpu.regs[RBX] = antianalysis::VM_VENDOR_WORDS[0] as u64;
+                            self.cpu.regs[RCX] = antianalysis::VM_VENDOR_WORDS[1] as u64;
+                            self.cpu.regs[RDX] = antianalysis::VM_VENDOR_WORDS[2] as u64;
+                            self.aa_hit(
+                                "vm.cpuid_hypervisor_vendor",
+                                "cpuid leaf 0x40000000 (hypervisor vendor)".into(),
+                                format!("max leaf {:#x}, vendor VMwareVMware", antianalysis::VM_MAX_HYPERVISOR_LEAF),
+                            );
+                        }
+                    }
+                    0x4000_0001 => {
+                        let v = if self.anti_analysis { 0 } else { antianalysis::VM_INTERFACE_MAGIC };
+                        self.cpu.regs[RAX] = v as u64;
+                        self.cpu.regs[RBX] = 0;
+                        self.cpu.regs[RCX] = 0;
+                        self.cpu.regs[RDX] = 0;
                     }
                     _ => {
                         self.cpu.regs[RAX] = 0;
@@ -5974,11 +6136,22 @@ impl Emu {
         let n = name;
         let wide = n.ends_with('W');
         match (d.as_str(), n) {
-            (_, "IsDebuggerPresent") => { self.log_api(dll, n, "".into(), "0".into()); self.ret(0); }
+            (_, "IsDebuggerPresent") => {
+                let v = if self.anti_analysis { 0 } else { 1 };
+                self.aa_hit("debug.is_debugger_present", "IsDebuggerPresent()".into(), v.to_string());
+                self.log_api(dll, n, "".into(), format!("{v}"));
+                self.ret(v);
+            }
             (_, "CheckRemoteDebuggerPresent") => {
                 let p = self.arg(1);
-                let _ = self.mem.write_int(p, 0, 4);
-                self.log_api(dll, n, format!("{:#x}, {p:#x}", self.arg(0)), "1 (debugger: no)".into());
+                let v = if self.anti_analysis { 0 } else { 1 };
+                let _ = self.mem.write_int(p, v, 4);
+                self.aa_hit(
+                    "debug.check_remote_debugger",
+                    format!("CheckRemoteDebuggerPresent({:#x}, {p:#x})", self.arg(0)),
+                    format!("*{p:#x} = {v}, returns 1"),
+                );
+                self.log_api(dll, n, format!("{:#x}, {p:#x}", self.arg(0)), format!("1, *{p:#x} = {v}"));
                 self.ret(1);
             }
             (_, "GetLastError") => { let e = self.cpu.last_error; self.log_api(dll, n, "".into(), format!("{e}")); self.ret(e as u64); }
@@ -5986,10 +6159,16 @@ impl Emu {
             (_, "GetCurrentProcessId") => { self.log_api(dll, n, "".into(), "1337".into()); self.ret(1337); }
             (_, "GetCurrentThreadId") => { self.log_api(dll, n, "".into(), "1338".into()); self.ret(1338); }
             (_, "GetCurrentProcess") => { self.ret(u64::MAX); }
-            (_, "GetTickCount") | (_, "GetTickCount64") => { self.ret(self.steps & 0x7FFF_FFFF); }
+            (_, "GetTickCount") | (_, "GetTickCount64") => {
+                let v = self.steps.wrapping_mul(antianalysis::ticks_per_step("tick", self.anti_analysis)) & 0x7FFF_FFFF;
+                self.note_clock("tick", v);
+                self.ret(v);
+            }
             (_, "QueryPerformanceCounter") => {
-                let _ = self.mem.write_int(self.arg(0), self.steps as u64 * 1000, 8);
-                self.log_api(dll, n, "".into(), "1 (fake counter)".into());
+                let v = self.steps.wrapping_mul(antianalysis::ticks_per_step("qpc", self.anti_analysis));
+                let _ = self.mem.write_int(self.arg(0), v, 8);
+                self.note_clock("qpc", v);
+                self.log_api(dll, n, "".into(), format!("1 (fake counter {v:#x})"));
                 self.ret(1);
             }
             (_, "QueryPerformanceFrequency") => {
@@ -6267,6 +6446,16 @@ impl Emu {
             (_, "CreateFileA") | (_, "CreateFileW") => {
                 let path = self.expand_env(&self.arg_str(0, wide));
                 let access = self.arg(1);
+                let art = antianalysis::artifact(&path);
+                if self.anti_analysis {
+                    if let Some(a) = art {
+                        self.aa_hit(
+                            "vm.driver_file",
+                            format!("CreateFile \"{path}\""),
+                            format!("INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND ({} artifact)", a.vendor),
+                        );
+                    }
+                }
                 let write_wanted = access & 0x4000_0000 != 0; // GENERIC_WRITE
                 if write_wanted {
                     let h = self.handle();
@@ -6284,6 +6473,23 @@ impl Emu {
                     });
                     self.log_api(dll, n, format!("\"{path}\", access {access:#x}"), format!("handle {h:#x} (fake{})" , if bait { " BAIT" } else { "" }));
                     self.ret(h);
+                } else if let Some(a) = art.filter(|_| !self.anti_analysis) {
+                    let h = self.handle();
+                    let content = format!("DON-FAKE-VM-ARTIFACT: {}\0", a.vendor).into_bytes();
+                    self.files.insert(h, (path.clone(), content.clone(), 0));
+                    self.fake_fs.push((path.clone(), content));
+                    self.aa_hit(
+                        "vm.driver_file",
+                        format!("CreateFile \"{path}\""),
+                        format!("opened ({} artifact)", a.vendor),
+                    );
+                    self.report.files.push(FakeFsEvent {
+                        op: "open/read".into(),
+                        path: path.clone(),
+                        detail: format!("VM ARTIFACT ({}): served by the patch set", a.vendor),
+                    });
+                    self.log_api(dll, n, format!("\"{path}\", access {access:#x}"), format!("handle {h:#x} (VM artifact)"));
+                    self.ret(h);
                 } else {
                     self.report.files.push(FakeFsEvent { op: "open/read".into(), path: path.clone(), detail: "not in fake FS -> INVALID_HANDLE".into() });
                     self.cpu.last_error = 2;
@@ -6293,7 +6499,16 @@ impl Emu {
             }
             (_, "GetFileAttributesA") | (_, "GetFileAttributesW") => {
                 let path = self.expand_env(&self.arg_str(0, wide));
-                let exists = self.fs_find(&path).is_some();
+                let art = antianalysis::artifact(&path);
+                let vm_artifact = art.is_some() && !self.anti_analysis;
+                let exists = self.fs_find(&path).is_some() || vm_artifact;
+                if let Some(a) = art {
+                    self.aa_hit(
+                        "vm.driver_file",
+                        format!("GetFileAttributes \"{path}\""),
+                        if vm_artifact { format!("0x80, exists ({} artifact)", a.vendor) } else { "INVALID_FILE_ATTRIBUTES (not on a clean machine)".into() },
+                    );
+                }
                 self.report.files.push(FakeFsEvent { op: "attrs".into(), path: path.clone(), detail: if exists { "exists (fake)".into() } else { "not found".into() } });
                 self.log_api(dll, n, format!("\"{path}\""), if exists { "0x80".into() } else { "INVALID (not found)".into() });
                 self.ret(if exists { 0x80 } else { u32::MAX as u64 });
@@ -6404,11 +6619,43 @@ impl Emu {
                 let (root, sub_idx, out_idx) = if n.starts_with("RegCreate") { (self.arg(0), 1, 8) } else { (self.arg(0), 1, 4) };
                 let sub = self.arg_str(sub_idx, wide);
                 let key = format!("{}\\{sub}", hive_name(root));
+                let low = key.to_ascii_lowercase();
+                let art = antianalysis::artifact(&key);
+                let bios = low.contains("hardware\\description\\system\\bios");
+                if let Some(a) = art {
+                    if self.anti_analysis {
+                        self.aa_hit(
+                            "vm.registry_key",
+                            format!("RegOpenKeyEx {key}"),
+                            format!("ERROR_FILE_NOT_FOUND ({} artifact)", a.vendor),
+                        );
+                        self.cpu.last_error = 2;
+                        self.log_api(dll, n, format!("{key}"), "2 (not found: a virtual-machine key on a clean machine)".into());
+                        self.ret(2);
+                        return;
+                    }
+                }
                 let h = self.handle();
                 self.write_out(self.arg(out_idx), h, OutWidth::Word);
                 let persist = key.contains("CurrentVersion\\Run");
                 self.report.registry.push(FakeRegEvent { op: n.trim_end_matches(['A', 'W']).into(), key: key.clone(), detail: if persist { "PERSISTENCE LOCATION".into() } else { String::new() } });
                 self.log_api(dll, n, format!("{key}"), format!("0 (fake hkey {h:#x}){}", if persist { " - RUN KEY" } else { "" }));
+                if let Some(a) = art {
+                    self.aa_hit(
+                        "vm.registry_key",
+                        format!("RegOpenKeyEx {key}"),
+                        format!("opened ({} artifact)", a.vendor),
+                    );
+                    self.reg_artifact.insert(h, ("vm.registry_value".into(), a.value.to_string()));
+                } else if bios {
+                    let v = if self.anti_analysis { "ASUSTeK COMPUTER INC." } else { "innotek GmbH" };
+                    self.aa_hit(
+                        "vm.bios_vendor",
+                        format!("RegOpenKeyEx {key}"),
+                        format!("opened, its vendor values answer \"{v}\""),
+                    );
+                    self.reg_artifact.insert(h, ("vm.bios_vendor".into(), v.to_string()));
+                }
                 self.ret(0);
             }
             (_, "RegSetValueExA") | (_, "RegSetValueExW") => {
@@ -6422,6 +6669,24 @@ impl Emu {
             }
             (_, "RegQueryValueExA") | (_, "RegQueryValueExW") => {
                 let name = self.arg_str(1, wide);
+                if let Some((id, v)) = self.reg_artifact.get(&self.arg(0)).cloned() {
+                    let data = self.arg(4);
+                    let size = self.arg(5);
+                    let bytes: Vec<u8> = if wide {
+                        v.encode_utf16().flat_map(|c| c.to_le_bytes()).chain([0u8, 0]).collect()
+                    } else {
+                        format!("{v}\0").into_bytes()
+                    };
+                    let _ = self.mem.write(data, &bytes);
+                    if size != 0 {
+                        let _ = self.mem.write_int(size, bytes.len() as u64, 4);
+                    }
+                    self.report.registry.push(FakeRegEvent { op: "query value".into(), key: name.clone(), detail: format!("VM artifact answers \"{v}\"") });
+                    self.aa_hit(&id, format!("RegQueryValueEx \"{name}\""), format!("\"{v}\" ({} bytes)", bytes.len()));
+                    self.log_api(dll, n, format!("value \"{name}\""), format!("0, \"{v}\""));
+                    self.ret(0);
+                    return;
+                }
                 self.report.registry.push(FakeRegEvent { op: "query value".into(), key: name.clone(), detail: "not present in fake registry".into() });
                 self.log_api(dll, n, format!("value \"{name}\""), "2 (not found - fake registry is empty)".into());
                 self.cpu.last_error = 2;
@@ -6992,6 +7257,66 @@ impl Emu {
             (_, "SetUnhandledExceptionFilter") | (_, "SetErrorMode") | (_, "SetThreadExecutionState") => { self.ret(0); }
             (_, "UnhandledExceptionFilter") => { self.ret(0); }
             (_, "GetCurrentThread") => { self.ret(u64::MAX - 1); }
+            (_, "GetAdaptersInfo") => {
+                let buf = self.arg(0);
+                let lenp = self.arg(1);
+                let is64 = self.bits != 32;
+                let size: u64 = if is64 { 664 } else { 640 };
+                let (combo, name_at, desc_at, addr_len_at, addr_at, idx_at, type_at, dhcp_at): (u64, u64, u64, u64, u64, u64, u64, u64) = if is64 {
+                    (8, 12, 272, 404, 408, 416, 420, 424)
+                } else {
+                    (4, 8, 268, 400, 404, 412, 416, 420)
+                };
+                let have = if lenp == 0 { 0 } else { self.mem.read_int(lenp, 4).unwrap_or(0) };
+                if buf == 0 || have < size {
+                    if lenp != 0 {
+                        let _ = self.mem.write_int(lenp, size, 4);
+                    }
+                    self.cpu.last_error = 111;
+                    self.log_api(dll, n, "NULL or short buffer".into(), format!("111 (ERROR_BUFFER_OVERFLOW), size {size} written"));
+                    self.ret(111);
+                    return;
+                }
+                let _ = self.mem.write(buf, &vec![0u8; size as usize]);
+                let _ = self.mem.write_int(buf + combo, 0, 4);
+                let _ = self.mem.write(buf + name_at, b"\\DEVICE\\{DON-FAKE-ADAPTER}\0");
+                let desc: &[u8] = if self.anti_analysis {
+                    b"Intel(R) Ethernet Connection I219-V\0"
+                } else {
+                    b"VirtualBox Host-Only Ethernet Adapter\0"
+                };
+                let _ = self.mem.write(buf + desc_at, desc);
+                let _ = self.mem.write_int(buf + addr_len_at, 6, 4);
+                let mac: [u8; 6] = if self.anti_analysis { [0x3c, 0x97, 0x0e, 0x11, 0x22, 0x33] } else { [0x08, 0x00, 0x27, 0x11, 0x22, 0x33] };
+                let _ = self.mem.write(buf + addr_at, &mac);
+                let _ = self.mem.write_int(buf + idx_at, 1, 4);
+                let _ = self.mem.write_int(buf + type_at, 6, 4);
+                let _ = self.mem.write_int(buf + dhcp_at, 1, 4);
+                let shown = if self.anti_analysis { "3c:97:0e:11:22:33 (Intel OUI)" } else { "08:00:27:11:22:33 (VirtualBox OUI)" };
+                self.aa_hit(
+                    "vm.mac_prefix",
+                    format!("GetAdaptersInfo at {buf:#x} (AddressLength at +{addr_len_at:#x}, Address at +{addr_at:#x})"),
+                    shown.into(),
+                );
+                self.log_api(dll, n, "".into(), format!("0, one adapter {shown}"));
+                self.ret(0);
+            }
+            (_, "GetSystemFirmwareTable") => {
+                let table = self.arg(0);
+                let name = match table {
+                    0x5253_4D42 => "RSMB (raw SMBIOS)".to_string(),
+                    0x4143_5049 => "ACPI".to_string(),
+                    0x4649_524D => "FIRM".to_string(),
+                    other => format!("{other:#x}"),
+                };
+                self.aa_hit(
+                    "vm.smbios_table",
+                    format!("GetSystemFirmwareTable({name})"),
+                    "0, the table is not modelled".into(),
+                );
+                self.log_api(dll, n, format!("{name}, buffer {:#x}", self.arg(2)), "0 (table not modelled)".into());
+                self.ret(0);
+            }
             (_, "GetSystemInfo") => {
                 let p = self.arg(0);
                 let _ = self.mem.write_int(p, 9, 4); // PROCESSOR_ARCHITECTURE_AMD64
@@ -7112,9 +7437,38 @@ impl Emu {
                 self.log_api(dll, n, format!("{name} -> {bin}"), "fake service handle".into());
                 let h = self.handle(); self.ret(h);
             }
-            (_, "StartServiceA") | (_, "StartServiceW") | (_, "OpenServiceA") | (_, "OpenServiceW") | (_, "ControlService") | (_, "DeleteService") => {
-                let h = if n.starts_with("OpenService") { let h = self.handle(); self.ret(h); h } else { self.ret(1); 0 };
+            (_, "OpenServiceA") | (_, "OpenServiceW") => {
+                let name = self.arg_str(1, wide);
+                if let Some(a) = antianalysis::artifact(&name) {
+                    if self.anti_analysis {
+                        self.aa_hit(
+                            "vm.service_name",
+                            format!("OpenService \"{name}\""),
+                            format!("0, ERROR_SERVICE_DOES_NOT_EXIST ({} artifact)", a.vendor),
+                        );
+                        self.cpu.last_error = 1060;
+                        self.log_api(dll, n, name, "0 (no such service on a clean machine)".into());
+                        self.ret(0);
+                        return;
+                    }
+                    let h = self.handle();
+                    self.aa_hit(
+                        "vm.service_name",
+                        format!("OpenService \"{name}\""),
+                        format!("opened ({} artifact)", a.vendor),
+                    );
+                    self.log_api(dll, n, name, format!("fake service handle {h:#x}"));
+                    self.ret(h);
+                    return;
+                }
+                let h = self.handle();
+                self.log_api(dll, n, name, format!("fake service handle {h:#x}"));
+                self.ret(h);
+            }
+            (_, "StartServiceA") | (_, "StartServiceW") | (_, "ControlService") | (_, "DeleteService") => {
+                let h = 1;
                 self.log_api(dll, n, self.arg_str(1, wide), if h != 0 { "fake service handle".into() } else { "1 (fake)".into() });
+                self.ret(1);
             }
             (_, "GetSystemDefaultLangID") | (_, "GetUserDefaultLangID") | (_, "GetSystemDefaultUILanguage") | (_, "GetUserDefaultUILanguage") => {
                 self.log_api(dll, n, "".into(), "0x0409 (en-US)".into());
@@ -7151,9 +7505,59 @@ impl Emu {
                 self.ret(0);
             }
             (_, "NtQueryInformationProcess") => {
-                // ProcessDebugPort(7)/ProcessDebugObjectHandle(30): answer "not debugged"
-                if matches!(self.arg(1), 7 | 30 | 31) { let _ = self.mem.write_int(self.arg(2), 0, 8); }
-                self.log_api(dll, n, format!("class {}", self.arg(1)), "0 (not debugged)".into());
+                let class = self.arg(1);
+                let out = self.arg(2);
+                let width = if self.bits != 32 { 8 } else { 4 };
+                match class {
+                    7 => {
+                        let v = if self.anti_analysis { 0 } else { u64::MAX };
+                        let _ = self.mem.write_int(out, v, width);
+                        self.aa_hit(
+                            "debug.nt_query_debug_port",
+                            format!("NtQueryInformationProcess(ProcessDebugPort, {out:#x})"),
+                            format!("*{out:#x} = {v:#x}"),
+                        );
+                        self.log_api(dll, n, format!("class {class}"), format!("0, *{out:#x} = {v:#x}"));
+                        self.ret(0);
+                    }
+                    30 => {
+                        let v = if self.anti_analysis { 0 } else { 0x4 };
+                        let _ = self.mem.write_int(out, v, width);
+                        self.aa_hit(
+                            "debug.nt_query_debug_object",
+                            format!("NtQueryInformationProcess(ProcessDebugObjectHandle, {out:#x})"),
+                            format!("*{out:#x} = {v:#x}"),
+                        );
+                        self.log_api(dll, n, format!("class {class}"), format!("0, *{out:#x} = {v:#x}"));
+                        self.ret(0);
+                    }
+                    31 => {
+                        let v = if self.anti_analysis { 1 } else { 0 };
+                        let _ = self.mem.write_int(out, v, 4);
+                        self.aa_hit(
+                            "debug.nt_query_debug_flags",
+                            format!("NtQueryInformationProcess(ProcessDebugFlags, {out:#x})"),
+                            format!("*{out:#x} = {v}"),
+                        );
+                        self.log_api(dll, n, format!("class {class}"), format!("0, *{out:#x} = {v}"));
+                        self.ret(0);
+                    }
+                    _ => {
+                        self.log_api(dll, n, format!("class {class}"), "0 (class not modelled)".into());
+                        self.ret(0);
+                    }
+                }
+            }
+            (_, "NtSetInformationThread") => {
+                let class = self.arg(1);
+                if class == 17 {
+                    self.aa_hit(
+                        "debug.thread_hide_from_debugger",
+                        "NtSetInformationThread(ThreadHideFromDebugger = 17)".into(),
+                        "returns 0, the thread stays traced".into(),
+                    );
+                }
+                self.log_api(dll, n, format!("class {class}"), "0".into());
                 self.ret(0);
             }
             // -------- build 81: file walk, strings, memory helpers, privileges, enumeration --------
@@ -7194,7 +7598,37 @@ impl Emu {
             }
             (_, "GetLogicalDrives") => { self.log_api(dll, n, "".into(), "C: D:".into()); self.ret(0b1100); }
             (_, "GetDriveTypeA") | (_, "GetDriveTypeW") => { self.ret(3); }
-            (_, "GetVolumeInformationA") | (_, "GetVolumeInformationW") | (_, "GetDiskFreeSpaceExA") | (_, "GetDiskFreeSpaceExW") | (_, "GetDiskFreeSpaceA") | (_, "GetDiskFreeSpaceW") => {
+            (_, "GetVolumeInformationA") | (_, "GetVolumeInformationW") => {
+                let root = self.arg_str(0, wide);
+                let label = if self.anti_analysis { "Samsung SSD 870" } else { "VBOX HARDDISK" };
+                let fs = "NTFS";
+                for (buf, cap, text) in [
+                    (self.arg(1), self.arg(2), label),
+                    (self.arg(6), self.arg(7), fs),
+                ] {
+                    if buf == 0 || cap == 0 {
+                        continue;
+                    }
+                    let bytes: Vec<u8> = if wide {
+                        text.encode_utf16().flat_map(|c| c.to_le_bytes()).chain([0u8, 0]).collect()
+                    } else {
+                        format!("{text}\0").into_bytes()
+                    };
+                    let cap = (cap as usize).min(bytes.len());
+                    let _ = self.mem.write(buf, &bytes[..cap]);
+                }
+                if self.arg(3) != 0 {
+                    let _ = self.mem.write_int(self.arg(3), 0x1A2B_3C4D, 4);
+                }
+                self.aa_hit(
+                    "vm.disk_string",
+                    format!("GetVolumeInformation(\"{root}\")"),
+                    format!("\"{label}\", filesystem {fs}"),
+                );
+                self.log_api(dll, n, format!("\"{root}\""), format!("1, label \"{label}\", fs {fs}"));
+                self.ret(1);
+            }
+            (_, "GetDiskFreeSpaceExA") | (_, "GetDiskFreeSpaceExW") | (_, "GetDiskFreeSpaceA") | (_, "GetDiskFreeSpaceW") => {
                 self.log_api(dll, n, self.arg_str(0, wide), "1 (fake)".into());
                 self.ret(1);
             }
@@ -7578,6 +8012,20 @@ pub fn detect_chains(r: &mut EmuReport) {
 pub fn print_human(r: &EmuReport) {
     println!("emulation stopped: {}", r.stop_reason);
     println!("{}\n", r.summary.join("\n"));
+    if !r.anti_analysis.is_empty() {
+        println!(
+            "anti-analysis: {} check(s) fired, answered as {}",
+            r.anti_analysis.len(),
+            if r.anti_analysis_patched { "a clean machine (patches on)" } else { "an analysed process (patches off)" }
+        );
+        for h in &r.anti_analysis {
+            println!("  [{}] {}: {} -> {} [{}]", h.step, h.id, h.check, h.returned, h.modelled.label());
+        }
+        if r.anti_analysis.iter().any(|h| h.modelled == antianalysis::Modelled::NotMeasured) {
+            println!("  a check marked not measured is one the emulator cannot answer: it is a gap, not a pass");
+        }
+        println!();
+    }
     if !r.mz_hits.is_empty() {
         println!("PE images written during the run ({}):", r.mz_hits.len());
         for (step, rip, va, page) in &r.mz_hits {
@@ -8173,6 +8621,8 @@ mod tests {
             same_rip_max: 0,
             same_rip_run: 0,
             report: EmuReport {
+                anti_analysis: Vec::new(),
+                anti_analysis_patched: true,
                 stack_leaks: Vec::new(),
                 stack_audit: String::new(),
                 img_trace: Vec::new(),
@@ -8296,7 +8746,15 @@ mod tests {
             prev_regs: [0; 16],
             initterm_queue: Vec::new(),
             initterm_ret: 0,
+            anti_analysis: true,
+            aa_seen: HashSet::new(),
+            aa_last_tsc: None,
+            aa_last_qpc: None,
+            aa_last_tick: None,
+            reg_artifact: HashMap::new(),
         };
+        e.report.anti_analysis_patched = true;
+        e.write_aa_flags();
         e.cpu.regs[RSP] = STACK_TOP - 0x100;
         e.mem.write_at_load(e.cpu.regs[RSP], &EXIT_SENTINEL.to_le_bytes()).unwrap();
         e
@@ -10125,6 +10583,391 @@ mod tests {
         let e = blob_emu(&[0xC3]);
         assert_eq!(e.expand_env("%APPDATA%\\x"), "C:\\Users\\Sandbox\\AppData\\Roaming\\x");
     }
+    // -------- anti-debug and anti-VM patch set --------
+
+    fn aa_emu() -> Emu {
+        blob_emu(&[0xC3])
+    }
+
+    fn aa_ids(e: &Emu) -> Vec<String> {
+        e.report.anti_analysis.iter().map(|h| h.id.clone()).collect()
+    }
+
+    fn aa_returned(e: &Emu, id: &str) -> Option<String> {
+        e.report.anti_analysis.iter().find(|h| h.id == id).map(|h| h.returned.clone())
+    }
+
+    #[test]
+    fn is_debugger_present_answers_both_ways_and_records_which() {
+        let mut off = aa_emu().with_anti_analysis(false);
+        off.dispatch_api("kernel32.dll", "IsDebuggerPresent");
+        assert_eq!(off.cpu.regs[RAX], 1, "an analysed process reports the debugger");
+        assert_eq!(aa_returned(&off, "debug.is_debugger_present").as_deref(), Some("1"));
+        assert!(!off.report.anti_analysis_patched);
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.dispatch_api("kernel32.dll", "IsDebuggerPresent");
+        assert_eq!(on.cpu.regs[RAX], 0, "a clean machine reports none");
+        assert_eq!(aa_returned(&on, "debug.is_debugger_present").as_deref(), Some("0"));
+        assert!(on.report.anti_analysis_patched);
+    }
+
+    #[test]
+    fn check_remote_debugger_writes_the_bool_at_the_callers_pointer() {
+        for (patched, want) in [(false, 1u64), (true, 0u64)] {
+            let mut e = aa_emu().with_anti_analysis(patched);
+            e.mem.map(0x300000, PAGE);
+            e.cpu.regs[RCX] = u64::MAX;
+            e.cpu.regs[RDX] = 0x300000;
+            e.dispatch_api("kernel32.dll", "CheckRemoteDebuggerPresent");
+            assert_eq!(e.cpu.regs[RAX], 1, "the call itself succeeds either way");
+            assert_eq!(e.mem.read_int(0x300000, 4).unwrap(), want, "patched {patched}");
+            assert!(aa_ids(&e).contains(&"debug.check_remote_debugger".to_string()));
+        }
+    }
+
+    #[test]
+    fn nt_query_information_process_answers_all_three_debug_classes() {
+        for (class, unpatched, patched, width) in [(7u64, u64::MAX, 0u64, 8usize), (30, 0x4, 0, 8), (31, 0, 1, 4)] {
+            for (on, want) in [(false, unpatched), (true, patched)] {
+                let mut e = aa_emu().with_anti_analysis(on);
+                e.mem.map(0x300000, PAGE);
+                e.cpu.regs[RCX] = u64::MAX;
+                e.cpu.regs[RDX] = class;
+                e.cpu.regs[R8] = 0x300000;
+                e.dispatch_api("ntdll.dll", "NtQueryInformationProcess");
+                assert_eq!(e.cpu.regs[RAX], 0, "the call succeeds");
+                assert_eq!(e.mem.read_int(0x300000, width).unwrap(), want, "class {class} patched {on}");
+            }
+        }
+        let mut e = aa_emu().with_anti_analysis(false);
+        e.mem.map(0x300000, PAGE);
+        e.cpu.regs[RCX] = u64::MAX;
+        e.cpu.regs[RDX] = 7;
+        e.cpu.regs[R8] = 0x300000;
+        e.dispatch_api("ntdll.dll", "NtQueryInformationProcess");
+        assert!(aa_ids(&e).contains(&"debug.nt_query_debug_port".to_string()));
+    }
+
+    #[test]
+    fn a_query_class_the_emulator_does_not_model_is_not_recorded_as_a_check() {
+        let mut e = aa_emu().with_anti_analysis(false);
+        e.mem.map(0x300000, PAGE);
+        e.cpu.regs[RCX] = u64::MAX;
+        e.cpu.regs[RDX] = 0;
+        e.cpu.regs[R8] = 0x300000;
+        e.dispatch_api("ntdll.dll", "NtQueryInformationProcess");
+        assert!(e.report.anti_analysis.is_empty(), "class 0 is not a debug check: {:?}", aa_ids(&e));
+    }
+
+    #[test]
+    fn the_peb_carries_the_flag_before_the_first_instruction() {
+        let mut off = aa_emu().with_anti_analysis(false);
+        off.mem.map(PEB_VA, PAGE);
+        off.write_aa_flags();
+        assert_eq!(off.mem.read(PEB_VA + 2, 1).unwrap()[0], 1, "BeingDebugged");
+        assert_eq!(off.mem.read_int(PEB_VA + 0xBC, 4).unwrap(), 0x70, "NtGlobalFlag");
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.mem.map(PEB_VA, PAGE);
+        on.write_aa_flags();
+        assert_eq!(on.mem.read(PEB_VA + 2, 1).unwrap()[0], 0);
+        assert_eq!(on.mem.read_int(PEB_VA + 0xBC, 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_direct_read_of_the_peb_flag_is_reported_as_a_check() {
+        let mut e = aa_emu().with_anti_analysis(false);
+        e.note_aa_read(PEB_VA + 2);
+        assert_eq!(aa_returned(&e, "debug.peb_being_debugged").as_deref(), Some("1"));
+        e.note_aa_read(PEB_VA + 0xBC);
+        assert_eq!(aa_returned(&e, "debug.peb_nt_global_flag").as_deref(), Some("0x70"));
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.note_aa_read(PEB_VA + 2);
+        assert_eq!(aa_returned(&on, "debug.peb_being_debugged").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn a_32_bit_process_reads_its_own_nt_global_flag_offset() {
+        let mut e = blob_emu32(&[0xC3]).with_anti_analysis(false);
+        e.mem.map(PEB_VA, PAGE);
+        e.write_aa_flags();
+        assert_eq!(e.mem.read_int(PEB_VA + 0x68, 4).unwrap(), 0x70, "32-bit NtGlobalFlag");
+        assert_eq!(e.mem.read_int(PEB_VA + 0xBC, 4).unwrap(), 0, "the 64-bit offset is not this process's field");
+    }
+
+    #[test]
+    fn the_heap_header_carries_the_debug_bits_only_when_the_patches_are_off() {
+        let mut off = aa_emu().with_anti_analysis(false);
+        off.mem.map(HEAP_VA - PAGE, PAGE * 2);
+        off.write_aa_flags();
+        assert_eq!(off.mem.read_int(HEAP_VA + 0x0C, 4).unwrap(), 0x5000_0062);
+        assert_eq!(off.mem.read_int(HEAP_VA + 0x10, 4).unwrap(), 0x4000_0060);
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.mem.map(HEAP_VA - PAGE, PAGE * 2);
+        on.write_aa_flags();
+        assert_eq!(on.mem.read_int(HEAP_VA + 0x0C, 4).unwrap(), 2);
+        assert_eq!(on.mem.read_int(HEAP_VA + 0x10, 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn cpuid_sets_the_hypervisor_bit_and_the_vendor_only_without_the_patches() {
+        let mut off = blob_emu(&[0x0F, 0xA2, 0x0F, 0xA2, 0xC3]).with_anti_analysis(false);
+        off.cpu.regs[RAX] = 1;
+        off.step();
+        assert_ne!(off.cpu.regs[RCX] as u32 & antianalysis::CPUID_HYPERVISOR_BIT, 0, "bit 31 set");
+        off.cpu.regs[RAX] = 0x4000_0000;
+        off.step();
+        let vendor: Vec<u8> = [off.cpu.regs[RBX] as u32, off.cpu.regs[RCX] as u32, off.cpu.regs[RDX] as u32]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(String::from_utf8_lossy(&vendor), "VMwareVMware");
+        assert_eq!(off.cpu.regs[RAX] as u32, antianalysis::VM_MAX_HYPERVISOR_LEAF);
+        let mut on = blob_emu(&[0x0F, 0xA2, 0x0F, 0xA2, 0xC3]).with_anti_analysis(true);
+        on.cpu.regs[RAX] = 1;
+        on.step();
+        assert_eq!(on.cpu.regs[RCX] as u32 & antianalysis::CPUID_HYPERVISOR_BIT, 0, "bit 31 clear");
+        on.cpu.regs[RAX] = 0x4000_0000;
+        on.step();
+        assert_eq!(on.cpu.regs[RAX], 0, "the hypervisor leaf is not supported on a clean machine");
+        assert!(aa_ids(&on).contains(&"vm.cpuid_hypervisor_vendor".to_string()));
+    }
+
+    #[test]
+    fn rdtsc_measures_the_delta_it_returns() {
+        let mut off = blob_emu(&[0x0F, 0x31, 0x0F, 0x31, 0xC3]).with_anti_analysis(false);
+        off.steps = 1;
+        off.step();
+        let first = off.cpu.regs[RAX];
+        off.steps = 2;
+        off.step();
+        let second = off.cpu.regs[RAX];
+        assert!(second > first, "the counter advances");
+        let line = aa_returned(&off, "timing.rdtsc").expect("rdtsc recorded");
+        assert!(line.contains("delta"), "{line}");
+        assert!(line.contains("first read"), "the first read has no delta: {line}");
+        let mut on = blob_emu(&[0x0F, 0x31, 0x0F, 0x31, 0xC3]).with_anti_analysis(true);
+        on.steps = 1;
+        on.step();
+        let clean_first = on.cpu.regs[RAX];
+        on.steps = 2;
+        on.step();
+        let clean_delta = on.cpu.regs[RAX] - clean_first;
+        let off_delta = second - first;
+        assert!(off_delta > clean_delta, "the debugger rate is slower: {off_delta} vs {clean_delta}");
+    }
+
+    #[test]
+    fn query_performance_counter_and_tick_count_advance_at_the_modelled_rate() {
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.mem.map(0x300000, PAGE);
+        on.cpu.regs[RCX] = 0x300000;
+        on.steps = 10;
+        on.dispatch_api("kernel32.dll", "QueryPerformanceCounter");
+        assert_eq!(on.mem.read_int(0x300000, 8).unwrap(), 10 * antianalysis::ticks_per_step("qpc", true));
+        let mut off = aa_emu().with_anti_analysis(false);
+        off.mem.map(0x300000, PAGE);
+        off.cpu.regs[RCX] = 0x300000;
+        off.steps = 10;
+        off.dispatch_api("kernel32.dll", "QueryPerformanceCounter");
+        assert_eq!(off.mem.read_int(0x300000, 8).unwrap(), 10 * antianalysis::ticks_per_step("qpc", false));
+        let mut t = aa_emu().with_anti_analysis(false);
+        t.steps = 10;
+        t.dispatch_api("kernel32.dll", "GetTickCount");
+        assert_eq!(t.cpu.regs[RAX], 10 * antianalysis::ticks_per_step("tick", false));
+    }
+
+    fn open_key(e: &mut Emu, hive: u64, sub: &str) -> (u64, u64) {
+        e.mem.map(0x300000, PAGE);
+        e.mem.write(0x300000, &format!("{sub}\0").into_bytes()).unwrap();
+        e.cpu.regs[RCX] = hive;
+        e.cpu.regs[RDX] = 0x300000;
+        e.cpu.regs[R8] = 0;
+        e.cpu.regs[R9] = 0x2000_0019;
+        e.cpu.regs[RSP] -= 0x48;
+        e.mem.write_int(e.cpu.regs[RSP] + 0x28, 0x310000, 8).unwrap();
+        e.mem.map(0x310000, PAGE);
+        e.dispatch_api("advapi32.dll", "RegOpenKeyExA");
+        (e.cpu.regs[RAX], e.mem.read_int(0x310000, 8).unwrap_or(u64::MAX))
+    }
+
+    #[test]
+    fn a_vm_service_key_opens_only_without_the_patches() {
+        let mut off = aa_emu().with_anti_analysis(false);
+        let (status, _h) = open_key(&mut off, 0x8000_0002, "SYSTEM\\CurrentControlSet\\Services\\VBoxGuest");
+        assert_eq!(status, 0, "the artifact key opens in an analysed process");
+        assert_eq!(aa_returned(&off, "vm.registry_key").as_deref(), Some("opened (VirtualBox artifact)"));
+        let mut on = aa_emu().with_anti_analysis(true);
+        let (status, _h) = open_key(&mut on, 0x8000_0002, "SYSTEM\\CurrentControlSet\\Services\\VBoxGuest");
+        assert_eq!(status, 2, "ERROR_FILE_NOT_FOUND on a clean machine");
+        assert_eq!(on.cpu.last_error, 2);
+        assert!(aa_returned(&on, "vm.registry_key").unwrap().contains("VirtualBox"));
+    }
+
+    #[test]
+    fn an_ordinary_key_is_untouched_by_the_patch_set() {
+        let mut e = aa_emu().with_anti_analysis(true);
+        let (status, _h) = open_key(&mut e, 0x8000_0002, "SYSTEM\\CurrentControlSet\\Services\\Tcpip");
+        assert_eq!(status, 0, "a normal key still opens");
+        assert!(e.report.anti_analysis.is_empty(), "{:?}", aa_ids(&e));
+    }
+
+    #[test]
+    fn the_bios_vendor_is_served_through_the_key_the_sample_opened() {
+        for (on, want) in [(false, "innotek GmbH"), (true, "ASUSTeK COMPUTER INC.")] {
+            let mut e = aa_emu().with_anti_analysis(on);
+            let (status, h) = open_key(&mut e, 0x8000_0002, "HARDWARE\\DESCRIPTION\\System\\BIOS");
+            assert_eq!(status, 0, "the BIOS key exists on both machines");
+            e.mem.map(0x320000, PAGE);
+            e.mem.write(0x320000, b"BIOSVendor\0").unwrap();
+            e.mem.map(0x330000, PAGE);
+            e.mem.map(0x340000, PAGE);
+            e.cpu.regs[RCX] = h;
+            e.cpu.regs[RDX] = 0x320000;
+            e.cpu.regs[R8] = 0;
+            e.cpu.regs[R9] = 0;
+            e.cpu.regs[RSP] -= 0x48;
+            e.mem.write_int(e.cpu.regs[RSP] + 0x28, 0x330000, 8).unwrap();
+            e.mem.write_int(e.cpu.regs[RSP] + 0x30, 0x340000, 8).unwrap();
+            e.dispatch_api("advapi32.dll", "RegQueryValueExA");
+            assert_eq!(e.cpu.regs[RAX], 0, "the value is present");
+            let got = e.mem.read_cstr(0x330000, false, 256);
+            assert_eq!(got, want, "patched {on}");
+            assert!(aa_ids(&e).contains(&"vm.bios_vendor".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_guest_driver_file_exists_only_in_the_analysed_process() {
+        let path = "C:\\Windows\\System32\\drivers\\VBoxMouse.sys";
+        let mut off = aa_emu().with_anti_analysis(false);
+        off.mem.map(0x300000, PAGE);
+        off.mem.write(0x300000, &format!("{path}\0").into_bytes()).unwrap();
+        off.cpu.regs[RCX] = 0x300000;
+        off.cpu.regs[RDX] = 0x8000_0000;
+        off.dispatch_api("kernel32.dll", "CreateFileA");
+        assert_ne!(off.cpu.regs[RAX], u64::MAX, "the artifact file opens");
+        assert!(aa_returned(&off, "vm.driver_file").unwrap().contains("VirtualBox"));
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.mem.map(0x300000, PAGE);
+        on.mem.write(0x300000, &format!("{path}\0").into_bytes()).unwrap();
+        on.cpu.regs[RCX] = 0x300000;
+        on.cpu.regs[RDX] = 0x8000_0000;
+        on.dispatch_api("kernel32.dll", "CreateFileA");
+        assert_eq!(on.cpu.regs[RAX], u64::MAX, "not on a clean machine");
+        assert!(aa_returned(&on, "vm.driver_file").unwrap().contains("INVALID_HANDLE_VALUE"));
+    }
+
+    #[test]
+    fn a_vm_service_name_does_not_open_on_a_clean_machine() {
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.mem.map(0x300000, PAGE);
+        on.mem.write(0x300000, b"SCM\0").unwrap();
+        on.mem.write(0x300010, b"VBoxService\0").unwrap();
+        on.cpu.regs[RCX] = 0x300000;
+        on.cpu.regs[RDX] = 0x300010;
+        on.cpu.regs[R8] = 0x2000_0019;
+        on.dispatch_api("advapi32.dll", "OpenServiceA");
+        assert_eq!(on.cpu.regs[RAX], 0, "no handle");
+        assert_eq!(on.cpu.last_error, 1060);
+        assert!(aa_returned(&on, "vm.service_name").unwrap().contains("VirtualBox"));
+        let mut off = aa_emu().with_anti_analysis(false);
+        off.mem.map(0x300000, PAGE);
+        off.mem.write(0x300000, b"SCM\0").unwrap();
+        off.mem.write(0x300010, b"VBoxService\0").unwrap();
+        off.cpu.regs[RCX] = 0x300000;
+        off.cpu.regs[RDX] = 0x300010;
+        off.cpu.regs[R8] = 0x2000_0019;
+        off.dispatch_api("advapi32.dll", "OpenServiceA");
+        assert_ne!(off.cpu.regs[RAX], 0, "the service exists in the analysed process");
+    }
+
+    #[test]
+    fn the_adapter_mac_prefix_is_the_vendors_oui_each_way() {
+        for (on, want) in [(false, [0x08u8, 0x00, 0x27]), (true, [0x3c, 0x97, 0x0e])] {
+            let mut e = aa_emu().with_anti_analysis(on);
+            e.mem.map(0x300000, PAGE);
+            e.mem.write_int(0x300000, 1024, 4).unwrap();
+            e.cpu.regs[RCX] = 0x300100;
+            e.cpu.regs[RDX] = 0x300000;
+            e.mem.map(0x300100, PAGE);
+            e.dispatch_api("iphlpapi.dll", "GetAdaptersInfo");
+            assert_eq!(e.cpu.regs[RAX], 0, "one adapter returned");
+            assert_eq!(e.mem.read_int(0x300100 + 404, 4).unwrap(), 6, "AddressLength");
+            let mac = e.mem.read(0x300100 + 408, 3).unwrap();
+            assert_eq!(mac, want, "patched {on}");
+            assert!(aa_returned(&e, "vm.mac_prefix").is_some());
+        }
+    }
+
+    #[test]
+    fn the_volume_label_is_the_disk_string_a_vm_check_reads() {
+        for (on, want) in [(false, "VBOX HARDDISK"), (true, "Samsung SSD 870")] {
+            let mut e = aa_emu().with_anti_analysis(on);
+            e.mem.map(0x300000, PAGE);
+            e.mem.write(0x300000, b"C:\\\0").unwrap();
+            e.mem.map(0x300100, PAGE);
+            e.mem.map(0x300200, PAGE);
+            e.cpu.regs[RCX] = 0x300000;
+            e.cpu.regs[RDX] = 0x300100;
+            e.cpu.regs[R8] = 64;
+            e.cpu.regs[R9] = 0;
+            e.cpu.regs[RSP] -= 0x48;
+            e.mem.write_int(e.cpu.regs[RSP] + 0x28, 0, 8).unwrap();
+            e.mem.write_int(e.cpu.regs[RSP] + 0x30, 0, 8).unwrap();
+            e.mem.write_int(e.cpu.regs[RSP] + 0x38, 0x300200, 8).unwrap();
+            e.mem.write_int(e.cpu.regs[RSP] + 0x40, 64, 8).unwrap();
+            e.dispatch_api("kernel32.dll", "GetVolumeInformationW");
+            assert_eq!(e.cpu.regs[RAX], 1);
+            assert_eq!(e.mem.read_cstr(0x300100, true, 64), want, "patched {on}");
+            assert!(aa_returned(&e, "vm.disk_string").unwrap().contains(want));
+        }
+    }
+
+    #[test]
+    fn the_smbios_table_reads_as_not_measured_not_as_a_clean_machine() {
+        let mut e = aa_emu().with_anti_analysis(true);
+        e.cpu.regs[RCX] = 0x5253_4D42;
+        e.cpu.regs[RDX] = 0;
+        e.cpu.regs[R8] = 0x300000;
+        e.cpu.regs[R9] = 0;
+        e.dispatch_api("kernel32.dll", "GetSystemFirmwareTable");
+        assert_eq!(e.cpu.regs[RAX], 0, "the table is not produced");
+        let h = e.report.anti_analysis.iter().find(|h| h.id == "vm.smbios_table").expect("recorded");
+        assert_eq!(h.modelled, antianalysis::Modelled::NotMeasured);
+        assert!(h.returned.contains("not modelled"));
+    }
+
+    #[test]
+    fn one_check_recorded_once_however_often_the_sample_asks() {
+        let mut e = aa_emu().with_anti_analysis(false);
+        for _ in 0..5 {
+            e.dispatch_api("kernel32.dll", "IsDebuggerPresent");
+        }
+        assert_eq!(e.report.anti_analysis.len(), 1, "{:?}", aa_ids(&e));
+    }
+
+    #[test]
+    fn the_comparison_names_the_checks_that_fired_in_each_run() {
+        let mut off = aa_emu().with_anti_analysis(false);
+        off.dispatch_api("kernel32.dll", "IsDebuggerPresent");
+        let mut on = aa_emu().with_anti_analysis(true);
+        on.dispatch_api("kernel32.dll", "IsDebuggerPresent");
+        let t = antianalysis::compare_text(&off.report, &on.report);
+        assert!(t.contains("debug.is_debugger_present"), "{t}");
+        assert!(t.contains("unpatched run"), "{t}");
+        assert!(t.contains("patched run"), "{t}");
+        assert!(t.contains("1"), "the unpatched answer is printed");
+    }
+
+    #[test]
+    fn a_file_that_asks_nothing_says_so_instead_of_claiming_a_pass() {
+        let off = aa_emu().with_anti_analysis(false);
+        let on = aa_emu().with_anti_analysis(true);
+        let t = antianalysis::compare_text(&off.report, &on.report);
+        assert!(t.contains("no anti-debug or anti-VM check fired"), "{t}");
+        assert!(t.contains("not a pass"), "{t}");
+    }
+
 }
 
 #[cfg(test)]
@@ -10239,4 +11082,6 @@ mod declared_arity_tests {
             assert_eq!(declared_args(dll, name), Some(args), "{name}");
         }
     }
+
+
 }
