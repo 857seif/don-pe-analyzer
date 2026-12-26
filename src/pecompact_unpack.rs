@@ -290,6 +290,311 @@ pub fn decode_pe(file: &[u8]) -> Result<(PeCompactLayout, Vec<u8>), String> {
     Ok((layout, out))
 }
 
+/// One entry of the second stage's record table.
+///
+/// The record is 0x1c bytes: a destination RVA, the RVA the data comes from, a
+/// size, a word of flags, a word the relocation patch lists hand to the routine
+/// at 0xc9d, a second size the stored copy subtracts from the first, and one
+/// more dword the records in hand do not use. `0x10` marks a section that was
+/// stored rather than decoded, `0x2` a section that is moved, `0x8` one the
+/// rel32 pass walks and `0x200` a list of RVAs to patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stage2Record {
+    pub dest: u32,
+    pub source: u32,
+    pub size: u32,
+    pub flags: u16,
+    pub param: u16,
+    pub size2: u32,
+}
+
+impl Stage2Record {
+    /// A section that was stored rather than decoded: it is moved into the image.
+    pub fn is_stored(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
+    /// A section that is moved from one RVA to another.
+    pub fn is_moved(&self) -> bool {
+        self.flags & 0x2 != 0
+    }
+    /// A range the rel32 rewrite walks.
+    pub fn is_relocated(&self) -> bool {
+        self.flags & 0x8 != 0
+    }
+    /// A list of RVAs that each get `param` written into them as a word.
+    pub fn is_patch_list(&self) -> bool {
+        self.flags & 0x200 != 0
+    }
+}
+
+/// What the second stage's own header says, and the records it drives the image
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage2 {
+    /// where the header starts in the blob
+    pub header_at: usize,
+    /// where the stage's own code starts, which is four bytes after the length
+    /// field that measures the header and the records
+    pub entry_at: usize,
+    pub image_base: u32,
+    pub entry_rva: u32,
+    /// the size the stage asks the allocator for
+    pub alloc: u32,
+    pub records: Vec<Stage2Record>,
+}
+
+/// Read the second stage out of the blob the loader decodes.
+///
+/// The stage finds itself with a call to the next instruction and then subtracts
+/// a constant from `ebp`, so its prologue is `push ebx / push edi / push esi /
+/// push ebp / call $+5 / pop ebp / sub ebp, imm32`. That prologue is what
+/// locates it here; the four bytes before it hold the distance back to the
+/// header, which is the same read the stage makes. Nothing is executed.
+pub fn stage2(blob: &[u8]) -> Result<Stage2, String> {
+    const PROLOGUE: [u8; 12] = [0x53, 0x57, 0x56, 0x55, 0xe8, 0, 0, 0, 0, 0x5d, 0x81, 0xed];
+    let entry_at = blob
+        .windows(PROLOGUE.len())
+        .position(|w| w == PROLOGUE)
+        .ok_or("PECompact: the blob carries no second stage - the call-to-next-instruction prologue is not in it")?;
+    if entry_at < 4 {
+        return Err("PECompact: the second stage sits too close to the start of the blob".into());
+    }
+    let back = u32::from_le_bytes([blob[entry_at - 4], blob[entry_at - 3], blob[entry_at - 2], blob[entry_at - 1]]);
+    let header_at = (entry_at as i64) - 4 - i64::from(back);
+    if header_at < 0 {
+        return Err("PECompact: the second stage's length field points before the blob".into());
+    }
+    let header_at = header_at as usize;
+    let rd = |at: usize| -> Result<u32, String> {
+        blob.get(at..at + 4)
+            .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+            .ok_or_else(|| "PECompact: a second-stage header field runs past the end of the blob".to_string())
+    };
+    let rdw = |at: usize| -> Result<u16, String> {
+        blob.get(at..at + 2)
+            .map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+            .ok_or_else(|| "PECompact: a second-stage record field runs past the end of the blob".to_string())
+    };
+    let image_base = rd(header_at + 8)?;
+    let entry_rva = rd(header_at + 0xc)?;
+    let alloc = rd(header_at + 0x2c)?;
+    let count = rd(header_at + 0x3c)? as usize;
+    if count == 0 || count > 64 {
+        return Err(format!("PECompact: the second stage declares {count} records, which is not a table this format defines"));
+    }
+    let table = header_at + 0x50;
+    let end = table + count * 0x1c;
+    if end != entry_at - 4 {
+        return Err(format!(
+            "PECompact: {count} records of 0x1c from {table:#x} end at {end:#x}, not at the stage's own length field at {:#x}",
+            entry_at - 4
+        ));
+    }
+    let mut records = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = table + i * 0x1c;
+        records.push(Stage2Record {
+            dest: rd(at)?,
+            source: rd(at + 4)?,
+            size: rd(at + 8)?,
+            flags: rdw(at + 0x10)?,
+            param: rdw(at + 0x12)?,
+            size2: rd(at + 0x14)?,
+        });
+    }
+    Ok(Stage2 { header_at, entry_at, image_base, entry_rva, alloc, records })
+}
+
+/// Build the image the second stage builds, from the records it carries.
+///
+/// The stage walks its records in order: a moved section is copied from its
+/// source RVA to its destination RVA through the allocation it asked for, and its
+/// source is zeroed; a stored section is copied from its source for `size -
+/// size2` bytes; a patch list has `param` written as a word into every RVA of a
+/// zero-terminated list. Nothing here decodes anything - the section the records
+/// do not carry is `.text`, which the third stage produces - so this is the image
+/// before that decode, and the caller decides what to do with it.
+///
+/// `image` is indexed by RVA and has to be as large as the highest destination
+/// the records name, so the caller places the packed sections at their RVAs
+/// first, exactly as the loader does. The allocation the stage asks for is not
+/// that image: it is a staging buffer the moves copy through, which is why it can
+/// be smaller than the image the destinations live in.
+pub fn build_image(blob: &[u8], image: &mut [u8]) -> Result<(), String> {
+    let s = stage2(blob)?;
+    if image.is_empty() {
+        return Err("PECompact: there is no image to build into".into());
+    }
+    let rd = |image: &[u8], at: usize| -> Result<u32, String> {
+        image
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| "PECompact: a record points outside the image".to_string())
+    };
+    for r in &s.records {
+        if r.is_moved() {
+            let (from, to, n) = (r.source as usize, r.dest as usize, r.size as usize);
+            if n == 0 {
+                continue;
+            }
+            if from + n > image.len() || to + n > image.len() {
+                return Err("PECompact: a moved section reaches outside the image".into());
+            }
+            let tmp = image[from..from + n].to_vec();
+            image[to..to + n].copy_from_slice(&tmp);
+            image[from..from + n].fill(0);
+        } else if r.is_stored() {
+            let (from, to) = (r.source as usize, r.dest as usize);
+            let n = (r.size.saturating_sub(r.size2)) as usize;
+            if n == 0 {
+                continue;
+            }
+            if from + n > image.len() || to + n > image.len() {
+                return Err("PECompact: a stored section reaches outside the image".into());
+            }
+            let tmp = image[from..from + n].to_vec();
+            image[to..to + n].copy_from_slice(&tmp);
+        } else if r.is_patch_list() {
+            let mut at = r.dest as usize;
+            loop {
+                let rva = rd(image, at)? as usize;
+                at += 4;
+                if rva == 0 {
+                    break;
+                }
+                // the stage adds its image base because it holds addresses; this
+                // image is indexed by RVA, so the entry is already the index
+                let target = rva;
+                if target + 2 > image.len() {
+                    return Err("PECompact: a patch list names an RVA outside the image".into());
+                }
+                image[target..target + 2].copy_from_slice(&r.param.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    /// The same synthetic blob `stage2_tests` lays out, with records that move,
+    /// store and patch.
+    fn blob() -> Vec<u8> {
+        super::stage2_tests::blob_with_alloc(
+            &[
+                (0x200, 0x100, 8, 0x0002, 0, 0),
+                (0x300, 0x400, 8, 0x0010, 0, 3),
+                (0x500, 0, 0, 0x0200, 0x1234, 0),
+            ],
+            0x1000,
+        )
+    }
+
+    #[test]
+    fn a_moved_section_lands_at_its_destination_and_its_source_is_cleared() {
+        let mut image = vec![0u8; 0x1000];
+        image[0x100..0x108].copy_from_slice(b"abcdefgh");
+        image[0x400..0x408].copy_from_slice(b"STORED!!");
+        build_image(&blob(), &mut image).unwrap();
+        assert_eq!(&image[0x200..0x208], b"abcdefgh");
+        assert!(image[0x100..0x108].iter().all(|b| *b == 0));
+        // stored: size 8 minus size2 3 leaves five bytes
+        assert_eq!(&image[0x300..0x305], b"STORE");
+    }
+
+    #[test]
+    fn a_patch_list_writes_its_word_into_every_rva_it_names() {
+        let mut image = vec![0u8; 0x1000];
+        // the list is at RVA 0x500, image base 0, naming 0x600 and ending at 0
+        image[0x500..0x504].copy_from_slice(&0x600u32.to_le_bytes());
+        image[0x504..0x508].copy_from_slice(&0u32.to_le_bytes());
+        build_image(&blob(), &mut image).unwrap();
+        assert_eq!(u16::from_le_bytes([image[0x600], image[0x601]]), 0x1234);
+    }
+
+    #[test]
+    fn an_image_too_small_for_a_destination_is_refused() {
+        let mut image = vec![0u8; 0x100];
+        let e = build_image(&blob(), &mut image).unwrap_err();
+        assert!(e.contains("reaches outside the image"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod stage2_tests {
+    use super::*;
+
+    /// A blob with a header, `n` records and the stage's own prologue, laid out
+    /// the way the loader builds one.
+    pub(super) fn blob_with(records: &[(u32, u32, u32, u16, u16, u32)]) -> Vec<u8> {
+        blob_with_alloc(records, 0xa8087)
+    }
+
+    /// The same, with the allocation the stage asks for given explicitly.
+    pub(super) fn blob_with_alloc(records: &[(u32, u32, u32, u16, u16, u32)], alloc: u32) -> Vec<u8> {
+        let header_at = 0x100usize;
+        let table = header_at + 0x50;
+        let end = table + records.len() * 0x1c;
+        let entry_at = end + 4;
+        let mut b = vec![0u8; entry_at + 0x40];
+        b[header_at + 8..header_at + 12].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+        b[header_at + 0xc..header_at + 0x10].copy_from_slice(&0x12d6cu32.to_le_bytes());
+        b[header_at + 0x2c..header_at + 0x30].copy_from_slice(&alloc.to_le_bytes());
+        b[header_at + 0x3c..header_at + 0x40].copy_from_slice(&(records.len() as u32).to_le_bytes());
+        for (i, (dest, source, size, flags, param, size2)) in records.iter().enumerate() {
+            let at = table + i * 0x1c;
+            b[at..at + 4].copy_from_slice(&dest.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&source.to_le_bytes());
+            b[at + 8..at + 12].copy_from_slice(&size.to_le_bytes());
+            b[at + 0x10..at + 0x12].copy_from_slice(&flags.to_le_bytes());
+            b[at + 0x12..at + 0x14].copy_from_slice(&param.to_le_bytes());
+            b[at + 0x14..at + 0x18].copy_from_slice(&size2.to_le_bytes());
+        }
+        b[entry_at - 4..entry_at].copy_from_slice(&((entry_at - 4 - header_at) as u32).to_le_bytes());
+        b[entry_at..entry_at + 12].copy_from_slice(&[0x53, 0x57, 0x56, 0x55, 0xe8, 0, 0, 0, 0, 0x5d, 0x81, 0xed]);
+        b
+    }
+
+    #[test]
+    fn the_records_are_read_from_the_header_the_stage_finds_itself_with() {
+        let blob = blob_with(&[
+            (0xbc000, 0xa454b, 0x3b3c, 0x0002, 0, 0xac4e_cd9f),
+            (0x1000, 0x1000, 0x369c9, 0x0010, 0, 0),
+            (0xd5f2f, 0, 0, 0x0200, 0xb6e9, 0),
+        ]);
+        let s = stage2(&blob).unwrap();
+        assert_eq!(s.header_at, 0x100);
+        assert_eq!(s.image_base, 0x0100_0000);
+        assert_eq!(s.entry_rva, 0x12d6c);
+        assert_eq!(s.alloc, 0xa8087);
+        assert_eq!(s.records.len(), 3);
+        assert_eq!(s.records[0].dest, 0xbc000);
+        assert_eq!(s.records[0].source, 0xa454b);
+        assert_eq!(s.records[0].size, 0x3b3c);
+        assert!(s.records[0].is_moved() && !s.records[0].is_stored());
+        assert!(s.records[1].is_stored());
+        assert!(s.records[2].is_patch_list());
+        assert_eq!(s.records[2].param, 0xb6e9);
+    }
+
+    #[test]
+    fn a_blob_without_the_stage_prologue_is_refused() {
+        let e = stage2(&vec![0x90u8; 0x200]).unwrap_err();
+        assert!(e.contains("no second stage"), "{e}");
+    }
+
+    #[test]
+    fn a_record_count_that_does_not_reach_the_stages_length_field_is_refused() {
+        let mut blob = blob_with(&[(0x1000, 0x1000, 0x100, 0x10, 0, 0), (0x2000, 0x2000, 0x100, 0x10, 0, 0)]);
+        // claim three records where two are laid out
+        blob[0x100 + 0x3c..0x100 + 0x40].copy_from_slice(&3u32.to_le_bytes());
+        let e = stage2(&blob).unwrap_err();
+        assert!(e.contains("records of 0x1c"), "{e}");
+    }
+}
+
 #[cfg(test)]
 mod locate_tests {
     use super::*;

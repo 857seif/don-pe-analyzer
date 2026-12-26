@@ -1,4 +1,5 @@
 pub mod code_shape;
+pub mod lzma_raw;
 pub mod packer_tail;
 pub mod secrecov;
 pub mod gpl;

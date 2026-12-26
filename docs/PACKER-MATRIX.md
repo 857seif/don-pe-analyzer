@@ -386,9 +386,20 @@ Records 0, 1, 2 and 4 carry the same dword 0xac4ecd9f at +0x14 and 0xffff0000 at
 not data. Record 3's +0xc holds 0xa7087, one page below the size the header asks
 the allocator for, and that is where its stored copy ends.
 
+`0x5000c9d`, which the two 0x200 records feed, walks a zero-terminated list of
+RVAs and writes a 16-bit word into each of them, so those records patch the image
+rather than build it.
+
 So the second stage rebuilds the image from the original's own section list, and
 the `.text` it produces is the one record the records do not carry: the third
 stage decodes it.
+
+`src/pecompact_unpack.rs` reads that stage statically now (`stage2`): it finds
+the stage by the prologue it locates itself with, takes the distance back to the
+header from the four bytes before it, and walks the table at header+0x50 in
+0x1c-byte records, refusing a count that does not end exactly at the stage's own
+length field. On the sample that is header 0x900, entry 0xa18, image base
+0x01000000, entry RVA 0x12d6c, 0xa8087 of allocation and seven records.
 
 What that blob is: 2584 bytes of data, ending in a copy of the loader's own
 parameter block, followed by the code the loader calls. The second stage that code

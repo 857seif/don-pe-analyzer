@@ -130,23 +130,7 @@ fn block_limit(p: &Parsed, target: usize, cap: usize) -> usize {
 
 fn lzma_raw(stream: &[u8], props: &[u8; PROPS_SIZE], cap: usize) -> Result<(Vec<u8>, bool), String> {
     let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
-    let mut buf = Vec::with_capacity(stream.len() + 13);
-    buf.push(props[0]);
-    buf.extend_from_slice(&dict_size.to_le_bytes());
-    buf.extend_from_slice(&u64::MAX.to_le_bytes());
-    buf.extend_from_slice(stream);
-    let mut st = xz2::stream::Stream::new_lzma_decoder(u64::MAX)
-        .map_err(|e| format!("the LZMA decoder refused the stream: {e}"))?;
-    let mut out = vec![0u8; cap.max(1)];
-    let status = st
-        .process(&buf, &mut out, xz2::stream::Action::Finish)
-        .map_err(|e| format!("the LZMA stream did not decode: {e}"))?;
-    let produced = (st.total_out() as usize).min(out.len());
-    out.truncate(produced);
-    if produced == 0 && !stream.is_empty() && !matches!(status, xz2::stream::Status::StreamEnd) {
-        return Err("the LZMA stream produced no output".into());
-    }
-    Ok((out, matches!(status, xz2::stream::Status::StreamEnd)))
+    crate::lzma_raw::decode(stream, props[0], dict_size, cap)
 }
 
 pub fn applicable(p: &Parsed) -> bool {
