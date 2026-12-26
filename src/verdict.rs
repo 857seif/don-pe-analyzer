@@ -771,10 +771,19 @@ pub fn analyze(p: &Parsed) -> Verdict {
     analyze_with_behaviours(p).0
 }
 
+pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Behavior>) {
+    analyze_with_behaviours_and_strings(p, None)
+}
+
 /// The verdict together with the behaviour findings it was scored from, so a caller
 /// that also prints behaviours (triage) takes both from one call instead of running
 /// the whole behaviour pass, string extraction included, a second time.
-pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Behavior>) {
+/// The verdict, with a string list the caller already extracted at floor 4.
+///
+/// `pre` must be what `strings::extract(&p.bytes, 4)` would return: the verdict's
+/// string checks are defined at that floor, so a caller holding a list at a
+/// different floor passes None and lets this function extract its own.
+pub fn analyze_with_behaviours_and_strings(p: &Parsed, pre: Option<&[crate::strings::Found]>) -> (Verdict, Vec<crate::behavior::Behavior>) {
     let mut led = Ledger::default();
     for s in &p.sections {
         let lname = s.name.to_ascii_lowercase();
@@ -899,14 +908,19 @@ pub fn analyze_with_behaviours(p: &Parsed) -> (Verdict, Vec<crate::behavior::Beh
     } else {
         "normal"
     };
-    let s4 = crate::strings::extract(&p.bytes, 4);
-    let found: Vec<crate::strings::Found> = s4
-        .iter()
-        .filter(|f| f.text.len() >= 5)
-        .map(|f| crate::strings::Found { offset: f.offset, encoding: f.encoding, text: f.text.clone() })
-        .collect();
+    // The behaviour scan reads every string at this floor; the assessment reads
+    // only those of five characters or more. Filtering the extracted list in
+    // place gives both the lists they had before - the same strings, in the same
+    // order, for the same checks - without a second copy of every string: on a
+    // 213 MiB file that copy was 200 MiB of the peak.
+    let mut s4 = match pre {
+        Some(v) => v.to_vec(),
+        None => crate::strings::extract(&p.bytes, 4),
+    };
     let behaviours = crate::behavior::scan_parsed_found(p, &s4);
-    let threat = assess(p, &behaviours, &found, opaque, led.score);
+    s4.retain(|f| f.text.len() >= 5);
+    s4.shrink_to_fit();
+    let threat = assess(p, &behaviours, &s4, opaque, led.score);
     let mut head = Vec::new();
     head.push(format!(
         "malicious / benign: {} ({} / 100, {} confidence, {} behaviour signal(s) weighted, {} benign offset(s))",

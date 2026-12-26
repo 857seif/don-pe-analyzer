@@ -1819,12 +1819,18 @@ fn main() -> Result<()> {
             memtrace::mark("net: after parse");
             let s = strings::extract(&p.bytes, 5);
             memtrace::mark("net: after strings");
+            let n_strings = s.len();
             let io = strings::find_iocs(&s);
             memtrace::mark("net: after find_iocs");
             let ni = netscan::net_imports(&all_imports(&p));
             let ep = netscan::endpoints(&p, &s);
             memtrace::mark("net: after endpoints");
-            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"network_imports": ni, "iocs": io, "endpoints": ep, "packed_verdict": verdict::analyze(&p)}))?) } else { println!("{}", read_line(p.bytes.len(), s.len(), 5)); print_net(&p, &ni, &io, &ep) }
+            // print_net ends with the packing verdict, which extracts its own
+            // strings at floor 4. Releasing this list first keeps the two from
+            // being alive together; the endpoint scan above already read it.
+            drop(s);
+            memtrace::mark("net: after releasing the string list");
+            if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"network_imports": ni, "iocs": io, "endpoints": ep, "packed_verdict": verdict::analyze(&p)}))?) } else { println!("{}", read_line(p.bytes.len(), n_strings, 5)); print_net(&p, &ni, &io, &ep) }
         }
         Cmd::Live => {
             let conns = sys::connections();
@@ -1842,13 +1848,20 @@ fn main() -> Result<()> {
             memtrace::mark("info: after parse");
             let (s, strings_cap) = strings::extract_capped(&p.bytes, 5);
             memtrace::mark("info: after strings");
+            let n_strings = s.len();
             let io = strings::find_iocs(&s);
             memtrace::mark("info: after find_iocs");
             let ni = netscan::net_imports(&all_imports(&p));
-            let v = verdict::analyze(&p);
             let h = hashes::compute(&p.bytes, &all_imports(&p), &p.sections);
             let dets = compiler::detect(&p, &s);
             let hits = apis::scan(&p.imports, &p.delay_imports);
+            let ep = netscan::endpoints(&p, &s);
+            // The packing verdict extracts its own strings at floor 4. Releasing
+            // this list first keeps the two from being alive together; every
+            // reader of it above has already run.
+            drop(s);
+            memtrace::mark("info: after releasing the string list");
+            let v = verdict::analyze(&p);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&json!({
                     "headers": p.headers, "hashes": h, "sections": p.sections, "imports": p.imports,
@@ -1859,7 +1872,7 @@ fn main() -> Result<()> {
                     "network_imports": ni, "iocs": io, "packed_verdict": v,
                     "strings_stage": strings_cap }))?);
             } else {
-                println!("{}", read_line(p.bytes.len(), s.len(), 5));
+                println!("{}", read_line(p.bytes.len(), n_strings, 5));
                 if let Some(note) = &strings_cap { println!("{note}"); }
             println!("=== HEADERS ==="); print_headers(&p.headers);
                 println!("\n=== HASHES ===\nMD5    : {}\nSHA256 : {}", h.md5, h.sha256);
@@ -1879,7 +1892,7 @@ fn main() -> Result<()> {
                 for e in p.exports.iter().take(50) { println!("{:#010x}  {}", e.rva, e.name.clone().unwrap_or("<ordinal>".into())); }
                 println!("\n=== IMPORTS ==="); print_imports(&p);
                 println!("\n=== INTERESTING APIS ==="); print_apis(&hits);
-                println!("\n=== NETWORK ==="); print_net(&p, &ni, &io, &netscan::endpoints(&p, &s));
+                println!("\n=== NETWORK ==="); print_net(&p, &ni, &io, &ep);
             }
         }
         Cmd::Functions { max, with_apis } => {
