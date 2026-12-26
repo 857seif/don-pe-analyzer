@@ -1757,11 +1757,11 @@ fn collect_labels(r: &Region, out: &mut BTreeSet<u64>) {
     }
 }
 
-fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, breaks: &BTreeSet<u64>, out: &mut String) {
+fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, breaks: &BTreeSet<u64>, cont: Option<u64>, out: &mut String) {
     let pad = "    ".repeat(ind);
     match r {
         Region::Block(b) => {
-            render_block(b, ind, labels, present, skip, breaks, out, false);
+            render_block(b, ind, labels, present, skip, breaks, cont, out, false);
         }
         Region::Seq(v) => {
             for (k, x) in v.iter().enumerate() {
@@ -1771,9 +1771,9 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                         (Some(next), Tail::Cond { f, .. }) => first_addr(next) == *f,
                         _ => false,
                     };
-                    render_block(b, ind, labels, present, skip, breaks, out, suppress);
+                    render_block(b, ind, labels, present, skip, breaks, cont, out, suppress);
                 } else {
-                    render_region(x, ind, labels, present, skip, breaks, out);
+                    render_region(x, ind, labels, present, skip, breaks, cont, out);
                 }
             }
         }
@@ -1783,10 +1783,10 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
             out.push_str(&format!("{pad}if ({cond}) {{\n"));
-            render_region(then, ind + 1, labels, present, skip, breaks, out);
+            render_region(then, ind + 1, labels, present, skip, breaks, cont, out);
             if let Some(e) = els {
                 out.push_str(&format!("{pad}}} else {{\n"));
-                render_region(e, ind + 1, labels, present, skip, breaks, out);
+                render_region(e, ind + 1, labels, present, skip, breaks, cont, out);
             }
             out.push_str(&format!("{pad}}}\n"));
         }
@@ -1801,7 +1801,8 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                 out.push_str(&format!("{pad}while ({cond}) {{\n"));
             }
             let mine: BTreeSet<u64> = if *forever { exits.iter().copied().collect() } else { BTreeSet::new() };
-            render_region(body, ind + 1, labels, present, skip, &mine, out);
+            // the label sits on the condition test, so a jump to it is a continue
+            render_region(body, ind + 1, labels, present, skip, &mine, Some(*addr), out);
             out.push_str(&format!("{pad}}}\n"));
         }
         Region::DoWhile { addr, cond, body } => {
@@ -1810,13 +1811,13 @@ fn render_region(r: &Region, ind: usize, labels: &BTreeSet<u64>, present: &BTree
                 out.push_str(&format!("{pad}loc_{addr:x}:\n"));
             }
             out.push_str(&format!("{pad}do {{\n"));
-            render_region(body, ind + 1, labels, present, skip, &BTreeSet::new(), out);
+            render_region(body, ind + 1, labels, present, skip, &BTreeSet::new(), None, out);
             out.push_str(&format!("{pad}}} while ({cond});\n"));
         }
     }
 }
 
-fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, breaks: &BTreeSet<u64>, out: &mut String, suppress_tail: bool) {
+fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeSet<u64>, skip: &BTreeSet<u64>, breaks: &BTreeSet<u64>, cont: Option<u64>, out: &mut String, suppress_tail: bool) {
     if skip.contains(&b.start) {
         return;
     }
@@ -1861,7 +1862,9 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
         }
         Tail::Fall(t) | Tail::Goto(t) => {
             if !suppress_tail {
-                if breaks.contains(t) {
+                if Some(*t) == cont {
+                    out.push_str(&format!("{pad}continue;\n"));
+                } else if breaks.contains(t) {
                     out.push_str(&format!("{pad}break;\n"));
                 } else if present.contains(t) {
                     out.push_str(&format!("{pad}goto loc_{t:x};\n"));
@@ -1872,7 +1875,9 @@ fn render_block(b: &PBlock, ind: usize, labels: &BTreeSet<u64>, present: &BTreeS
         }
         Tail::Indirect(s) => out.push_str(&format!("{pad}{s}\n")),
         Tail::Cond { cc, cmp, t, f } => {
-            if breaks.contains(t) {
+            if Some(*t) == cont {
+                out.push_str(&format!("{pad}if ({}) continue;\n", cond_text(*cc, cmp)));
+            } else if breaks.contains(t) {
                 out.push_str(&format!("{pad}if ({}) break;\n", cond_text(*cc, cmp)));
             } else if present.contains(t) {
                 out.push_str(&format!("{pad}if ({}) goto loc_{t:x};\n", cond_text(*cc, cmp)));
@@ -2123,7 +2128,7 @@ pub fn render_with(d: &Disassembler, f: &Function, sigs: &HashMap<String, usize>
     if !matches!(frame, Frame::None) {
         out.push_str("    // stack slots are named by frame offset, and the type is the width of the access\n");
     }
-    render_region(&tree, 1, &labels, &present, &inline_skip, &BTreeSet::new(), &mut out);
+    render_region(&tree, 1, &labels, &present, &inline_skip, &BTreeSet::new(), None, &mut out);
     let mut elided: BTreeMap<&str, usize> = BTreeMap::new();
     INSN.with(|r| {
         for (_, why) in r.borrow().iter() {
