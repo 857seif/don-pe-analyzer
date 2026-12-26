@@ -182,10 +182,28 @@ pub fn code_presence(rebuilt: &[u8], packed: &[u8], markers: &[&[u8]]) -> Presen
             }
             _ => false,
         };
-        if same_bytes && entry_ent >= 6.5 {
+        // Matching entry bytes only mean "nothing changed" when the packed
+        // file's entry is the packer's stub. A packer that leaves the entry
+        // where the program's code already sits (the readable-section UPX
+        // variants) has the same bytes at both ends for the honest reason.
+        let packed_parsed = crate::pe_info::parse(packed.to_vec()).ok();
+        let packed_entry_stub = packed_parsed
+            .as_ref()
+            .and_then(|pp| pp.section_of_rva(pp.headers.entry_rva))
+            .map(|s| (s.writable && s.executable) || s.entropy >= 6.5)
+            .unwrap_or(true);
+        if same_bytes && packed_entry_stub {
+            // A decode moves the entry point to the program's own entry, so an
+            // image whose entry bytes are still the packed file's entry bytes
+            // has not been unpacked at the entry, whatever the entropy says:
+            // a UPX stub sits in a section at entropy 5, not 7.
             ok = false;
             lines.push(format!(
-                "the first bytes at the entry point are the packed file's own entry bytes and the entry section sits at entropy {entry_ent:.2}: the stub is still what runs, so the program's code is not in this image"
+                "the bytes at the entry point are the packed file's own entry bytes (entry section entropy {entry_ent:.2}): a decode moves the entry to the program's original entry point, so this image has not been unpacked at the entry"
+            ));
+        } else if same_bytes {
+            lines.push(format!(
+                "the entry point is where the packed file's entry already was (that section sits at entropy {entry_ent:.2} and is not a writable+executable stub), so the matching bytes are the program's own code, not an untouched stub"
             ));
         } else if entry_ent >= 7.2 {
             ok = false;
