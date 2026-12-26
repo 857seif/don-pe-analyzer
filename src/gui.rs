@@ -491,6 +491,8 @@ struct Analysis {
     pseudo_entry: String,
     fn_names: std::collections::BTreeMap<u64, String>,
     fn_calls: std::collections::BTreeMap<u64, Vec<u64>>,
+    /// the argument count each function's body supports, so a call prints what its callee reads
+    sigs: std::collections::HashMap<String, usize>,
     /// (callback VA, pseudo-C) for each TLS callback that decodes
     tls_pseudo: Vec<(u64, String)>,
     /// deep stages that were not attempted because the time budget ran out
@@ -600,7 +602,7 @@ fn analyze_with(
     let mh = core_stage!("MITRE mapping", mitre::map(&hits));
     let sc = core_stage!("capability score", mitre::score(&hits));
     let x86 = p.headers.machine.starts_with("x86");
-    let (functions, pseudo_entry, tls_pseudo, fn_names, fn_calls) = if x86 {
+    let (functions, pseudo_entry, tls_pseudo, fn_names, fn_calls, sigs) = if x86 {
         deep_stage!("disassembly", {
             let mut d = disasm::Disassembler::new(&p);
             let funcs = d.discover(2000);
@@ -608,24 +610,25 @@ fn analyze_with(
                 .iter()
                 .map(|f| (f.start, f.name.clone(), f.blocks.len(), f.blocks.iter().map(|b| b.insns.len()).sum()))
                 .collect();
+            let sigs = pseudo::signatures(&d, &funcs);
             let entry_va = d.base + p.headers.entry_rva as u64;
             let pseudo = funcs
                 .iter()
                 .find(|f| f.start == entry_va)
                 .or(funcs.first())
-                .map(|f| pseudo::render(&d, f))
+                .map(|f| pseudo::render_with(&d, f, &sigs))
                 .unwrap_or_default();
             let tls_pc: Vec<(u64, String)> = p.tls.as_ref()
                 .map(|t| t.callbacks.iter().take(4)
                     .filter(|va| d.is_exec(**va))
-                    .map(|va| (*va, pseudo::render(&d, &d.decode_function(*va))))
+                    .map(|va| (*va, pseudo::render_with(&d, &d.decode_function(*va), &sigs)))
                     .collect())
                 .unwrap_or_default();
             let calls: std::collections::BTreeMap<u64, Vec<u64>> = funcs.iter().map(|f| (f.start, f.calls.iter().copied().collect())).collect();
-            (meta, pseudo, tls_pc, d.names.clone(), calls)
+            (meta, pseudo, tls_pc, d.names.clone(), calls, sigs)
         })
     } else {
-        (Vec::new(), format!("// disassembly supports x86/x64 only; this file is {}", p.headers.machine), Vec::new(), Default::default(), Default::default())
+        (Vec::new(), format!("// disassembly supports x86/x64 only; this file is {}", p.headers.machine), Vec::new(), Default::default(), Default::default(), Default::default())
     };
     let die_db = deep_stage!("Detect It Easy scripts", crate::die_js::analyze(&p.bytes, 0));
     Ok(Analysis {
@@ -662,6 +665,7 @@ fn analyze_with(
         pseudo_entry,
         fn_names,
         fn_calls,
+        sigs,
         tls_pseudo,
         skipped_stages: ctx.skipped,
     })
@@ -6039,7 +6043,7 @@ fn tab_functions(
                     let mut d = disasm::Disassembler::new(&a.parsed);
                     d.names = a.fn_names.clone();
                     let f = d.decode_function(va);
-                    *cache = Some((va, if f.blocks.is_empty() { format!("// no decodable code at {va:#x}") } else { pseudo::render(&d, &f) }));
+                    *cache = Some((va, if f.blocks.is_empty() { format!("// no decodable code at {va:#x}") } else { pseudo::render_with(&d, &f, &a.sigs) }));
                 }
                 if let Some((_, txt)) = cache.as_ref() {
                     ui.horizontal(|ui| {
