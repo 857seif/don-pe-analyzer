@@ -1016,7 +1016,9 @@ fn param_scan(
                 if k == 0 && writes_operand0(i) {
                     // a write whose source is the same register reads the value the caller passed,
                     // which is how a body that widens or narrows its own parameter starts
-                    let self_read = (0..i.op_count()).filter(|j| *j != k).find_map(|j| {
+                    // a zeroing idiom writes without reading, whatever it names on both sides
+                    let copies = matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd);
+                    let self_read = if copies { (0..i.op_count()).filter(|j| *j != k).find_map(|j| {
                         if i.op_kind(j) != OpKind::Register {
                             return None;
                         }
@@ -1026,7 +1028,7 @@ fn param_scan(
                         } else {
                             None
                         }
-                    });
+                    }) } else { None };
                     if let Some((a, w)) = self_read {
                         first.insert(reg, (leak(a), ty_of(w), 0));
                         continue;
