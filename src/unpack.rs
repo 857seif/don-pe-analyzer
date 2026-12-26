@@ -10,7 +10,6 @@
 //! VM-based commercial protectors (Themida, VMProtect, Denuvo, HWID
 //! licensing) are detected but NOT unpacked here.
 use crate::config;
-use crate::packers;
 use crate::pe_info::Parsed;
 use anyhow::{bail, Result};
 
@@ -88,15 +87,154 @@ fn emu_trace_from() -> Option<u64> {
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
 }
 
-fn looks_upx(p: &Parsed, bytes: &[u8]) -> bool {
-    let names: Vec<String> = p.sections.iter().map(|s| s.name.to_lowercase()).collect();
-    if names.iter().any(|n| n.starts_with("upx")) {
-        return true;
+/// What the file itself shows about UPX. The order matters: a section name and a
+/// PackHeader are structure, a marker string is only text, and a file that has
+/// the text but neither of the other two is an installer that bundles a UPX
+/// payload (or a program that contains the word), not a UPX-packed image.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum UpxShape {
+    None,
+    MarkerOnly,
+    Structure,
+}
+
+fn upx_shape(p: &Parsed, bytes: &[u8]) -> UpxShape {
+    if p.sections.iter().any(|s| s.name.to_ascii_lowercase().starts_with("upx")) {
+        return UpxShape::Structure;
     }
-    if packers::detect(p).iter().any(|h| h.name.contains("UPX")) {
-        return true;
+    if crate::gpl::upx::has_pack_header(bytes) || crate::gpl::upx::find_pack_header(bytes).is_some() {
+        return UpxShape::Structure;
     }
-    crate::gpl::upx::has_pack_header(bytes)
+    if bytes.windows(4).any(|w| w == b"UPX!") {
+        return UpxShape::MarkerOnly;
+    }
+    UpxShape::None
+}
+
+/// What a rebuilt image has to show before Don calls a decode a success.
+///
+/// A decoder can hand back bytes that parse as a PE while the program's own code
+/// is still packed: the entry point, the import table and the section table are
+/// all things a packer's stub also has. So the gate reads the rebuilt image for
+/// the code itself, and a rebuild that fails it is reported as partial whatever
+/// the decoder thought it produced.
+pub struct Presence {
+    pub ok: bool,
+    pub lines: Vec<String>,
+}
+
+/// `markers` are byte patterns known to belong to the original program (a string
+/// it prints, a constant it holds). A caller that has them - a test with the
+/// source program, a user who knows what the file does - gets the strongest form
+/// of the gate; a caller without them still gets the structural checks.
+pub fn code_presence(rebuilt: &[u8], packed: &[u8], markers: &[&[u8]]) -> Presence {
+    let mut lines: Vec<String> = Vec::new();
+    let mut ok = true;
+    let parsed = crate::pe_info::parse(rebuilt.to_vec());
+    let p = match &parsed {
+        Ok(p) => Some(p),
+        Err(e) => {
+            lines.push(format!("the rebuilt image does not parse as a PE ({e})"));
+            None
+        }
+    };
+    if let Some(p) = p {
+        // 1. the entry point decodes as code
+        let ep_off = p.rva_to_offset(p.headers.entry_rva);
+        let mut decoded = 0usize;
+        let mut invalid = 0usize;
+        let mut consumed = 0usize;
+        if let Some(off) = ep_off {
+            let code = &p.bytes[off.min(p.bytes.len())..];
+            let ip = p.headers.image_base.wrapping_add(p.headers.entry_rva as u64);
+            let mut dec = iced_x86::Decoder::with_ip(p.headers.bits, code, ip, iced_x86::DecoderOptions::NONE);
+            while dec.can_decode() && decoded < 64 {
+                let ins = dec.decode();
+                if ins.is_invalid() {
+                    invalid += 1;
+                    break;
+                }
+                decoded += 1;
+                consumed = dec.position();
+            }
+        }
+        if decoded == 0 || invalid > 0 || consumed < 16 {
+            ok = false;
+            lines.push(format!(
+                "entry point RVA {:#x} does not decode as code: {} instruction(s), {} invalid, {} byte(s) consumed",
+                p.headers.entry_rva, decoded, invalid, consumed
+            ));
+        } else {
+            lines.push(format!(
+                "entry point RVA {:#x} decodes as code: {} instruction(s), {} byte(s), no invalid opcode",
+                p.headers.entry_rva, decoded, consumed
+            ));
+        }
+        // 2. what runs at the entry is the program's code, not the stub still in place
+        let entry_ent = p.section_of_rva(p.headers.entry_rva).map(|s| s.entropy).unwrap_or(9.0);
+        let packed_ep = crate::pe_info::parse(packed.to_vec())
+            .ok()
+            .and_then(|pp| pp.rva_to_offset(pp.headers.entry_rva));
+        let same_bytes = match (ep_off, packed_ep) {
+            (Some(a), Some(b)) => {
+                let n = 32.min(rebuilt.len().saturating_sub(a)).min(packed.len().saturating_sub(b));
+                n > 0 && rebuilt[a..a + n] == packed[b..b + n]
+            }
+            _ => false,
+        };
+        if same_bytes && entry_ent >= 6.5 {
+            ok = false;
+            lines.push(format!(
+                "the first bytes at the entry point are the packed file's own entry bytes and the entry section sits at entropy {entry_ent:.2}: the stub is still what runs, so the program's code is not in this image"
+            ));
+        } else if entry_ent >= 7.2 {
+            ok = false;
+            lines.push(format!("the entry section sits at entropy {entry_ent:.2}, which is still packed data and not code"));
+        } else {
+            lines.push(format!("the entry section sits at entropy {entry_ent:.2}, under the packed line"));
+        }
+    }
+    // 3. the caller's known byte patterns from the original program
+    if !markers.is_empty() {
+        let mut missing: Vec<String> = Vec::new();
+        for m in markers {
+            if m.is_empty() {
+                continue;
+            }
+            if !rebuilt.windows(m.len()).any(|w| w == *m) {
+                missing.push(format!("\"{}\"", String::from_utf8_lossy(m)));
+            }
+        }
+        if missing.is_empty() {
+            lines.push(format!("all {} known byte pattern(s) from the original program are present", markers.len()));
+        } else {
+            ok = false;
+            lines.push(format!(
+                "{} of {} known byte pattern(s) from the original program are missing: {}",
+                missing.len(),
+                markers.len(),
+                missing.join(", ")
+            ));
+        }
+    }
+    if p.is_none() {
+        ok = false;
+    }
+    Presence { ok, lines }
+}
+
+/// A rebuild's verdict line with the gate's own lines under it. A rebuild that
+/// fails the gate never carries the word for a finished decode.
+pub fn gate_line(lead: &str, presence: &Presence) -> String {
+    let mut out = if presence.ok {
+        lead.to_string()
+    } else {
+        format!("PARTIAL - the original code is not shown to be present, so this is not an unpacked image: {lead}")
+    };
+    for l in &presence.lines {
+        out.push_str(&format!("\n  gate: {l}"));
+    }
+    out
 }
 
 /// Generic sandbox unpacking: run the packing stub inside the CPU interpreter
@@ -3289,7 +3427,8 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
         match crate::vmp_static::unpack(&p) {
             Ok(st) => {
                 std::fs::write(&out_path, &st.image)?;
-                return Ok(vmp_static_report(&st, &out_path));
+                let presence = code_presence(&st.image, &p.bytes, &[]);
+                return Ok(gate_line(&vmp_static_report(&st, &out_path), &presence));
             }
             Err(e) => return Err(anyhow::anyhow!("the static VMProtect path recognised this file's section layout but stopped: {e}. It did not produce an image, and it will not guess at one")),
         }
@@ -3298,8 +3437,20 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
     // destroy the PackHeader magic: when neither names nor signatures match,
     // route by a structurally recovered PackHeader. `gpl::upx::unpack_pe`
     // proves the candidate by full decode before any output is produced.
-    if !looks_upx(&p, &bytes) {
-        return unpack_other(path, &bytes, &p, output);
+    match upx_shape(&p, &bytes) {
+        UpxShape::None => return unpack_other(path, &bytes, &p, output),
+        UpxShape::MarkerOnly => {
+            // The string alone is what a signed installer that bundles a UPX
+            // payload carries. Running the UPX decoder here would claim a
+            // packer and then report that no PackHeader exists, so the route is
+            // the generic one and the file's own words say why.
+            let note = "UPX: the file contains the string \"UPX!\" but no valid UPX PackHeader and no UPX section name, so the UPX decoder was not applied - a marker string is what an installer that bundles a UPX-compressed payload carries, not what a UPX-packed image looks like. Route taken instead:\n";
+            return match unpack_other(path, &bytes, &p, output) {
+                Ok(t) => Ok(format!("{note}{t}")),
+                Err(e) => Err(anyhow::anyhow!("{note}{e}")),
+            };
+        }
+        UpxShape::Structure => {}
     }
     let out_path = match output {
         Some(o) => o.to_string(),
@@ -3314,7 +3465,8 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
             // The operation and the artifact are two facts: the file is written
             // and named either way, so the text leads with whether it parses and
             // says what is left to carve when it does not.
-            let (verdict, note) = match crate::pe_info::parse(u.pe) {
+            let presence = code_presence(&u.pe, &bytes, &[]);
+            let (verdict, note) = match crate::pe_info::parse(u.pe.clone()) {
                 Ok(_) => (
                     "the rebuilt image re-parses as a PE".to_string(),
                     "the decode is all-or-nothing - a block that decodes short is an error, not a partial image".to_string(),
@@ -3324,11 +3476,11 @@ pub fn unpack(path: &str, output: Option<&str>) -> Result<String> {
                     "the raw sections are still in the file for carving".to_string(),
                 ),
             };
-            return Ok(format!("{verdict}. {out_path}: {}\n{note}", u.summary));
+            return Ok(format!("{}\n{note}", gate_line(&format!("{verdict}. {out_path}: {}", u.summary), &presence)));
         }
         Err(native_err) => {
             let Some(upx) = config::find_upx() else {
-                bail!("native unpack failed ({native_err}) and the `upx` binary was not found - set its path in the GUI Settings tab, set DON_UPX, or install upx");
+                bail!("the section names or a PackHeader point at UPX, but the native decoder rejected the file ({native_err}) and the `upx` binary was not found - set its path in the GUI Settings tab, set DON_UPX, or install upx. Nothing was written: a name is not a decode");
             };
             let status = std::process::Command::new(upx)
                 .args(["-d", "-o", &out_path, path])
@@ -3560,6 +3712,8 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                 r.entry_rva
             );
             text.push_str(&format!("\n  shape: {}", d.shape.summary()));
+            let presence = code_presence(&r.bytes, bytes, &[]);
+            text = gate_line(&text, &presence);
             match &reparsed {
                 Some(p2) => {
                     std::fs::write(&dst, &r.bytes)?;
@@ -3637,6 +3791,7 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                             ));
                         }
                         text.push_str(&format!("\n  shape: {}", d.shape.summary()));
+                        text = gate_line(&text, &code_presence(&r.bytes, bytes, &[]));
                         if p2.imports.is_empty() {
                             text.push_str("\n  imports: none in the rebuilt image. Petite's stub keeps the original import array outside the section table and rebuilds it at load time, and this decoder does not rebuild it, so a run of this file would stop at its first import call");
                         }
@@ -3748,10 +3903,11 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                     Err(e) => format!("warning: unpacked file does not fully parse as PE ({e})"),
                 };
                 let imps: usize = r.imports.iter().map(|(_, f)| f.len()).sum();
-                return Ok(format!(
+                let presence = code_presence(&r.pe, bytes, &[]);
+                return Ok(gate_line(&format!(
                     "{out_path}: {} statically unpacked ({} decode, jumps/calls fixed, {} imports in {} modules rebuilt, OEP restored to {:#x}). The unpacked section keeps the .MPRESS1 layout (no .text/.data re-split). {parse_note}",
                     r.version, r.compression, imps, r.imports.len(), r.oep_rva
-                ));
+                ), &presence));
             }
             Err(e) => {
                 eprintln!("note: full MPRESS unpack unavailable ({e}); falling back to structural recovery");
@@ -3802,7 +3958,8 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
                         total.saturating_sub(ok), r.objects, r.fixed_calls, r.oep_rva
                     )
                 };
-                return Ok(format!("{lead}. {}. {parse_note}", r.notes.join("; ")));
+                let presence = code_presence(&r.pe, bytes, &[]);
+                return Ok(gate_line(&format!("{lead}. {}. {parse_note}", r.notes.join("; ")), &presence));
             }
             Err(e) => {
                 // A refusal is a result, not a crash: say which file, that the
@@ -3857,7 +4014,8 @@ if let Ok(d) = crate::fsg_unpack::decode_pe(bytes) {
             } else {
                 format!("STRUCTURAL RECOVERY ONLY: entry point and import table restored, but the code sections are still {engine}-packed - no public static codec is ported for this packer yet. The recovered file is for analysis, not execution. For a dumped image, `unpack --emu` runs the stub in Don's CPU interpreter")
             };
-            Ok(format!("{out_path}: {level}. {}. {parse_note}", notes.join("; ")))
+            let presence = code_presence(&out, bytes, &[]);
+            Ok(gate_line(&format!("{out_path}: {level}. {}. {parse_note}", notes.join("; ")), &presence))
         }
         Err(e) => {
             // Only the ASPack path, and only after a refusal. Every other

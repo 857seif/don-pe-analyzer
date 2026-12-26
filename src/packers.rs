@@ -53,7 +53,7 @@ const BODY_SIGS: &[(&[u8], &str, &str, &str)] = &[
     (b"VMProtect", "VMProtect", "protector", "medium"),
     (b"Obsidium", "Obsidium", "protector", "medium"),
     (b"Armadillo", "Armadillo", "protector", "low"),
-    (b"UPX!", "UPX", "packer", "medium"),
+    (b"UPX!", "UPX marker string", "heuristic", "low"),
     (b"yoda's Protector", "yoda's Protector", "protector", "high"),
     (b"yoda's Crypter", "yoda's Crypter", "packer", "high"),
     (b"PEBundle", "PEBundle", "packer", "medium"),
@@ -177,6 +177,23 @@ let body_found = body_markers(&p.bytes);
                     evidence: vec![ev],
                 });
             }
+        }
+    }
+    // 2a. VMProtect 3.x with randomized section names. From 3.10 the protector
+    // renames its sections (.awC / .h#o / .XOl in the public demo corpus), each
+    // sits at entropy 5.8-6.0, under the 7.2 custom-packer line, and no name
+    // matches a signature - so a 3.10 file reads as normal. What survives the
+    // rename is the layout and the loader cluster the stub resolves.
+    let already_vmp = hits.iter().any(|h| h.name.contains("VMProtect") && h.confidence != "low");
+    if !already_vmp && !p.headers.is_dotnet {
+        let (ev, signals) = vmprotect_layout_evidence(p);
+        if signals >= 2 {
+            hits.push(PackerHit {
+                name: "VMProtect".into(),
+                kind: "protector".into(),
+                confidence: if signals >= 3 { "high" } else { "medium" }.into(),
+                evidence: ev,
+            });
         }
     }
     // 2b. ported Detect It Easy signature subset (MIT, see die_sigs.rs header)
@@ -308,8 +325,12 @@ let body_found = body_markers(&p.bytes);
             ));
         }
     }
-    let has_high_named = hits.iter().any(|h| h.confidence == "high");
-    if ev.len() >= 3 && !has_high_named {
+    // A named family at medium or better already answers the question the
+    // generic heuristic asks, so the two do not both fire on the same file.
+    let has_named = hits
+        .iter()
+        .any(|h| (h.kind == "packer" || h.kind == "protector") && (h.confidence == "high" || h.confidence == "medium"));
+    if ev.len() >= 3 && !has_named {
         hits.push(PackerHit {
             name: "custom / unknown packer?".into(),
             kind: "heuristic".into(),
@@ -327,10 +348,12 @@ let body_found = body_markers(&p.bytes);
                 0
             } else if e.starts_with("file contains marker string") {
                 1
-            } else if e.starts_with("entry-point bytes") || e.starts_with("DIE sig: EP bytes") {
+            } else if e.starts_with("entry-point bytes") || e.starts_with("DIE sig: EP bytes") || e.starts_with("entry point RVA") {
                 2
-            } else if e.starts_with("section shape") {
+            } else if e.starts_with("section shape") || e.starts_with("renamed sections") {
                 4
+            } else if e.starts_with("import table resolves") {
+                5
             } else {
                 3
             };
@@ -408,4 +431,131 @@ fn pecompact2_evidence(p: &crate::pe_info::Parsed) -> Option<(Vec<String>, bool)
         }
     }
     if ev.is_empty() { None } else { let strong = ev.len() == 2 || ev[0].starts_with("entry point"); Some((ev, strong)) }
+}
+
+/// Section names a normal toolchain produces. A protector that renames its
+/// sections leaves names outside this set; a linker does not invent them.
+const STANDARD_SECTIONS: &[&str] = &[
+    ".text", "text", "code", ".code", ".itext", ".textbss", ".rdata", "rdata", "rodata",
+    ".data", "data", ".bss", "bss", ".pdata", "pdata", ".xdata", "xdata", ".reloc",
+    "reloc", ".rsrc", "rsrc", ".idata", "idata", ".edata", "edata", ".tls", "tls",
+    ".crt", "crt", ".sdata", "sdata", ".srdata", ".didat", "didat", ".gfids", "gfids",
+    ".00cfg", "00cfg", ".voltbl", "voltbl", ".detourc", ".detourd", ".mrdata",
+    ".debug", "debug", ".symtab", ".strtab", ".comment", "comment", ".ndata", "ndata",
+    ".orpc", ".shared", "shared", ".buildid", ".note", ".got", ".got.plt", ".plt",
+    ".init", ".fini", ".tdata", ".tbss", ".gcc_except_table", ".ctors", ".dtors",
+    ".jcr", ".sxdata", ".impdata", ".iname", ".giats", ".a64xrm", ".rodata1",
+    ".rela.dyn", ".rela.plt", ".hash", ".dynsym", ".dynstr", ".interp",
+    ".eh_frame", ".eh_frame_hdr", ".gnu.hash", ".gnu.version",
+];
+
+fn is_standard_section(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    STANDARD_SECTIONS.contains(&n.as_str())
+}
+
+/// The loader APIs a VM-based protector's stub resolves. VMProtect 3.x walks its
+/// own resource entries (FindResourceEx / EnumResourceTypes) to find the data it
+/// was packed with and checks for debuggers through the thread cluster; ordinary
+/// programs do not import that combination.
+const VMP_LOADER_APIS: &[&str] = &[
+    "virtualalloc",
+    "loadlibrarya",
+    "loadlibraryw",
+    "getprocaddress",
+    "findresourceexw",
+    "findresourceexa",
+    "enumresourcetypesw",
+    "enumresourcetypesa",
+    "enumresourcenamesw",
+    "enumresourcenamesa",
+    "enumresourcelanguagesw",
+    "enumresourcelanguagesa",
+    "loadresource",
+    "isdebuggerpresent",
+    "writeprocessmemory",
+    "createtoolhelp32snapshot",
+    "thread32first",
+    "thread32next",
+    "openthread",
+    "suspendthread",
+    "resumethread",
+];
+
+/// Evidence that survives a protector renaming its sections, and how many
+/// independent signals it found. Each signal stands on its own; the caller
+/// names a family only at two or more, because any single one of them is also
+/// what some other protector leaves behind.
+fn vmprotect_layout_evidence(p: &Parsed) -> (Vec<String>, u8) {
+    let mut ev: Vec<String> = Vec::new();
+    let mut signals: u8 = 0;
+    if let Some(es) = p.section_of_rva(p.headers.entry_rva) {
+        if !is_standard_section(&es.name) {
+            signals += 1;
+            ev.push(format!(
+                "entry point RVA {:#x} is inside \"{}\", a section name no linker produces (entropy {:.2}, {:#x} bytes on disk, executable {})",
+                p.headers.entry_rva, es.name, es.entropy, es.raw_size, es.executable
+            ));
+        }
+    }
+    let renamed: Vec<&crate::pe_info::Section> =
+        p.sections.iter().filter(|s| !is_standard_section(&s.name)).collect();
+    let shaped: Vec<&&crate::pe_info::Section> = renamed
+        .iter()
+        .filter(|s| {
+            (4.5..=7.0).contains(&s.entropy)
+                && (s.executable || s.writable)
+                && (s.raw_size > 0 || s.virtual_size > 0x1000)
+        })
+        .collect();
+    if shaped.len() >= 2 {
+        signals += 1;
+        let names: Vec<String> = renamed.iter().map(|s| format!("\"{}\"", s.name)).collect();
+        let shapes: Vec<String> = shaped
+            .iter()
+            .map(|s| {
+                format!(
+                    "\"{}\" {:.2}{}{}",
+                    s.name,
+                    s.entropy,
+                    if s.executable { " exec" } else { "" },
+                    if s.writable { " write" } else { "" }
+                )
+            })
+            .collect();
+        ev.push(format!(
+            "renamed sections: {} outside the standard set ({}), {} of them at entropy 4.5-7.0 with code or write flags ({})",
+            renamed.len(),
+            names.join(" "),
+            shaped.len(),
+            shapes.join(", ")
+        ));
+    }
+    let mut found: Vec<&'static str> = Vec::new();
+    for i in p.imports.iter().chain(p.delay_imports.iter()) {
+        let n = i.name.to_ascii_lowercase();
+        if let Some(a) = VMP_LOADER_APIS.iter().find(|a| **a == n.as_str()) {
+            if !found.contains(a) {
+                found.push(a);
+            }
+        }
+    }
+    let resource_walk = found.iter().any(|a| {
+        a.starts_with("findresourceex")
+            || a.starts_with("enumresourcetype")
+            || a.starts_with("enumresourcename")
+            || a.starts_with("enumresourcelanguage")
+    });
+    if found.len() >= 5 && resource_walk {
+        signals += 1;
+        ev.push(format!(
+            "import table resolves a protector loader cluster, {} of the APIs a VM-based stub needs ({}), including the resource walk it uses to find its own packed data",
+            found.len(),
+            found.join(", ")
+        ));
+    }
+    (ev, signals)
 }

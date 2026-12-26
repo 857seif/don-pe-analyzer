@@ -1835,7 +1835,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Info => {
-            let s = strings::extract(&p.bytes, 5);
+            let (s, strings_cap) = strings::extract_capped(&p.bytes, 5);
             let io = strings::find_iocs(&s);
             let ni = netscan::net_imports(&all_imports(&p));
             let v = verdict::analyze(&p);
@@ -1849,9 +1849,11 @@ fn main() -> Result<()> {
                     "resources": p.resources, "version_info": p.version_info, "manifest": p.manifest,
                     "tls": p.tls, "relocations": p.relocs, "certificates": p.certs, "overlay": p.overlay,
                     "rich_header": p.rich, "compiler": dets, "interesting_apis": hits,
-                    "network_imports": ni, "iocs": io, "packed_verdict": v }))?);
+                    "network_imports": ni, "iocs": io, "packed_verdict": v,
+                    "strings_stage": strings_cap }))?);
             } else {
                 println!("{}", read_line(p.bytes.len(), s.len(), 5));
+                if let Some(note) = &strings_cap { println!("{note}"); }
             println!("=== HEADERS ==="); print_headers(&p.headers);
                 println!("\n=== HASHES ===\nMD5    : {}\nSHA256 : {}", h.md5, h.sha256);
                 if let Some(ih) = &h.imphash { println!("imphash: {ih}"); }

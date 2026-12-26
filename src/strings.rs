@@ -118,6 +118,37 @@ pub struct Found {
 /// export and casereport 5 - IOC recall covers short hosts and domains
 /// yara_export 6 - a rule quotes the strings `strings` shows
 /// net 5 - a one-off short address is still an endpoint
+/// Above this size the full-info path scans a bounded window instead of the
+/// whole file. The strings stage is what makes a large file's peak run to
+/// several times its size on disk, and a window keeps that flat.
+pub const BIG_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// How much of a large file each end contributes to the strings stage.
+pub const STRINGS_WINDOW: usize = 32 * 1024 * 1024;
+
+/// Strings for a report over a file that may be large: the whole file when it
+/// fits the window, otherwise its first and last `STRINGS_WINDOW` bytes with the
+/// tail's offsets corrected to their real file positions. The second value is
+/// the line to print when the stage was capped, so no output can imply the whole
+/// file was read when it was not.
+pub fn extract_capped(data: &[u8], min: usize) -> (Vec<Found>, Option<String>) {
+    if data.len() <= BIG_FILE_BYTES {
+        return (extract(data, min), None);
+    }
+    let mut found = extract(&data[..STRINGS_WINDOW], min);
+    let tail_start = data.len() - STRINGS_WINDOW;
+    for mut f in extract(&data[tail_start..], min) {
+        f.offset += tail_start;
+        found.push(f);
+    }
+    let note = format!(
+        "strings stage capped: scanned the first {} MiB and the last {} MiB of a {} MiB file; the middle was not scanned",
+        STRINGS_WINDOW >> 20,
+        STRINGS_WINDOW >> 20,
+        data.len() >> 20
+    );
+    (found, Some(note))
+}
+
 pub fn extract(data: &[u8], min: usize) -> Vec<Found> {
     let mut out = Vec::new();
     let printable = |b: u8| (0x20..=0x7e).contains(&b) || b == b'\t';
