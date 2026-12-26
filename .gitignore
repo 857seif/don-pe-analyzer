@@ -11,3 +11,6 @@ __pycache__/
 !tests/fixtures/*.pyc
 *.memimage.bin
 *.recovered.bin
+
+# fetched, not committed: see tests/fixtures/vmp340-pack-demo.PROVENANCE.md
+tests/fixtures/vmp340-pack-demo.exe
