@@ -24,7 +24,13 @@ fn a_parameter_is_named_by_its_position_and_the_register_is_recorded() {
 
 #[test]
 fn a_register_the_body_never_reads_leaves_a_gap_in_the_numbering() {
-    let t = don(&[F, "pseudo", "--func", "sub_140001150"]);
-    assert!(t.contains("void sub_140001150(u64 arg_1, u64 arg_4) {"), "{t}");
+    let t = don(&[F, "pseudo", "--func", "sub_140002208"]);
+    assert!(t.contains("void sub_140002208(u64 arg_1, u64 arg_4) {"), "{t}");
     assert!(!t.contains("arg_2"), "a register the body never read was named anyway: {t}");
+}
+
+#[test]
+fn a_register_the_body_overwrites_before_reading_is_not_a_parameter() {
+    let t = don(&[F, "pseudo", "--func", "sub_140001150"]);
+    assert!(t.contains("void sub_140001150(u64 arg_1) {"), "{t}");
 }

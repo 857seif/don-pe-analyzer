@@ -978,6 +978,7 @@ fn param_scan(
     let mut first: BTreeMap<&'static str, (&'static str, &'static str, usize)> = BTreeMap::new();
     let mut narrow: BTreeMap<&'static str, (&'static str, &'static str)> = BTreeMap::new();
     let mut done: BTreeSet<&'static str> = BTreeSet::new();
+    let mut called: BTreeSet<&'static str> = BTreeSet::new();
     let mut top: Option<usize> = None;
     for b in &f.blocks {
         for i in &b.insns {
@@ -992,9 +993,7 @@ fn param_scan(
             // them here even though the instruction names none of them
             if i.flow_control() == FlowControl::Call {
                 for r in ARGS {
-                    if !done.contains(r) && !first.contains_key(r) {
-                        first.insert(r, (r, "u64", 0));
-                    }
+                    called.insert(r);
                 }
             }
             for k in 0..i.op_count() {
@@ -1055,6 +1054,11 @@ fn param_scan(
                     first.insert(reg, (leak(reg.to_string()), "u64", 0));
                 }
             }
+        }
+    }
+    for r in ARGS {
+        if called.contains(r) && !done.contains(r) && !first.contains_key(r) {
+            first.insert(r, (r, "u64", 0));
         }
     }
     (first, narrow, top)

@@ -18,12 +18,12 @@ fn a_body_that_reads_the_stack_says_how_many_arguments_it_needs() {
     let t = don(&[F, "pseudo", "--func", "sub_140001150"]);
     // arguments are numbered by position: four registers, then the stack, so the slot this body
     // reads is the tenth argument and the numbering says so
-    assert!(t.contains("void sub_140001150(u64 arg_1, u64 arg_4) {"), "{t}");
+    assert!(t.contains("void sub_140001150(u64 arg_1) {"), "{t}");
     assert!(
         t.contains("// the body reads 1 stack argument (arg_a), so this function takes at least 10 parameters"),
         "the stack argument is read but not declared anywhere: {t}"
     );
-    assert!(t.contains("// parameters: arg_1 (rcx), arg_4 (r9) read before this function writes them"), "{t}");
+    assert!(t.contains("// parameters: arg_1 (rcx) read before this function writes them"), "{t}");
 }
 
 #[test]
