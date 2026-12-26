@@ -336,6 +336,7 @@ pub fn parse_ipv6(tok: &str) -> Option<String> {
 /// and a string that cannot hold any indicator (no '.', ':' or '@' at all) is skipped
 /// before any work is done on it.
 pub fn find_iocs(strings: &[Found]) -> Iocs {
+    crate::memtrace::mark("find_iocs: entry");
     let (mut urls, mut ips, mut doms, mut mails) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut lower = String::new();

@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions), feature = "gui"), windows_subsystem = "windows")]
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use don::{vmcorr, vmhandoff, authenticode, carve, anomaly, behavior, crypto, deobf, die, emu, entropy, fuzzy, keyscan, ordinals, stackstr, stub, unpack, apis, classify, compiler, deadcode, diff, disasm, hashes, mitre, netscan, packers, pe_info, pseudo, report, rules, strings, switch, sys, verdict, xrefs, xstrings};
+use don::{memtrace, vmcorr, vmhandoff, authenticode, carve, anomaly, behavior, crypto, deobf, die, emu, entropy, fuzzy, keyscan, ordinals, stackstr, stub, unpack, apis, classify, compiler, deadcode, diff, disasm, hashes, mitre, netscan, packers, pe_info, pseudo, report, rules, strings, switch, sys, verdict, xrefs, xstrings};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -1816,10 +1816,14 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Net => {
+            memtrace::mark("net: after parse");
             let s = strings::extract(&p.bytes, 5);
+            memtrace::mark("net: after strings");
             let io = strings::find_iocs(&s);
+            memtrace::mark("net: after find_iocs");
             let ni = netscan::net_imports(&all_imports(&p));
             let ep = netscan::endpoints(&p, &s);
+            memtrace::mark("net: after endpoints");
             if cli.json { println!("{}", serde_json::to_string_pretty(&json!({"network_imports": ni, "iocs": io, "endpoints": ep, "packed_verdict": verdict::analyze(&p)}))?) } else { println!("{}", read_line(p.bytes.len(), s.len(), 5)); print_net(&p, &ni, &io, &ep) }
         }
         Cmd::Live => {
@@ -1835,8 +1839,11 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Info => {
+            memtrace::mark("info: after parse");
             let (s, strings_cap) = strings::extract_capped(&p.bytes, 5);
+            memtrace::mark("info: after strings");
             let io = strings::find_iocs(&s);
+            memtrace::mark("info: after find_iocs");
             let ni = netscan::net_imports(&all_imports(&p));
             let v = verdict::analyze(&p);
             let h = hashes::compute(&p.bytes, &all_imports(&p), &p.sections);

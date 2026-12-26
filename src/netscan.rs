@@ -185,6 +185,7 @@ pub fn endpoint_scan(sections: &[(String, usize, usize, bool)], overlay: (usize,
 /// Same scan with the indicator list the caller already extracted, so a caller that
 /// runs find_iocs for itself does not pay for it twice.
 pub fn endpoint_scan_with(sections: &[(String, usize, usize, bool)], overlay: (usize, usize), found: &[Found], io: &crate::strings::Iocs) -> EndpointScan {
+    crate::memtrace::mark("endpoint scan: entry");
     let mut values: Vec<String> = vec![];
     for v in io.urls.iter().chain(io.ips.iter()).chain(io.domains.iter()).chain(io.emails.iter()) {
         values.push(v.clone());
@@ -194,7 +195,9 @@ pub fn endpoint_scan_with(sections: &[(String, usize, usize, bool)], overlay: (u
     let url_values: Vec<String> = values.iter().filter(|v| v.starts_with("http")).cloned().collect();
     // lowercase each string once: the per-value loop used to rebuild this copy for
     // every (value, string) pair, which is what made this stage slow on big files
+    crate::memtrace::mark("endpoint scan: values collected");
     let lowered: Vec<String> = found.iter().map(|f| f.text.to_ascii_lowercase()).collect();
+    crate::memtrace::mark("endpoint scan: lowered copy of every string built");
     for raw in &values {
         let value = raw.clone();
         if !value.starts_with("http") && url_values.iter().any(|u| u.contains(&value)) { continue; }
@@ -231,6 +234,7 @@ pub fn endpoint_scan_with(sections: &[(String, usize, usize, bool)], overlay: (u
         out.push(Endpoint { value: value.clone(), family, regions: where_.join(", "), note, encoding });
         if out.len() >= 120 { break; }
     }
+    crate::memtrace::mark("endpoint scan: value loop finished");
     let mut regions: Vec<(String, usize, bool)> = sections.iter().filter(|s| s.2 > 0).map(|s| (s.0.clone(), s.2, s.3)).collect();
     if overlay.1 > 0 { regions.push(("overlay".into(), overlay.1, false)); }
     EndpointScan { endpoints: out, regions, families, candidates: values.len() }
