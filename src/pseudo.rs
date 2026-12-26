@@ -2101,7 +2101,10 @@ pub fn render_with(d: &Disassembler, f: &Function, sigs: &HashMap<String, usize>
             let _ = one(d, &mut fm, i, &mut cmp, ret, &mut ctx, sigs);
         }
         for (k, v) in ctx.vars {
-            decl.insert(k, v);
+            let e = decl.entry(k).or_insert(0);
+            if v > *e {
+                *e = v;
+            }
         }
     }
 
