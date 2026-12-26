@@ -27,11 +27,18 @@ pub fn rss_mib() -> (u64, u64) {
     (cur, peak)
 }
 
+/// Milliseconds since the first mark, so an outside sampler can tie its own
+/// readings to the same wall clock.
+pub fn elapsed_ms() -> u128 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis()
+}
+
 /// One line per marked stage, only when DON_MEM_TRACE is set.
 pub fn mark(stage: &str) {
     if std::env::var_os("DON_MEM_TRACE").is_none() {
         return;
     }
     let (cur, peak) = rss_mib();
-    eprintln!("[mem] {stage}: {cur} MiB now, {peak} MiB peak so far");
+    eprintln!("[mem] {} {stage}: {cur} MiB now, {peak} MiB peak so far", elapsed_ms());
 }
