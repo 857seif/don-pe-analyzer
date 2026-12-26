@@ -4089,7 +4089,6 @@ mod injector_tests {
     }
 
     #[test]
-    #[test]
     fn a_native_upx_unpack_leads_with_the_parse_verdict() {
         let dir = std::env::temp_dir().join("don-upx-verdict-test");
         let _ = std::fs::create_dir_all(&dir);
@@ -4101,7 +4100,16 @@ mod injector_tests {
         assert!(first.starts_with("the rebuilt image re-parses as a PE"), "the first line states the parse: {first}");
         assert!(!first.contains("warning:"), "nothing leads with a warning: {first}");
         assert!(first.contains(out.to_str().unwrap()), "the path is still named on the first line: {first}");
-        assert!(t.lines().nth(1).unwrap_or("").contains("all-or-nothing"), "the note follows the first line: {t}");
+        // The gate's own lines sit between the verdict and the note, so the note
+        // still follows the verdict, with nothing but gate lines in between.
+        let lines: Vec<&str> = t.lines().collect();
+        let note = lines.iter().position(|l| l.contains("all-or-nothing"));
+        assert!(note.is_some(), "the all-or-nothing note is still stated: {t}");
+        let note = note.unwrap();
+        assert!(
+            lines[1..note].iter().all(|l| l.trim_start().starts_with("gate:")),
+            "between the verdict and the note there are only the gate's own lines: {t}"
+        );
     }
 
     #[test]
