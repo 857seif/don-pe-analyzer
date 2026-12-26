@@ -3420,6 +3420,18 @@ mod tests {
     }
 
     #[test]
+    fn a_call_keeps_every_argument_the_caller_sets_up() {
+        // the window an internal callee never reads is not an argument, but a value the caller
+        // put there always is, whatever the callee's own count says
+        assert_eq!(trim_placeholders("rcx, rdx, r8, r9", 1), "rcx");
+        assert_eq!(trim_placeholders("rcx, rdx, r8, r9", 0), "");
+        assert_eq!(trim_placeholders("rcx, rdx, 0x400, rdx-1", 1), "rcx, rdx, 0x400, rdx-1");
+        assert_eq!(trim_placeholders("0x140011d40, rsi, rdx, r8", 2), "0x140011d40, rsi");
+        assert_eq!(trim_placeholders("sub_1(rcx, rdx), r8, r9", 1), "sub_1(rcx, rdx)");
+        assert_eq!(trim_placeholders("", 2), "");
+    }
+
+    #[test]
     fn a_chain_of_loads_stays_named() {
         let src = "    rax = *(u64*)((*(u64*)((g_u64_1)+rsi*8))+rsi*8);\n    rbx = rax;\n";
         assert_eq!(fold_all(src), src);
