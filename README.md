@@ -2,6 +2,10 @@
 
 # DON
 
+# Moved to Codeberg: https://codeberg.org/857seif/don-pe-analyzer
+This repo is now a read-only mirror. New commits, releases and issues are on Codeberg.
+
+
 ### Static analyzer for Windows programs and many other file types
 
 **Read what is inside a file without ever running it.**
